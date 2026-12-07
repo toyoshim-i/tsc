@@ -1,0 +1,17 @@
+[package]
+name = "tsc-vst"
+version = "0.1.0"
+edition = "2021"
+description = "TSC-16 VST3/CLAP plugin wrapping the bit-exact tsc-synth virtual sound chip"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+tsc-synth = { path = "../tsc-synth" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hound = "3.5"
+rfd = "0.15"

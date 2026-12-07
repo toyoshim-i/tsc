@@ -1,0 +1,299 @@
+//! TSC-16 VST3 / CLAP plugin entry point wrapping `tsc-synth`.
+
+pub mod bank;
+pub mod gui;
+pub mod router;
+pub mod wav;
+
+use gui::{SharedState, UiState};
+use nih_plug::prelude::*;
+use nih_plug_egui::{EguiState, create_egui_editor};
+use router::MidiRouter;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use tsc_synth::{BLOCK_SIZE, BlockOutput, NUM_VOICES, SAMPLE_RATE, SoundChip};
+
+pub struct TscSynthPlugin {
+    params: Arc<TscParams>,
+    shared: Arc<Mutex<SharedState>>,
+    chip: SoundChip,
+    router: MidiRouter,
+
+    // 32-sample block buffer & simple sample-rate adapter when DAW != 48 kHz
+    block: BlockOutput,
+    block_pos: usize,
+    host_sr: f32,
+    resample_phase: f64,
+    prev_l: f32,
+    prev_r: f32,
+    cur_l: f32,
+    cur_r: f32,
+}
+
+#[derive(Params)]
+pub struct TscParams {
+    #[persist = "editor-state"]
+    editor_state: Arc<EguiState>,
+
+    #[persist = "bank-json"]
+    bank_json: Mutex<String>,
+}
+
+impl Default for TscParams {
+    fn default() -> Self {
+        let default_bank = bank::PatchSet::default_bank();
+        let json = serde_json::to_string(&default_bank).unwrap_or_default();
+        Self {
+            editor_state: EguiState::from_size(1120, 620),
+            bank_json: Mutex::new(json),
+        }
+    }
+}
+
+impl Default for TscSynthPlugin {
+    fn default() -> Self {
+        let shared = Arc::new(Mutex::new(SharedState::new()));
+        let mut chip = SoundChip::new();
+        let mut router = MidiRouter::new();
+        if let Ok(mut st) = shared.lock() {
+            st.packed.upload_to_chip(&mut chip);
+            router.sync_from_bank(&st.bank, &mut chip);
+            st.bank_dirty = false;
+            st.routing_dirty = false;
+        }
+        Self {
+            params: Arc::new(TscParams::default()),
+            shared,
+            chip,
+            router,
+            block: BlockOutput::default(),
+            block_pos: BLOCK_SIZE,
+            host_sr: SAMPLE_RATE as f32,
+            resample_phase: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            cur_l: 0.0,
+            cur_r: 0.0,
+        }
+    }
+}
+
+impl TscSynthPlugin {
+    fn next_chip_sample(&mut self) -> (f32, f32) {
+        if self.block_pos >= BLOCK_SIZE {
+            self.chip
+                .render_block_into(&mut self.block.l, &mut self.block.r, &mut self.block.m);
+            self.block_pos = 0;
+
+            // Publish active voice bitmask for GUI LED strip
+            let mut mask = 0u16;
+            for v in 0..NUM_VOICES {
+                if self.chip.is_voice_active(v) {
+                    mask |= 1u16 << v;
+                }
+            }
+            if let Ok(st) = self.shared.try_lock() {
+                st.voice_active_mask.store(mask, Ordering::Relaxed);
+            }
+        }
+        let l = self.block.l[self.block_pos] as f32 / 32768.0;
+        let r = self.block.r[self.block_pos] as f32 / 32768.0;
+        self.block_pos += 1;
+        (l, r)
+    }
+
+    fn sync_from_gui(&mut self) {
+        if let Ok(mut st) = self.shared.try_lock() {
+            if st.bank_dirty {
+                st.packed.upload_to_chip(&mut self.chip);
+                st.bank_dirty = false;
+                if let Ok(mut pj) = self.params.bank_json.try_lock() {
+                    if let Ok(s) = serde_json::to_string(&st.bank) {
+                        *pj = s;
+                    }
+                }
+            }
+            if st.routing_dirty {
+                self.router.sync_from_bank(&st.bank, &mut self.chip);
+                st.routing_dirty = false;
+            }
+            if let Some((patch_slot, key_on)) = st.preview_cmd.take() {
+                self.router
+                    .trigger_preview(patch_slot, key_on, &mut self.chip);
+            }
+        }
+    }
+}
+
+impl Plugin for TscSynthPlugin {
+    const NAME: &'static str = "TSC-16 Cartridge Synth";
+    const VENDOR: &'static str = "TSC";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: None,
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        let shared = self.shared.clone();
+        create_egui_editor(
+            self.params.editor_state.clone(),
+            UiState::default(),
+            |_, _| {},
+            move |egui_ctx, _setter, ui_state| {
+                gui::draw_gui(egui_ctx, &shared, ui_state);
+            },
+        )
+    }
+
+    fn initialize(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        _context: &mut impl InitContext<Self>,
+    ) -> bool {
+        self.host_sr = buffer_config.sample_rate;
+        self.block_pos = BLOCK_SIZE;
+        self.resample_phase = 0.0;
+
+        // Restore persisted bank if DAW loaded saved state
+        if let Ok(pj) = self.params.bank_json.lock() {
+            if let Ok(restored) = serde_json::from_str::<bank::PatchSet>(&pj) {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.bank = restored;
+                    st.repack();
+                }
+            }
+        }
+        self.sync_from_gui();
+        true
+    }
+
+    fn reset(&mut self) {
+        self.chip.reset();
+        self.block_pos = BLOCK_SIZE;
+        self.resample_phase = 0.0;
+        if let Ok(mut st) = self.shared.lock() {
+            st.packed.upload_to_chip(&mut self.chip);
+            self.router.sync_from_bank(&st.bank, &mut self.chip);
+            st.bank_dirty = false;
+            st.routing_dirty = false;
+        }
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        self.sync_from_gui();
+
+        let mut next_event = context.next_event();
+        let exact_48k = (self.host_sr - SAMPLE_RATE as f32).abs() < 1.0;
+        let step = (SAMPLE_RATE as f64) / (self.host_sr.max(1.0) as f64);
+
+        for (sample_id, channel_samples) in buffer.iter_samples().enumerate() {
+            while let Some(event) = next_event {
+                if event.timing() > sample_id as u32 {
+                    break;
+                }
+                match event {
+                    NoteEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity,
+                        ..
+                    } => {
+                        let vel = (velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+                        self.router.note_on(channel, note, vel, &mut self.chip);
+                    }
+                    NoteEvent::NoteOff { channel, note, .. } => {
+                        self.router.note_off(channel, note, &mut self.chip);
+                    }
+                    NoteEvent::MidiCC {
+                        channel, cc, value, ..
+                    } => {
+                        let v = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
+                        self.router.control_change(channel, cc, v, &mut self.chip);
+                    }
+                    NoteEvent::MidiPitchBend { channel, value, .. } => {
+                        let norm = value * 2.0 - 1.0;
+                        self.router.pitch_bend(channel, norm, &mut self.chip);
+                    }
+                    NoteEvent::MidiProgramChange {
+                        channel, program, ..
+                    } => {
+                        self.router.program_change(channel, program);
+                    }
+                    _ => {}
+                }
+                next_event = context.next_event();
+            }
+
+            let (out_l, out_r) = if exact_48k {
+                self.next_chip_sample()
+            } else {
+                while self.resample_phase >= 1.0 {
+                    self.resample_phase -= 1.0;
+                    self.prev_l = self.cur_l;
+                    self.prev_r = self.cur_r;
+                    let (nl, nr) = self.next_chip_sample();
+                    self.cur_l = nl;
+                    self.cur_r = nr;
+                }
+                let f = self.resample_phase as f32;
+                let l = self.prev_l + (self.cur_l - self.prev_l) * f;
+                let r = self.prev_r + (self.cur_r - self.prev_r) * f;
+                self.resample_phase += step;
+                (l, r)
+            };
+
+            let mut iter = channel_samples.into_iter();
+            if let Some(l) = iter.next() {
+                *l = out_l;
+            }
+            if let Some(r) = iter.next() {
+                *r = out_r;
+            }
+        }
+
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for TscSynthPlugin {
+    const CLAP_ID: &'static str = "com.tsc.tsc-16";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Bit-exact 16-voice cartridge expansion sound chip");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::Instrument,
+        ClapFeature::Synthesizer,
+        ClapFeature::Stereo,
+    ];
+}
+
+impl Vst3Plugin for TscSynthPlugin {
+    const VST3_CLASS_ID: [u8; 16] = *b"TSC16CartSynth01";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
+}
+
+nih_export_clap!(TscSynthPlugin);
+nih_export_vst3!(TscSynthPlugin);

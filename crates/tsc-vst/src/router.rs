@@ -1,0 +1,360 @@
+//! Static 16-MIDI-channel to 16-hardware-voice router for TSC-16.
+//!
+//! Each MIDI channel owns a static, contiguous pool of hardware voices (1 voice/note for Normal,
+//! 2 adjacent voices `(mod, car)` per note for FM 2-op). All voices within a MIDI channel share
+//! that channel's current Program (changeable mid-song via MIDI Program Change).
+
+use crate::bank::{MidiChannelConfig, PatchSet};
+use tsc_synth::{NUM_VOICES, SoundChip, reg};
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SlotVoiceState {
+    note: Option<u8>,
+    age: u64,
+    velocity: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MidiChannelRuntime {
+    program: u8,
+    cc_volume: u8,
+    cc_expr: u8,
+    cc_pan: i8,
+    cc_send: u8,
+    cc_cutoff_ofs: i8,
+    cc_lfo_amp: i8,
+    cc_lfo_rate: i8,
+    pitch_bend: i16,
+}
+
+impl Default for MidiChannelRuntime {
+    fn default() -> Self {
+        Self {
+            program: 0,
+            cc_volume: 127,
+            cc_expr: 127,
+            cc_pan: 0,
+            cc_send: 127,
+            cc_cutoff_ofs: 0,
+            cc_lfo_amp: 0,
+            cc_lfo_rate: 0,
+            pitch_bend: 0,
+        }
+    }
+}
+
+/// Routes MIDI events into `SoundChip` register writes according to a `PatchSet`'s static routing.
+#[derive(Debug, Clone)]
+pub struct MidiRouter {
+    configs: [MidiChannelConfig; 16],
+    ranges: [Option<(usize, usize)>; 16],
+    fm_mod_patch: [u8; 64],
+    fm_pitch_offset: [i16; 64],
+    ch_state: [MidiChannelRuntime; 16],
+    voice_state: [SlotVoiceState; NUM_VOICES],
+    clock: u64,
+}
+
+impl Default for MidiRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MidiRouter {
+    pub fn new() -> Self {
+        Self {
+            configs: [MidiChannelConfig::default(); 16],
+            ranges: [None; 16],
+            fm_mod_patch: [1; 64],
+            fm_pitch_offset: [0; 64],
+            ch_state: [MidiChannelRuntime::default(); 16],
+            voice_state: [SlotVoiceState::default(); NUM_VOICES],
+            clock: 0,
+        }
+    }
+
+    /// Synchronize static routing, default programs, and FM pairing metadata from a `PatchSet`.
+    pub fn sync_from_bank(&mut self, bank: &PatchSet, chip: &mut SoundChip) {
+        self.configs = bank.midi_channels;
+        let (ranges, _) = bank.compute_voice_ranges();
+        self.ranges = ranges;
+
+        for (i, slot) in bank.patches.iter().take(64).enumerate() {
+            if let Some(p) = slot {
+                self.fm_mod_patch[i] = p.fm_pair.mod_patch.min(63);
+                self.fm_pitch_offset[i] = p.fm_pair.pitch_offset;
+            }
+        }
+
+        for ch in 0..16 {
+            self.ch_state[ch].program = self.configs[ch].program.min(63);
+            if let Some((start, count)) = self.ranges[ch] {
+                if self.configs[ch].fm_2op {
+                    let pairs = count / 2;
+                    for p in 0..pairs {
+                        let mod_v = start + p * 2;
+                        let car_v = mod_v + 1;
+                        chip.write_reg(reg::voice_reg(mod_v, reg::voice::LINK), 0);
+                        chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 1);
+                    }
+                } else {
+                    for v in start..start + count {
+                        chip.write_reg(reg::voice_reg(v, reg::voice::LINK), 0);
+                    }
+                }
+            }
+        }
+
+        // Global Master & Reverb
+        chip.write_reg(reg::MASTER_VOL, bank.master_vol.min(127));
+        chip.write_reg(reg::REV_LEVEL, bank.rev_level.min(127));
+        chip.write_reg(reg::REV_TIME, bank.rev_time.min(127));
+        chip.write_reg(reg::REV_DAMP, bank.rev_damp.min(127));
+        chip.write_reg(reg::REV_PREDLY, bank.rev_predly.min(100));
+    }
+
+    pub fn note_on(&mut self, channel: u8, note: u8, velocity: u8, chip: &mut SoundChip) {
+        if velocity == 0 {
+            self.note_off(channel, note, chip);
+            return;
+        }
+        let ch = (channel & 0x0F) as usize;
+        let Some((start, count)) = self.ranges[ch] else {
+            return;
+        };
+        let fm = self.configs[ch].fm_2op;
+        let step = if fm { 2 } else { 1 };
+        let slots = count / step;
+        if slots == 0 {
+            return;
+        }
+
+        // 1. Prefer an inactive voice; 2. otherwise steal oldest voice in this channel's pool.
+        let mut chosen_slot = 0usize;
+        let mut found_free = false;
+        let mut oldest_age = u64::MAX;
+
+        for s in 0..slots {
+            let car_v = start + s * step + if fm { 1 } else { 0 };
+            if !chip.is_voice_active(car_v) && self.voice_state[car_v].note.is_none() {
+                chosen_slot = s;
+                found_free = true;
+                break;
+            }
+        }
+        if !found_free {
+            for s in 0..slots {
+                let car_v = start + s * step + if fm { 1 } else { 0 };
+                if self.voice_state[car_v].age < oldest_age {
+                    oldest_age = self.voice_state[car_v].age;
+                    chosen_slot = s;
+                }
+            }
+        }
+
+        self.clock += 1;
+        let car_v = start + chosen_slot * step + if fm { 1 } else { 0 };
+        self.voice_state[car_v] = SlotVoiceState {
+            note: Some(note),
+            age: self.clock,
+            velocity,
+        };
+
+        let st = self.ch_state[ch];
+        let prog = st.program.min(63);
+        let pitch = (note as u16) << 8;
+        let vol = Self::compute_volume(velocity, st.cc_volume, st.cc_expr);
+
+        if fm {
+            let mod_v = car_v - 1;
+            let mod_prog = self.fm_mod_patch[prog as usize];
+            let mod_pitch = (pitch as i32 + self.fm_pitch_offset[prog as usize] as i32)
+                .clamp(0, 32_767) as u16;
+            self.write_voice_params(mod_v, mod_prog, mod_pitch, 127, 0, 0, 0, st.pitch_bend, 0, 0, chip);
+            chip.write_reg(reg::voice_reg(mod_v, reg::voice::LINK), 0);
+            chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 1);
+        } else {
+            chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 0);
+        }
+
+        self.write_voice_params(
+            car_v,
+            prog,
+            pitch,
+            vol,
+            st.cc_pan,
+            st.cc_cutoff_ofs,
+            st.cc_send,
+            st.pitch_bend,
+            st.cc_lfo_amp,
+            st.cc_lfo_rate,
+            chip,
+        );
+        chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x80);
+    }
+
+    pub fn note_off(&mut self, channel: u8, note: u8, chip: &mut SoundChip) {
+        let ch = (channel & 0x0F) as usize;
+        let Some((start, count)) = self.ranges[ch] else {
+            return;
+        };
+        let fm = self.configs[ch].fm_2op;
+        let step = if fm { 2 } else { 1 };
+        let slots = count / step;
+
+        for s in 0..slots {
+            let car_v = start + s * step + if fm { 1 } else { 0 };
+            if self.voice_state[car_v].note == Some(note) {
+                self.voice_state[car_v].note = None;
+                chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x00);
+                if fm {
+                    chip.write_reg(reg::voice_reg(car_v - 1, reg::voice::KEY), 0x00);
+                }
+            }
+        }
+    }
+
+    pub fn program_change(&mut self, channel: u8, program: u8) {
+        let ch = (channel & 0x0F) as usize;
+        self.ch_state[ch].program = program.min(63);
+    }
+
+    /// Pitch bend in normalized `-1.0..=1.0` (±2 semitones = ±512 units).
+    pub fn pitch_bend(&mut self, channel: u8, normalized: f32, chip: &mut SoundChip) {
+        let ch = (channel & 0x0F) as usize;
+        let bend = (normalized.clamp(-1.0, 1.0) * 512.0).round() as i16;
+        self.ch_state[ch].pitch_bend = bend;
+        let Some((start, count)) = self.ranges[ch] else {
+            return;
+        };
+        let le = bend.to_le_bytes();
+        for v in start..start + count {
+            chip.write_reg(reg::voice_reg(v, reg::voice::BEND_LO), le[0]);
+            chip.write_reg(reg::voice_reg(v, reg::voice::BEND_HI), le[1]);
+        }
+    }
+
+    pub fn control_change(&mut self, channel: u8, cc: u8, value: u8, chip: &mut SoundChip) {
+        let ch = (channel & 0x0F) as usize;
+        let val = value.min(127);
+        match cc {
+            7 => {
+                self.ch_state[ch].cc_volume = val;
+                self.apply_channel_volume(ch, chip);
+            }
+            11 => {
+                self.ch_state[ch].cc_expr = val;
+                self.apply_channel_volume(ch, chip);
+            }
+            10 => {
+                let pan = (val as i16 - 64).clamp(-64, 63) as i8;
+                self.ch_state[ch].cc_pan = pan;
+                self.apply_carrier_reg(ch, reg::voice::PAN, pan as u8, chip);
+            }
+            91 => {
+                self.ch_state[ch].cc_send = val;
+                self.apply_carrier_reg(ch, reg::voice::SEND, val, chip);
+            }
+            74 => {
+                let ofs = (val as i16 - 64).clamp(-64, 63) as i8;
+                self.ch_state[ch].cc_cutoff_ofs = ofs;
+                self.apply_carrier_reg(ch, reg::voice::FILTER_OFS, ofs as u8, chip);
+            }
+            1 => {
+                let amp = val as i8;
+                self.ch_state[ch].cc_lfo_amp = amp;
+                self.apply_carrier_reg(ch, reg::voice::LFO_AMP, amp as u8, chip);
+            }
+            76 => {
+                let rate = (val as i16 - 64).clamp(-64, 63) as i8;
+                self.ch_state[ch].cc_lfo_rate = rate;
+                self.apply_carrier_reg(ch, reg::voice::LFO_RATE, rate as u8, chip);
+            }
+            120 | 123 => {
+                // All Sound Off / All Notes Off
+                if let Some((start, count)) = self.ranges[ch] {
+                    for v in start..start + count {
+                        self.voice_state[v].note = None;
+                        chip.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x00);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Trigger a quick preview of a specific patch slot at A4 on voice 15.
+    pub fn trigger_preview(&mut self, patch_slot: u8, key_on: bool, chip: &mut SoundChip) {
+        let v = NUM_VOICES - 1;
+        if key_on {
+            chip.write_reg(reg::voice_reg(v, reg::voice::LINK), 0);
+            self.write_voice_params(v, patch_slot.min(63), 69 * 256, 110, 0, 0, 32, 0, 0, 0, chip);
+            chip.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x80);
+        } else {
+            chip.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x00);
+        }
+    }
+
+    fn compute_volume(vel: u8, cc_vol: u8, cc_expr: u8) -> u8 {
+        let v = ((vel as u32) * (cc_vol as u32) * (cc_expr as u32)) / (127 * 127);
+        v.min(127) as u8
+    }
+
+    fn apply_channel_volume(&self, ch: usize, chip: &mut SoundChip) {
+        let Some((start, count)) = self.ranges[ch] else {
+            return;
+        };
+        let fm = self.configs[ch].fm_2op;
+        let step = if fm { 2 } else { 1 };
+        let st = self.ch_state[ch];
+        for s in 0..(count / step) {
+            let car_v = start + s * step + if fm { 1 } else { 0 };
+            let vel = self.voice_state[car_v].velocity.max(1);
+            let vol = Self::compute_volume(vel, st.cc_volume, st.cc_expr);
+            chip.write_reg(reg::voice_reg(car_v, reg::voice::VOLUME), vol);
+        }
+    }
+
+    fn apply_carrier_reg(&self, ch: usize, field: u16, value: u8, chip: &mut SoundChip) {
+        let Some((start, count)) = self.ranges[ch] else {
+            return;
+        };
+        let fm = self.configs[ch].fm_2op;
+        let step = if fm { 2 } else { 1 };
+        for s in 0..(count / step) {
+            let car_v = start + s * step + if fm { 1 } else { 0 };
+            chip.write_reg(reg::voice_reg(car_v, field), value);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_voice_params(
+        &self,
+        v: usize,
+        patch: u8,
+        pitch: u16,
+        volume: u8,
+        pan: i8,
+        filter_ofs: i8,
+        send: u8,
+        bend: i16,
+        lfo_amp: i8,
+        lfo_rate: i8,
+        chip: &mut SoundChip,
+    ) {
+        let p_le = pitch.to_le_bytes();
+        let b_le = bend.to_le_bytes();
+        chip.write_reg(reg::voice_reg(v, reg::voice::PATCH), patch);
+        chip.write_reg(reg::voice_reg(v, reg::voice::PITCH_LO), p_le[0]);
+        chip.write_reg(reg::voice_reg(v, reg::voice::PITCH_HI), p_le[1]);
+        chip.write_reg(reg::voice_reg(v, reg::voice::VOLUME), volume);
+        chip.write_reg(reg::voice_reg(v, reg::voice::PAN), pan as u8);
+        chip.write_reg(reg::voice_reg(v, reg::voice::FILTER_OFS), filter_ofs as u8);
+        chip.write_reg(reg::voice_reg(v, reg::voice::SEND), send);
+        chip.write_reg(reg::voice_reg(v, reg::voice::BEND_LO), b_le[0]);
+        chip.write_reg(reg::voice_reg(v, reg::voice::BEND_HI), b_le[1]);
+        chip.write_reg(reg::voice_reg(v, reg::voice::LFO_AMP), lfo_amp as u8);
+        chip.write_reg(reg::voice_reg(v, reg::voice::LFO_RATE), lfo_rate as u8);
+    }
+}
