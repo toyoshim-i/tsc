@@ -77,6 +77,7 @@ fn data_port_writes_all_regions() {
     write_data_via_regs(&mut chip, DataTarget::SampleTable, 32, &[5, 6, 7, 8]);
     write_data_via_regs(&mut chip, DataTarget::Patch, 65, &[9, 10, 11]);
     write_data_via_regs(&mut chip, DataTarget::Seq, 100, &[12, 13]);
+    chip.render_block();
 
     assert_eq!(&chip.pcm()[16..20], &[1, 2, 3, 4]);
     assert_eq!(&chip.sample_table()[32..36], &[5, 6, 7, 8]);
@@ -352,4 +353,127 @@ fn out_of_range_register_writes_clamp_without_panic() {
     assert_eq!(chip.read_reg(reg::SND_STATUS) & 0x80, 0);
     assert_eq!(chip.read_reg(reg::voice_reg(0, reg::voice::PATCH)), 63);
     assert_eq!(chip.read_reg(reg::voice_reg(0, reg::voice::VOLUME)), 127);
+}
+
+#[test]
+fn eg_key_off_does_not_advance_previous_stage() {
+    let mut chip = SoundChip::new();
+    load_sine_sample(&mut chip, 0, 0);
+
+    // EG0: INITIAL=0, ATTACK(time=1 -> T=2 blocks) to 127, RELEASE(time=10) to 0.
+    // On block 0 (key-on), v = 0.
+    // If key-off arrives on block 1, it must enter Release from v = 0 (silent),
+    // NOT advance Attack to v = 63*256 first.
+    let mut p = make_basic_patch(0);
+    p.eg[0] = EgParams {
+        time: [0, 1, 0, 0, 10],
+        level: [0, 127, 127, 127, 0],
+        ks: 0,
+    };
+    write_data_via_regs(&mut chip, DataTarget::Patch, 0, &p.to_bytes());
+
+    chip.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    write_pitch(&mut chip, 0, 69 * 256);
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+    let b0 = chip.render_block();
+    assert!(b0.m.iter().all(|&s| s == 0), "Block 0 should be silent at INITIAL=0");
+
+    // Key-off on block 1: must stay silent (v remains 0 during Release 0 -> 0).
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    let b1 = chip.render_block();
+    assert!(
+        b1.m.iter().all(|&s| s == 0),
+        "Key-off block must not advance Attack before entering Release"
+    );
+}
+
+#[test]
+fn sfx_clears_loop_flags_and_overwrites_send() {
+    let mut chip = SoundChip::new();
+
+    // 64-sample 16-bit sample WITH loop + ping-pong flags set
+    let mut pcm_bytes = Vec::with_capacity(64 * 2);
+    for _ in 0..64 {
+        pcm_bytes.extend_from_slice(&16000i16.to_le_bytes());
+    }
+    write_data_via_regs(&mut chip, DataTarget::Pcm, 0, &pcm_bytes);
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 64 * 2,
+        rate: 48_000,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_PING_PONG | SampleEntry::FLAG_16BIT,
+    };
+    write_data_via_regs(&mut chip, DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    let mask = (1u16 << 15).to_le_bytes();
+    chip.write_reg(reg::SFX_GROUP_BASE, mask[0]);
+    chip.write_reg(reg::SFX_GROUP_BASE + 1, mask[1]);
+    chip.write_reg(reg::SFX_CTRL, 0x00);
+    chip.write_reg(reg::SFX_VOLPAN, 0xF0);
+    chip.write_reg(reg::SFX_NUM, 0);
+
+    chip.render_block();
+    assert!(chip.is_voice_active(15));
+    assert_eq!(chip.read_reg(reg::voice_reg(15, reg::voice::SEND)), 0);
+
+    // Must terminate as one-shot despite loop flags in sample table
+    chip.render_block();
+    chip.render_block();
+    assert!(
+        !chip.is_voice_active(15),
+        "SFX must ignore sample loop flags and terminate as one-shot"
+    );
+}
+
+#[test]
+fn data_port_respects_arrival_order_within_block() {
+    let mut chip = SoundChip::new();
+    load_sine_sample(&mut chip, 0, 0);
+
+    // Patch 0 starts silent (LEVEL=127 -> att=4064, or invalid sample 1)
+    let mut silent_patch = make_basic_patch(1); // sample 1 has rate=0 (invalid)
+    silent_patch.level = 127;
+    write_data_via_regs(&mut chip, DataTarget::Patch, 0, &silent_patch.to_bytes());
+    chip.render_block();
+
+    // In the SAME block: first KEY-ON with Patch 0 (invalid sample 1),
+    // THEN overwrite Patch 0 via DATA port with valid loud sine sample 0.
+    chip.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    write_pitch(&mut chip, 0, 69 * 256);
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+
+    let loud_patch = make_basic_patch(0);
+    write_data_via_regs(&mut chip, DataTarget::Patch, 0, &loud_patch.to_bytes());
+
+    let out = chip.render_block();
+    assert!(
+        !chip.is_voice_active(0) && out.m.iter().all(|&s| s == 0),
+        "KEY arrived before DATA rewrite, so old Patch 0 must be used"
+    );
+
+    // Next key-on uses the newly written Patch 0
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+    let out2 = chip.render_block();
+    assert!(chip.is_voice_active(0) && out2.m.iter().any(|&s| s != 0));
+}
+
+#[test]
+fn voice_reg_readback_and_data_port_oob_error() {
+    let mut chip = SoundChip::new();
+    chip.write_reg(reg::voice_reg(3, reg::voice::VOLUME), 100);
+    chip.write_reg(reg::voice_reg(3, reg::voice::PATCH), 200); // clamped to 63
+    // Immediate readback before render_block()
+    assert_eq!(chip.read_reg(reg::voice_reg(3, reg::voice::VOLUME)), 100);
+    assert_eq!(chip.read_reg(reg::voice_reg(3, reg::voice::PATCH)), 63);
+
+    // Out-of-bounds write to Patch table (> 4160 bytes) sets SND_STATUS.ERROR
+    write_data_via_regs(&mut chip, DataTarget::Patch, 5000, &[0xAA]);
+    chip.render_block();
+    assert_ne!(chip.read_reg(reg::SND_STATUS) & 0x80, 0);
+
+    // Next write to sound block clears ERROR
+    chip.write_reg(reg::MASTER_VOL, 127);
+    chip.render_block();
+    assert_eq!(chip.read_reg(reg::SND_STATUS) & 0x80, 0);
 }

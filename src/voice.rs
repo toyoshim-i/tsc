@@ -485,12 +485,22 @@ impl Voice {
     }
 
     /// Trigger SFX one-shot playback on this voice, overwriting channel state as specified.
-    pub fn trigger_sfx(&mut self, sample_num: u8, sample_entry: SampleEntry, vol: u8, pan: i8) {
+    pub fn trigger_sfx(
+        &mut self,
+        sample_num: u8,
+        mut sample_entry: SampleEntry,
+        vol: u8,
+        pan: i8,
+    ) {
+        sample_entry.flags &= SampleEntry::FLAG_16BIT;
         if sample_num == NOISE_SAMPLE || !sample_entry.is_valid() {
             return;
         }
         self.reg_pitch = 69 * 256; // A4
+        self.reg_pitch_lo = 0;
         self.reg_bend = 0;
+        self.reg_bend_lo = 0;
+        self.reg_send = 0;
         self.reg_link = 0;
 
         self.patch = Patch::sfx_oneshot(sample_num);
@@ -553,7 +563,9 @@ impl Voice {
                     self.porta_n = 0;
                     self.porta_total = 0;
                 }
-            } else if self.pending_key_on && !self.was_active_before_block {
+            } else if self.pending_key_on
+                && (!self.was_active_before_block || self.patch.porta_time == 0)
+            {
                 self.pg = self.reg_pitch as i32;
                 self.porta_n = 0;
                 self.porta_total = 0;
@@ -576,11 +588,13 @@ impl Voice {
             for i in 0..3 {
                 if self.pending_key_on {
                     self.eg[i].key_on(&self.patch.eg[i], note);
+                    if self.pending_key_off {
+                        self.eg[i].key_off(&self.patch.eg[i], note);
+                    }
+                } else if self.pending_key_off {
+                    self.eg[i].key_off(&self.patch.eg[i], note);
                 } else {
                     self.eg[i].advance(&self.patch.eg[i], note);
-                }
-                if self.pending_key_off {
-                    self.eg[i].key_off(&self.patch.eg[i], note);
                 }
             }
         }

@@ -19,6 +19,11 @@ pub struct BlockOutput {
 
 impl Default for BlockOutput {
     fn default() -> Self {
+        let mut voice_reg_mirror = [[0u8; reg::VOICE_STRIDE as usize]; NUM_VOICES];
+        for m in &mut voice_reg_mirror {
+            m[reg::voice::VOLUME as usize] = 127;
+            m[reg::voice::SEND as usize] = 127;
+        }
         Self {
             l: [0; BLOCK_SIZE],
             r: [0; BLOCK_SIZE],
@@ -63,6 +68,9 @@ pub struct SoundChip {
     data_addr_latch: [u8; 2],
     data_tgt: u8,
 
+    // Mirrored voice registers for immediate side-effect-free read_reg()
+    voice_reg_mirror: [[u8; reg::VOICE_STRIDE as usize]; NUM_VOICES],
+
     // Queued register writes applied in arrival order at the start of each block
     event_queue: Vec<(u16, u8)>,
 
@@ -83,6 +91,11 @@ impl SoundChip {
         let mut voices = Vec::with_capacity(NUM_VOICES);
         for i in 0..NUM_VOICES {
             voices.push(Voice::new(i));
+        }
+        let mut voice_reg_mirror = [[0u8; reg::VOICE_STRIDE as usize]; NUM_VOICES];
+        for m in &mut voice_reg_mirror {
+            m[reg::voice::VOLUME as usize] = 127;
+            m[reg::voice::SEND as usize] = 127;
         }
         Self {
             pcm: vec![0u8; PCM_SIZE],
@@ -112,6 +125,7 @@ impl SoundChip {
             data_addr_latch: [0; 2],
             data_tgt: 0,
 
+            voice_reg_mirror,
             event_queue: Vec::with_capacity(64),
             voices,
             reverb: Reverb::new(),
@@ -143,6 +157,12 @@ impl SoundChip {
         self.data_addr_latch = [0; 2];
         self.data_tgt = 0;
 
+        for m in &mut self.voice_reg_mirror {
+            m.fill(0);
+            m[reg::voice::VOLUME as usize] = 127;
+            m[reg::voice::SEND as usize] = 127;
+        }
+
         self.event_queue.clear();
         for v in &mut self.voices {
             v.reset();
@@ -152,37 +172,29 @@ impl SoundChip {
 
     /// Write a byte to a sound block register (`offset` in `0x000..=0x1FF`).
     ///
-    /// - Data port registers (`DATA_ADDR`, `DATA_TGT`, `DATA`) take effect immediately in order,
-    ///   allowing arbitrary bulk loading of PCM / sample table / patches / sequence data via
-    ///   register writes alone.
-    /// - All other synthesis registers are queued and applied in exact arrival order at the start
-    ///   of the next `render_block()` call.
+    /// All writes (including data port `DATA_ADDR` / `DATA_TGT` / `DATA`) are queued and applied
+    /// in exact arrival order at the start of the next `render_block()` call. Voice registers
+    /// (`0x100..=0x1FF`) are also immediately reflected in the readback mirror.
     pub fn write_reg(&mut self, offset: u16, value: u8) {
-        // Any write to the sound block clears ERROR bit (bit 7).
-        self.snd_status &= !0x80;
-
-        match offset {
-            reg::DATA_ADDR_0 => {
-                self.data_addr_latch[0] = value;
-            }
-            reg::DATA_ADDR_1 => {
-                self.data_addr_latch[1] = value;
-            }
-            reg::DATA_ADDR_2 => {
-                self.data_addr = (self.data_addr_latch[0] as u32)
-                    | ((self.data_addr_latch[1] as u32) << 8)
-                    | ((value as u32) << 16);
-            }
-            reg::DATA_TGT => {
-                self.data_tgt = value;
-            }
-            reg::DATA => {
-                self.write_data_port_byte(value);
-            }
-            _ => {
-                self.event_queue.push((offset, value));
-            }
+        if (0x100..=0x1FF).contains(&offset) {
+            let voice_idx = ((offset - reg::VOICE_BASE) / reg::VOICE_STRIDE) as usize;
+            let field = (offset - reg::VOICE_BASE) % reg::VOICE_STRIDE;
+            let mirrored = match field {
+                reg::voice::PATCH => value.min((PATCH_COUNT - 1) as u8),
+                reg::voice::VOLUME | reg::voice::SEND => value.min(127),
+                reg::voice::PAN | reg::voice::FILTER_OFS => (value as i8).clamp(-64, 63) as u8,
+                reg::voice::LINK => {
+                    if voice_idx == 0 {
+                        0
+                    } else {
+                        value & 1
+                    }
+                }
+                _ => value,
+            };
+            self.voice_reg_mirror[voice_idx][field as usize] = mirrored;
         }
+        self.event_queue.push((offset, value));
     }
 
     /// Side-effect-free read from a sound block register (`offset` in `0x000..=0x1FF`).
@@ -193,24 +205,8 @@ impl SoundChip {
             reg::XFER_CTRL => 0, // No QSPI flash transfer in host virtual chip
             0x100..=0x1FF => {
                 let voice_idx = ((offset - reg::VOICE_BASE) / reg::VOICE_STRIDE) as usize;
-                let field = (offset - reg::VOICE_BASE) % reg::VOICE_STRIDE;
-                let v = &self.voices[voice_idx];
-                match field {
-                    reg::voice::KEY => v.reg_key,
-                    reg::voice::PATCH => v.reg_patch,
-                    reg::voice::PITCH_LO => v.reg_pitch as u8,
-                    reg::voice::PITCH_HI => (v.reg_pitch >> 8) as u8,
-                    reg::voice::VOLUME => v.reg_volume,
-                    reg::voice::PAN => v.reg_pan as u8,
-                    reg::voice::FILTER_OFS => v.reg_filter_ofs as u8,
-                    reg::voice::SEND => v.reg_send,
-                    reg::voice::BEND_LO => v.reg_bend as u8,
-                    reg::voice::BEND_HI => (v.reg_bend >> 8) as u8,
-                    reg::voice::LFO_AMP => v.reg_lfo_amp as u8,
-                    reg::voice::LFO_RATE => v.reg_lfo_rate as u8,
-                    reg::voice::LINK => v.reg_link,
-                    _ => 0,
-                }
+                let field = ((offset - reg::VOICE_BASE) % reg::VOICE_STRIDE) as usize;
+                self.voice_reg_mirror[voice_idx][field]
             }
             _ => 0,
         }
@@ -241,21 +237,33 @@ impl SoundChip {
             Some(DataTarget::Pcm) => {
                 if addr < self.pcm.len() {
                     self.pcm[addr] = value;
+                } else {
+                    self.snd_status |= 0x80;
+                    self.snd_errcode = 2;
                 }
             }
             Some(DataTarget::SampleTable) => {
                 if addr < self.sample_table.len() {
                     self.sample_table[addr] = value;
+                } else {
+                    self.snd_status |= 0x80;
+                    self.snd_errcode = 2;
                 }
             }
             Some(DataTarget::Patch) => {
                 if addr < self.patch_table.len() {
                     self.patch_table[addr] = value;
+                } else {
+                    self.snd_status |= 0x80;
+                    self.snd_errcode = 2;
                 }
             }
             Some(DataTarget::Seq) => {
                 if addr < self.seq_data.len() {
                     self.seq_data[addr] = value;
+                } else {
+                    self.snd_status |= 0x80;
+                    self.snd_errcode = 2;
                 }
             }
             None => {
@@ -282,7 +290,20 @@ impl SoundChip {
     }
 
     fn apply_event(&mut self, offset: u16, value: u8) {
+        // Any write to the sound block clears ERROR bit (bit 7).
+        self.snd_status &= !0x80;
+
         match offset {
+            reg::DATA_ADDR_0 => self.data_addr_latch[0] = value,
+            reg::DATA_ADDR_1 => self.data_addr_latch[1] = value,
+            reg::DATA_ADDR_2 => {
+                self.data_addr = (self.data_addr_latch[0] as u32)
+                    | ((self.data_addr_latch[1] as u32) << 8)
+                    | ((value as u32) << 16);
+            }
+            reg::DATA_TGT => self.data_tgt = value,
+            reg::DATA => self.write_data_port_byte(value),
+
             reg::SEQ_CMD => self.seq_cmd = value,
             reg::SEQ_SONG => self.seq_song = value,
 
@@ -390,7 +411,8 @@ impl SoundChip {
         if sample_num == NOISE_SAMPLE {
             return;
         }
-        let sample = self.decode_sample(sample_num);
+        let mut sample = self.decode_sample(sample_num);
+        sample.flags &= SampleEntry::FLAG_16BIT;
         if !sample.is_valid() {
             return;
         }
@@ -430,6 +452,14 @@ impl SoundChip {
             // Sign-extend 4-bit signed (-8..+7), with -8 treated as -7.
             let pan = if raw_pan >= 8 { raw_pan - 16 } else { raw_pan }.max(-7);
             self.voices[vi].trigger_sfx(sample_num, sample, vol, pan);
+            let a4_le = (69u16 * 256).to_le_bytes();
+            let m = &mut self.voice_reg_mirror[vi];
+            m[reg::voice::PITCH_LO as usize] = a4_le[0];
+            m[reg::voice::PITCH_HI as usize] = a4_le[1];
+            m[reg::voice::BEND_LO as usize] = 0;
+            m[reg::voice::BEND_HI as usize] = 0;
+            m[reg::voice::SEND as usize] = 0;
+            m[reg::voice::LINK as usize] = 0;
         }
     }
 
