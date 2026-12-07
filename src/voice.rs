@@ -474,11 +474,12 @@ impl Voice {
 
     /// Trigger key-off on this voice.
     pub fn trigger_key_off(&mut self) {
+        let was_held = self.key_on_held;
         self.key_on_held = false;
         if self.active {
             if !self.has_vol_eg && self.is_noise {
                 self.active = false;
-            } else {
+            } else if was_held {
                 self.pending_key_off = true;
             }
         }
@@ -591,7 +592,10 @@ impl Voice {
                     if self.pending_key_off {
                         self.eg[i].key_off(&self.patch.eg[i], note);
                     }
-                } else if self.pending_key_off {
+                } else if self.pending_key_off
+                    && self.eg[i].stage != EgStage::Release
+                    && self.eg[i].stage != EgStage::Idle
+                {
                     self.eg[i].key_off(&self.patch.eg[i], note);
                 } else {
                     self.eg[i].advance(&self.patch.eg[i], note);

@@ -19,11 +19,6 @@ pub struct BlockOutput {
 
 impl Default for BlockOutput {
     fn default() -> Self {
-        let mut voice_reg_mirror = [[0u8; reg::VOICE_STRIDE as usize]; NUM_VOICES];
-        for m in &mut voice_reg_mirror {
-            m[reg::voice::VOLUME as usize] = 127;
-            m[reg::voice::SEND as usize] = 127;
-        }
         Self {
             l: [0; BLOCK_SIZE],
             r: [0; BLOCK_SIZE],
@@ -170,6 +165,26 @@ impl SoundChip {
         self.reverb.reset();
     }
 
+    fn update_voice_mirror(&mut self, voice_idx: usize, field: u16, value: u8) {
+        if field > reg::voice::LINK {
+            return;
+        }
+        let mirrored = match field {
+            reg::voice::PATCH => value.min((PATCH_COUNT - 1) as u8),
+            reg::voice::VOLUME | reg::voice::SEND => value.min(127),
+            reg::voice::PAN | reg::voice::FILTER_OFS => (value as i8).clamp(-64, 63) as u8,
+            reg::voice::LINK => {
+                if voice_idx == 0 {
+                    0
+                } else {
+                    value & 1
+                }
+            }
+            _ => value,
+        };
+        self.voice_reg_mirror[voice_idx][field as usize] = mirrored;
+    }
+
     /// Write a byte to a sound block register (`offset` in `0x000..=0x1FF`).
     ///
     /// All writes (including data port `DATA_ADDR` / `DATA_TGT` / `DATA`) are queued and applied
@@ -179,20 +194,7 @@ impl SoundChip {
         if (0x100..=0x1FF).contains(&offset) {
             let voice_idx = ((offset - reg::VOICE_BASE) / reg::VOICE_STRIDE) as usize;
             let field = (offset - reg::VOICE_BASE) % reg::VOICE_STRIDE;
-            let mirrored = match field {
-                reg::voice::PATCH => value.min((PATCH_COUNT - 1) as u8),
-                reg::voice::VOLUME | reg::voice::SEND => value.min(127),
-                reg::voice::PAN | reg::voice::FILTER_OFS => (value as i8).clamp(-64, 63) as u8,
-                reg::voice::LINK => {
-                    if voice_idx == 0 {
-                        0
-                    } else {
-                        value & 1
-                    }
-                }
-                _ => value,
-            };
-            self.voice_reg_mirror[voice_idx][field as usize] = mirrored;
+            self.update_voice_mirror(voice_idx, field, value);
         }
         self.event_queue.push((offset, value));
     }
@@ -337,6 +339,7 @@ impl SoundChip {
     }
 
     fn apply_voice_event(&mut self, voice_idx: usize, field: u16, value: u8) {
+        self.update_voice_mirror(voice_idx, field, value);
         match field {
             reg::voice::KEY => {
                 self.voices[voice_idx].reg_key = value;

@@ -476,4 +476,34 @@ fn voice_reg_readback_and_data_port_oob_error() {
     chip.write_reg(reg::MASTER_VOL, 127);
     chip.render_block();
     assert_eq!(chip.read_reg(reg::SND_STATUS) & 0x80, 0);
+
+    // Reserved voice offsets (+13..=+15) must always read as 0
+    for field in 13..=15 {
+        chip.write_reg(reg::voice_reg(0, field), 0xFF);
+        assert_eq!(chip.read_reg(reg::voice_reg(0, field)), 0);
+    }
+}
+
+#[test]
+fn redundant_key_off_during_release_does_not_freeze_eg() {
+    let mut chip = SoundChip::new();
+    load_sine_sample(&mut chip, 0, 0);
+    let p = make_basic_patch(0); // Release time = 10 -> ~3 blocks
+    write_data_via_regs(&mut chip, DataTarget::Patch, 0, &p.to_bytes());
+
+    chip.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    write_pitch(&mut chip, 0, 69 * 256);
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+    chip.render_block();
+    assert!(chip.is_voice_active(0));
+
+    // Repeatedly send KEY = 0x00 every block; release must still finish and free voice
+    for _ in 0..20 {
+        chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+        chip.render_block();
+    }
+    assert!(
+        !chip.is_voice_active(0),
+        "Redundant KEY=0x00 during Release must not stall EG release"
+    );
 }
