@@ -1,0 +1,534 @@
+//! Virtual Cartridge Expansion Sound Chip (sound block register interface + bit-exact DSP).
+
+use crate::registers::{
+    BLOCK_SIZE, DataTarget, NOISE_SAMPLE, NUM_VOICES, PATCH_COUNT, PATCH_SIZE, PATCH_TABLE_SIZE,
+    PCM_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_ENTRIES, SAMPLE_TABLE_SIZE, SEQ_SIZE,
+    SampleEntry, reg, sat16,
+};
+use crate::reverb::Reverb;
+use crate::tables::EXPG;
+use crate::voice::Voice;
+
+/// Output of one 32-sample synthesis block (48kHz, int16 L/R/Mono).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockOutput {
+    pub l: [i16; BLOCK_SIZE],
+    pub r: [i16; BLOCK_SIZE],
+    pub m: [i16; BLOCK_SIZE],
+}
+
+impl Default for BlockOutput {
+    fn default() -> Self {
+        Self {
+            l: [0; BLOCK_SIZE],
+            r: [0; BLOCK_SIZE],
+            m: [0; BLOCK_SIZE],
+        }
+    }
+}
+
+/// Bit-exact virtual sound chip exposing the sound block register interface (`+$000..=+$1FF`).
+#[derive(Debug, Clone)]
+pub struct SoundChip {
+    // Internal SRAM regions accessible directly via DATA_ADDR / DATA_TGT / DATA
+    pcm: Vec<u8>,
+    sample_table: Vec<u8>,
+    patch_table: Vec<u8>,
+    seq_data: Vec<u8>,
+
+    // Sound block status & error
+    snd_status: u8,
+    snd_errcode: u8,
+
+    // Global synthesis registers
+    master_vol: u8,
+    rev_level: u8,
+    rev_time: u8,
+    rev_damp: u8,
+    rev_predly: u8,
+
+    // SFX registers & round-robin state
+    sfx_ctrl: u8,
+    sfx_volpan: u8,
+    sfx_group: [u16; 4],
+    sfx_group_lo: [u8; 4],
+    sfx_rr: [usize; 4],
+
+    // Sequencer registers (stored; playback is TBD)
+    seq_cmd: u8,
+    seq_song: u8,
+
+    // Data port state (direct byte-wise write to PCM / SampleTable / Patch / Seq)
+    data_addr: u32,
+    data_addr_latch: [u8; 2],
+    data_tgt: u8,
+
+    // Queued register writes applied in arrival order at the start of each block
+    event_queue: Vec<(u16, u8)>,
+
+    // 16 voices & 24kHz FDN reverb
+    voices: Vec<Voice>,
+    reverb: Reverb,
+}
+
+impl Default for SoundChip {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoundChip {
+    /// Creates a new virtual sound chip initialized to spec reset values.
+    pub fn new() -> Self {
+        let mut voices = Vec::with_capacity(NUM_VOICES);
+        for i in 0..NUM_VOICES {
+            voices.push(Voice::new(i));
+        }
+        Self {
+            pcm: vec![0u8; PCM_SIZE],
+            sample_table: vec![0u8; SAMPLE_TABLE_SIZE],
+            patch_table: vec![0u8; PATCH_TABLE_SIZE],
+            seq_data: vec![0u8; SEQ_SIZE],
+
+            snd_status: 0,
+            snd_errcode: 0,
+
+            master_vol: 127,
+            rev_level: 0,
+            rev_time: 0,
+            rev_damp: 0,
+            rev_predly: 0,
+
+            sfx_ctrl: 0,
+            sfx_volpan: 0,
+            sfx_group: [0; 4],
+            sfx_group_lo: [0; 4],
+            sfx_rr: [0; 4],
+
+            seq_cmd: 0,
+            seq_song: 0,
+
+            data_addr: 0,
+            data_addr_latch: [0; 2],
+            data_tgt: 0,
+
+            event_queue: Vec::with_capacity(64),
+            voices,
+            reverb: Reverb::new(),
+        }
+    }
+
+    /// Resets all registers, voice states, and reverb delay buffers to boot defaults.
+    /// Does not clear PCM / sample table / patch / sequencer SRAM contents.
+    pub fn reset(&mut self) {
+        self.snd_status = 0;
+        self.snd_errcode = 0;
+
+        self.master_vol = 127;
+        self.rev_level = 0;
+        self.rev_time = 0;
+        self.rev_damp = 0;
+        self.rev_predly = 0;
+
+        self.sfx_ctrl = 0;
+        self.sfx_volpan = 0;
+        self.sfx_group = [0; 4];
+        self.sfx_group_lo = [0; 4];
+        self.sfx_rr = [0; 4];
+
+        self.seq_cmd = 0;
+        self.seq_song = 0;
+
+        self.data_addr = 0;
+        self.data_addr_latch = [0; 2];
+        self.data_tgt = 0;
+
+        self.event_queue.clear();
+        for v in &mut self.voices {
+            v.reset();
+        }
+        self.reverb.reset();
+    }
+
+    /// Write a byte to a sound block register (`offset` in `0x000..=0x1FF`).
+    ///
+    /// - Data port registers (`DATA_ADDR`, `DATA_TGT`, `DATA`) take effect immediately in order,
+    ///   allowing arbitrary bulk loading of PCM / sample table / patches / sequence data via
+    ///   register writes alone.
+    /// - All other synthesis registers are queued and applied in exact arrival order at the start
+    ///   of the next `render_block()` call.
+    pub fn write_reg(&mut self, offset: u16, value: u8) {
+        // Any write to the sound block clears ERROR bit (bit 7).
+        self.snd_status &= !0x80;
+
+        match offset {
+            reg::DATA_ADDR_0 => {
+                self.data_addr_latch[0] = value;
+            }
+            reg::DATA_ADDR_1 => {
+                self.data_addr_latch[1] = value;
+            }
+            reg::DATA_ADDR_2 => {
+                self.data_addr = (self.data_addr_latch[0] as u32)
+                    | ((self.data_addr_latch[1] as u32) << 8)
+                    | ((value as u32) << 16);
+            }
+            reg::DATA_TGT => {
+                self.data_tgt = value;
+            }
+            reg::DATA => {
+                self.write_data_port_byte(value);
+            }
+            _ => {
+                self.event_queue.push((offset, value));
+            }
+        }
+    }
+
+    /// Side-effect-free read from a sound block register (`offset` in `0x000..=0x1FF`).
+    pub fn read_reg(&self, offset: u16) -> u8 {
+        match offset {
+            reg::SND_STATUS => self.snd_status,
+            reg::SND_ERRCODE => self.snd_errcode,
+            reg::XFER_CTRL => 0, // No QSPI flash transfer in host virtual chip
+            0x100..=0x1FF => {
+                let voice_idx = ((offset - reg::VOICE_BASE) / reg::VOICE_STRIDE) as usize;
+                let field = (offset - reg::VOICE_BASE) % reg::VOICE_STRIDE;
+                let v = &self.voices[voice_idx];
+                match field {
+                    reg::voice::KEY => v.reg_key,
+                    reg::voice::PATCH => v.reg_patch,
+                    reg::voice::PITCH_LO => v.reg_pitch as u8,
+                    reg::voice::PITCH_HI => (v.reg_pitch >> 8) as u8,
+                    reg::voice::VOLUME => v.reg_volume,
+                    reg::voice::PAN => v.reg_pan as u8,
+                    reg::voice::FILTER_OFS => v.reg_filter_ofs as u8,
+                    reg::voice::SEND => v.reg_send,
+                    reg::voice::BEND_LO => v.reg_bend as u8,
+                    reg::voice::BEND_HI => (v.reg_bend >> 8) as u8,
+                    reg::voice::LFO_AMP => v.reg_lfo_amp as u8,
+                    reg::voice::LFO_RATE => v.reg_lfo_rate as u8,
+                    reg::voice::LINK => v.reg_link,
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Read-only accessors for inspecting internal SRAM regions.
+    pub fn pcm(&self) -> &[u8] {
+        &self.pcm
+    }
+    pub fn sample_table(&self) -> &[u8] {
+        &self.sample_table
+    }
+    pub fn patch_table(&self) -> &[u8] {
+        &self.patch_table
+    }
+    pub fn seq_data(&self) -> &[u8] {
+        &self.seq_data
+    }
+
+    /// Returns whether voice `n` (0..16) is currently active.
+    pub fn is_voice_active(&self, voice: usize) -> bool {
+        self.voices.get(voice).is_some_and(|v| v.active)
+    }
+
+    fn write_data_port_byte(&mut self, value: u8) {
+        let addr = self.data_addr as usize;
+        match DataTarget::from_u8(self.data_tgt) {
+            Some(DataTarget::Pcm) => {
+                if addr < self.pcm.len() {
+                    self.pcm[addr] = value;
+                }
+            }
+            Some(DataTarget::SampleTable) => {
+                if addr < self.sample_table.len() {
+                    self.sample_table[addr] = value;
+                }
+            }
+            Some(DataTarget::Patch) => {
+                if addr < self.patch_table.len() {
+                    self.patch_table[addr] = value;
+                }
+            }
+            Some(DataTarget::Seq) => {
+                if addr < self.seq_data.len() {
+                    self.seq_data[addr] = value;
+                }
+            }
+            None => {
+                self.snd_status |= 0x80;
+                self.snd_errcode = 1;
+            }
+        }
+        self.data_addr = self.data_addr.wrapping_add(1) & 0x00FF_FFFF;
+    }
+
+    fn decode_patch(&self, patch_num: u8) -> Patch {
+        let idx = (patch_num.min((PATCH_COUNT - 1) as u8)) as usize;
+        let start = idx * PATCH_SIZE;
+        Patch::from_bytes(&self.patch_table[start..start + PATCH_SIZE])
+    }
+
+    fn decode_sample(&self, sample_num: u8) -> SampleEntry {
+        if sample_num == NOISE_SAMPLE {
+            return SampleEntry::default();
+        }
+        let idx = (sample_num as usize).min(SAMPLE_TABLE_ENTRIES - 1);
+        let start = idx * SAMPLE_ENTRY_SIZE;
+        SampleEntry::from_bytes(&self.sample_table[start..start + SAMPLE_ENTRY_SIZE])
+    }
+
+    fn apply_event(&mut self, offset: u16, value: u8) {
+        match offset {
+            reg::SEQ_CMD => self.seq_cmd = value,
+            reg::SEQ_SONG => self.seq_song = value,
+
+            reg::SFX_CTRL => self.sfx_ctrl = value,
+            reg::SFX_VOLPAN => self.sfx_volpan = value,
+            reg::SFX_NUM => self.trigger_sfx(value),
+            0x036..=0x03D => {
+                let rel = (offset - reg::SFX_GROUP_BASE) as usize;
+                let group = rel >> 1;
+                if (rel & 1) == 0 {
+                    self.sfx_group_lo[group] = value;
+                } else {
+                    self.sfx_group[group] =
+                        u16::from_le_bytes([self.sfx_group_lo[group], value]);
+                }
+            }
+
+            reg::MASTER_VOL => self.master_vol = value.min(127),
+            reg::REV_LEVEL => self.rev_level = value.min(127),
+            reg::REV_TIME => self.rev_time = value.min(127),
+            reg::REV_DAMP => self.rev_damp = value.min(127),
+            reg::REV_PREDLY => self.rev_predly = value.min(100),
+
+            0x100..=0x1FF => {
+                let voice_idx = ((offset - reg::VOICE_BASE) / reg::VOICE_STRIDE) as usize;
+                let field = (offset - reg::VOICE_BASE) % reg::VOICE_STRIDE;
+                self.apply_voice_event(voice_idx, field, value);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_voice_event(&mut self, voice_idx: usize, field: u16, value: u8) {
+        match field {
+            reg::voice::KEY => {
+                self.voices[voice_idx].reg_key = value;
+                if (value & 0x80) != 0 {
+                    // Key-on carrier and all chained modulators (n-1, n-2, ...)
+                    let mut chain = [0usize; NUM_VOICES];
+                    let mut len = 0usize;
+                    let mut cur = voice_idx;
+                    loop {
+                        chain[len] = cur;
+                        len += 1;
+                        if cur > 0 && self.voices[cur].link_enabled() {
+                            cur -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Key-on from lowest modulator up to carrier
+                    for k in (0..len).rev() {
+                        let vi = chain[k];
+                        let patch = self.decode_patch(self.voices[vi].reg_patch);
+                        let sample = self.decode_sample(patch.sample);
+                        self.voices[vi].trigger_key_on(patch, sample);
+                    }
+                } else {
+                    self.voices[voice_idx].trigger_key_off();
+                }
+            }
+            reg::voice::PATCH => {
+                self.voices[voice_idx].reg_patch = value.min((PATCH_COUNT - 1) as u8);
+            }
+            reg::voice::PITCH_LO => {
+                self.voices[voice_idx].reg_pitch_lo = value;
+            }
+            reg::voice::PITCH_HI => {
+                let lo = self.voices[voice_idx].reg_pitch_lo;
+                self.voices[voice_idx].reg_pitch = u16::from_le_bytes([lo, value]);
+            }
+            reg::voice::VOLUME => {
+                self.voices[voice_idx].reg_volume = value.min(127);
+            }
+            reg::voice::PAN => {
+                self.voices[voice_idx].reg_pan = (value as i8).clamp(-64, 63);
+            }
+            reg::voice::FILTER_OFS => {
+                self.voices[voice_idx].reg_filter_ofs = (value as i8).clamp(-64, 63);
+            }
+            reg::voice::SEND => {
+                self.voices[voice_idx].reg_send = value.min(127);
+            }
+            reg::voice::BEND_LO => {
+                self.voices[voice_idx].reg_bend_lo = value;
+            }
+            reg::voice::BEND_HI => {
+                let lo = self.voices[voice_idx].reg_bend_lo;
+                self.voices[voice_idx].reg_bend = i16::from_le_bytes([lo, value]);
+            }
+            reg::voice::LFO_AMP => {
+                self.voices[voice_idx].reg_lfo_amp = value as i8;
+            }
+            reg::voice::LFO_RATE => {
+                self.voices[voice_idx].reg_lfo_rate = value as i8;
+            }
+            reg::voice::LINK => {
+                self.voices[voice_idx].reg_link = if voice_idx == 0 { 0 } else { value & 1 };
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_sfx(&mut self, sample_num: u8) {
+        if sample_num == NOISE_SAMPLE {
+            return;
+        }
+        let sample = self.decode_sample(sample_num);
+        if !sample.is_valid() {
+            return;
+        }
+
+        let group = (self.sfx_ctrl & 0x03) as usize;
+        let overwrite = (self.sfx_ctrl & 0x80) != 0;
+        let mask = self.sfx_group[group];
+        if mask == 0 {
+            return;
+        }
+
+        // First search for an inactive channel in the group mask.
+        let mut chosen: Option<usize> = None;
+        for vi in 0..NUM_VOICES {
+            if (mask & (1u16 << vi)) != 0 && !self.voices[vi].active {
+                chosen = Some(vi);
+                break;
+            }
+        }
+
+        // Otherwise, if overwrite is enabled, pick via per-group round-robin.
+        if chosen.is_none() && overwrite {
+            let start = self.sfx_rr[group];
+            for step in 0..NUM_VOICES {
+                let vi = (start + step) % NUM_VOICES;
+                if (mask & (1u16 << vi)) != 0 {
+                    chosen = Some(vi);
+                    self.sfx_rr[group] = (vi + 1) % NUM_VOICES;
+                    break;
+                }
+            }
+        }
+
+        if let Some(vi) = chosen {
+            let vol = (self.sfx_volpan >> 4) & 0x0F;
+            let raw_pan = (self.sfx_volpan & 0x0F) as i8;
+            // Sign-extend 4-bit signed (-8..+7), with -8 treated as -7.
+            let pan = if raw_pan >= 8 { raw_pan - 16 } else { raw_pan }.max(-7);
+            self.voices[vi].trigger_sfx(sample_num, sample, vol, pan);
+        }
+    }
+
+    /// Synthesizes one 32-sample block (0.667ms at 48kHz) with bit-exact integer arithmetic.
+    pub fn render_block(&mut self) -> BlockOutput {
+        let mut out = BlockOutput::default();
+        self.render_block_into(&mut out.l, &mut out.r, &mut out.m);
+        out
+    }
+
+    /// Synthesizes one 32-sample block into caller-provided buffers.
+    pub fn render_block_into(
+        &mut self,
+        out_l: &mut [i16; BLOCK_SIZE],
+        out_r: &mut [i16; BLOCK_SIZE],
+        out_m: &mut [i16; BLOCK_SIZE],
+    ) {
+        // Step 1: Apply queued events in arrival order.
+        for v in &mut self.voices {
+            v.begin_block_events();
+        }
+        let events = std::mem::take(&mut self.event_queue);
+        for (offset, value) in events.iter().copied() {
+            self.apply_event(offset, value);
+        }
+        // Keep allocation for reuse
+        self.event_queue = events;
+        self.event_queue.clear();
+
+        // Step 2: Control-rate processing for voices 0..15.
+        for v in &mut self.voices {
+            v.update_control_rate();
+        }
+
+        // Determine which voices are modulators (excluded from output mix).
+        let mut is_modulator = [false; NUM_VOICES];
+        for i in 1..NUM_VOICES {
+            if self.voices[i].link_enabled() {
+                is_modulator[i - 1] = true;
+            }
+        }
+
+        // Master gain (Q16)
+        let matt = (127 - self.master_vol as usize) * 16;
+        let mg = if self.master_vol == 0 {
+            0i64
+        } else {
+            (EXPG[matt & 255] >> (matt >> 8)) as i64
+        };
+
+        // Step 3: Process 32 samples.
+        let mut bus_s_even = 0i64;
+        for n in 0..BLOCK_SIZE {
+            let mut bus_l = 0i64;
+            let mut bus_r = 0i64;
+            let mut bus_m = 0i64;
+            let mut bus_s = 0i64;
+            let mut prev_y = 0i16;
+
+            for (i, &is_mod) in is_modulator.iter().enumerate() {
+                let fm_in = if self.voices[i].link_enabled() {
+                    prev_y
+                } else {
+                    0
+                };
+                let (y, vl, vr, vs) = self.voices[i].render_sample(n, &self.pcm, fm_in);
+                prev_y = y;
+
+                if !is_mod {
+                    bus_l += vl;
+                    bus_r += vr;
+                    bus_m += y as i64;
+                    bus_s += vs;
+                }
+            }
+
+            let (rev_l, rev_r) = if (n & 1) == 0 {
+                bus_s_even = bus_s;
+                self.reverb.output_even()
+            } else {
+                let pair = self.reverb.output_odd();
+                self.reverb.process_24k(
+                    bus_s_even,
+                    bus_s,
+                    self.rev_level,
+                    self.rev_time,
+                    self.rev_damp,
+                    self.rev_predly,
+                );
+                pair
+            };
+
+            out_l[n] = sat16(((bus_l + rev_l) * mg) >> 16);
+            out_r[n] = sat16(((bus_r + rev_r) * mg) >> 16);
+            out_m[n] = sat16(((bus_m + ((rev_l + rev_r) >> 1)) * mg) >> 16);
+        }
+
+        for v in &mut self.voices {
+            v.end_block();
+        }
+    }
+}

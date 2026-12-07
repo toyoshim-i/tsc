@@ -1,0 +1,9 @@
+[package]
+name = "tsc-synth"
+version = "0.1.0"
+edition = "2024"
+description = "Bit-exact virtual cartridge expansion sound chip (RP2350B / Famicom / MSX)"
+
+[lib]
+name = "tsc_synth"
+path = "src/lib.rs"
