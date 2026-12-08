@@ -5,8 +5,8 @@
 
 target pico2 : arm(cortex_m33) {
     space XipFlash : code        @ 0x10000000..0x103FFFFF;
-    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
-    space SramData : ram         @ 0x20010000..0x2007DFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2001FFFF;
+    space SramData : ram         @ 0x20020000..0x2007DFFF;
     space ScratchX : state_frame @ 0x2007E000..0x2007FFFF;
     stack Msp                    @ 0x20080000..0x20081FFF;
 }
@@ -19,7 +19,7 @@ static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
 static mut OUT_M: [i16; 32];
 
-#[space(SramCode)]
+#[space(SramCode, recursive)]
 pub fn main() {
     core::chip_reset();
     // Smoke-test render 1 block on RP2350

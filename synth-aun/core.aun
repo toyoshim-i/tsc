@@ -8,16 +8,9 @@ use super::math::{
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
 
 // ---------------------------------------------------------------------------
-// Chip SRAM Buffers (256 KB PCM split into 8 x 32 KB banks for u16 array sizes)
+// Chip SRAM Buffers (256 KB contiguous PCM buffer via >64 KiB array support)
 // ---------------------------------------------------------------------------
-static mut PCM0: [u8; 32768];
-static mut PCM1: [u8; 32768];
-static mut PCM2: [u8; 32768];
-static mut PCM3: [u8; 32768];
-static mut PCM4: [u8; 32768];
-static mut PCM5: [u8; 32768];
-static mut PCM6: [u8; 32768];
-static mut PCM7: [u8; 32768];
+static mut PCM: [u8; 262144];
 
 static mut SAMPLE_TABLE: [u8; 4096];
 static mut PATCH_TABLE: [u8; 4160];
@@ -174,59 +167,24 @@ static mut REV_RR1: i32 = 0i32;
 static mut REV_RR2: i32 = 0i32;
 
 // ---------------------------------------------------------------------------
-// PCM Banked Access Helpers (256 KB = 8 x 32 KB)
+// PCM Access Helpers (256 KB contiguous)
 // ---------------------------------------------------------------------------
 fn pcm_read_u8(addr: u32) -> u8 {
-    let bnk: u8 = ((addr >> 15u32) & 7u32) as u8;
-    let off: u16 = (addr & 0x7FFFu32) as u16;
-    match bnk {
-        0u8 => PCM0[off],
-        1u8 => PCM1[off],
-        2u8 => PCM2[off],
-        3u8 => PCM3[off],
-        4u8 => PCM4[off],
-        5u8 => PCM5[off],
-        6u8 => PCM6[off],
-        _ => PCM7[off],
-    }
+    PCM[addr & 0x3FFFFu32]
 }
 
 fn pcm_write_u8(addr: u32, val: u8) {
-    let bnk: u8 = ((addr >> 15u32) & 7u32) as u8;
-    let off: u16 = (addr & 0x7FFFu32) as u16;
-    match bnk {
-        0u8 => { PCM0[off] = val; },
-        1u8 => { PCM1[off] = val; },
-        2u8 => { PCM2[off] = val; },
-        3u8 => { PCM3[off] = val; },
-        4u8 => { PCM4[off] = val; },
-        5u8 => { PCM5[off] = val; },
-        6u8 => { PCM6[off] = val; },
-        _ => { PCM7[off] = val; },
-    }
+    PCM[addr & 0x3FFFFu32] = val;
 }
 
 fn pcm_read_sample(is_16bit: bool, idx: i32) -> i32 {
     if is_16bit {
-        // 16-bit samples are always even-aligned, so boff and boff+1 share a 32 KiB bank.
         let boff: u32 = ((idx as u32) << 1u32) & 0x3FFFEu32;
-        let bnk: u8 = ((boff >> 15u32) & 7u32) as u8;
-        let off: u16 = (boff & 0x7FFFu32) as u16;
-        let off1: u16 = off +% 1u16;
-        let raw: u16 = match bnk {
-            0u8 => (PCM0[off] as u16) | ((PCM0[off1] as u16) << 8u16),
-            1u8 => (PCM1[off] as u16) | ((PCM1[off1] as u16) << 8u16),
-            2u8 => (PCM2[off] as u16) | ((PCM2[off1] as u16) << 8u16),
-            3u8 => (PCM3[off] as u16) | ((PCM3[off1] as u16) << 8u16),
-            4u8 => (PCM4[off] as u16) | ((PCM4[off1] as u16) << 8u16),
-            5u8 => (PCM5[off] as u16) | ((PCM5[off1] as u16) << 8u16),
-            6u8 => (PCM6[off] as u16) | ((PCM6[off1] as u16) << 8u16),
-            _ => (PCM7[off] as u16) | ((PCM7[off1] as u16) << 8u16),
-        };
+        let raw: u16 = (PCM[boff] as u16) | ((PCM[boff +% 1u32] as u16) << 8u16);
         (raw as i16) as i32
     } else {
         let boff: u32 = (idx as u32) & 0x3FFFFu32;
-        let b: i8 = pcm_read_u8(boff) as i8;
+        let b: i8 = PCM[boff] as i8;
         (b as i32) << 8i32
     }
 }
