@@ -23,8 +23,11 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 | [#265](https://github.com/toyoshim-i/aun/issues/265) | **Fixed & Verified** (`0e332ed`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse compare+branch (`cset+cbz`), eliminate ARM32 4-inst branch trampolines and fall-through `b` |
 | [#266](https://github.com/toyoshim-i/aun/issues/266) | **Fixed & Verified** (`cce44a1`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
 | [#267](https://github.com/toyoshim-i/aun/issues/267) | **Fixed & Verified** (`dbb3fcd`) | Perf/Size | `aun-arm`/`aun-aarch64`: direct 3-address allocated operands to eliminate `mov` ping-pong (−91–94%) and redundant `uxtb`/`uxth` (−71%) |
-| [#268](https://github.com/toyoshim-i/aun/issues/268) | Open | Ergonomics | `aun-front`: infer value range for constant-bound `for` loops (e.g. `for v in 0u8..16u8` → `u8 in 0..=15`) |
-| [#270](https://github.com/toyoshim-i/aun/issues/270) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: cross-block (function-wide) register allocation for loop-carried locals to match/beat Rust `-O` (`≤ 22 KB`) |
+| [#268](https://github.com/toyoshim-i/aun/issues/268) | **Fixed & Verified** (`1fb1de0`) | Ergonomics | `aun-front`: infer value range for constant-bound `for` loops and `&&`-if guards |
+| [#270](https://github.com/toyoshim-i/aun/issues/270) | **Fixed & Verified** (`d644a5d` + `2e3d63c`) | Perf/Size | `aun-ir`/`aun-arm`/`aun-aarch64`: function-wide cross-block graph-coloring register allocation |
+| [#271](https://github.com/toyoshim-i/aun/issues/271) | **Fixed & Verified** (`ecda074`) | Feature | `aun-arm`: `IrInst::AddrFn` & Thumb-2 `sev`/`wfe`/`yield`/`dmb` hints (real RP2350 Core 1 boot complete!) |
+| [#272](https://github.com/toyoshim-i/aun/issues/272) | **Fixed & Verified** (`2e3d63c`) | Critical | `aun-arm`/`aun-aarch64`: guard zero-inst `LoadLocal` alias against shared callee-reg clobbers |
+| [#275](https://github.com/toyoshim-i/aun/issues/275) | **Fixed & Verified** (`f5f8fb3`) | Perf/Size | `aun-ir`/`aun-arm`/`aun-aarch64`: loop-weighted regalloc, spill-reload peephole, global base sharing, Thumb-2 ITE bools |
 
 ---
 
@@ -32,18 +35,17 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 
 Measured with `size -m` on Mach-O ARM64 object files (`crates/tsc-synth` compiled with `rustc --edition=2024 -O -C codegen-units=1 -C embed-bitcode=no` vs `synth-aun/macos_aarch64.aun` compiled with `aun build --release --format darwin-s --context` + `clang -arch arm64 -c`):
 
-| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (`cce44a1`) | **Aun (`dbb3fcd`, #267 fixed, speed / `--opt=size`)** | Aun / Rust |
+| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (`dbb3fcd`, #267) | **Aun (`f5f8fb3`, #268–#275 fixed, speed / `--opt=size`)** | Aun / Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 53,572 B / 45,728 B | **33,608 B / 30,656 B** | **1.53× / 1.39×** |
+| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 33,608 B / 30,656 B | **30,916 B / 28,292 B** | **1.41× / 1.29×** |
 | `__TEXT,__const` | **12,008 B** (11.7 KB) | 11,957 B (11.7 KB) | 12,045 B (11.8 KB) | **12,045 B** (11.8 KB) | **1.00×** |
-| `AunState` size | — | 340,848 B | 334,304 B | **335,312 B** | — |
-| Proven max stack | — | 96 B | 96 B / 112 B | **96 B / 96 B** | — |
+| `AunState` size | — | 340,848 B | 335,312 B | **335,312 B** | — |
+| Proven max stack | — | 96 B | 96 B / 96 B | **96 B / 96 B** | — |
 
-### Post-`dbb3fcd` (#267) Results & Final Step to Beat Rust (`≤ 22 KB`)
-- `#267` eliminated **−91.2% to −93.8%** of `mov` instructions and **−71%** of `uxtb`/`uxth` instructions across both architectures:
-  - **RP2350 ARM32**: `14,372 → 8,493` insts (**−40.9%**), 0-wait SRAM runtime code `38,272 B →` **`28,488 B` (27.8 KB, −72.8% vs initial `104.6 KB`!)**, leaving **`~73.2 KB`** in main 512 KB SRAM after the 72 KB PRG cache and 12 KB LUTs.
-  - **macOS AArch64**: `speed` **`33,608 B` (1.53× Rust)**, `--opt=size` **`30,656 B` (1.39× Rust, −84.4% vs initial `196.6 KB`!)**.
-- The sole remaining gap to match/beat Rust `-O` (`22.0 KB`) is **cross-block (function-wide) register allocation**: `ldr*`+`str*` for cross-block / loop-carried locals is now **47.8%** of AArch64 (`3,665 / 7,664` insts) and **44.4%** of ARM32 (`3,768 / 8,493` insts). Pinning hot loop variables in callee-saved registers across basic blocks will push AArch64 into `~20–22 KB` (at or below Rust `-O`) and ARM32 into `~18–20 KB`!
+### Post-`f5f8fb3` Results (#268 / #270 / #271 / #272 / #275 All Verified)
+- **RP2350B FC 0-wait SRAM runtime code**: `28,488 B` → **`13,356 B` (13.0 KiB, −87.2% vs initial `104.6 KiB`!)**; MSX: **`14,516 B` (14.2 KiB)**; Pico 2 Eval: **`17,532 B` (17.1 KiB)**.
+- **macOS AArch64**: `speed` **`30,916 B` (1.41× Rust)**, `--opt=size` **`28,292 B` (1.29× Rust, −85.6% vs initial `196.6 KiB`!)**.
+- **All 19 workspace tests (31,680 bit-exact differential samples)** pass and all `#268`/`#271` TODO workarounds have been removed.
 
 ---
 

@@ -589,15 +589,13 @@ pub fn core1_trampoline() {
 fn sio_fifo_send_blocking(val: u32) {
     while (SIO_FIFO_ST & 2u32) == 0u32 {}
     SIO_FIFO_WR = val;
-    // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
-    unsafe { asm!("nop"); }
+    unsafe { asm!("sev"); }
 }
 
 #[cold]
 fn sio_fifo_recv_blocking() -> u32 {
     while (SIO_FIFO_ST & 1u32) == 0u32 {
-        // TODO(toyoshim-i/aun#271): emit `wfe` once aun-arm supports sev/wfe/wfi hints.
-        unsafe { asm!("nop"); }
+        unsafe { asm!("wfe"); }
     }
     SIO_FIFO_RD
 }
@@ -606,8 +604,7 @@ fn sio_fifo_recv_blocking() -> u32 {
 pub fn launch_core1() {
     let vtor: u32 = SCB_VTOR;
     let core1_sp: u32 = 0x2008_1FFCu32;
-    // TODO(toyoshim-i/aun#271): use `addr_of(core1_trampoline) | 1u32` once aun-arm implements IrInst::AddrFn.
-    let entry: u32 = 0x2000_0001u32;
+    let entry: u32 = addr_of(core1_trampoline) | 1u32;
 
     let cmd: [u32; 6] = [0u32, 0u32, 1u32, vtor, core1_sp, entry];
     let mut seq: u8 = 0u8;
@@ -617,8 +614,7 @@ pub fn launch_core1() {
             while (SIO_FIFO_ST & 1u32) != 0u32 {
                 let _discard: u32 = SIO_FIFO_RD;
             }
-            // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
-            unsafe { asm!("nop"); }
+            unsafe { asm!("sev"); }
         }
         sio_fifo_send_blocking(c);
         let resp: u32 = sio_fifo_recv_blocking();
