@@ -6,12 +6,19 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 ---
 
-## 1. Hardware Platform Overview
+## 1. Hardware Platform & Circuit Architecture
 
-- **MCU**: RP2350B (A4 stepping), external QSPI Flash, 12 MHz crystal, **150 MHz** system clock (`12 MHz × 125 ÷ 5 ÷ 2`).
-- **Host**: Famicom (NTSC, CPU 1.789773 MHz, ~16.64 ms/frame), CHR-RAM configuration.
-- **Bus Mapping**: All Famicom bus signals mapped contiguously on `GPIO 0..=31`.
-- **Audio Output**: 48 kHz internal synthesis from [chip-spec.md](chip-spec.md), converted via **PWM Sigma-Delta modulation** (`L = 125`, `TOP = 124`, active duty `1..=123`, ×25 oversampling = **1.2 MHz**, 2nd-order noise shaping) on 3 channels: **Left (`L`)**, **Right (`R`)**, and **Mono (`M`)**.
+- **MCU**: RP2350B (A4 stepping, QFN-80, 48 GPIOs), external QSPI NOR Flash (4–16 MiB, 3.3 V), 12 MHz crystal (`XOSC`), **150 MHz** system clock (`12 MHz × 125 ÷ 5 ÷ 2`).
+- **Host**: Famicom (NTSC, 6502 CPU 1.789773 MHz, ~16.64 ms/frame), external 8 KiB CHR-RAM (`6264` / `IS62C64` SRAM on PPU bus, no CHR banking).
+- **Power**: Famicom `+5V` (Pin 31) → 3.3 V LDO (≥ 500 mA, e.g. AP2112K-3.3 / TLV1117-3.3) with bulk + decoupling capacitors (`10 µF` + `0.1 µF` per supply pin).
+- **5 V ↔ 3.3 V Level Shifting**:
+  - **Address & Control Inputs** (`A0–A14`, `/ROMSEL`, `R/W`, `M2`): 5 V-tolerant 3.3 V buffers (3× `74LVC245A` or `74LVC541A` powered at 3.3 V, direction fixed FC → RP2350B).
+  - **Data Bus (`D0–D7`)**: 1× bidirectional `74LVC245A` (or `74CB3T3245` bus switch) powered at 3.3 V; `DIR` driven by `GPIO 26` and `/OE` driven by `GPIO 27` (Hi-Z whenever FC reads outside `$5000–$FFFF` or during writes).
+- **Audio Output (3-Channel ΣΔ PWM + Analog LPF)**:
+  - 48 kHz internal synthesis from [chip-spec.md](chip-spec.md), converted via **PWM Sigma-Delta modulation** (`L = 125`, `TOP = 124`, active duty `1..=123`, ×25 oversampling = **1.2 MHz**, 2nd-order noise shaping) on 3 channels: **Left (`L`)**, **Right (`R`)**, and **Mono (`M`)**.
+  - Each channel passes through a 2nd-order RC low-pass filter (`fc ≈ 22–28 kHz`, e.g., `1 kΩ + 4.7 nF` × 2) + AC coupling capacitor (`10 µF`).
+  - **Mono (`GPIO 34`)** mixes with Famicom APU audio via cartridge **Pin 45 (`AUDIO IN` from FC)** + mixing resistor → **Pin 46 (`AUDIO OUT` to FC)**.
+  - **Left (`GPIO 32`) & Right (`GPIO 33`)** feed a cartridge-mounted 3.5 mm stereo TRS jack.
 - **Core Assignment**:
   - **Core 0**: Sound synthesis + ΣΔ modulation (no interrupts, zero-XIP 0-wait SRAM execution).
   - **Core 1**: Famicom bus I/O, PRG bank switching, `XFER` DMA, and sequencer (zero-XIP 0-wait SRAM execution).
@@ -57,24 +64,26 @@ CHR is an external 8 KB SRAM (CHR-RAM) with no CHR bank switching. Pattern data 
 
 ---
 
-## 3. GPIO Pinout (`synth-aun/rp2350b_hw.aun`)
+## 3. Famicom 60-Pin Cartridge Connector ↔ RP2350B Pinout (`synth-aun/rp2350b_hw.aun`)
 
 All pin constants are centralized in `synth-aun/rp2350b_hw.aun` for easy adjustment to final PCB routing.
 
-| GPIO | Signal | Direction | Peripheral / Function |
-| --- | --- | --- | --- |
-| `GPIO 0..=14` | Famicom CPU `A0..A14` | In | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 15` | Famicom `/ROMSEL` (active low) | In | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 16..=23` | Famicom CPU `D0..D7` | In / Out (Hi-Z) | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 24` | Famicom CPU `R/W` (1=Read, 0=Write) | In | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 25` | Famicom CPU `M2` clock | In | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 26` | External transceiver `DIR` (optional) | Out | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 27` | External transceiver `/OE` (optional) | Out | `PIO0` (`FUNCSEL = 6`) |
-| `GPIO 32` | Audio Left (`L`) ΣΔ PWM | Out | `PWM8 A` (`FUNCSEL = 4`) |
-| `GPIO 33` | Audio Right (`R`) ΣΔ PWM | Out | `PWM8 B` (`FUNCSEL = 4`) |
-| `GPIO 34` | Audio Mono (`M`) ΣΔ PWM | Out | `PWM9 A` (`FUNCSEL = 4`) |
+| RP2350B GPIO | Signal | Famicom 60-Pin Edge | Direction (at RP2350B) | Level Shift / Peripheral |
+| --- | --- | --- | --- | --- |
+| `GPIO 0..=14` | CPU `A0..A14` | Pins 13–2, 34–32 (`A0–A14`) | In (`PIO0`, `FUNCSEL = 6`) | 5V-tolerant `74LVC245A` (3.3V) |
+| `GPIO 15` | `/ROMSEL` (`/PRG_CE`) | Pin 44 | In (`PIO0`, `FUNCSEL = 6`) | 5V-tolerant `74LVC245A` (active low) |
+| `GPIO 16..=23` | CPU `D0..D7` | Pins 43–36 (`D0–D7`) | In / Out (`PIO0`, `FUNCSEL = 6`) | Bidirectional `74LVC245A` (`DIR`/`/OE`) |
+| `GPIO 24` | CPU `R/W` | Pin 14 | In (`PIO0`, `FUNCSEL = 6`) | 5V-tolerant `74LVC245A` (1=Read, 0=Write) |
+| `GPIO 25` | CPU `M2` | Pin 32 (Phi2/M2) | In (`PIO0`, `FUNCSEL = 6`) | 5V-tolerant `74LVC245A` |
+| `GPIO 26` | `BUS_DIR` | — (on-board) | Out (`PIO0`, `FUNCSEL = 6`) | Data `74LVC245A` DIR (1 = drive FC) |
+| `GPIO 27` | `BUS_OE_N` | — (on-board) | Out (`PIO0`, `FUNCSEL = 6`) | Data `74LVC245A` `/OE` (0 = enable) |
+| `GPIO 32` | `PWM_L` | 3.5 mm Jack (L) | Out (`PWM8 A`, `FUNCSEL = 4`) | 2nd-order RC LPF → stereo jack L |
+| `GPIO 33` | `PWM_R` | 3.5 mm Jack (R) | Out (`PWM8 B`, `FUNCSEL = 4`) | 2nd-order RC LPF → stereo jack R |
+| `GPIO 34` | `PWM_M` | Pin 46 (`AUDIO OUT`) | Out (`PWM9 A`, `FUNCSEL = 4`) | 2nd-order RC LPF + mix with Pin 45 (`AUDIO IN`) |
+| — | `CHR-RAM` (8 KiB) | PPU `A0–A12`, `D0–D7`, `/RD`, `/WR`, `/A13` | External 5V SRAM (`6264`) | Connected directly to Famicom PPU bus (independent of RP2350B) |
+| — | `+5V` / `GND` | Pin 31 / Pins 1, 30 | Power | `+5V` → 3.3V LDO; common GND |
 
-> All active pads clear RP2350's pad isolation bit (`ISO`, bit 8) during `init_peripherals()`.
+> All active pads clear RP2350's pad isolation bit (`ISO`, bit 8) during `init_peripherals()`. Verify exact Famicom 60-pin edge numbering against your PCB footprint library before layout.
 
 ---
 

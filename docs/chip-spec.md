@@ -9,7 +9,8 @@ This document specifies the host-independent **TSC-16 sound engine core**: its s
 - **Reference Implementations**: Bit-exact Rust reference (`crates/tsc-synth`) and shared Aun core (`synth-aun/{tables,math,core}.aun`) targeting both RP2350B ARM32 and macOS AArch64.
 
 ### Related Specifications
-- **Famicom Cartridge Hardware & RP2350B Firmware** (clocks, CHR-RAM, `$0000–$FFFF` CPU map, `$5000` System block, 2-stage boot, PIO0, ΣΔ PWM): [fc-cartridge-spec.md](fc-cartridge-spec.md)
+- **Famicom Cartridge Hardware & RP2350B Firmware**: [fc-cartridge-spec.md](fc-cartridge-spec.md)
+- **MSX Cartridge Hardware & RP2350B Firmware** (ASCII8 upward-compatible mapper, `$5000`/`$5100` unlock window, `/WAIT`, `SOUNDIN`): [msx-cartridge-spec.md](msx-cartridge-spec.md)
 - **VST3 / CLAP Plugin Specification**: [vst-spec.md](vst-spec.md)
 - **Aun Compiler Port & Codegen Report**: [aun-report.md](aun-report.md)
 
