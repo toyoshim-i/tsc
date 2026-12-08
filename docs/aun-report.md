@@ -67,7 +67,7 @@ Comparing `aun build --release synth-aun/pico2_arm.aun` against the original har
 | **Total SRAM data** | **~320 KB** | **333,820 B (326.0 KB)** | **OK** |
 | Famicom PRG bank cache (Core 1) | 72 KB | (reserved: 72.0 KB) | — |
 | Lookup tables | ~10 KB | 12.0 KB (in Flash/ROM or SRAM) | OK |
-| **Sound core code (placed in 0-wait SRAM)** | **~15–25 KB** | **58,448 B (57.1 KB)** via `#[space(SramCode, recursive)]` | **Fits** — leaves **~64.9 KB** for Core 1 / PIO / ΣΔ |
+| **Sound core code (placed in 0-wait SRAM)** | **~15–25 KB** | **54,980 B (53.7 KB)** via `#[space(SramCode, recursive)]` + `#[cold]` init | **Fits** — leaves **~68.3 KB** for Core 1 / PIO / ΣΔ |
 | Uchiguri state frame (`ScratchX` 4,096 B) | ≤ 4 KB | **404 B** (down from 4,364 B, **−90.7%**) | **Excellent** (10% of `ScratchX`) |
 | Proven max hardware stack | — | **156 B** | **Excellent** |
 
@@ -88,16 +88,16 @@ Comparing `aun build --release synth-aun/pico2_arm.aun` against the original har
 
 ## 4. Idiomatic Aun Refactoring Results
 
-Following `aun guide idiomatic-aun` and `aun guide optimization-guide`, we applied the following cleanups to `synth-aun/core.aun` while maintaining 100% bit-exact parity:
+Following `aun guide idiomatic-aun` and `aun guide optimization-guide`, we applied the following cleanups across `synth-aun/core.aun` and `synth-aun/math.aun` while maintaining 100% bit-exact parity:
 1. Packed `REV_AP0..3` into a single `REV_AP: [i16; 733]` and `REV_L0..7` into a single `REV_L: [i16; 8176]` with `const` offset/capacity/delay tables (`REV_AP_OFF`, `REV_L_OFF`, `REV_FDN_N`).
-2. Replaced `if/else if` bank/mode chains with `match`, and unified 16-bit PCM reads (`boff` and `boff + 1` always share a 32 KiB bank) into a single `match bnk` dispatch.
-3. Replaced `while` loops in reverb reset/processing with counted `for i in 0..N` loops.
+2. Unified `PCM0..PCM7` into a single `PCM: [u8; 262144]` using `#261` (`> 64 KiB` arrays).
+3. Replaced constant-trip `while` loops with `for i in 0..N` and `else if` dispatch chains (`update_voice_mirror`, `apply_voice_event`, `apply_event`, `eg_advance`, modulation slots, LFO waveforms, SVF mode) with `match`.
+4. Replaced manual `if` clamps with saturating ranged casts `as|` (`x as| i16`, `val as| u8 in 0..=127`, `(val as i8) as| i8 in -64..=63`).
+5. Annotated voice parameters with ranged types (`v: u8 in 0..=15`) and separated hot synthesis paths (`#[hot]`) from cold startup reset (`#[cold]` on `chip_reset`/`reverb_reset`, keeping them in XIP while `#[space(SramCode, recursive)]` places all runtime code — `54,980 B` — in zero-wait SRAM).
 
 **Measured impact**:
-- RP2350 ARM32 XIP code: `104,641 B` → **`97,557 B`** (**−7,084 B / −6.8%**)
-- `reverb_process_24k` (+ `line_read`): `2,664` insts → **`1,547` insts** (**−42%**)
-- `pcm_read_sample`: `1,014` insts → **`773` insts** (**−24%**)
-- macOS AArch64 `__TEXT,__text`: `196,648 B` → **`190,208 B`** (**−6,440 B / −3.3%**)
+- RP2350 ARM32 runtime SRAM code: `104,641 B` (initial XIP) → `58,448 B` (`1738386`) → **`54,980 B`** (`53.7 KB` in 0-wait SRAM, **−47.5%** total)
+- macOS AArch64 `__TEXT,__text`: `196,648 B` → **`65,616 B`** (`speed` mode, 2.98× Rust) / **`57,044 B`** (`--opt=size`, **2.59× Rust**)
 
 ---
 

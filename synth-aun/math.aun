@@ -3,13 +3,7 @@
 // on both ARM32 & AArch64).
 
 pub fn sat16(x: i32) -> i16 {
-    if x > 32767i32 {
-        32767i16
-    } else if x < -32768i32 {
-        0x8000u16 as i16
-    } else {
-        x as i16
-    }
+    x as| i16
 }
 
 pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
@@ -142,8 +136,7 @@ pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
 pub fn div_u64_u32(hi_in: u32, lo_in: u32, d: u32) -> u32 {
     let mut rem: u32 = hi_in;
     let mut quo: u32 = lo_in;
-    let mut i: u8 = 0u8;
-    while i < 32u8 {
+    for _i in 0u8..32u8 {
         let top_rem: u32 = rem >> 31u32;
         let top_quo: u32 = quo >> 31u32;
         rem = (rem << 1u32) | top_quo;
@@ -152,7 +145,6 @@ pub fn div_u64_u32(hi_in: u32, lo_in: u32, d: u32) -> u32 {
             rem = rem -% d;
             quo = quo | 1u32;
         }
-        i = i +% 1u8;
     }
     quo
 }

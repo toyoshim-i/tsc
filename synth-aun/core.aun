@@ -192,6 +192,7 @@ fn pcm_read_sample(is_16bit: bool, idx: i32) -> i32 {
 // ---------------------------------------------------------------------------
 // Reset & Public Register Interface
 // ---------------------------------------------------------------------------
+#[cold]
 pub fn chip_reset() {
     SND_STATUS = 0u8;
     SND_ERRCODE = 0u8;
@@ -210,22 +211,17 @@ pub fn chip_reset() {
     DATA_TGT = 0u8;
     EV_LEN = 0u16;
 
-    let mut g: u8 = 0u8;
-    while g < 4u8 {
+    for g in 0u8..4u8 {
         SFX_GROUP[g] = 0u16;
         SFX_GROUP_LO[g] = 0u8;
         SFX_RR[g] = 0u8;
-        g = g +% 1u8;
     }
 
-    let mut mi: u16 = 0u16;
-    while mi < 256u16 {
+    for mi in 0u16..256u16 {
         V_MIRROR[mi] = 0u8;
-        mi = mi +% 1u16;
     }
 
-    let mut v: u8 = 0u8;
-    while v < 16u8 {
+    for v in 0u8..16u8 {
         V_KEY[v] = 0u8;
         V_PATCH_IDX[v] = 0u8;
         V_PITCH[v] = 0u16;
@@ -284,23 +280,21 @@ pub fn chip_reset() {
         V_TGT_GR[v] = 0i32;
         V_TGT_GM[v] = 0i32;
         V_TGT_GS[v] = 0i32;
-        v = v +% 1u8;
     }
 
-    let mut e: u8 = 0u8;
-    while e < 48u8 {
+    for e in 0u8..48u8 {
         EG_STAGE[e] = 0u8;
         EG_V[e] = 0i32;
         EG_START[e] = 0i32;
         EG_TARGET[e] = 0i32;
         EG_N[e] = 0u32;
         EG_TOTAL[e] = 0u32;
-        e = e +% 1u8;
     }
 
     reverb_reset();
 }
 
+#[cold]
 fn reverb_reset() {
     for i in 0u16..2401u16 { REV_PD[i] = 0i16; }
     REV_PD_W = 0u16;
@@ -319,22 +313,19 @@ fn reverb_reset() {
     REV_RR2 = 0i32;
 }
 
-fn update_voice_mirror(v: u8, field: u8, value: u8) {
+fn update_voice_mirror(v: u8 in 0..=15, field: u8, value: u8) {
     if field > 12u8 {
         return;
     }
-    let mut m: u8 = value;
-    if field == 1u8 {
-        if m > 63u8 { m = 63u8; }
-    } else if field == 4u8 || field == 7u8 {
-        if m > 127u8 { m = 127u8; }
-    } else if field == 5u8 || field == 6u8 {
-        let s: i8 = value as i8;
-        let clamped: i32 = clamp_i32(s as i32, -64i32, 63i32);
-        m = (clamped as i8) as u8;
-    } else if field == 12u8 {
-        if v == 0u8 { m = 0u8; } else { m = value & 1u8; }
-    }
+    let m: u8 = match field {
+        1u8 => value as| u8 in 0..=63,
+        4u8 => value as| u8 in 0..=127,
+        7u8 => value as| u8 in 0..=127,
+        5u8 => ((value as i8) as| i8 in -64..=63) as u8,
+        6u8 => ((value as i8) as| i8 in -64..=63) as u8,
+        12u8 => if v == 0u8 { 0u8 } else { value & 1u8 },
+        _ => value,
+    };
     let idx: u16 = ((v as u16) << 4u16) +% (field as u16);
     V_MIRROR[idx] = m;
 }
@@ -344,7 +335,7 @@ pub fn chip_write_reg(offset: u16, value: u8) {
         let rel: u16 = offset -% 0x100u16;
         let v: u8 = (rel >> 4u16) as u8;
         let f: u8 = (rel & 0x0Fu16) as u8;
-        update_voice_mirror(v, f, value);
+        update_voice_mirror(v as! u8 in 0..=15, f, value);
     }
     if EV_LEN >= EV_CAP {
         // Flush pending writes when queue fills (e.g., during 256KB DATA port uploads)
@@ -471,15 +462,13 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     true
 }
 
-fn trigger_key_on_single(v: u8) {
+fn trigger_key_on_single(v: u8 in 0..=15) {
     V_IS_SFX[v] = false;
     V_ENDED[v] = false;
     let pidx: u16 = (V_PATCH_IDX[v] as u16) *% 65u16;
     let dst: u16 = (v as u16) *% 65u16;
-    let mut k: u16 = 0u16;
-    while k < 65u16 {
+    for k in 0u16..65u16 {
         V_PBUF[dst +% k] = PATCH_TABLE[pidx +% k];
-        k = k +% 1u16;
     }
 
     let snum: u8 = V_PBUF[dst];
@@ -502,17 +491,13 @@ fn trigger_key_on_single(v: u8) {
     }
 
     let mut mask: u8 = 0u8;
-    let mut soff: u16 = dst +% 49u16;
-    let mut si: u8 = 0u8;
-    while si < 8u8 {
-        let b0: u8 = V_PBUF[soff];
+    for si in 0u8..8u8 {
+        let b0: u8 = V_PBUF[dst +% 49u16 +% ((si as u16) << 1u16)];
         let eg_i: u8 = (b0 >> 6u8) & 3u8;
         let dest: u8 = b0 & 0x3Fu8;
         if eg_i < 3u8 && dest == 1u8 {
             mask = mask | (1u8 << eg_i);
         }
-        soff = soff +% 2u16;
-        si = si +% 1u8;
     }
     V_VOL_EG_MASK[v] = mask;
 
@@ -527,7 +512,7 @@ fn trigger_key_on_single(v: u8) {
     V_PEND_OFF[v] = false;
 }
 
-fn trigger_key_off_single(v: u8) {
+fn trigger_key_off_single(v: u8 in 0..=15) {
     let was_held: bool = V_KEY_HELD[v];
     V_KEY_HELD[v] = false;
     if V_ACTIVE[v] {
@@ -551,25 +536,21 @@ fn trigger_sfx(snum: u8) {
     }
 
     let mut chosen: u8 = 255u8;
-    let mut vi: u8 = 0u8;
-    while vi < 16u8 {
+    for vi in 0u8..16u8 {
         if ((mask & (1u16 << (vi as u16))) != 0u16) && !V_ACTIVE[vi] {
             chosen = vi;
             break;
         }
-        vi = vi +% 1u8;
     }
     if chosen == 255u8 && overwrite {
         let start: u8 = SFX_RR[group];
-        let mut step: u8 = 0u8;
-        while step < 16u8 {
+        for step in 0u8..16u8 {
             let cand: u8 = (start +% step) & 15u8;
             if (mask & (1u16 << (cand as u16))) != 0u16 {
                 chosen = cand;
                 SFX_RR[group] = (cand +% 1u8) & 15u8;
                 break;
             }
-            step = step +% 1u8;
         }
     }
     if chosen == 255u8 {
@@ -622,76 +603,52 @@ fn trigger_sfx(snum: u8) {
     V_PEND_OFF[chosen] = false;
 }
 
-fn apply_voice_event(v: u8, field: u8, val: u8) {
+fn apply_voice_event(v: u8 in 0..=15, field: u8, val: u8) {
     update_voice_mirror(v, field, val);
-    if field == 0u8 {
-        V_KEY[v] = val;
-        if (val & 0x80u8) != 0u8 {
-            let mut lowest: u8 = v;
-            while lowest > 0u8 && (V_LINK[lowest] & 1u8) != 0u8 {
-                lowest = lowest -% 1u8;
+    match field {
+        0u8 => {
+            V_KEY[v] = val;
+            if (val & 0x80u8) != 0u8 {
+                let mut lowest: u8 = v;
+                while lowest > 0u8 && (V_LINK[lowest] & 1u8) != 0u8 {
+                    lowest = lowest -% 1u8;
+                }
+                let mut cur: u8 = lowest;
+                loop {
+                    trigger_key_on_single(cur as| u8 in 0..=15);
+                    if cur == v { break; }
+                    cur = cur +% 1u8;
+                }
+            } else {
+                trigger_key_off_single(v);
             }
-            let mut cur: u8 = lowest;
-            loop {
-                trigger_key_on_single(cur);
-                if cur == v { break; }
-                cur = cur +% 1u8;
-            }
-        } else {
-            trigger_key_off_single(v);
-        }
-    } else if field == 1u8 {
-        V_PATCH_IDX[v] = if val > 63u8 { 63u8 } else { val };
-    } else if field == 2u8 {
-        V_PITCH_LO[v] = val;
-    } else if field == 3u8 {
-        V_PITCH[v] = (V_PITCH_LO[v] as u16) | ((val as u16) << 8u16);
-    } else if field == 4u8 {
-        V_VOLUME[v] = if val > 127u8 { 127u8 } else { val };
-    } else if field == 5u8 {
-        let s: i8 = val as i8;
-        V_PAN[v] = clamp_i32(s as i32, -64i32, 63i32) as i8;
-    } else if field == 6u8 {
-        let s: i8 = val as i8;
-        V_FILTER_OFS[v] = clamp_i32(s as i32, -64i32, 63i32) as i8;
-    } else if field == 7u8 {
-        V_SEND[v] = if val > 127u8 { 127u8 } else { val };
-    } else if field == 8u8 {
-        V_BEND_LO[v] = val;
-    } else if field == 9u8 {
-        let raw: u16 = (V_BEND_LO[v] as u16) | ((val as u16) << 8u16);
-        V_BEND[v] = raw as i16;
-    } else if field == 10u8 {
-        V_LFO_AMP[v] = val as i8;
-    } else if field == 11u8 {
-        V_LFO_RATE[v] = val as i8;
-    } else if field == 12u8 {
-        V_LINK[v] = if v == 0u8 { 0u8 } else { val & 1u8 };
+        },
+        1u8 => { V_PATCH_IDX[v] = val as| u8 in 0..=63; },
+        2u8 => { V_PITCH_LO[v] = val; },
+        3u8 => { V_PITCH[v] = (V_PITCH_LO[v] as u16) | ((val as u16) << 8u16); },
+        4u8 => { V_VOLUME[v] = val as| u8 in 0..=127; },
+        5u8 => { V_PAN[v] = (val as i8) as| i8 in -64..=63; },
+        6u8 => { V_FILTER_OFS[v] = (val as i8) as| i8 in -64..=63; },
+        7u8 => { V_SEND[v] = val as| u8 in 0..=127; },
+        8u8 => { V_BEND_LO[v] = val; },
+        9u8 => {
+            let raw: u16 = (V_BEND_LO[v] as u16) | ((val as u16) << 8u16);
+            V_BEND[v] = raw as i16;
+        },
+        10u8 => { V_LFO_AMP[v] = val as i8; },
+        11u8 => { V_LFO_RATE[v] = val as i8; },
+        12u8 => { V_LINK[v] = if v == 0u8 { 0u8 } else { val & 1u8 }; },
+        _ => {},
     }
 }
 
 fn apply_event(offset: u16, val: u8) {
     SND_STATUS = SND_STATUS & 0x7Fu8;
-    if offset == 0x050u16 {
-        DATA_ADDR_0 = val;
-    } else if offset == 0x051u16 {
-        DATA_ADDR_1 = val;
-    } else if offset == 0x052u16 {
-        DATA_ADDR = (DATA_ADDR_0 as u32) | ((DATA_ADDR_1 as u32) << 8u32) | ((val as u32) << 16u32);
-    } else if offset == 0x053u16 {
-        DATA_TGT = val;
-    } else if offset == 0x054u16 {
-        write_data_port_byte(val);
-    } else if offset == 0x030u16 {
-        SEQ_CMD = val;
-    } else if offset == 0x031u16 {
-        SEQ_SONG = val;
-    } else if offset == 0x032u16 {
-        SFX_CTRL = val;
-    } else if offset == 0x033u16 {
-        SFX_VOLPAN = val;
-    } else if offset == 0x034u16 {
-        trigger_sfx(val);
+    if offset >= 0x100u16 && offset <= 0x1FFu16 {
+        let rel: u16 = offset -% 0x100u16;
+        let v: u8 in 0..=15 = ((rel >> 4u16) as u8) as| u8 in 0..=15;
+        let f: u8 = (rel & 0x0Fu16) as u8;
+        apply_voice_event(v, f, val);
     } else if offset >= 0x036u16 && offset <= 0x03Du16 {
         let rel: u8 = (offset -% 0x036u16) as u8;
         let g: u8 = rel >> 1u8;
@@ -700,21 +657,25 @@ fn apply_event(offset: u16, val: u8) {
         } else {
             SFX_GROUP[g] = (SFX_GROUP_LO[g] as u16) | ((val as u16) << 8u16);
         }
-    } else if offset == 0x040u16 {
-        MASTER_VOL = if val > 127u8 { 127u8 } else { val };
-    } else if offset == 0x041u16 {
-        REV_LEVEL = if val > 127u8 { 127u8 } else { val };
-    } else if offset == 0x042u16 {
-        REV_TIME = if val > 127u8 { 127u8 } else { val };
-    } else if offset == 0x043u16 {
-        REV_DAMP = if val > 127u8 { 127u8 } else { val };
-    } else if offset == 0x044u16 {
-        REV_PREDLY = if val > 100u8 { 100u8 } else { val };
-    } else if offset >= 0x100u16 && offset <= 0x1FFu16 {
-        let rel: u16 = offset -% 0x100u16;
-        let v: u8 = (rel >> 4u16) as u8;
-        let f: u8 = (rel & 0x0Fu16) as u8;
-        apply_voice_event(v, f, val);
+    } else {
+        match offset {
+            0x050u16 => { DATA_ADDR_0 = val; },
+            0x051u16 => { DATA_ADDR_1 = val; },
+            0x052u16 => { DATA_ADDR = (DATA_ADDR_0 as u32) | ((DATA_ADDR_1 as u32) << 8u32) | ((val as u32) << 16u32); },
+            0x053u16 => { DATA_TGT = val; },
+            0x054u16 => { write_data_port_byte(val); },
+            0x030u16 => { SEQ_CMD = val; },
+            0x031u16 => { SEQ_SONG = val; },
+            0x032u16 => { SFX_CTRL = val; },
+            0x033u16 => { SFX_VOLPAN = val; },
+            0x034u16 => { trigger_sfx(val); },
+            0x040u16 => { MASTER_VOL = val as| u8 in 0..=127; },
+            0x041u16 => { REV_LEVEL = val as| u8 in 0..=127; },
+            0x042u16 => { REV_TIME = val as| u8 in 0..=127; },
+            0x043u16 => { REV_DAMP = val as| u8 in 0..=127; },
+            0x044u16 => { REV_PREDLY = val as| u8 in 0..=100; },
+            _ => {},
+        }
     }
 }
 
@@ -725,10 +686,10 @@ fn eg_ks_time(c: u8, ks: u8, note: i32) -> u32 {
     if c == 0u8 {
         return 0u32;
     }
-    let cc: i32 = if c > 127u8 { 127i32 } else { c as i32 };
-    let k: i32 = if ks > 3u8 { 3i32 } else { ks as i32 };
-    let adj: i32 = clamp_i32(cc -% ((k *% (note -% 60i32)) / 6i32), 1i32, 127i32);
-    EGT[adj as u8]
+    let cc: i32 = (c as| u8 in 0..=127) as i32;
+    let k: i32 = (ks as| u8 in 0..=3) as i32;
+    let adj: u8 = (cc -% ((k *% (note -% 60i32)) / 6i32)) as| u8 in 1..=127;
+    EGT[adj]
 }
 
 fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
@@ -828,11 +789,13 @@ fn eg_advance(ei: u8, pbase: u16, note: i32) {
         EG_V[ei] = EG_START[ei] +% mul_div_i32(diff, n as i32, tot);
     }
     if n >= tot {
-        let next: u8 = if st == 1u8 { 2u8 }
-            else if st == 2u8 { 3u8 }
-            else if st == 3u8 { 4u8 }
-            else if st == 4u8 { 5u8 }
-            else { 0u8 };
+        let next: u8 = match st {
+            1u8 => 2u8,
+            2u8 => 3u8,
+            3u8 => 4u8,
+            4u8 => 5u8,
+            _ => 0u8,
+        };
         eg_enter(ei, pbase, next, note);
     }
 }
@@ -888,8 +851,7 @@ fn update_voice_control(v: u8) {
 
     // 2. EG
     if !V_IS_SFX[v] {
-        let mut e: u8 = 0u8;
-        while e < 3u8 {
+        for e in 0u8..3u8 {
             let ei: u8 = (v *% 3u8) +% e;
             let eb: u16 = pbase +% 16u16 +% ((e as u16) *% 11u16);
             if V_PEND_ON[v] {
@@ -904,7 +866,6 @@ fn update_voice_control(v: u8) {
             } else {
                 eg_advance(ei, eb, note);
             }
-            e = e +% 1u8;
         }
     }
 
@@ -912,12 +873,10 @@ fn update_voice_control(v: u8) {
     let vmask: u8 = V_VOL_EG_MASK[v];
     if vmask != 0u8 {
         let mut any: bool = false;
-        let mut e: u8 = 0u8;
-        while e < 3u8 {
+        for e in 0u8..3u8 {
             if ((vmask & (1u8 << e)) != 0u8) && EG_STAGE[(v *% 3u8) +% e] != 0u8 {
                 any = true;
             }
-            e = e +% 1u8;
         }
         if !any {
             V_ACTIVE[v] = false;
@@ -943,24 +902,24 @@ fn update_voice_control(v: u8) {
             let dep: i32 = (V_PBUF[pbase +% 50u16 +% ((si as u16) << 1u16)] as i8) as i32;
             if eg_i < 3u8 {
                 let ev: i32 = EG_V[(v *% 3u8) +% eg_i];
-                if dst == 1u8 || dst == 6u8 {
-                    let vc: i32 = clamp_i32(ev, 0i32, 32512i32);
-                    let dc: i32 = clamp_i32(dep, 0i32, 127i32);
-                    let prod: i32 = vc *% dc;
-                    let c: i32 = 4096i32 -% mul_div_i32(prod, 4096i32, 4129024u32);
-                    if dst == 1u8 { s1 = s1 +% c; } else { s6 = s6 +% c; }
-                } else if dst == 2u8 {
-                    s2 = s2 +% mul_div_i32(ev *% dep, 12288i32, 4129024u32);
-                } else if dst == 3u8 {
-                    s3 = s3 +% mul_div_i32(ev *% dep, 24576i32, 4129024u32);
-                } else if dst == 4u8 {
-                    s4 = s4 +% mul_div_i32(ev *% dep, 127i32, 4129024u32);
-                } else if dst == 5u8 {
-                    s5 = s5 +% mul_div_i32(ev *% dep, 127i32, 4129024u32);
-                } else if dst == 7u8 {
-                    s7 = s7 +% mul_div_i32(ev *% dep, 96i32, 4129024u32);
-                } else if dst == 8u8 {
-                    s8 = s8 +% mul_div_i32(ev *% dep, 32767i32, 4129024u32);
+                match dst {
+                    1u8 => {
+                        let vc: i32 = ev as| i32 in 0..=32512;
+                        let dc: i32 = dep as| i32 in 0..=127;
+                        s1 = s1 +% (4096i32 -% mul_div_i32(vc *% dc, 4096i32, 4129024u32));
+                    },
+                    6u8 => {
+                        let vc: i32 = ev as| i32 in 0..=32512;
+                        let dc: i32 = dep as| i32 in 0..=127;
+                        s6 = s6 +% (4096i32 -% mul_div_i32(vc *% dc, 4096i32, 4129024u32));
+                    },
+                    2u8 => { s2 = s2 +% mul_div_i32(ev *% dep, 12288i32, 4129024u32); },
+                    3u8 => { s3 = s3 +% mul_div_i32(ev *% dep, 24576i32, 4129024u32); },
+                    4u8 => { s4 = s4 +% mul_div_i32(ev *% dep, 127i32, 4129024u32); },
+                    5u8 => { s5 = s5 +% mul_div_i32(ev *% dep, 127i32, 4129024u32); },
+                    7u8 => { s7 = s7 +% mul_div_i32(ev *% dep, 96i32, 4129024u32); },
+                    8u8 => { s8 = s8 +% mul_div_i32(ev *% dep, 32767i32, 4129024u32); },
+                    _ => {},
                 }
             }
         }
@@ -971,16 +930,12 @@ fn update_voice_control(v: u8) {
     let mut lfo_att: i32 = 0i32;
     if !V_IS_SFX[v] {
         let lmode: u8 = V_PBUF[pbase +% 11u16];
-        let lrate_raw: u8 = V_PBUF[pbase +% 12u16];
-        let lrate: i32 = if lrate_raw > 127u8 { 127i32 } else { lrate_raw as i32 };
-        let lamp_raw: u8 = V_PBUF[pbase +% 13u16];
-        let lamp: i32 = if lamp_raw > 127u8 { 127i32 } else { lamp_raw as i32 };
-        let lpdep_raw: u8 = V_PBUF[pbase +% 14u16];
-        let lpdep: i32 = if lpdep_raw > 127u8 { 127i32 } else { lpdep_raw as i32 };
-        let ladep_raw: u8 = V_PBUF[pbase +% 15u16];
-        let ladep: i32 = if ladep_raw > 127u8 { 127i32 } else { ladep_raw as i32 };
+        let lrate: i32 = (V_PBUF[pbase +% 12u16] as| u8 in 0..=127) as i32;
+        let lamp: i32 = (V_PBUF[pbase +% 13u16] as| u8 in 0..=127) as i32;
+        let lpdep: i32 = (V_PBUF[pbase +% 14u16] as| u8 in 0..=127) as i32;
+        let ladep: i32 = (V_PBUF[pbase +% 15u16] as| u8 in 0..=127) as i32;
 
-        let lc: u8 = clamp_i32(lrate +% (V_LFO_RATE[v] as i32) +% s7, 0i32, 127i32) as u8;
+        let lc: u8 = (lrate +% (V_LFO_RATE[v] as i32) +% s7) as| u8 in 0..=127;
         if V_PEND_ON[v] && (lmode & 8u8) != 0u8 {
             V_LFO_PHI[v] = 0u32;
         }
@@ -989,24 +944,22 @@ fn update_voice_control(v: u8) {
         V_LFO_PHI[v] = phi;
 
         let wf: u8 = lmode & 7u8;
-        let w: i32 = if wf == 0u8 {
-            SINT[(phi >> 24u32) as u8] as i32
-        } else if wf == 1u8 {
-            let u: i32 = (phi >> 16u32) as i32;
-            if u < 32768i32 { (u *% 2i32) -% 32768i32 } else { 98303i32 -% (u *% 2i32) }
-        } else if wf == 2u8 {
-            ((phi >> 16u32) as i32) -% 32768i32
-        } else if wf == 3u8 {
-            32767i32 -% ((phi >> 16u32) as i32)
-        } else if wf == 4u8 {
-            if phi < 0x80000000u32 { 32767i32 } else { -32768i32 }
-        } else if wf == 5u8 {
-            if phi < old || V_PEND_ON[v] {
-                V_LFO_HOLD[v] = next_noise(v);
-            }
-            V_LFO_HOLD[v] as i32
-        } else {
-            0i32
+        let w: i32 = match wf {
+            0u8 => SINT[(phi >> 24u32) as u8] as i32,
+            1u8 => {
+                let u: i32 = (phi >> 16u32) as i32;
+                if u < 32768i32 { (u *% 2i32) -% 32768i32 } else { 98303i32 -% (u *% 2i32) }
+            },
+            2u8 => ((phi >> 16u32) as i32) -% 32768i32,
+            3u8 => 32767i32 -% ((phi >> 16u32) as i32),
+            4u8 => if phi < 0x80000000u32 { 32767i32 } else { -32768i32 },
+            5u8 => {
+                if phi < old || V_PEND_ON[v] {
+                    V_LFO_HOLD[v] = next_noise(v);
+                }
+                V_LFO_HOLD[v] as i32
+            },
+            _ => 0i32,
         };
 
         let a: i32 = clamp_i32((lamp *% 258i32) +% ((V_LFO_AMP[v] as i32) *% 258i32) +% s8, 0i32, 32767i32);
@@ -1106,7 +1059,8 @@ fn update_voice_control(v: u8) {
 // ---------------------------------------------------------------------------
 // Per-Sample Oscillator + SVF (Step 3)
 // ---------------------------------------------------------------------------
-fn fetch_sample(v: u8, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
+#[hot]
+fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
     let s: i32 = V_S_START[v];
     let ls: i32 = V_S_LSTART[v];
     let le: i32 = V_S_LEND[v];
@@ -1141,7 +1095,8 @@ fn fetch_sample(v: u8, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
     }
 }
 
-fn render_voice_filt(v: u8, fm_mod_y: i16) -> i16 {
+#[hot]
+fn render_voice_filt(v: u8 in 0..=15, fm_mod_y: i16) -> i16 {
     let osc: i16 = if V_ENDED[v] {
         0i16
     } else if V_IS_NOISE[v] {
@@ -1264,6 +1219,7 @@ fn line_write(j: u8, v: i16) {
     REV_L[REV_L_OFF[j] +% w] = v;
 }
 
+#[hot]
 fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
     let mut x: i32 = sat16((bus_s0 +% bus_s1) >> 1i32) as i32;
 
@@ -1354,19 +1310,18 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
 // ---------------------------------------------------------------------------
 // Main 32-Sample Block Synthesis Entry Point
 // ---------------------------------------------------------------------------
+#[hot]
 pub fn chip_render_block(
     out_l: &mut [i16; 32],
     out_r: &mut [i16; 32],
     out_m: &mut [i16; 32],
 ) {
     // Step 1: Apply queued events in arrival order
-    let mut v: u8 = 0u8;
-    while v < 16u8 {
+    for v in 0u8..16u8 {
         V_WAS_ACTIVE[v] = V_ACTIVE[v];
         V_WAS_HELD[v] = V_KEY_HELD[v];
         V_PEND_ON[v] = false;
         V_PEND_OFF[v] = false;
-        v = v +% 1u8;
     }
     let mut ei: u16 = 0u16;
     while ei < EV_LEN {
@@ -1376,22 +1331,15 @@ pub fn chip_render_block(
     EV_LEN = 0u16;
 
     // Step 2: Control-rate processing for voices 0..15
-    v = 0u8;
-    while v < 16u8 {
+    for v in 0u8..16u8 {
         update_voice_control(v);
-        v = v +% 1u8;
     }
 
-    let mut is_mod: [bool; 16] = [
-        false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false,
-    ];
-    v = 1u8;
-    while v < 16u8 {
+    let mut is_mod: [bool; 16] = [false; 16];
+    for v in 1u8..16u8 {
         if (V_LINK[v] & 1u8) != 0u8 {
             is_mod[v -% 1u8] = true;
         }
-        v = v +% 1u8;
     }
 
     let matt: u16 = ((127u8 -% MASTER_VOL) as u16) << 4u16;
@@ -1403,8 +1351,7 @@ pub fn chip_render_block(
 
     // Step 3: Process 32 samples
     let mut bus_s_even: i32 = 0i32;
-    let mut n: u8 = 0u8;
-    while n < 32u8 {
+    for n in 0u8..32u8 {
         let mut bus_l: i32 = 0i32;
         let mut bus_r: i32 = 0i32;
         let mut bus_m: i32 = 0i32;
@@ -1412,11 +1359,10 @@ pub fn chip_render_block(
         let mut prev_y: i16 = 0i16;
         let n1: i32 = (n +% 1u8) as i32;
 
-        v = 0u8;
-        while v < 16u8 {
+        for v in 0u8..16u8 {
             if V_ACTIVE[v] {
                 let fm_in: i16 = if v > 0u8 && (V_LINK[v] & 1u8) != 0u8 { prev_y } else { 0i16 };
-                let filt: i32 = render_voice_filt(v, fm_in) as i32;
+                let filt: i32 = render_voice_filt(v as! u8 in 0..=15, fm_in) as i32;
 
                 let gl_n: i32 = V_PREV_GL[v] +% (((V_TGT_GL[v] -% V_PREV_GL[v]) *% n1) >> 5i32);
                 let gr_n: i32 = V_PREV_GR[v] +% (((V_TGT_GR[v] -% V_PREV_GR[v]) *% n1) >> 5i32);
@@ -1434,7 +1380,6 @@ pub fn chip_render_block(
             } else {
                 prev_y = 0i16;
             }
-            v = v +% 1u8;
         }
 
         let mut rev_l: i32 = 0i32;
@@ -1452,19 +1397,15 @@ pub fn chip_render_block(
         out_l[n] = sat16(mul_shr16_i32(bus_l +% rev_l, mg));
         out_r[n] = sat16(mul_shr16_i32(bus_r +% rev_r, mg));
         out_m[n] = sat16(mul_shr16_i32(bus_m +% ((rev_l +% rev_r) >> 1i32), mg));
-
-        n = n +% 1u8;
     }
 
     // Commit gain targets
-    v = 0u8;
-    while v < 16u8 {
+    for v in 0u8..16u8 {
         if V_ACTIVE[v] {
             V_PREV_GL[v] = V_TGT_GL[v];
             V_PREV_GR[v] = V_TGT_GR[v];
             V_PREV_GM[v] = V_TGT_GM[v];
             V_PREV_GS[v] = V_TGT_GS[v];
         }
-        v = v +% 1u8;
     }
 }
