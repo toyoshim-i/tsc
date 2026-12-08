@@ -1,0 +1,191 @@
+// Bit-exact integer and fixed-point arithmetic helpers for TSC-16.
+// Uses Aun's hardware-accelerated `fixed<i32/u32, F>` (SMULL/UMULL on ARM32 & AArch64)
+// and portable 64-by-32 division (working around aun-arm's 32-bit fixed-div limitation).
+
+pub fn sat16(x: i32) -> i16 {
+    if x > 32767i32 {
+        32767i16
+    } else if x < -32768i32 {
+        0x8000u16 as i16
+    } else {
+        x as i16
+    }
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn floor_div_i32(a: i32, b: i32) -> i32 {
+    let q: i32 = a / b;
+    let r: i32 = a - q *% b;
+    if r < 0i32 {
+        q -% 1i32
+    } else {
+        q
+    }
+}
+
+pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
+    let r: i32 = a % b;
+    if r < 0i32 {
+        r +% b
+    } else {
+        r
+    }
+}
+
+type Q15 = fixed<i32, 15>;
+type Q16 = fixed<i32, 16>;
+type Q28 = fixed<i32, 28>;
+type UQ30 = fixed<u32, 30>;
+
+// Hardware 64-bit signed multiply + arithmetic right shift (SMULL on ARM32, SXTW+MUL+ASR on AArch64).
+pub fn mul_shr15_i32(a: i32, b: i32) -> i32 {
+    let fa: Q15 = Q15::from_raw(a);
+    let fb: Q15 = Q15::from_raw(b);
+    (fa * fb).raw()
+}
+
+pub fn mul_shr16_i32(a: i32, b: i32) -> i32 {
+    let fa: Q16 = Q16::from_raw(a);
+    let fb: Q16 = Q16::from_raw(b);
+    (fa * fb).raw()
+}
+
+pub fn mul_shr28_i32(a: i32, b: i32) -> i32 {
+    let fa: Q28 = Q28::from_raw(a);
+    let fb: Q28 = Q28::from_raw(b);
+    (fa * fb).raw()
+}
+
+// Hardware 64-bit unsigned multiply + logical right shift by 30 (Q30 * Q30 -> Q30).
+pub fn mul_shr30_u32(a: u32, b: u32) -> u32 {
+    let fa: UQ30 = UQ30::from_raw(a);
+    let fb: UQ30 = UQ30::from_raw(b);
+    (fa * fb).raw()
+}
+
+// High 32 bits of unsigned 32x32 -> 64 multiplication.
+pub fn umul_hi_u32(a: u32, b: u32) -> u32 {
+    let a_lo: u32 = a & 0xFFFFu32;
+    let a_hi: u32 = a >> 16u32;
+    let b_lo: u32 = b & 0xFFFFu32;
+    let b_hi: u32 = b >> 16u32;
+
+    let p0: u32 = a_lo *% b_lo;
+    let p1: u32 = a_lo *% b_hi;
+    let p2: u32 = a_hi *% b_lo;
+    let p3: u32 = a_hi *% b_hi;
+
+    let mid1: u32 = (p0 >> 16u32) +% (p1 & 0xFFFFu32) +% (p2 & 0xFFFFu32);
+    p3 +% (p1 >> 16u32) +% (p2 >> 16u32) +% (mid1 >> 16u32)
+}
+
+// Unsigned ((a * b) >> shift) saturated to 0xFFFF_FFFF, for shift in 1..=31.
+pub fn mul_shr_sat_u32(a: u32, b: u32, shift: u32) -> u32 {
+    let lo: u32 = a *% b;
+    let hi: u32 = umul_hi_u32(a, b);
+    if (hi >> shift) != 0u32 {
+        return 0xFFFF_FFFFu32;
+    }
+    let inv: u32 = 32u32 -% shift;
+    (lo >> shift) | (hi << inv)
+}
+
+// High 32 bits of signed 32x32 -> 64 multiplication.
+pub fn smul_hi_i32(a: i32, b: i32) -> i32 {
+    let mut hi: u32 = umul_hi_u32(a as u32, b as u32);
+    if a < 0i32 {
+        hi = hi -% (b as u32);
+    }
+    if b < 0i32 {
+        hi = hi -% (a as u32);
+    }
+    hi as i32
+}
+
+// Exact ((int64_t)a1 * b1 + (int64_t)a2 * b2) >> 28.
+pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+    let lo1: u32 = (a1 as u32) *% (b1 as u32);
+    let hi1: u32 = smul_hi_i32(a1, b1) as u32;
+    let lo2: u32 = (a2 as u32) *% (b2 as u32);
+    let hi2: u32 = smul_hi_i32(a2, b2) as u32;
+
+    let lo: u32 = lo1 +% lo2;
+    let carry: u32 = if lo < lo1 { 1u32 } else { 0u32 };
+    let hi: u32 = hi1 +% hi2 +% carry;
+    ((lo >> 28u32) | (hi << 4u32)) as i32
+}
+
+// Exact 64-bit unsigned division (hi:lo) / d, assuming hi < d and d > 0.
+pub fn div_u64_u32(hi_in: u32, lo_in: u32, d: u32) -> u32 {
+    let mut rem: u32 = hi_in;
+    let mut quo: u32 = lo_in;
+    let mut i: u8 = 0u8;
+    while i < 32u8 {
+        let top_rem: u32 = rem >> 31u32;
+        let top_quo: u32 = quo >> 31u32;
+        rem = (rem << 1u32) | top_quo;
+        quo = quo << 1u32;
+        if top_rem != 0u32 || rem >= d {
+            rem = rem -% d;
+            quo = quo | 1u32;
+        }
+        i = i +% 1u8;
+    }
+    quo
+}
+
+// Exact signed (a * b) / d with 64-bit intermediate, truncating toward zero (C semantics).
+pub fn mul_div_i32(a: i32, b: i32, d: u32) -> i32 {
+    let mut neg: bool = false;
+    let ua: u32 = if a < 0i32 {
+        neg = !neg;
+        (0i32 -% a) as u32
+    } else {
+        a as u32
+    };
+    let ub: u32 = if b < 0i32 {
+        neg = !neg;
+        (0i32 -% b) as u32
+    } else {
+        b as u32
+    };
+    let lo: u32 = ua *% ub;
+    let hi: u32 = umul_hi_u32(ua, ub);
+    let q: u32 = div_u64_u32(hi, lo, d);
+    if neg {
+        (0u32 -% q) as i32
+    } else {
+        q as i32
+    }
+}
+
+#[test]
+fn test_math_primitives() {
+    assert!(sat16(40000i32) == 32767i16);
+    assert!(sat16(-40000i32) == (0x8000u16 as i16));
+    assert!(floor_div_i32(-1i32, 3072i32) == -1i32);
+    assert!(floor_div_i32(-3072i32, 3072i32) == -1i32);
+    assert!(rem_euclid_i32(-1i32, 1024i32) == 1023i32);
+    // (48000 << 20) / 48000 == 1 << 20 == 1048576
+    let base: u32 = div_u64_u32(48000u32 >> 12u32, 48000u32 << 20u32, 48000u32);
+    assert!(base == 1048576u32);
+    // (1 << 56) / (1 << 28) == 1 << 28 == 268435456
+    let a1: u32 = div_u64_u32(1u32 << 24u32, 0u32, 1u32 << 28u32);
+    assert!(a1 == 268435456u32);
+    // mul_div_i32: (32512 * 127) / 4129024 == 1
+    assert!(mul_div_i32(32512i32, 127i32, 4129024u32) == 1i32);
+    assert!(mul_div_i32(-32512i32, 127i32, 4129024u32) == -1i32);
+    // Hardware fixed-point SMULL/UMULL check
+    assert!(mul_shr15_i32(32768i32, 16384i32) == 16384i32);
+    assert!(mul_shr15_i32(-32768i32, 16384i32) == -16384i32);
+    assert!(mul_shr30_u32(1073741824u32, 1073741824u32) == 1073741824u32);
+}

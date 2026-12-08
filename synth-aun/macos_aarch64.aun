@@ -1,0 +1,33 @@
+// Apple Silicon macOS / Linux AArch64 linkable target for TSC-16 sound core.
+// Build:
+//   third_party/aun/target/release/aun build --release --format darwin-s --context synth-aun/macos_aarch64.aun -o target/aun-mac
+
+target tsc_aarch64 : aarch64 {}
+
+mod tables;
+mod math;
+mod core;
+
+pub fn tsc_reset() {
+    core::chip_reset();
+}
+
+pub fn tsc_write_reg(offset: u16, value: u8) {
+    core::chip_write_reg(offset, value);
+}
+
+pub fn tsc_read_reg(offset: u16) -> u8 {
+    core::chip_read_reg(offset)
+}
+
+pub fn tsc_is_voice_active(voice: u8) -> bool {
+    core::chip_is_voice_active(voice)
+}
+
+pub fn tsc_render_block(
+    out_l: &mut [i16; 32],
+    out_r: &mut [i16; 32],
+    out_m: &mut [i16; 32],
+) {
+    core::chip_render_block(out_l, out_r, out_m);
+}

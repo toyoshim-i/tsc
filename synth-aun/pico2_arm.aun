@@ -1,0 +1,27 @@
+// Raspberry Pi Pico 2 (RP2350 / ARM Cortex-M33) target for TSC-16 sound core.
+// Shares the exact same tables.aun, math.aun, and core.aun as macos_aarch64.aun.
+// Build:
+//   third_party/aun/target/release/aun build --release synth-aun/pico2_arm.aun -o target/aun-pico2
+
+target pico2 : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007DFFF;
+    space ScratchX : state_frame @ 0x2007E000..0x2007FFFF;
+    stack Msp                    @ 0x20080000..0x20081FFF;
+}
+
+mod tables;
+mod math;
+mod core;
+
+static mut OUT_L: [i16; 32];
+static mut OUT_R: [i16; 32];
+static mut OUT_M: [i16; 32];
+
+#[space(SramCode)]
+pub fn main() {
+    core::chip_reset();
+    // Smoke-test render 1 block on RP2350
+    core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+}

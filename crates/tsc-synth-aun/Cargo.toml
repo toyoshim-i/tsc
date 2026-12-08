@@ -1,0 +1,8 @@
+[package]
+name = "tsc-synth-aun"
+version = "0.1.0"
+edition = "2024"
+description = "Rust FFI wrapper around the Aun-compiled AArch64 TSC-16 sound engine core"
+
+[dependencies]
+tsc-synth = { path = "../tsc-synth" }

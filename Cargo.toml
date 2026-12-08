@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tsc-synth",
+    "crates/tsc-synth-aun",
     "crates/tsc-vst",
     "xtask",
 ]
