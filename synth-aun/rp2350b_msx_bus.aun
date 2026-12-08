@@ -1,0 +1,461 @@
+// RP2350B MSX Cartridge Bus, ASCII8 Upward-Compatible Mapper, Fixed-Page
+// $5000/$5100 Extended I/O Unlock, /WAIT Sync, 72 KiB PRG Cache, SPSC, & Core 1.
+//
+// Spec (docs/msx-cartridge-spec.md):
+// - CPU space ($4000..$BFFF via /SLTSL + /MREQ):
+//     $4000..$5FFF (Page 2): Bank 0 ("AB" header). When unlocked:
+//         $5000..$50FF = System Block, $5100..$52FF = Sound Block,
+//         $5FFF = Unlock register ($55 -> $AA unlocks, $00 relocks)
+//     $6000..$7FFF (Page 3): Switchable 8 KiB ROM (writes = ASCII8 bank regs)
+//     $8000..$9FFF (Page 4): Switchable 8 KiB ROM (no holes)
+//     $A000..$BFFF (Page 5): Switchable 8 KiB ROM (no holes)
+// - Reset state: Extended I/O locked (pure ASCII8 ROM, immune to BIOS RAM scan).
+// - /WAIT (GPIO 29 open-drain): 0-wait on normal reads & ASCII8 cache hits;
+//   asserted only during ASCII8 cache-miss Flash DMA loads.
+
+use super::core;
+use super::rp2350b_hw::{
+    DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
+    FLASH_PRG_ROM_BASE,
+    PIO0_CTRL, PIO0_FSTAT, PIO0_INSTR_MEM, PIO0_RXF0, PIO0_TXF1,
+    PIO0_SM0_CLKDIV, PIO0_SM0_EXECCTRL, PIO0_SM0_INSTR, PIO0_SM0_PINCTRL, PIO0_SM0_SHIFTCTRL,
+    PIO0_SM1_CLKDIV, PIO0_SM1_EXECCTRL, PIO0_SM1_INSTR, PIO0_SM1_PINCTRL, PIO0_SM1_SHIFTCTRL,
+    SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET,
+};
+
+// ---------------------------------------------------------------------------
+// 72 KiB PRG Bank Cache (9 x 8 KiB slots) + Tag Table for ASCII8 Cache Hits
+// ---------------------------------------------------------------------------
+static mut PRG_CACHE: [u8; 73728];
+static mut PRG_SLOT_BANK: [u16; 9]; // Cached bank number per slot (0xFFFF = empty)
+// Active page table for MSX Page 2..=5 ($4000..$BFFF) -> slot 0..=8
+static mut PRG_PAGE_SLOT: [u8; 4];
+static mut PRG_SPARE_SLOT: u8 = 4u8;
+
+// ---------------------------------------------------------------------------
+// Extended I/O Unlock & System / XFER Registers (Core 1 owned)
+// ---------------------------------------------------------------------------
+static mut EXT_IO_UNLOCKED: bool = false;
+static mut UNLOCK_ARMED: bool = false; // True after writing $55 to $5FFF
+
+volatile static mut SYS_STATUS: u8 = 0u8;      // bit0=READY, bit1=BANK_BUSY, bit7=ERROR
+volatile static mut SYS_ERRCODE: u8 = 0u8;
+static mut REG_BANK_LO: u8 = 0u8;
+static mut REG_BANK_HI: u8 = 0u8;              // bit7=BUSY mirror
+static mut REG_BANK_PAGE: u8 = 3u8;            // 2..=5
+static mut BANK_DMA_ACTIVE: bool = false;
+static mut BANK_DMA_TARGET_PAGE: u8 = 3u8;
+static mut BANK_DMA_SLOT: u8 = 4u8;
+static mut BANK_DMA_BNUM: u16 = 0u16;
+
+// Sound XFER registers ($5120..$512A)
+static mut XFER_SRC: u32 = 0u32;
+static mut XFER_LEN: u32 = 0u32;
+static mut XFER_DST: u32 = 0u32;
+static mut REG_XFER_CTRL: u8 = 0u8;            // bit7=BUSY mirror
+static mut XFER_DMA_ACTIVE: bool = false;
+volatile static mut SND_STATUS_BUS: u8 = 0u8;  // bit0=XFER_BUSY, bit1=SEQ_PLAYING
+
+// ---------------------------------------------------------------------------
+// Lock-Free SPSC Ring Buffer (Core 1 -> Core 0 Sound Register Writes)
+// ---------------------------------------------------------------------------
+static mut SPSC_OFF: [u16; 256];
+static mut SPSC_VAL: [u8; 256];
+volatile static mut SPSC_HEAD: u32 = 0u32;
+volatile static mut SPSC_TAIL: u32 = 0u32;
+
+const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 5u32) | (0x3Fu32 << 15u32);
+const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
+const WAIT_PIN_MASK: u32 = 1u32 << 29u32;
+
+// ---------------------------------------------------------------------------
+// PIO0 Programs for MSX Slot Bus (150 MHz)
+// ---------------------------------------------------------------------------
+// SM0 (addr 0..=2): Capture MSX bus on /SLTSL falling edge (GPIO 24)
+//   0: wait 0 gpio 24      -> 0x2018  (/SLTSL low)
+//   1: in pins, 29         -> 0x401D  (autopush A0..15, D0..7, /SLTSL, /MREQ, /RD, /WR, /RESET)
+//   2: wait 1 gpio 24      -> 0x2098  (/SLTSL high)
+const PIO_MSX_SM0_PROG: [u32; 3] = [
+    0x2018u32,
+    0x401Du32,
+    0x2098u32,
+];
+
+// SM1 (addr 4..=10): Drive D0..D7 (GPIO 16..=23) while /RD (GPIO 26) is low, then Hi-Z
+//   4: pull block          -> 0x80A0
+//   5: mov x, osr          -> 0xA027
+//   6: mov osr, !null      -> 0xA0EB
+//   7: out pindirs, 8      -> 0x6088
+//   8: mov pins, x         -> 0xA001
+//   9: wait 1 gpio 26      -> 0x209A  (hold until /RD rises)
+//  10: mov pindirs, null   -> 0xA083  (return D0..D7 to Hi-Z)
+const PIO_MSX_SM1_PROG: [u32; 7] = [
+    0x80A0u32,
+    0xA027u32,
+    0xA0EBu32,
+    0x6088u32,
+    0xA001u32,
+    0x209Au32,
+    0xA083u32,
+];
+
+// ---------------------------------------------------------------------------
+// MSX Boot: Load Initial 4 PRG Pages (32 KiB: Banks 0..=3) Before BIOS Scan
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn init_msx_rom_and_pio() {
+    EXT_IO_UNLOCKED = false;
+    UNLOCK_ARMED = false;
+    SYS_STATUS = 0u8;
+    SYS_ERRCODE = 0u8;
+    SND_STATUS_BUS = 0u8;
+    BANK_DMA_ACTIVE = false;
+    XFER_DMA_ACTIVE = false;
+    SPSC_HEAD = 0u32;
+    SPSC_TAIL = 0u32;
+    PRG_SPARE_SLOT = 4u8;
+
+    for s in 0u8..9u8 {
+        PRG_SLOT_BANK[s] = 0xFFFFu16;
+    }
+
+    // Load initial banks 0..=3 (Page 2..=5 = $4000..$BFFF) via DMA Ch2
+    let dst_base: u32 = addr_of(PRG_CACHE);
+    for page in 0u32..4u32 {
+        let src: u32 = FLASH_PRG_ROM_BASE +% (page << 13u32);
+        let dst: u32 = dst_base +% (page << 13u32);
+        DMA_CH2_READ = src;
+        DMA_CH2_WRITE = dst;
+        DMA_CH2_COUNT = 8192u32;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+        PRG_PAGE_SLOT[page] = page as u8;
+        PRG_SLOT_BANK[page] = page as u16;
+    }
+    SYS_STATUS = 1u8; // READY immediately (MSX BIOS scans slots after its own init)
+
+    // Configure PIO0 SM0 & SM1
+    PIO0_CTRL = 0u32;
+    for i in 0u32..3u32 {
+        PIO0_INSTR_MEM[i] = PIO_MSX_SM0_PROG[i];
+    }
+    for i in 0u32..7u32 {
+        PIO0_INSTR_MEM[4u32 +% i] = PIO_MSX_SM1_PROG[i];
+    }
+
+    PIO0_SM0_CLKDIV = 0x0001_0000u32;
+    PIO0_SM0_EXECCTRL = (2u32 << 12u32) | (0u32 << 7u32);
+    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (29u32 << 20u32); // AUTOPUSH=1, PUSH_THRESH=29
+    PIO0_SM0_PINCTRL = 0u32; // IN_BASE = GPIO 0
+    PIO0_SM0_INSTR = 0x0000u32;
+
+    PIO0_SM1_CLKDIV = 0x0001_0000u32;
+    PIO0_SM1_EXECCTRL = (10u32 << 12u32) | (4u32 << 7u32);
+    PIO0_SM1_SHIFTCTRL = 0u32;
+    PIO0_SM1_PINCTRL = (8u32 << 20u32) | (16u32 << 0u32); // OUT_COUNT=8, OUT_BASE=16
+    PIO0_SM1_INSTR = 0x0004u32;
+
+    PIO0_CTRL = 0x0000_0003u32;
+}
+
+// ---------------------------------------------------------------------------
+// Core 0 Helper: Drain Lock-Free SPSC Queue into Sound Core
+// ---------------------------------------------------------------------------
+#[hot]
+pub fn spsc_drain_to_core() {
+    let mut tail: u32 = SPSC_TAIL;
+    let head: u32 = SPSC_HEAD;
+    while tail != head {
+        let idx: u8 = (tail & 0xFFu32) as u8;
+        core::chip_write_reg(SPSC_OFF[idx], SPSC_VAL[idx]);
+        tail = tail +% 1u32;
+    }
+    SPSC_TAIL = tail;
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Helpers: /WAIT, ASCII8 Sync Switch, Extended Async Switch, SPSC
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+fn spsc_push_reg(offset: u16, val: u8) {
+    let head: u32 = SPSC_HEAD;
+    let next: u32 = head +% 1u32;
+    if (next -% SPSC_TAIL) <= 256u32 {
+        let idx: u8 = (head & 0xFFu32) as u8;
+        SPSC_OFF[idx] = offset;
+        SPSC_VAL[idx] = val;
+        SPSC_HEAD = next;
+    }
+}
+
+#[space(SramCode)]
+fn poll_dma_completions() {
+    if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
+        let p_idx: u8 = (BANK_DMA_TARGET_PAGE -% 2u8) as| u8 in 0..=3;
+        let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
+        PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT;
+        PRG_SLOT_BANK[BANK_DMA_SLOT] = BANK_DMA_BNUM;
+        PRG_SPARE_SLOT = old_slot;
+        BANK_DMA_ACTIVE = false;
+        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
+        SYS_STATUS = SYS_STATUS & 0xFDu8; // Clear BANK_BUSY
+    }
+    if XFER_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
+        XFER_DMA_ACTIVE = false;
+        REG_XFER_CTRL = REG_XFER_CTRL & 0x7Fu8;
+        SND_STATUS_BUS = SND_STATUS_BUS & 0xFEu8; // Clear XFER_BUSY
+    }
+}
+
+// Synchronous ASCII8 bank switch (0-wait on cache hit; asserts /WAIT on miss).
+#[space(SramCode)]
+fn ascii8_switch_page(p_idx: u8 in 0..=3, bnum: u16) {
+    // 1. Check 9-slot cache for a 0-wait hit
+    for s in 0u8..9u8 {
+        if PRG_SLOT_BANK[s] == bnum {
+            PRG_PAGE_SLOT[p_idx] = s;
+            return;
+        }
+    }
+    // 2. Cache miss: assert /WAIT (open-drain Low), load 8 KiB via DMA Ch2, release /WAIT
+    SIO_GPIO_OE_SET = WAIT_PIN_MASK;
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    poll_dma_completions();
+
+    let slot: u8 = PRG_SPARE_SLOT;
+    let src: u32 = FLASH_PRG_ROM_BASE +% ((bnum as u32) << 13u32);
+    let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
+    DMA_CH2_READ = src;
+    DMA_CH2_WRITE = dst;
+    DMA_CH2_COUNT = 8192u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+
+    let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
+    PRG_PAGE_SLOT[p_idx] = slot;
+    PRG_SLOT_BANK[slot] = bnum;
+    PRG_SPARE_SLOT = old_slot;
+    SIO_GPIO_OE_CLR = WAIT_PIN_MASK; // Release /WAIT -> Hi-Z
+}
+
+// Asynchronous Extended-Mode bank switch ($5010..$5012, no /WAIT).
+#[space(SramCode)]
+fn start_async_bank_switch(bnum: u16, page: u8) {
+    if page < 2u8 || page > 5u8 {
+        SYS_STATUS = SYS_STATUS | 0x80u8;
+        SYS_ERRCODE = 1u8;
+        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
+        return;
+    }
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    poll_dma_completions();
+
+    let slot: u8 = PRG_SPARE_SLOT;
+    let src: u32 = FLASH_PRG_ROM_BASE +% ((bnum as u32) << 13u32);
+    let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
+
+    BANK_DMA_ACTIVE = true;
+    BANK_DMA_TARGET_PAGE = page;
+    BANK_DMA_SLOT = slot;
+    BANK_DMA_BNUM = bnum;
+    SYS_STATUS = SYS_STATUS | 0x02u8; // BANK_BUSY
+
+    DMA_CH2_READ = src;
+    DMA_CH2_WRITE = dst;
+    DMA_CH2_COUNT = 8192u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+}
+
+#[space(SramCode)]
+fn handle_sys_read(off: u8) -> u8 {
+    match off {
+        0x00u8 => SYS_STATUS,
+        0x01u8 => SYS_ERRCODE,
+        0x11u8 => REG_BANK_HI,
+        _ => 0u8,
+    }
+}
+
+#[space(SramCode)]
+fn handle_sys_write(off: u8, val: u8) {
+    match off {
+        0x10u8 => { REG_BANK_LO = val; },
+        0x11u8 => {
+            REG_BANK_HI = val;
+            if (val & 0x80u8) != 0u8 {
+                let bnum: u16 = (REG_BANK_LO as u16) | (((val & 0x7Fu8) as u16) << 8u16);
+                start_async_bank_switch(bnum, REG_BANK_PAGE);
+            }
+        },
+        0x12u8 => { REG_BANK_PAGE = val; },
+        _ => {},
+    }
+}
+
+#[space(SramCode)]
+fn handle_snd_read(off: u16) -> u8 {
+    if off == 0x000u16 {
+        SND_STATUS_BUS | core::chip_read_reg(0x000u16)
+    } else if off == 0x023u16 {
+        REG_XFER_CTRL
+    } else {
+        core::chip_read_reg(off)
+    }
+}
+
+#[space(SramCode)]
+fn handle_snd_write(off: u16, val: u8) {
+    if off >= 0x020u16 && off <= 0x02Au16 {
+        match off {
+            0x020u16 => { XFER_SRC = (XFER_SRC & 0xFFFF_FF00u32) | (val as u32); },
+            0x021u16 => { XFER_SRC = (XFER_SRC & 0xFFFF_00FFu32) | ((val as u32) << 8u32); },
+            0x022u16 => { XFER_SRC = (XFER_SRC & 0xFF00_FFFFu32) | ((val as u32) << 16u32); },
+            0x023u16 => {
+                REG_XFER_CTRL = val;
+                if (val & 0x80u8) != 0u8 {
+                    SND_STATUS_BUS = SND_STATUS_BUS | 0x01u8;
+                    XFER_DMA_ACTIVE = true;
+                }
+            },
+            0x024u16 => { XFER_LEN = (XFER_LEN & 0xFFFF_FF00u32) | (val as u32); },
+            0x025u16 => { XFER_LEN = (XFER_LEN & 0xFFFF_00FFu32) | ((val as u32) << 8u32); },
+            0x026u16 => { XFER_LEN = (XFER_LEN & 0xFF00_FFFFu32) | ((val as u32) << 16u32); },
+            0x028u16 => { XFER_DST = (XFER_DST & 0xFFFF_FF00u32) | (val as u32); },
+            0x029u16 => { XFER_DST = (XFER_DST & 0xFFFF_00FFu32) | ((val as u32) << 8u32); },
+            0x02Au16 => { XFER_DST = (XFER_DST & 0xFF00_FFFFu32) | ((val as u32) << 16u32); },
+            _ => {},
+        }
+    } else {
+        spsc_push_reg(off, val);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Main Loop: Zero-XIP MSX Slot Bus Service
+// ---------------------------------------------------------------------------
+#[space(SramCode, recursive)]
+pub fn core1_msx_bus_loop() {
+    loop {
+        poll_dma_completions();
+
+        if (PIO0_FSTAT & (1u32 << 8u32)) == 0u32 {
+            let bus: u32 = PIO0_RXF0;
+            let addr: u16 = (bus & 0xFFFFu32) as u16;
+            let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+            let mreq_n: bool = (bus & (1u32 << 25u32)) == 0u32;
+            let rd_n: bool = (bus & (1u32 << 26u32)) == 0u32;
+            let wr_n: bool = (bus & (1u32 << 27u32)) == 0u32;
+            let reset_n: bool = (bus & (1u32 << 28u32)) == 0u32;
+
+            if reset_n {
+                EXT_IO_UNLOCKED = false;
+                UNLOCK_ARMED = false;
+                continue;
+            }
+            if !mreq_n || addr < 0x4000u16 || addr >= 0xC000u16 {
+                continue;
+            }
+
+            if rd_n {
+                // Memory Read in $4000..$BFFF
+                if EXT_IO_UNLOCKED && addr >= 0x5000u16 && addr < 0x5300u16 {
+                    if addr < 0x5100u16 {
+                        PIO0_TXF1 = handle_sys_read((addr & 0xFFu16) as u8) as u32;
+                    } else {
+                        PIO0_TXF1 = handle_snd_read(addr -% 0x5100u16) as u32;
+                    }
+                } else {
+                    let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
+                    let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
+                    let ofs: u32 = (addr & 0x1FFFu16) as u32;
+                    PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+                }
+            } else if wr_n {
+                // Memory Write in $4000..$BFFF
+                if addr == 0x5FFFu16 {
+                    // Extended I/O Unlock sequence ($55 -> $AA unlocks; $00 relocks)
+                    if data == 0x55u8 {
+                        UNLOCK_ARMED = true;
+                    } else if data == 0xAAu8 && UNLOCK_ARMED {
+                        EXT_IO_UNLOCKED = true;
+                        UNLOCK_ARMED = false;
+                    } else {
+                        UNLOCK_ARMED = false;
+                        if data == 0x00u8 {
+                            EXT_IO_UNLOCKED = false;
+                        }
+                    }
+                } else if EXT_IO_UNLOCKED && addr >= 0x5000u16 && addr < 0x5300u16 {
+                    if addr < 0x5100u16 {
+                        handle_sys_write((addr & 0xFFu16) as u8, data);
+                    } else {
+                        handle_snd_write(addr -% 0x5100u16, data);
+                    }
+                } else if addr >= 0x6000u16 && addr < 0x8000u16 {
+                    // Standard ASCII8 mapper writes ($6000/$6800/$7000/$7800)
+                    let p_idx: u8 = (((addr -% 0x6000u16) >> 11u16) as u8) as| u8 in 0..=3;
+                    ascii8_switch_page(p_idx as! u8 in 0..=3, data as u16);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+pub fn core1_trampoline() {
+    unsafe {
+        asm!(
+            "movw r9, #0x1000\nmovt r9, #0x2008",
+            clobbers(r0)
+        );
+    }
+    core1_msx_bus_loop();
+}
+
+#[cold]
+fn sio_fifo_send_blocking(val: u32) {
+    while (SIO_FIFO_ST & 2u32) == 0u32 {}
+    SIO_FIFO_WR = val;
+    // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
+    unsafe { asm!("nop"); }
+}
+
+#[cold]
+fn sio_fifo_recv_blocking() -> u32 {
+    while (SIO_FIFO_ST & 1u32) == 0u32 {
+        // TODO(toyoshim-i/aun#271): emit `wfe` once aun-arm supports sev/wfe/wfi hints.
+        unsafe { asm!("nop"); }
+    }
+    SIO_FIFO_RD
+}
+
+#[cold]
+pub fn launch_core1() {
+    let vtor: u32 = SCB_VTOR;
+    let core1_sp: u32 = 0x2008_1FFCu32;
+    // TODO(toyoshim-i/aun#271): use `addr_of(core1_trampoline) | 1u32` once aun-arm implements IrInst::AddrFn.
+    let entry: u32 = 0x2000_0001u32;
+
+    let cmd: [u32; 6] = [0u32, 0u32, 1u32, vtor, core1_sp, entry];
+    let mut seq: u8 = 0u8;
+    while seq < 6u8 {
+        let c: u32 = cmd[seq];
+        if c == 0u32 {
+            while (SIO_FIFO_ST & 1u32) != 0u32 {
+                let _discard: u32 = SIO_FIFO_RD;
+            }
+            // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
+            unsafe { asm!("nop"); }
+        }
+        sio_fifo_send_blocking(c);
+        let resp: u32 = sio_fifo_recv_blocking();
+        if resp == c {
+            seq = seq +% 1u8;
+        } else {
+            seq = 0u8;
+        }
+    }
+}

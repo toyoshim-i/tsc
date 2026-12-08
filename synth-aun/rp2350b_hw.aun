@@ -63,6 +63,10 @@ pub volatile static mut PADS_BANK0_REGS: [u32; 49] @ 0x40038000;
 
 // SIO (0xD000_0000)
 pub volatile static mut SIO_CPUID: u32         @ 0xD0000000;
+pub volatile static mut SIO_GPIO_OUT_SET: u32  @ 0xD0000018;
+pub volatile static mut SIO_GPIO_OUT_CLR: u32  @ 0xD0000020;
+pub volatile static mut SIO_GPIO_OE_SET: u32   @ 0xD0000038;
+pub volatile static mut SIO_GPIO_OE_CLR: u32   @ 0xD0000040;
 pub volatile static mut SIO_FIFO_ST: u32       @ 0xD0000050;
 pub volatile static mut SIO_FIFO_WR: u32       @ 0xD0000054;
 pub volatile static mut SIO_FIFO_RD: u32       @ 0xD0000058;
@@ -190,5 +194,32 @@ pub fn init_peripherals() {
     for pin in 32u32..35u32 {
         PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0021u32; // Output, 8mA drive, fast slew, ISO=0
         IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;   // FUNCSEL = 4 (PWM)
+    }
+}
+
+#[cold]
+pub fn init_peripherals_msx() {
+    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PWM_BIT;
+    RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
+    while (RESETS_RESET_DONE & mask) != mask {}
+
+    // MSX bus pins (GPIO 0..=28, 30..=31) -> FUNCSEL = 6 (PIO0)
+    // GPIO 29 (/WAIT) -> FUNCSEL = 5 (SIO open-drain: drive Low via OE_SET, Hi-Z via OE_CLR)
+    for pin in 0u32..32u32 {
+        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0061u32; // IE=1, DRIVE=8mA, SLEWFAST=1, ISO=0
+        if pin == 29u32 {
+            IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 5u32; // SIO for /WAIT open-drain
+        } else {
+            IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32; // PIO0
+        }
+    }
+    // Keep /WAIT (GPIO 29) deasserted (output level = 0, OE = 0 -> Hi-Z)
+    SIO_GPIO_OUT_CLR = 1u32 << 29u32;
+    SIO_GPIO_OE_CLR = 1u32 << 29u32;
+
+    // 3-ch Sigma-Delta PWM audio pins (GPIO 32..=34) -> FUNCSEL = 4 (PWM)
+    for pin in 32u32..35u32 {
+        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0021u32;
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;
     }
 }

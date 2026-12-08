@@ -102,9 +102,19 @@ Unlike Famicom, MSX boots from its internal BIOS ROM and initializes VDP/RAM bef
 
 ---
 
-## 5. Dual-Core Aun Firmware Layout (Shared with Famicom)
+## 5. Dual-Core Aun Firmware Layout & Build (`synth-aun/rp2350b_msx.aun`)
 
-The MSX firmware reuses **all** audio/hardware modules from the Famicom build (`tables.aun`, `math.aun`, `core.aun`, `rp2350b_sdm.aun`) and replaces only the bus/pin module (`rp2350b_msx_bus.aun` + MSX pin constants), sharing the same 520 KiB SRAM budget:
+The MSX firmware reuses **all** audio/hardware modules from the Famicom build (`tables.aun`, `math.aun`, `core.aun`, `rp2350b_hw.aun`, `rp2350b_sdm.aun`) and adds only `rp2350b_msx_bus.aun` + `rp2350b_msx.aun`:
 - **Core 0** (`ScratchX` `r9`, interrupts disabled): SPSC drain → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block`.
-- **Core 1** (`ScratchY` `r9`): PIO0 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`), ASCII8 + `$5000` bank cache & DMA, `$5100–$52FF` SPSC push, and sequencer.
-- **SRAM Budget**: identical to [fc-cartridge-spec.md](fc-cartridge-spec.md) (~30 KiB 0-wait SRAM code, ~409 KiB SRAM data, ~61 KiB free in main 512 KiB SRAM).
+- **Core 1** (`ScratchY` `r9`): PIO0 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`), ASCII8 synchronous switching (0-wait cache hit / `/WAIT` on miss), `$5FFF` unlock, `$5000` async banking, `$5100–$52FF` SPSC push, and DMA polling.
+
+### Build Command & Measured Footprint
+```bash
+third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
+```
+Measured UF2 output (`target/aun-rp2350b-msx/rp2350b_msx.uf2`):
+- **Zero-wait SRAM runtime code (`SramCode`)**: **30,612 B (29.9 KiB)**
+- **SRAM data (`SramData`)**: **418,992 B (409.2 KiB)** (~60.9 KiB free in main 512 KiB SRAM incl. 12 KiB LUT copy)
+- **XIP Flash image**: **48,929 B (47.8 KiB)**
+- **Proven max hardware stack**: **188 B**
+- **Pending upstream dual-core boot support**: [toyoshim-i/aun#271](https://github.com/toyoshim-i/aun/issues/271) (`IrInst::AddrFn` & `sev`/`wfe`).

@@ -1,0 +1,93 @@
+// RP2350B (A4 stepping) MSX Cartridge Expansion Sound Chip Firmware.
+// Shares tables.aun, math.aun, core.aun, rp2350b_hw.aun, and rp2350b_sdm.aun
+// identically with the Famicom firmware and macOS AArch64 build.
+//
+// Build UF2 ready for RP2350B BOOTSEL:
+//   third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
+//
+// Memory map (RP2350B 520 KiB SRAM):
+//   0x2000_0000..0x2000_FFFF ( 64 KiB): SramCode (Core 0 + Core 1 zero-wait runtime code)
+//   0x2001_0000..0x2007_FFFF (448 KiB): SramData (256K PCM + 72K PRG cache + 32K Seq + synth + SDM)
+//   0x2008_0000..0x2008_07FF (  2 KiB): ScratchX (Core 0 Uchiguri r9 frame)
+//   0x2008_0800..0x2008_0FFF (  2 KiB): Core 0 MSP stack
+//   0x2008_1000..0x2008_1FFF (  4 KiB): ScratchY (Core 1 Uchiguri r9 frame + Core 1 SP)
+
+target rp2350b_msx : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                    @ 0x20080800..0x20080FFF;
+}
+
+mod tables;
+mod math;
+mod core;
+mod rp2350b_hw;
+mod rp2350b_sdm;
+mod rp2350b_msx_bus;
+
+// Hardware 16-bit signed saturation on Cortex-M33 (single SSAT instruction).
+#[hot]
+pub fn sat16(x: i32) -> i16 {
+    let mut res: i32 = 0i32;
+    unsafe {
+        asm!(
+            "ssat r0, #16, r0",
+            in("r0") x,
+            out("r0") res,
+            clobbers(r0)
+        );
+    }
+    res as i16
+}
+
+// Hardware 64-bit MAC for TPT SVF: ((int64_t)a1 * b1 + (int64_t)a2 * b2) >> 28.
+#[hot]
+pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+    let mut res: i32 = 0i32;
+    unsafe {
+        asm!(
+            "smull r4, r5, r0, r1\nsmlal r4, r5, r2, r3\nlsr r0, r4, #28\nlsl r5, r5, #4\norr r0, r0, r5",
+            in("r0") a1,
+            in("r1") b1,
+            in("r2") a2,
+            in("r3") b2,
+            out("r0") res,
+            clobbers(r0, r1, r2, r3, r4, r5)
+        );
+    }
+    res
+}
+
+static mut OUT_L: [i16; 32];
+static mut OUT_R: [i16; 32];
+static mut OUT_M: [i16; 32];
+
+// Core 0 zero-XIP, interrupt-free real-time synthesis & Sigma-Delta loop.
+#[space(SramCode, recursive)]
+fn core0_audio_loop() {
+    unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
+    loop {
+        rp2350b_msx_bus::spsc_drain_to_core();
+        core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+        rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+    }
+}
+
+pub fn main() {
+    // 1. Bring up 150 MHz PLL_SYS and MSX GPIO/PIO/PWM/DMA peripherals
+    rp2350b_hw::init_clocks_150mhz();
+    rp2350b_hw::init_peripherals_msx();
+
+    // 2. Load initial 32 KiB PRG ROM (banks 0..=3) into SRAM & start PIO0 + Core 1
+    rp2350b_msx_bus::init_msx_rom_and_pio();
+    rp2350b_msx_bus::launch_core1();
+
+    // 3. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM (Mono -> SOUNDIN)
+    core::chip_reset();
+    rp2350b_sdm::init_pwm_sdm();
+
+    // 4. Enter zero-XIP Core 0 real-time audio loop (never returns)
+    core0_audio_loop();
+}
