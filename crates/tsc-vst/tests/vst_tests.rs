@@ -11,10 +11,10 @@ fn packer_deduplicates_samples_and_computes_sram_offsets() {
     let packed = set.pack();
     assert!(!packed.overflow_pcm);
     assert!(!packed.overflow_samples);
-    assert_eq!(packed.used_patches, 21);
+    assert_eq!(packed.used_patches, 29);
     assert!(
-        packed.used_pcm_bytes < 64 * 1024,
-        "Factory bank should stay compact (<64KB), got {} bytes",
+        packed.used_pcm_bytes < 128 * 1024,
+        "Factory bank should stay compact (<128KB), got {} bytes",
         packed.used_pcm_bytes
     );
     // FM patches 0..=5 all deduplicate onto Sample 0 (Sine_1024)
@@ -68,7 +68,7 @@ fn all_factory_presets_produce_audio() {
     let mut router = MidiRouter::new();
     router.sync_from_bank(&set, &mut chip);
 
-    for patch_idx in 0..21u8 {
+    for patch_idx in 0..29u8 {
         router.trigger_preview(patch_idx, true, &mut chip);
         let mut peak = 0i32;
         for _ in 0..120 {

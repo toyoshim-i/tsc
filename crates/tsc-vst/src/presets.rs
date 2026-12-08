@@ -249,6 +249,319 @@ pub fn wave_pluck_ks() -> StandaloneSample {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Compact 16-bit Looped & One-Shot PCM Waveforms (~24 kHz)
+// ---------------------------------------------------------------------------
+
+/// Simple biquad bandpass/resonator helper for formant & body shaping.
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn bandpass(sr: f64, fc: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * fc / sr;
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b1: 0.0,
+            b2: -alpha / a0,
+            a1: (-2.0 * w0.cos()) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn lowpass(sr: f64, fc: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * fc / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) * 0.5) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+fn encode_16bit_sample(
+    name: &str,
+    sr: u32,
+    root_note: u8,
+    loop_enabled: bool,
+    loop_start: u32,
+    samples: &[f64],
+) -> StandaloneSample {
+    let peak = samples.iter().fold(0.0f64, |a, &b| a.max(b.abs())).max(1e-6);
+    let gain = 29000.0 / peak;
+    let mut pcm = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let v = (s * gain).round().clamp(-32768.0, 32767.0) as i16;
+        pcm.extend_from_slice(&v.to_le_bytes());
+    }
+    StandaloneSample {
+        name: name.to_string(),
+        pcm,
+        is_16bit: true,
+        loop_enabled,
+        ping_pong: false,
+        start: 0,
+        loop_start,
+        loop_end: samples.len() as u32,
+        source_rate: sr,
+        root_note,
+        fine_cents: 0,
+    }
+}
+
+/// SFC Choir "Aah": 3 detuned saws through vowel-A formants (730/1090/2440 Hz), seamless loop.
+pub fn wave_sfc_choir_aah() -> StandaloneSample {
+    let period = 109usize;
+    let sr = (220 * period) as u32; // 23,980 Hz -> period 109 = exact A3 (220 Hz)
+    let cycles = 36usize;
+    let loop_len = period * cycles; // 3,924 samples (~7.8 KB)
+    // Run 2x loop_len and take the second half so filter state wraps seamlessly!
+    let total = loop_len * 2;
+    let mut f1 = Biquad::bandpass(sr as f64, 730.0, 6.0);
+    let mut f2 = Biquad::bandpass(sr as f64, 1090.0, 8.0);
+    let mut f3 = Biquad::bandpass(sr as f64, 2440.0, 10.0);
+    let mut lp = Biquad::lowpass(sr as f64, 4200.0, 0.707);
+
+    let detunes = [0.0, 1.0 / cycles as f64, -1.0 / cycles as f64];
+    let mut out = Vec::with_capacity(loop_len);
+    for i in 0..total {
+        let p = i as f64 / period as f64;
+        let mut raw = 0.0;
+        for &dt in &detunes {
+            let ph = (p * (1.0 + dt)).fract();
+            raw += 2.0 * ph - 1.0;
+        }
+        raw *= 0.33;
+        let y = f1.process(raw) * 1.1 + f2.process(raw) * 0.85 + f3.process(raw) * 0.35;
+        let warm = lp.process(y);
+        if i >= loop_len {
+            out.push(warm);
+        }
+    }
+    encode_16bit_sample("SFC_Choir_Aah", sr, 57, true, 0, &out)
+}
+
+/// SFC Strings Ensemble: 5 seamlessly-detuned saws shaped by violin body resonances.
+pub fn wave_sfc_strings() -> StandaloneSample {
+    let period = 109usize;
+    let sr = (220 * period) as u32;
+    let cycles = 36usize;
+    let loop_len = period * cycles;
+    let total = loop_len * 2;
+
+    let mut body1 = Biquad::bandpass(sr as f64, 290.0, 2.2);
+    let mut body2 = Biquad::bandpass(sr as f64, 540.0, 2.5);
+    let mut air = Biquad::bandpass(sr as f64, 2600.0, 3.0);
+    let mut lp = Biquad::lowpass(sr as f64, 5200.0, 0.707);
+
+    let detunes = [
+        -2.0 / cycles as f64,
+        -1.0 / cycles as f64,
+        0.0,
+        1.0 / cycles as f64,
+        2.0 / cycles as f64,
+    ];
+    let mut out = Vec::with_capacity(loop_len);
+    for i in 0..total {
+        let p = i as f64 / period as f64;
+        let mut raw = 0.0;
+        for (k, &dt) in detunes.iter().enumerate() {
+            let ph = (p * (1.0 + dt) + (k as f64 * 0.19)).fract();
+            raw += 2.0 * ph - 1.0;
+        }
+        raw *= 0.2;
+        let shaped = raw * 0.35
+            + body1.process(raw) * 0.75
+            + body2.process(raw) * 0.65
+            + air.process(raw) * 0.30;
+        let warm = lp.process(shaped);
+        if i >= loop_len {
+            out.push(warm);
+        }
+    }
+    encode_16bit_sample("SFC_Strings", sr, 57, true, 0, &out)
+}
+
+/// SFC Flute: breathy chiff attack + warm looped flute tone (A4 = 440 Hz).
+pub fn wave_sfc_flute() -> StandaloneSample {
+    let period = 54usize;
+    let sr = (440 * period) as u32; // 23,760 Hz -> period 54 = exact A4 (440 Hz)
+    let atk_len = period * 28; // ~63 ms breathy attack
+    let loop_len = period * 16; // seamless 16-cycle loop
+    let total = atk_len + loop_len;
+    let mut rng = Lcg(0x5F1C_F107);
+    let mut breath_bp = Biquad::bandpass(sr as f64, 1900.0, 3.5);
+    let mut out = Vec::with_capacity(total);
+
+    let mut phase = 0.0f64;
+    for i in 0..total {
+        let t = i as f64 / sr as f64;
+        let pitch_env = if i < atk_len {
+            1.0 - 0.018 * (-t * 45.0).exp()
+        } else {
+            1.0
+        };
+        if i == atk_len {
+            // Snap phase cleanly to 0 at loop_start for seamless looping
+            phase = 0.0;
+        }
+        let body = (2.0 * PI * phase).sin() * 0.78
+            + (4.0 * PI * phase).sin() * 0.18
+            + (6.0 * PI * phase).sin() * 0.05;
+        let body_env = (t * 24.0).min(1.0);
+        let chiff = breath_bp.process(rng.next_f64()) * (-t * 32.0).exp() * 0.55;
+        out.push(body * body_env + chiff);
+        phase += pitch_env / period as f64;
+    }
+    encode_16bit_sample("SFC_Flute", sr, 69, true, atk_len as u32, &out)
+}
+
+/// SFC Distortion Guitar: Karplus-Strong A2 (110 Hz) through tube overdrive + cab filter.
+pub fn wave_sfc_dist_guitar() -> StandaloneSample {
+    let period = 218usize;
+    let sr = (110 * period) as u32; // 23,980 Hz -> exact A2 (110 Hz)
+    let total = period * 18; // ~3,924 samples (~7.8 KB)
+    let mut rng = Lcg(0x6174_A123);
+    let mut buf = vec![0.0f64; total];
+    for s in buf.iter_mut().take(period) {
+        *s = rng.next_f64();
+    }
+    for i in period..total {
+        buf[i] = 0.4985 * (buf[i - period] + buf[i - period + 1]);
+    }
+    let mut cab_bp = Biquad::bandpass(sr as f64, 1550.0, 1.4);
+    let mut cab_lp = Biquad::lowpass(sr as f64, 3600.0, 0.8);
+    let mut out = Vec::with_capacity(total);
+    for &x in &buf {
+        let driven = (x * 5.2 + 0.12).tanh() - 0.12f64.tanh();
+        let shaped = cab_lp.process(driven * 0.55 + cab_bp.process(driven) * 0.85);
+        out.push(shaped);
+    }
+    let loop_start = (total - period * 4) as u32;
+    encode_16bit_sample("SFC_DistGtr", sr, 45, true, loop_start, &out)
+}
+
+/// SFC Marimba: wooden bar modes (1 : 3.98 : 9.6) + short mallet transient (A4 = 440 Hz).
+pub fn wave_sfc_marimba() -> StandaloneSample {
+    let sr = 24_000u32;
+    let len = 3_000usize; // 125 ms (~6 KB)
+    let mut rng = Lcg(0xAA12_3456);
+    let mut click_bp = Biquad::bandpass(sr as f64, 2200.0, 2.5);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let t = i as f64 / sr as f64;
+        let f0 = 440.0;
+        let m1 = (2.0 * PI * f0 * t).sin() * (-t * 20.0).exp();
+        let m2 = (2.0 * PI * f0 * 3.98 * t).sin() * (-t * 65.0).exp() * 0.42;
+        let m3 = (2.0 * PI * f0 * 9.6 * t).sin() * (-t * 160.0).exp() * 0.16;
+        let mallet = click_bp.process(rng.next_f64()) * (-t * 280.0).exp() * 0.55;
+        out.push(m1 + m2 + m3 + mallet);
+    }
+    encode_16bit_sample("SFC_Marimba", sr, 69, false, 0, &out)
+}
+
+/// SFC Timpani: pitch-dropping kettledrum with membrane overtones (A2 = 110 Hz, 8-bit).
+pub fn wave_sfc_timpani() -> StandaloneSample {
+    let sr = 24_000u32;
+    let len = 7_200usize; // 300 ms (~7.2 KB, 8-bit)
+    let mut rng = Lcg(0x71AA_9911);
+    let mut thump_lp = Biquad::lowpass(sr as f64, 420.0, 0.9);
+    let mut out = Vec::with_capacity(len);
+    let mut ph1 = 0.0f64;
+    let mut ph2 = 0.0f64;
+    let mut ph3 = 0.0f64;
+    for i in 0..len {
+        let t = i as f64 / sr as f64;
+        let f = 110.0 * (1.0 + 0.18 * (-t * 36.0).exp());
+        ph1 += 2.0 * PI * f / sr as f64;
+        ph2 += 2.0 * PI * (f * 1.50) / sr as f64;
+        ph3 += 2.0 * PI * (f * 1.98) / sr as f64;
+        let env1 = (-t * 7.5).exp();
+        let env2 = (-t * 14.0).exp();
+        let env3 = (-t * 24.0).exp();
+        let thump = thump_lp.process(rng.next_f64()) * (-t * 95.0).exp() * 0.7;
+        let s = (ph1.sin() * env1 + ph2.sin() * env2 * 0.45 + ph3.sin() * env3 * 0.25 + thump)
+            .tanh();
+        out.push(s);
+    }
+    let mut smpl = encode_8bit_oneshot("SFC_Timpani", sr, &out);
+    smpl.root_note = 45; // A2
+    smpl
+}
+
+/// SFC Orchestra Hit: iconic 90s JRPG minor/fifth brass + strings + timpani + splash stab.
+pub fn wave_sfc_orch_hit() -> StandaloneSample {
+    let sr = 24_000u32;
+    let len = 8_000usize; // ~333 ms (~8 KB, 8-bit)
+    let mut rng = Lcg(0x02C4_4170);
+    let mut lp = Biquad::lowpass(sr as f64, 4800.0, 0.9);
+    let notes_hz = [110.0, 164.81, 220.0, 261.63, 329.63, 440.0, 523.25];
+    let mut phases = [0.0f64; 7];
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let t = i as f64 / sr as f64;
+        let env = (t * 90.0).min(1.0) * (-t * 7.5).exp();
+        let mut chord = 0.0;
+        for (k, &hz) in notes_hz.iter().enumerate() {
+            phases[k] = (phases[k] + hz / sr as f64).fract();
+            chord += (2.0 * phases[k] - 1.0) * if k < 2 { 0.22 } else { 0.14 };
+        }
+        let boom = (2.0 * PI * (95.0 + 45.0 * (-t * 35.0).exp()) * t).sin() * (-t * 11.0).exp() * 0.5;
+        let splash = rng.next_f64() * (-t * 16.0).exp() * 0.22;
+        let y = lp.process((chord * env + boom + splash) * 1.4).tanh();
+        out.push(y);
+    }
+    encode_8bit_oneshot("SFC_OrchHit", sr, &out)
+}
+
+/// SFC Pizzicato: short damped plucked string with woody body resonance (A3 = 220 Hz).
+pub fn wave_sfc_pizzicato() -> StandaloneSample {
+    let period = 109usize;
+    let sr = (220 * period) as u32;
+    let total = 2_400usize; // 100 ms (~4.8 KB)
+    let mut rng = Lcg(0x9122_1CA7);
+    let mut buf = vec![0.0f64; total];
+    for s in buf.iter_mut().take(period) {
+        *s = rng.next_f64();
+    }
+    for i in period..total {
+        buf[i] = 0.482 * (buf[i - period] + buf[i - period + 1]);
+    }
+    let mut body = Biquad::bandpass(sr as f64, 420.0, 1.8);
+    let mut out = Vec::with_capacity(total);
+    for (i, &x) in buf.iter().enumerate() {
+        let t = i as f64 / sr as f64;
+        let env = (-t * 14.0).exp();
+        out.push((x * 0.65 + body.process(x) * 0.9) * env);
+    }
+    encode_16bit_sample("SFC_Pizzicato", sr, 57, false, 0, &out)
+}
+
 pub type WaveformGenerator = fn() -> StandaloneSample;
 
 /// Catalog of all built-in waveforms selectable from the Waveform Editor.
@@ -269,6 +582,14 @@ pub fn builtin_waveforms() -> Vec<(&'static str, WaveformGenerator)> {
         ("HiHat Open (8b)", || wave_hihat("HiHat_Op", 6_400, 12.0)),
         ("Tom Mid (8b)", wave_tom_mid),
         ("Clap 808 (8b)", wave_clap_808),
+        ("SFC Choir Aah", wave_sfc_choir_aah),
+        ("SFC Strings", wave_sfc_strings),
+        ("SFC Flute", wave_sfc_flute),
+        ("SFC Dist Guitar", wave_sfc_dist_guitar),
+        ("SFC Marimba", wave_sfc_marimba),
+        ("SFC Timpani (8b)", wave_sfc_timpani),
+        ("SFC Orch Hit (8b)", wave_sfc_orch_hit),
+        ("SFC Pizzicato", wave_sfc_pizzicato),
     ]
 }
 
@@ -639,6 +960,107 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             fm_pair: FmPairMeta::default(),
         });
     }
+
+    // 21: SFC Choir Aah (Lush RPG vocal pad)
+    {
+        let mut params = PatchParams {
+            level: 8,
+            send: 96,
+            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_rate: 80,
+            lfo_amp: 10,
+            lfo_pitch_depth: 5,
+            ..PatchParams::default()
+        };
+        params.eg_time[0] = [0, 46, 56, 64, 58];
+        params.eg_level[0] = [44, 127, 118, 114, 0];
+        list.push(StandalonePatch {
+            name: "SFC Choir Aah".to_string(),
+            use_noise: false,
+            params,
+            sample: Some(wave_sfc_choir_aah()),
+            fm_pair: FmPairMeta::default(),
+        });
+    }
+
+    // 22: SFC Strings (Ensemble pad)
+    {
+        let mut params = PatchParams {
+            level: 8,
+            send: 84,
+            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_rate: 84,
+            lfo_amp: 10,
+            lfo_pitch_depth: 4,
+            ..PatchParams::default()
+        };
+        params.eg_time[0] = [0, 42, 52, 60, 54];
+        params.eg_level[0] = [48, 127, 116, 112, 0];
+        list.push(StandalonePatch {
+            name: "SFC Strings".to_string(),
+            use_noise: false,
+            params,
+            sample: Some(wave_sfc_strings()),
+            fm_pair: FmPairMeta::default(),
+        });
+    }
+
+    // 23: SFC Flute (Breathy lead with EG1-delayed vibrato!)
+    {
+        let mut params = PatchParams {
+            level: 6,
+            send: 72,
+            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_rate: 86,
+            lfo_amp: 0, // driven by EG1 -> Slot 1 (LFO Amp) for delayed vibrato
+            lfo_pitch_depth: 10,
+            ..PatchParams::default()
+        };
+        params.eg_time[0] = [0, 14, 40, 56, 36];
+        params.eg_level[0] = [32, 127, 116, 112, 0];
+        params.eg_time[1] = [48, 56, 0, 0, 32]; // Hold ~50ms then swell vibrato
+        params.eg_level[1] = [0, 32, 32, 32, 0];
+        params.slot_eg[1] = 1;
+        params.slot_dest[1] = 8; // LFO Amplitude
+        params.slot_depth[1] = 100;
+        list.push(StandalonePatch {
+            name: "SFC Flute".to_string(),
+            use_noise: false,
+            params,
+            sample: Some(wave_sfc_flute()),
+            fm_pair: FmPairMeta::default(),
+        });
+    }
+
+    // 24: SFC Dist Guitar
+    {
+        let mut params = PatchParams {
+            level: 6,
+            filter_mode: 1, // Subtle LP warmth
+            filter_cutoff: 106 * 256,
+            filter_reso: 12,
+            send: 44,
+            ..PatchParams::default()
+        };
+        params.eg_time[0] = [0, 2, 56, 72, 28];
+        params.eg_level[0] = [0, 127, 108, 88, 0];
+        list.push(StandalonePatch {
+            name: "SFC Dist Gtr".to_string(),
+            use_noise: false,
+            params,
+            sample: Some(wave_sfc_dist_guitar()),
+            fm_pair: FmPairMeta::default(),
+        });
+    }
+
+    // 25: SFC Marimba
+    list.push(oneshot_drum_patch("SFC Marimba", wave_sfc_marimba(), 56));
+    // 26: SFC Timpani
+    list.push(oneshot_drum_patch("SFC Timpani", wave_sfc_timpani(), 76));
+    // 27: SFC Orch Hit
+    list.push(oneshot_drum_patch("SFC Orch Hit", wave_sfc_orch_hit(), 84));
+    // 28: SFC Pizzicato
+    list.push(oneshot_drum_patch("SFC Pizzicato", wave_sfc_pizzicato(), 64));
 
     list
 }
