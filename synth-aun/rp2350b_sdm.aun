@@ -56,6 +56,7 @@ static mut SDM_E2_R: i32 = 0i32;
 static mut SDM_E1_M: i32 = 0i32;
 static mut SDM_E2_M: i32 = 0i32;
 
+#[cfg(not(target = "pico2_eval"))]
 #[cold]
 pub fn init_pwm_sdm() {
     SDM_E1_L = 0i32;
@@ -101,8 +102,9 @@ pub fn init_pwm_sdm() {
 }
 
 // Pico 2 (RP2350A) evaluation board variant using PWM Slice 1 (GPIO 2/3) and Slice 2 (GPIO 4).
+#[cfg(target = "pico2_eval")]
 #[cold]
-pub fn init_pwm_sdm_pico2() {
+pub fn init_pwm_sdm() {
     SDM_E1_L = 0i32;
     SDM_E2_L = 0i32;
     SDM_E1_R = 0i32;

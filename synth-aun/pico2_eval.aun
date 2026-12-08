@@ -50,7 +50,7 @@ pub fn main() {
     // 2. Initialize sound core with built-in test sine patch & start 1.2 MHz Sigma-Delta PWM
     core::chip_reset();
     pico2_usb_midi::load_builtin_test_patch();
-    rp2350b_sdm::init_pwm_sdm_pico2();
+    rp2350b_sdm::init_pwm_sdm();
 
     // 3. Start USB-MIDI 1.0 + SysEx engine on Core 1
     pico2_usb_midi::init_usb_midi();
