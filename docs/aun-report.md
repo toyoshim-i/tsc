@@ -14,7 +14,10 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 | [#255](https://github.com/toyoshim-i/aun/issues/255) | **Fixed & Verified** (`b59900e`) | Critical | `aun-arm`: 32-bit `fixed<i32/u32, F>` division overflows `r0` on `lsl`, and `MulFixedTrunc` ignored for `sz == 4` |
 | [#256](https://github.com/toyoshim-i/aun/issues/256) | **Fixed & Verified** (`ebcb83c`) | Major | `aun-aarch64`: `IrInst::MemFill` unimplemented (blocks `[0i32; 8]` repeat array literals) |
 | [#257](https://github.com/toyoshim-i/aun/issues/257) | **Fixed & Verified** (`ebcb83c`) | Perf/Size | `aun-aarch64`: place Uchiguri local frame at offset `0` before large `static mut` globals (~63% code bloat) |
-| [#258](https://github.com/toyoshim-i/aun/issues/258) | Open (split upstream) | Perf/Size | `aun-arm`/`aun-aarch64`: intra-block regalloc, Uchiguri slot liveness reuse, `> 64 KiB` arrays, 64-bit `smull`/`mac`, transitive `#[space(SramCode)]` |
+| [#258](https://github.com/toyoshim-i/aun/issues/258) | Split → [#259](https://github.com/toyoshim-i/aun/issues/259)–[#263](https://github.com/toyoshim-i/aun/issues/263) | Perf/Size | `aun-arm`/`aun-aarch64`: intra-block regalloc, Uchiguri slot liveness reuse, `> 64 KiB` arrays, 64-bit `smull`/`mac`, transitive `#[space(SramCode)]` |
+| [#264](https://github.com/toyoshim-i/aun/issues/264) | Open (`p1`) | Feature | `aun-arm`/`aun-aarch64`: support `IrInst::InlineAsm` with input/output operands |
+| [#265](https://github.com/toyoshim-i/aun/issues/265) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: fuse compare+branch (`cset+cbz`), eliminate ARM32 4-inst branch trampolines and fall-through `b` |
+| [#266](https://github.com/toyoshim-i/aun/issues/266) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
 
 ---
 
@@ -29,8 +32,20 @@ Measured with `size -m` on Mach-O ARM64 object files (`crates/tsc-synth` compile
 | `AunState` size | — | 340,848 B | 340,848 B | **340,816 B** | — |
 | Proven max stack | — | 96 B | 96 B | **96 B** | — |
 
-### Impact of #257 Fix (`ebcb83c`)
-- Moving the Uchiguri local frame to offset `0` of `AunState` cut `__TEXT,__text` from `190,208 B` to **`73,428 B`** (**−61.4% / 2.59× smaller** in one change; **−62.7%** vs the initial port), bringing Aun from **8.94×** down to **3.34×** Rust. Adding intra-block register allocation ([#258](https://github.com/toyoshim-i/aun/issues/258)) will close the remaining gap.
+### Impact of #257 Fix (`ebcb83c`) & Remaining Gap to Rust Parity (`≤ 22 KB`)
+- Moving the Uchiguri local frame to offset `0` of `AunState` cut `__TEXT,__text` from `190,208 B` to **`73,428 B`** (**−61.4% / 2.59× smaller** in one change; **−62.7%** vs the initial port), bringing Aun from **8.94×** down to **3.34×** Rust (`21,992 B`).
+- Post-`ebcb83c` instruction-level profiling identifies the exact remaining overhead on both targets:
+
+| Remaining Overhead Category | AArch64 (`73,428 B` / 18,357 insts) | ARM32 (`95,777 B` / 20,931 insts) | Tracked By |
+| --- | ---: | ---: | --- |
+| Frame `ldr*`/`str*` (`[x19]` / `[r9]`) | 9,099 (49.6%) | 7,881 (37.7%) / all `ldr/str` 10,235 (48.9%) | [#259](https://github.com/toyoshim-i/aun/issues/259), [#266](https://github.com/toyoshim-i/aun/issues/266) |
+| Immediate `str` → `ldr` same slot | 1,423 (7.8%) | 1,320 (6.3%) | [#259](https://github.com/toyoshim-i/aun/issues/259) |
+| Global address materialization (`x16` / `movw+movt`) | 1,530 (8.3%) | 4,400 (2,200 pairs, 21.0%) | [#259](https://github.com/toyoshim-i/aun/issues/259), [#266](https://github.com/toyoshim-i/aun/issues/266) |
+| Small imm `0..255` emitted as 4B `movw` (vs 2B `movs`) | — | 1,449 (−2.9 KB) | [#266](https://github.com/toyoshim-i/aun/issues/266) |
+| Mem-to-mem copy pairs (`ldr` → `str`, param copies) | 512 pairs (1,024 insts, 5.6%) | 1,356 pairs (2,712 insts, 13.0%) | [#266](https://github.com/toyoshim-i/aun/issues/266) |
+| Branch overhead (`cset+cbz` / 4-inst trampolines / fall-through `b`) | 233 `cset+cbz`, 126 fall-through `b` | 2,115 branch insts (10.1%), 125 fall-through `b` | [#265](https://github.com/toyoshim-i/aun/issues/265) |
+
+- Addressing [#259](https://github.com/toyoshim-i/aun/issues/259), [#265](https://github.com/toyoshim-i/aun/issues/265), and [#266](https://github.com/toyoshim-i/aun/issues/266) is projected to shrink AArch64 to **~25–35 KB** (approaching / matching Rust `-O` `22.0 KB`) and ARM32 to **~35–45 KB** (fitting RP2350 SRAM-only Core 0 comfortably with 3–4× higher DSP throughput).
 
 ---
 
