@@ -360,39 +360,59 @@ impl Default for PatchSet {
 impl PatchSet {
     pub fn default_bank() -> Self {
         let mut patches: Vec<Option<StandalonePatch>> = vec![None; PATCH_COUNT];
-        patches[0] = Some(StandalonePatch::default_sine("FM Lead"));
-        patches[1] = Some(StandalonePatch::default_fm_mod());
-        patches[2] = Some(StandalonePatch::default_saw_pad());
-        patches[3] = Some(StandalonePatch::default_noise());
+        for (i, p) in crate::presets::factory_patches().into_iter().enumerate() {
+            if i < PATCH_COUNT {
+                patches[i] = Some(p);
+            }
+        }
 
         let mut midi_channels = [MidiChannelConfig::default(); 16];
-        // Ch 1: FM 2-op x 2 poly (4 voices)
+        // Ch 1: FM E.Piano (FM 2-op x 2 poly = 4 voices)
         midi_channels[0] = MidiChannelConfig {
             enabled: true,
             fm_2op: true,
             polyphony: 2,
             program: 0,
         };
-        // Ch 2: Normal x 4 poly (4 voices)
+        // Ch 2: Warm Saw Pad (Normal x 4 poly = 4 voices)
         midi_channels[1] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
             polyphony: 4,
-            program: 2,
+            program: 9,
         };
-        // Ch 3: Normal x 4 poly (4 voices)
+        // Ch 3: NES Pulse 25% (Normal x 2 poly = 2 voices)
         midi_channels[2] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
-            polyphony: 4,
-            program: 0,
+            polyphony: 2,
+            program: 6,
         };
-        // Ch 4: Normal x 2 poly (2 voices, e.g. noise/perc); 2 voices left for SFX
+        // Ch 4: Sub Triangle Bass (Normal x 1 poly = 1 voice)
         midi_channels[3] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
-            polyphony: 2,
-            program: 3,
+            polyphony: 1,
+            program: 8,
+        };
+        // Ch 5..7: Kick / Snare / HiHat (3 voices; 2 voices left for SFX)
+        midi_channels[4] = MidiChannelConfig {
+            enabled: true,
+            fm_2op: false,
+            polyphony: 1,
+            program: 14,
+        };
+        midi_channels[5] = MidiChannelConfig {
+            enabled: true,
+            fm_2op: false,
+            polyphony: 1,
+            program: 15,
+        };
+        midi_channels[6] = MidiChannelConfig {
+            enabled: true,
+            fm_2op: false,
+            polyphony: 1,
+            program: 16,
         };
 
         Self {

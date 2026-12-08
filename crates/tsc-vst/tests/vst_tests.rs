@@ -6,20 +6,30 @@ use tsc_vst::wav;
 #[test]
 fn packer_deduplicates_samples_and_computes_sram_offsets() {
     let mut set = PatchSet::default_bank();
-    // Patches 0 ("FM Lead") and 1 ("FM Mod") both share Sine_1024; Patch 2 uses Saw_1024; Patch 3 is Noise
+    // Default bank has 21 factory patches (00..=20); FM patches 00..=05 share Sine_1024,
+    // patches 09..=10 share Saw_1024, and patch 20 is Noise (255).
     let packed = set.pack();
     assert!(!packed.overflow_pcm);
     assert!(!packed.overflow_samples);
-    assert_eq!(packed.used_patches, 4);
-    // Only 2 unique waveforms (Sine_1024 + Saw_1024); Noise uses sample 255
-    assert_eq!(packed.used_samples, 2);
+    assert_eq!(packed.used_patches, 21);
+    assert!(
+        packed.used_pcm_bytes < 64 * 1024,
+        "Factory bank should stay compact (<64KB), got {} bytes",
+        packed.used_pcm_bytes
+    );
+    // FM patches 0..=5 all deduplicate onto Sample 0 (Sine_1024)
     assert_eq!(packed.patch_to_sample[0], Some(0));
     assert_eq!(packed.patch_to_sample[1], Some(0));
-    assert_eq!(packed.patch_to_sample[2], Some(1));
-    assert_eq!(packed.patch_to_sample[3], Some(255));
-    assert_eq!(packed.samples[0].sram_offset, 0);
-    assert_eq!(packed.samples[1].sram_offset, 2048);
-    assert_eq!(packed.samples[0].ref_patches, vec![0, 1]);
+    assert_eq!(packed.patch_to_sample[5], Some(0));
+    assert_eq!(packed.samples[0].ref_patches, vec![0, 1, 2, 3, 4, 5]);
+    // Patch 20 is Noise (sample 255)
+    assert_eq!(packed.patch_to_sample[20], Some(255));
+    // Every 16-bit sample must be even-aligned in SRAM
+    for s in &packed.samples {
+        if s.is_16bit {
+            assert_eq!(s.sram_offset % 2, 0, "16-bit sample {} must be even-aligned", s.name);
+        }
+    }
 
     // Adding an 8-bit odd-length sample followed by a 16-bit sample must even-align the 16-bit sample
     let odd_8bit = StandaloneSample {
@@ -35,18 +45,44 @@ fn packer_deduplicates_samples_and_computes_sram_offsets() {
         root_note: 69,
         fine_cents: 0,
     };
-    let mut p4 = StandalonePatch::default_sine("Odd8Patch");
-    p4.sample = Some(odd_8bit);
-    set.patches[4] = Some(p4);
-    let mut p5 = StandalonePatch::default_sine("Extra16");
-    if let Some(s) = &mut p5.sample {
+    let mut p30 = StandalonePatch::default_sine("Odd8Patch");
+    p30.sample = Some(odd_8bit);
+    set.patches[30] = Some(p30);
+    let mut p31 = StandalonePatch::default_sine("Extra16");
+    if let Some(s) = &mut p31.sample {
         s.pcm[0] ^= 1; // make distinct from Sine_1024
     }
-    set.patches[5] = Some(p5);
+    set.patches[31] = Some(p31);
 
     let packed2 = set.pack();
-    assert_eq!(packed2.used_samples, 4);
-    assert_eq!(packed2.samples[3].sram_offset % 2, 0, "16-bit sample must be even-aligned");
+    let last = packed2.samples.last().unwrap();
+    assert_eq!(last.sram_offset % 2, 0, "16-bit sample after odd 8-bit must be even-aligned");
+}
+
+#[test]
+fn all_factory_presets_produce_audio() {
+    let set = PatchSet::default_bank();
+    let packed = set.pack();
+    let mut chip = SoundChip::new();
+    packed.upload_to_chip(&mut chip);
+    let mut router = MidiRouter::new();
+    router.sync_from_bank(&set, &mut chip);
+
+    for patch_idx in 0..21u8 {
+        router.trigger_preview(patch_idx, true, &mut chip);
+        let mut peak = 0i32;
+        for _ in 0..120 {
+            let out = chip.render_block();
+            for &s in &out.m {
+                peak = peak.max((s as i32).abs());
+            }
+        }
+        router.trigger_preview(patch_idx, false, &mut chip);
+        for _ in 0..5 {
+            chip.render_block();
+        }
+        assert!(peak > 50, "Factory preset {patch_idx} produced silence (peak={peak})");
+    }
 }
 
 #[test]

@@ -321,6 +321,21 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
                     ui_state.status = format!("Initialized patch {:02}", ui_state.active_patch);
                     need_repack = true;
                 }
+                ui.menu_button("Presets", |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (pi, fp) in crate::presets::factory_patches().into_iter().enumerate() {
+                            if ui.button(format!("{pi:02}: {}", fp.name)).clicked() {
+                                ui_state.status = format!(
+                                    "Loaded preset '{}' into slot {:02}",
+                                    fp.name, ui_state.active_patch
+                                );
+                                st.bank.patches[ui_state.active_patch] = Some(fp);
+                                need_repack = true;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut pre = st.bank.rev_predly as i32;
@@ -902,6 +917,22 @@ fn draw_waveform_view(
                         }
                     }
                 }
+                ui.menu_button("Built-in", |ui| {
+                    for (name, gen_fn) in crate::presets::builtin_waveforms() {
+                        if ui.button(name).clicked() {
+                            let smpl = gen_fn();
+                            ui_state.status = format!(
+                                "Loaded built-in '{}' ({:.1} KB)",
+                                smpl.name,
+                                smpl.pcm.len() as f32 / 1024.0
+                            );
+                            patch.sample = Some(smpl);
+                            patch.use_noise = false;
+                            *need_repack = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
             });
         });
     });

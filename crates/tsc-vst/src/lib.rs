@@ -2,6 +2,7 @@
 
 pub mod bank;
 pub mod gui;
+pub mod presets;
 pub mod router;
 pub mod wav;
 
