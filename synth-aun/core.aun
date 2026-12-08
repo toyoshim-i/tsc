@@ -335,6 +335,7 @@ pub fn chip_write_reg(offset: u16, value: u8) {
         let rel: u16 = offset -% 0x100u16;
         let v: u8 = (rel >> 4u16) as u8;
         let f: u8 = (rel & 0x0Fu16) as u8;
+        // TODO(toyoshim-i/aun#268): remove `as!` once guarded range narrowing is inferred.
         update_voice_mirror(v as! u8 in 0..=15, f, value);
     }
     if EV_LEN >= EV_CAP {
@@ -646,6 +647,7 @@ fn apply_event(offset: u16, val: u8) {
     SND_STATUS = SND_STATUS & 0x7Fu8;
     if offset >= 0x100u16 && offset <= 0x1FFu16 {
         let rel: u16 = offset -% 0x100u16;
+        // TODO(toyoshim-i/aun#268): remove `as|` once guarded range narrowing is inferred.
         let v: u8 in 0..=15 = ((rel >> 4u16) as u8) as| u8 in 0..=15;
         let f: u8 = (rel & 0x0Fu16) as u8;
         apply_voice_event(v, f, val);
@@ -1362,6 +1364,7 @@ pub fn chip_render_block(
         for v in 0u8..16u8 {
             if V_ACTIVE[v] {
                 let fm_in: i16 = if v > 0u8 && (V_LINK[v] & 1u8) != 0u8 { prev_y } else { 0i16 };
+                // TODO(toyoshim-i/aun#268): pass `v` directly once `for v in 0u8..16u8` infers `0..=15`.
                 let filt: i32 = render_voice_filt(v as! u8 in 0..=15, fm_in) as i32;
 
                 let gl_n: i32 = V_PREV_GL[v] +% (((V_TGT_GL[v] -% V_PREV_GL[v]) *% n1) >> 5i32);

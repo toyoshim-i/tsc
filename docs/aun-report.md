@@ -23,6 +23,7 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 | [#265](https://github.com/toyoshim-i/aun/issues/265) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: fuse compare+branch (`cset+cbz`), eliminate ARM32 4-inst branch trampolines and fall-through `b` |
 | [#266](https://github.com/toyoshim-i/aun/issues/266) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
 | [#267](https://github.com/toyoshim-i/aun/issues/267) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: direct 3-address allocated operands to eliminate `mov` ping-pong (32–35%) and redundant `uxtb`/`uxth` (~8%) |
+| [#268](https://github.com/toyoshim-i/aun/issues/268) | Open | Ergonomics | `aun-front`: infer value range for constant-bound `for` loops (e.g. `for v in 0u8..16u8` → `u8 in 0..=15`) |
 
 ---
 
