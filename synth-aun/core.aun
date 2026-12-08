@@ -2,7 +2,7 @@
 // Compiled identically for RP2350 (ARM Cortex-M33) and macOS (Apple Silicon AArch64).
 
 use super::math::{
-    clamp_i32, div_u64_u32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
+    clamp_i32, div_q20_u32, div_q28_i32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
     mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
 };
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
@@ -509,7 +509,7 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     V_S_LSTART[v] = ls;
     V_S_LEND[v] = le;
     V_S_FLAGS[v] = flags;
-    V_BASE_INC[v] = div_u64_u32(rate >> 12u32, rate << 20u32, 48000u32);
+    V_BASE_INC[v] = div_q20_u32(rate, 48000u32);
     true
 }
 
@@ -978,13 +978,11 @@ fn update_voice_control(v: u8) {
     let mut s8: i32 = 0i32;
 
     if !V_IS_SFX[v] {
-        let mut soff: u16 = pbase +% 49u16;
-        let mut si: u8 = 0u8;
-        while si < 8u8 {
-            let b0: u8 = V_PBUF[soff];
+        for si in 0u8..8u8 {
+            let b0: u8 = V_PBUF[pbase +% 49u16 +% ((si as u16) << 1u16)];
             let eg_i: u8 = (b0 >> 6u8) & 3u8;
             let dst: u8 = b0 & 0x3Fu8;
-            let dep: i32 = (V_PBUF[soff +% 1u16] as i8) as i32;
+            let dep: i32 = (V_PBUF[pbase +% 50u16 +% ((si as u16) << 1u16)] as i8) as i32;
             if eg_i < 3u8 {
                 let ev: i32 = EG_V[(v *% 3u8) +% eg_i];
                 if dst == 1u8 || dst == 6u8 {
@@ -1007,8 +1005,6 @@ fn update_voice_control(v: u8) {
                     s8 = s8 +% mul_div_i32(ev *% dep, 32767i32, 4129024u32);
                 }
             }
-            soff = soff +% 2u16;
-            si = si +% 1u8;
         }
     }
 
@@ -1094,7 +1090,7 @@ fn update_voice_control(v: u8) {
         let g: i32 = g0 +% (((g1 -% g0) *% frac) >> 6i32);
         let k: i32 = KT[clamp_i32(freso +% s4, 0i32, 127i32) as u8];
         let denom: i32 = (1i32 << 28i32) +% mul_shr28_i32(g, g +% k);
-        let a1: i32 = div_u64_u32(1u32 << 24u32, 0u32, denom as u32) as i32;
+        let a1: i32 = div_q28_i32(1i32 << 28i32, denom);
         let a2: i32 = mul_shr28_i32(g, a1);
         let a3: i32 = mul_shr28_i32(g, a2);
         V_SVF_K[v] = k;
@@ -1333,8 +1329,8 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
     // FDN 8 lines
     let damp_c: i32 = DAMPT[REV_DAMP];
     let tbase: u16 = (REV_TIME as u16) << 3u16;
-    let mut o: [i32; 8] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
-    let mut h: [i32; 8] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    let mut o: [i32; 8] = [0i32; 8];
+    let mut h: [i32; 8] = [0i32; 8];
 
     for j in 0u8..8u8 {
         let oj: i32 = if j == 0u8 || j == 4u8 {

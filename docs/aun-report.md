@@ -8,13 +8,13 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 
 ## 1. Filed GitHub Issues (`toyoshim-i/aun`)
 
-| Issue | Severity | Summary |
-| --- | --- | --- |
-| [#254](https://github.com/toyoshim-i/aun/issues/254) | Critical | `reassoc_shift` emits `FieldAddr` on `u16` index → 8B/4B garbage read & SIGBUS on AArch64/ARM32 |
-| [#255](https://github.com/toyoshim-i/aun/issues/255) | Critical | `aun-arm`: 32-bit `fixed<i32/u32, F>` division overflows `r0` on `lsl`, and `MulFixedTrunc` ignored for `sz == 4` |
-| [#256](https://github.com/toyoshim-i/aun/issues/256) | Major | `aun-aarch64`: `IrInst::MemFill` unimplemented (blocks `[0i32; 8]` repeat array literals) |
-| [#257](https://github.com/toyoshim-i/aun/issues/257) | Perf/Size | `aun-aarch64`: place Uchiguri local frame at offset `0` before large `static mut` globals (~63% code bloat) |
-| [#258](https://github.com/toyoshim-i/aun/issues/258) | Perf/Size | `aun-arm`/`aun-aarch64`: intra-block regalloc, Uchiguri slot liveness reuse, `> 64 KiB` arrays, 64-bit `smull`/`mac`, transitive `#[space(SramCode)]` |
+| Issue | Status | Severity | Summary |
+| --- | --- | --- | --- |
+| [#254](https://github.com/toyoshim-i/aun/issues/254) | **Fixed & Verified** (`6c9b08b`, `b59900e`, `ebcb83c`) | Critical | `reassoc_shift` emits `FieldAddr` on `u16` index → 8B/4B garbage read & SIGBUS on AArch64/ARM32 |
+| [#255](https://github.com/toyoshim-i/aun/issues/255) | **Fixed & Verified** (`b59900e`) | Critical | `aun-arm`: 32-bit `fixed<i32/u32, F>` division overflows `r0` on `lsl`, and `MulFixedTrunc` ignored for `sz == 4` |
+| [#256](https://github.com/toyoshim-i/aun/issues/256) | **Fixed & Verified** (`ebcb83c`) | Major | `aun-aarch64`: `IrInst::MemFill` unimplemented (blocks `[0i32; 8]` repeat array literals) |
+| [#257](https://github.com/toyoshim-i/aun/issues/257) | **Fixed & Verified** (`ebcb83c`) | Perf/Size | `aun-aarch64`: place Uchiguri local frame at offset `0` before large `static mut` globals (~63% code bloat) |
+| [#258](https://github.com/toyoshim-i/aun/issues/258) | Open (split upstream) | Perf/Size | `aun-arm`/`aun-aarch64`: intra-block regalloc, Uchiguri slot liveness reuse, `> 64 KiB` arrays, 64-bit `smull`/`mac`, transitive `#[space(SramCode)]` |
 
 ---
 
@@ -22,17 +22,15 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 
 Measured with `size -m` on Mach-O ARM64 object files (`crates/tsc-synth` compiled with `rustc --edition=2024 -O -C codegen-units=1 -C embed-bitcode=no` vs `synth-aun/macos_aarch64.aun` compiled with `aun build --release --format darwin-s --context` + `clang -arch arm64 -c`):
 
-| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (idiomatic refactor) | Aun / Rust |
-| --- | ---: | ---: | ---: | ---: |
-| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | **190,208 B** (185.8 KB) | **8.65×** |
-| `__TEXT,__const` | **12,008 B** (11.7 KB) | 11,957 B (11.7 KB) | **12,045 B** (11.8 KB) | **1.00×** |
-| `AunState` size | — | 340,848 B | 340,848 B | — |
-| Proven max stack | — | 96 B | 96 B | — |
+| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (idiomatic) | Aun (`ebcb83c`, #254–#257 fixed) | Aun / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 190,208 B (185.8 KB) | **73,428 B** (71.7 KB) | **3.34×** |
+| `__TEXT,__const` | **12,008 B** (11.7 KB) | 11,957 B (11.7 KB) | 12,045 B (11.8 KB) | **12,045 B** (11.8 KB) | **1.00×** |
+| `AunState` size | — | 340,848 B | 340,848 B | **340,816 B** | — |
+| Proven max stack | — | 96 B | 96 B | **96 B** | — |
 
-### Root Cause of 8.65× `__text` Bloat ([#257](https://github.com/toyoshim-i/aun/issues/257))
-- `aun-aarch64` places the 256 KB `PCM0..7` arrays at offset `0x00000` of `AunState`, pushing all Uchiguri locals past `0x50000` (beyond AArch64's 16 KB `imm12 * 4` scaled immediate offset limit).
-- Every local load/store therefore emits 4 instructions (`movz x16; movk x16, lsl #16; add x16, x19, x16; ldr/str [x16, #0]`) instead of 1 instruction (`ldr/str w0, [x19, #imm]`).
-- **30,939 of 49,162 instructions (62.9% of all generated AArch64 code)** were `x16` offset materializations. Placing the Uchiguri frame at offset `0` alone would shrink `__text` from ~190 KB down to ~70 KB (~3.2× Rust), and adding intra-block register allocation ([#258](https://github.com/toyoshim-i/aun/issues/258)) would close the remaining gap.
+### Impact of #257 Fix (`ebcb83c`)
+- Moving the Uchiguri local frame to offset `0` of `AunState` cut `__TEXT,__text` from `190,208 B` to **`73,428 B`** (**−61.4% / 2.59× smaller** in one change; **−62.7%** vs the initial port), bringing Aun from **8.94×** down to **3.34×** Rust. Adding intra-block register allocation ([#258](https://github.com/toyoshim-i/aun/issues/258)) will close the remaining gap.
 
 ---
 
@@ -50,8 +48,8 @@ Comparing `aun build --release synth-aun/pico2_arm.aun` against the original har
 | **Total SRAM data** | **~320 KB** | **333,820 B (326.0 KB)** | **OK** |
 | Famicom PRG bank cache (Core 1) | 72 KB | (reserved: 72.0 KB) | — |
 | Lookup tables | ~10 KB | 12.0 KB (in Flash/ROM or SRAM) | OK |
-| **Sound core code (if placed in SRAM)** | **~15–25 KB** | **97,557 B (95.3 KB)** (down from 104,641 B) | **Tight** — leaves ~26.7 KB for Core 1 / PIO / ΣΔ |
-| Proven max hardware stack | — | **20 B** | **Excellent** |
+| **Sound core code (if placed in SRAM)** | **~15–25 KB** | **95,777 B (93.5 KB)** (down from 104,641 B) | **Tight** — leaves ~28.5 KB for Core 1 / PIO / ΣΔ |
+| Proven max hardware stack | — | **44 B** | **Excellent** |
 
 - **Verdict (Memory)**: Data SRAM (`326.0 KB`) matches the hardware spec. However, because `docs/chip-spec.md` specifies **No XIP during execution**, copying the current `95.3 KB` of ARM32 code into SRAM leaves only ~26.7 KB for Core 1 / PIO / ΣΔ / host I/O (tight). Eliminating the 76.9% spill/address overhead ([#258](https://github.com/toyoshim-i/aun/issues/258)) should cut ARM32 code size to ~25–35 KB and shrink the 4,364 B Uchiguri frame under RP2350's 4,096 B `ScratchX`.
 

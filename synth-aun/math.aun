@@ -1,6 +1,6 @@
 // Bit-exact integer and fixed-point arithmetic helpers for TSC-16.
-// Uses Aun's hardware-accelerated `fixed<i32/u32, F>` (SMULL/UMULL on ARM32 & AArch64)
-// and portable 64-by-32 division (working around aun-arm's 32-bit fixed-div limitation).
+// Uses Aun's hardware-accelerated `fixed<i32/u32, F>` (SMULL/UMULL and 64/32 fixed div
+// on both ARM32 & AArch64).
 
 pub fn sat16(x: i32) -> i16 {
     if x > 32767i32 {
@@ -44,6 +44,7 @@ pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
 type Q15 = fixed<i32, 15>;
 type Q16 = fixed<i32, 16>;
 type Q28 = fixed<i32, 28>;
+type UQ20 = fixed<u32, 20>;
 type UQ30 = fixed<u32, 30>;
 
 // Hardware 64-bit signed multiply + arithmetic right shift (SMULL on ARM32, SXTW+MUL+ASR on AArch64).
@@ -70,6 +71,19 @@ pub fn mul_shr30_u32(a: u32, b: u32) -> u32 {
     let fa: UQ30 = UQ30::from_raw(a);
     let fb: UQ30 = UQ30::from_raw(b);
     (fa * fb).raw()
+}
+
+// Native 64/32 fixed-point division: ((num << 20) / den) in UQ20 and ((num << 28) / den) in Q28.
+pub fn div_q20_u32(num: u32, den: u32) -> u32 {
+    let fn_: UQ20 = UQ20::from_raw(num);
+    let fd_: UQ20 = UQ20::from_raw(den);
+    (fn_ / fd_).raw()
+}
+
+pub fn div_q28_i32(num: i32, den: i32) -> i32 {
+    let fn_: Q28 = Q28::from_raw(num);
+    let fd_: Q28 = Q28::from_raw(den);
+    (fn_ / fd_).raw()
 }
 
 // High 32 bits of unsigned 32x32 -> 64 multiplication.
