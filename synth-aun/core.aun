@@ -1131,23 +1131,40 @@ fn render_voice_svf(
     let svf_a1: i32 = V_SVF_A1[v];
     let svf_a2: i32 = V_SVF_A2[v];
     let svf_a3: i32 = V_SVF_A3[v];
-    let svf_k: i32 = V_SVF_K[v];
 
-    for n in 0u32..len {
-        let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
-        let v3: i32 = x -% ic2;
-        let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
-        let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
-        ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
-        ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
-        let sel: i32 = match fmode {
-            1u8 => v2,
-            2u8 => v1,
-            3u8 => x -% mul_shr28_i32(svf_k, v1) -% v2,
-            4u8 => x -% mul_shr28_i32(svf_k, v1),
-            _ => x,
-        };
-        VOICE_OSC[n] = sat16(sel >> 8i32);
+    if fmode == 1u8 {
+        for n in 0u32..len {
+            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+            let v3: i32 = x -% ic2;
+            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+            VOICE_OSC[n] = sat16(v2 >> 8i32);
+        }
+    } else if fmode == 2u8 {
+        for n in 0u32..len {
+            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+            let v3: i32 = x -% ic2;
+            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+            VOICE_OSC[n] = sat16(v1 >> 8i32);
+        }
+    } else {
+        let svf_k: i32 = V_SVF_K[v];
+        for n in 0u32..len {
+            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+            let v3: i32 = x -% ic2;
+            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+            let kv: i32 = mul_shr28_i32(svf_k, v1);
+            let sel: i32 = if fmode == 3u8 { x -% kv -% v2 } else if fmode == 4u8 { x -% kv } else { x };
+            VOICE_OSC[n] = sat16(sel >> 8i32);
+        }
     }
 
     V_IC1[v] = ic1;
@@ -1272,7 +1289,8 @@ fn render_voice_block(
                 let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
                 j0 = j0 +% fm_hi +% m_carry;
             }
-            let t: i32 = (m_lo >> 17u32) as i32;
+            let t16: i16 = (m_lo >> 17u32) as i16;
+            let t: i32 = t16 as i32;
 
             let mut a: i32 = 0i32;
             let mut b: i32 = 0i32;
@@ -1304,10 +1322,9 @@ fn render_voice_block(
             let c1: i32 = c -% a;
             let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
             let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
-            let u0: i32 = mul_shr15_i32(c3, t);
-            let u1: i32 = mul_shr15_i32(u0 +% c2, t);
-            let u2: i32 = mul_shr16_i32(u1 +% c1, t);
-            let out_osc: i16 = sat16(b +% u2);
+            let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+            let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+            let out_osc: i16 = sat16(b +% mul_shr16_i32(u1 +% c1, t));
 
             // Advance Q32.32 phase
             let lo1: u32 = pos_lo +% inc_lo;
