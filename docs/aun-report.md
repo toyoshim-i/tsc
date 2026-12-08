@@ -22,7 +22,7 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 | [#264](https://github.com/toyoshim-i/aun/issues/264) | **Fixed & Verified** (`35bd80f`) | Feature | `aun-arm`/`aun-aarch64`: support `IrInst::InlineAsm` with input/output operands and DSP mnemonics |
 | [#265](https://github.com/toyoshim-i/aun/issues/265) | **Fixed & Verified** (`0e332ed`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse compare+branch (`cset+cbz`), eliminate ARM32 4-inst branch trampolines and fall-through `b` |
 | [#266](https://github.com/toyoshim-i/aun/issues/266) | **Fixed & Verified** (`cce44a1`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
-| [#267](https://github.com/toyoshim-i/aun/issues/267) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: direct 3-address allocated operands to eliminate `mov` ping-pong (32–35%) and redundant `uxtb`/`uxth` (~8%) |
+| [#267](https://github.com/toyoshim-i/aun/issues/267) | **Fixed & Verified** (`dbb3fcd`) | Perf/Size | `aun-arm`/`aun-aarch64`: direct 3-address allocated operands to eliminate `mov` ping-pong (−91–94%) and redundant `uxtb`/`uxth` (−71%) |
 | [#268](https://github.com/toyoshim-i/aun/issues/268) | Open | Ergonomics | `aun-front`: infer value range for constant-bound `for` loops (e.g. `for v in 0u8..16u8` → `u8 in 0..=15`) |
 
 ---
@@ -31,20 +31,18 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 
 Measured with `size -m` on Mach-O ARM64 object files (`crates/tsc-synth` compiled with `rustc --edition=2024 -O -C codegen-units=1 -C embed-bitcode=no` vs `synth-aun/macos_aarch64.aun` compiled with `aun build --release --format darwin-s --context` + `clang -arch arm64 -c`):
 
-| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (`1738386`) | **Aun (`cce44a1`, speed / `--opt=size`)** | Aun / Rust |
+| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (`cce44a1`) | **Aun (`dbb3fcd`, #267 fixed, speed / `--opt=size`)** | Aun / Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 65,616 B (64.1 KB) | **53,572 B / 45,728 B** | **2.44× / 2.08×** |
+| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 53,572 B / 45,728 B | **33,608 B / 30,656 B** | **1.53× / 1.39×** |
 | `__TEXT,__const` | **12,008 B** (11.7 KB) | 11,957 B (11.7 KB) | 12,045 B (11.8 KB) | **12,045 B** (11.8 KB) | **1.00×** |
-| `AunState` size | — | 340,848 B | 334,304 B | **334,304 B** | — |
-| Proven max stack | — | 96 B | 96 B | **96 B / 112 B** | — |
+| `AunState` size | — | 340,848 B | 334,304 B | **335,312 B** | — |
+| Proven max stack | — | 96 B | 96 B / 112 B | **96 B / 96 B** | — |
 
-### Post-`cce44a1` Breakdown & Remaining Gap to Rust Parity (`≤ 22 KB`)
-- `#265` + `#266` cut RP2350 runtime SRAM code from `54,980 B` → **`40,252 B` (39.3 KB, −61.5% vs initial `104.6 KB`, leaving `82.7 KB` SRAM headroom)**, cut ARM32 branches by **−60%** (`2,115 → 847`), cut ARM32 `movw` by **−70%** (`1,928 → 576`), and brought macOS AArch64 to **`53,572 B` (2.44×)** / **`45,728 B` (2.08× under `--opt=size`)**.
-- The sole remaining dominant bottleneck is `#267` (`mov` ping-pong + redundant `uxtb`/`uxth`):
-  - **ARM32 (`14,372` insts / `40.3 KB` SRAM)**: `mov` = **5,138 (35.8%)**, `uxtb/uxth` = **916 (6.4%)** → **42.1%** combined.
-  - **AArch64 `speed` (`13,393` insts / `53.6 KB`)**: `mov` = **4,227 (31.6%)**, `uxtb/uxth` = **947 (7.1%)** → **38.6%** combined.
-  - **AArch64 `--opt=size` (`11,432` insts / `45.7 KB`)**: `mov` = **3,423 (29.9%)**, `uxtb/uxth` = **867 (7.6%)** → **37.5% (`17.2 KB`)** combined.
-- Landing [#267](https://github.com/toyoshim-i/aun/issues/267) is projected to bring AArch64 `--opt=size` down to **~28 KB (~1.3× Rust)** and ARM32 runtime SRAM code down to **~25 KB**!
+### Post-`dbb3fcd` (#267) Results & Final Step to Beat Rust (`≤ 22 KB`)
+- `#267` eliminated **−91.2% to −93.8%** of `mov` instructions and **−71%** of `uxtb`/`uxth` instructions across both architectures:
+  - **RP2350 ARM32**: `14,372 → 8,493` insts (**−40.9%**), 0-wait SRAM runtime code `38,272 B →` **`28,488 B` (27.8 KB, −72.8% vs initial `104.6 KB`!)**, leaving **`~73.2 KB`** in main 512 KB SRAM after the 72 KB PRG cache and 12 KB LUTs.
+  - **macOS AArch64**: `speed` **`33,608 B` (1.53× Rust)**, `--opt=size` **`30,656 B` (1.39× Rust, −84.4% vs initial `196.6 KB`!)**.
+- The sole remaining gap to match/beat Rust `-O` (`22.0 KB`) is **cross-block (function-wide) register allocation**: `ldr*`+`str*` for cross-block / loop-carried locals is now **47.8%** of AArch64 (`3,665 / 7,664` insts) and **44.4%** of ARM32 (`3,768 / 8,493` insts). Pinning hot loop variables in callee-saved registers across basic blocks will push AArch64 into `~20–22 KB` (at or below Rust `-O`) and ARM32 into `~18–20 KB`!
 
 ---
 
@@ -62,7 +60,7 @@ Comparing `aun build --release synth-aun/pico2_arm.aun` against the original har
 | **Total SRAM data** | **~320 KB** | **333,820 B (326.0 KB)** | **OK** |
 | Famicom PRG bank cache (Core 1) | 72 KB | (reserved: 72.0 KB) | — |
 | Lookup tables | ~10 KB | 12.0 KB (in Flash/ROM or SRAM) | OK |
-| **Sound core code (placed in 0-wait SRAM)** | **~15–25 KB** | **40,252 B (39.3 KB)** via `#[space(SramCode, recursive)]` + `#[cold]` init | **Fits** — leaves **~82.7 KB** for Core 1 / PIO / ΣΔ |
+| **Sound core code (placed in 0-wait SRAM)** | **~15–25 KB** | **28,488 B (27.8 KB)** via `#[space(SramCode, recursive)]` + `#[cold]` init | **Fits** — leaves **~73.2 KB** in main 512 KB SRAM (incl. 12 KB LUTs) |
 | Uchiguri state frame (`ScratchX` 4,096 B) | ≤ 4 KB | **404 B** (down from 4,364 B, **−90.7%**) | **Excellent** (10% of `ScratchX`) |
 | Proven max hardware stack | — | **156 B** | **Excellent** |
 
