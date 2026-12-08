@@ -48,6 +48,12 @@ pub volatile static mut PLL_SYS_PWR: u32       @ 0x40050004;
 pub volatile static mut PLL_SYS_FBDIV: u32     @ 0x40050008;
 pub volatile static mut PLL_SYS_PRIM: u32      @ 0x4005000C;
 
+// PLL_USB (0x4005_8000): 12 MHz * 100 / 5 / 5 = 48 MHz
+pub volatile static mut PLL_USB_CS: u32        @ 0x40058000;
+pub volatile static mut PLL_USB_PWR: u32       @ 0x40058004;
+pub volatile static mut PLL_USB_FBDIV: u32     @ 0x40058008;
+pub volatile static mut PLL_USB_PRIM: u32      @ 0x4005800C;
+
 // CLOCKS (0x4001_0000)
 pub volatile static mut CLK_REF_CTRL: u32      @ 0x40010030;
 pub volatile static mut CLK_REF_SELECTED: u32  @ 0x40010038;
@@ -55,6 +61,8 @@ pub volatile static mut CLK_SYS_CTRL: u32      @ 0x4001003C;
 pub volatile static mut CLK_SYS_DIV: u32       @ 0x40010040;
 pub volatile static mut CLK_SYS_SELECTED: u32  @ 0x40010044;
 pub volatile static mut CLK_PERI_CTRL: u32     @ 0x40010048;
+pub volatile static mut CLK_USB_CTRL: u32      @ 0x40010054;
+pub volatile static mut CLK_USB_DIV: u32       @ 0x40010058;
 
 // IO_BANK0 (0x4002_8000): GPIO n CTRL is at 0x4002_8004 + n * 8
 pub volatile static mut IO_BANK0_REGS: [u32; 96]  @ 0x40028000;
@@ -76,7 +84,20 @@ pub volatile static mut SCB_VTOR: u32          @ 0xE000ED08;
 
 // PWM (0x400A_8000): Slice n registers at base + n * 0x14 (5 x u32)
 //   +0 CSR, +1 DIV, +2 CTR, +3 CC, +4 TOP
-// Slice 8 (GPIO 32/33): 0x400A_80A0, Slice 9 (GPIO 34/35): 0x400A_80B4
+// Slice 1 (GPIO 2/3, Pico 2 eval): 0x400A_8014, Slice 2 (GPIO 4/5): 0x400A_8028
+pub volatile static mut PWM_SLICE1_CSR: u32    @ 0x400A8014;
+pub volatile static mut PWM_SLICE1_DIV: u32    @ 0x400A8018;
+pub volatile static mut PWM_SLICE1_CTR: u32    @ 0x400A801C;
+pub volatile static mut PWM_SLICE1_CC: u32     @ 0x400A8020;
+pub volatile static mut PWM_SLICE1_TOP: u32    @ 0x400A8024;
+
+pub volatile static mut PWM_SLICE2_CSR: u32    @ 0x400A8028;
+pub volatile static mut PWM_SLICE2_DIV: u32    @ 0x400A802C;
+pub volatile static mut PWM_SLICE2_CTR: u32    @ 0x400A8030;
+pub volatile static mut PWM_SLICE2_CC: u32     @ 0x400A8034;
+pub volatile static mut PWM_SLICE2_TOP: u32    @ 0x400A8038;
+
+// Slice 8 (GPIO 32/33, RP2350B): 0x400A_80A0, Slice 9 (GPIO 34/35): 0x400A_80B4
 pub volatile static mut PWM_SLICE8_CSR: u32    @ 0x400A80A0;
 pub volatile static mut PWM_SLICE8_DIV: u32    @ 0x400A80A4;
 pub volatile static mut PWM_SLICE8_CTR: u32    @ 0x400A80A8;
@@ -136,7 +157,9 @@ const RESET_IO_BANK0_BIT: u32   = 1u32 << 6u32;
 const RESET_PADS_BANK0_BIT: u32 = 1u32 << 9u32;
 const RESET_PIO0_BIT: u32       = 1u32 << 11u32;
 const RESET_PLL_SYS_BIT: u32    = 1u32 << 14u32;
+const RESET_PLL_USB_BIT: u32    = 1u32 << 15u32;
 const RESET_PWM_BIT: u32        = 1u32 << 16u32;
+const RESET_USBCTRL_BIT: u32    = 1u32 << 28u32;
 
 // ---------------------------------------------------------------------------
 // Clock Bring-Up: 12 MHz XOSC -> PLL_SYS 150 MHz (12 * 125 / 5 / 2)
@@ -222,4 +245,45 @@ pub fn init_peripherals_msx() {
         PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0021u32;
         IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pico 2 (RP2350A) Evaluation Board: 48 MHz PLL_USB + GPIO 2/3/4 PWM + LED 25
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn init_usb_clock_48mhz() {
+    RESETS_RESET = RESETS_RESET & (RESET_PLL_USB_BIT ^ 0xFFFF_FFFFu32);
+    while (RESETS_RESET_DONE & RESET_PLL_USB_BIT) == 0u32 {}
+
+    // VCO = 12 MHz * 100 = 1200 MHz, POSTDIV1=5, POSTDIV2=5 -> 48 MHz
+    PLL_USB_PWR = 0x0000_002Du32;
+    PLL_USB_CS = 1u32;
+    PLL_USB_FBDIV = 100u32;
+    PLL_USB_PWR = 0x0000_0008u32;
+    while (PLL_USB_CS & 0x8000_0000u32) == 0u32 {}
+    PLL_USB_PRIM = (5u32 << 16u32) | (5u32 << 12u32);
+    PLL_USB_PWR = 0u32;
+
+    // CLK_USB: ENABLE (bit 11), AUXSRC = 0 (PLL_USB), DIV = 1.0
+    CLK_USB_DIV = 0x0001_0000u32;
+    CLK_USB_CTRL = 0x0000_0800u32;
+}
+
+#[cold]
+pub fn init_peripherals_pico2_eval() {
+    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PWM_BIT | RESET_USBCTRL_BIT;
+    RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
+    while (RESETS_RESET_DONE & mask) != mask {}
+
+    // 3-ch Sigma-Delta PWM audio on Pico 2 GPIO 2 (L: PWM1A), GPIO 3 (R: PWM1B), GPIO 4 (Mono: PWM2A)
+    for pin in 2u32..5u32 {
+        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0021u32; // Output, 8mA drive, fast slew, ISO=0
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;   // FUNCSEL = 4 (PWM)
+    }
+
+    // On-board status LED (GPIO 25) -> SIO output
+    PADS_BANK0_REGS[26u32] = 0x0000_0056u32;
+    IO_BANK0_REGS[51u32] = 5u32;
+    SIO_GPIO_OE_SET = 1u32 << 25u32;
+    SIO_GPIO_OUT_CLR = 1u32 << 25u32;
 }

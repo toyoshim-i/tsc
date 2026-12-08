@@ -1,0 +1,631 @@
+// Raspberry Pi Pico 2 (RP2350A) USB-MIDI 1.0 Device + SysEx Burst Engine.
+//
+// Runs on Core 1 (polled, zero-XIP) and pushes Sound Block writes ($000..$1FF)
+// into a lock-free SPSC ring drained by Core 0 at 1.5 kHz (every 32 samples).
+//
+// Supported USB-MIDI features:
+// 1. Standard Class-Compliant USB-MIDI 1.0 (EP0 enumeration + EP1 Bulk OUT 64 B)
+//    - Note On (0x9n), Note Off (0x8n), CC (0xBn: Vol/Pan/Mod/Cutoff/Send/AllNotesOff),
+//      Program Change (0xCn), Pitch Bend (0xEn) -> 16-ch router matching crates/tsc-vst
+// 2. SysEx Burst Protocol (F0 7D <cmd> ... F7):
+//    - Cmd 0x01: Burst register writes: repeating 4-byte tuples
+//                [off_lo7, off_hi7, val_lo4, val_hi4] -> Sound reg (off_lo7 | off_hi7<<7)
+//    - Cmd 0x02: High-speed 7-to-8 bit packed bulk memory upload to DATA port:
+//                [target(0..3), addr0..3 (4x7bit), (msb_mask, b0..b6)*]
+//    - Cmd 0x03: System control (0x00 = chip reset, 0x01 = load built-in test sine patch)
+
+use super::core;
+use super::rp2350b_hw::{
+    SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR, SIO_GPIO_OUT_CLR, SIO_GPIO_OUT_SET,
+};
+use super::tables::SINT;
+
+// ---------------------------------------------------------------------------
+// RP2350 USB Device Controller MMIO (USBCTRL_REGS @ 0x5011_0000, DPSRAM @ 0x5010_0000)
+// ---------------------------------------------------------------------------
+volatile static mut USB_ADDR_ENDP: u32       @ 0x50110000;
+volatile static mut USB_MAIN_CTRL: u32       @ 0x50110040;
+volatile static mut USB_SIE_CTRL: u32        @ 0x5011004C;
+volatile static mut USB_SIE_STATUS: u32      @ 0x50110050;
+volatile static mut USB_BUFF_STATUS: u32     @ 0x50110058;
+volatile static mut USB_MUXING: u32          @ 0x50110074;
+volatile static mut USB_PWR: u32             @ 0x50110078;
+
+// USB DPSRAM (4 KiB):
+//   0x000..0x007 : Setup packet (8 bytes)
+//   0x008..0x07F : EP1..EP15 control registers
+//   0x080..0x0FF : EP0..EP15 buffer control registers
+//   0x100..0x13F : EP0 shared 64-byte data buffer
+//   0x180..0x1BF : EP1 OUT 64-byte bulk buffer
+volatile static mut USB_DPSRAM_U8: [u8; 512]   @ 0x50100000;
+volatile static mut USB_DPSRAM_U32: [u32; 128] @ 0x50100000;
+
+// DPSRAM word indices (byte_offset / 4)
+const IDX_EP1_OUT_CTRL: u32     = 3u32;  // 0x00C (EP1 OUT endpoint ctrl)
+const IDX_EP0_IN_BUF_CTRL: u32  = 32u32; // 0x080
+const IDX_EP0_OUT_BUF_CTRL: u32 = 33u32; // 0x084
+const IDX_EP1_OUT_BUF_CTRL: u32 = 35u32; // 0x08C
+
+const USB_BUF_FULL: u32  = 1u32 << 15u32;
+const USB_BUF_AVAIL: u32 = 1u32 << 10u32;
+const USB_BUF_PID1: u32  = 1u32 << 13u32;
+
+// ---------------------------------------------------------------------------
+// Standard USB-MIDI 1.0 Descriptors (AudioControl + MIDIStreaming, EP1 OUT)
+// ---------------------------------------------------------------------------
+const DESC_DEVICE: [u8; 18] = [
+    18u8, 0x01u8, 0x10u8, 0x01u8, // bLength, DEVICE, USB 1.10
+    0x00u8, 0x00u8, 0x00u8, 64u8, // Class/Sub/Proto at interface, MaxPacket0=64
+    0xC0u8, 0x16u8, 0x16u8, 0x16u8, // VID=0x16C0 (V-USB/open), PID=0x1616 (TSC-16 Eval)
+    0x00u8, 0x01u8, 0x01u8, 0x02u8, 0x00u8, 0x01u8, // bcdDevice 1.0, iMfr=1, iProd=2, 1 cfg
+];
+
+// Config (9) + AC Iface (9) + CS AC (9) + MS Iface (9) + CS MS (7) +
+// Emb MIDI IN Jack (6) + Ext MIDI OUT Jack (9) + EP1 Bulk OUT (9) + CS EP1 (5) = 72 bytes
+const DESC_CONFIG: [u8; 72] = [
+    // Configuration Descriptor (9)
+    9u8, 0x02u8, 72u8, 0u8, 2u8, 1u8, 0u8, 0x80u8, 100u8,
+    // Interface 0: AudioControl (9)
+    9u8, 0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0x01u8, 0x00u8, 0u8,
+    // Class-Specific AC Interface Header (9)
+    9u8, 0x24u8, 0x01u8, 0x00u8, 0x01u8, 9u8, 0u8, 1u8, 1u8,
+    // Interface 1: MIDIStreaming (9)
+    9u8, 0x04u8, 1u8, 0u8, 1u8, 0x01u8, 0x03u8, 0x00u8, 0u8,
+    // Class-Specific MS Interface Header (7)
+    7u8, 0x24u8, 0x01u8, 0x00u8, 0x01u8, 29u8, 0u8,
+    // MIDI IN Jack (Embedded, ID=1) (6)
+    6u8, 0x24u8, 0x02u8, 0x01u8, 1u8, 0u8,
+    // MIDI OUT Jack (External, ID=2, linked to Jack 1) (9)
+    9u8, 0x24u8, 0x03u8, 0x02u8, 2u8, 1u8, 1u8, 1u8, 0u8,
+    // Standard Bulk OUT Endpoint 1 (64 B) (9)
+    9u8, 0x05u8, 0x01u8, 0x02u8, 64u8, 0u8, 0u8, 0u8, 0u8,
+    // Class-Specific MS Bulk OUT Endpoint (5)
+    5u8, 0x25u8, 0x01u8, 1u8, 1u8,
+];
+
+const DESC_STR0: [u8; 4] = [4u8, 0x03u8, 0x09u8, 0x04u8]; // en-US
+const DESC_STR_MFR: [u8; 14] = [
+    14u8, 0x03u8,
+    0x54u8, 0u8, 0x53u8, 0u8, 0x43u8, 0u8, 0x2Du8, 0u8, 0x31u8, 0u8, 0x36u8, 0u8, // "TSC-16"
+];
+const DESC_STR_PROD: [u8; 24] = [
+    24u8, 0x03u8,
+    0x54u8, 0u8, 0x53u8, 0u8, 0x43u8, 0u8, 0x2Du8, 0u8, 0x31u8, 0u8, 0x36u8, 0u8,
+    0x20u8, 0u8, 0x45u8, 0u8, 0x76u8, 0u8, 0x61u8, 0u8, 0x6Cu8, 0u8, // "TSC-16 Eval"
+];
+
+// ---------------------------------------------------------------------------
+// Lock-Free SPSC Ring Buffer (Core 1 -> Core 0 Sound Register Writes, 1024 entries)
+// ---------------------------------------------------------------------------
+static mut SPSC_OFF: [u16; 1024];
+static mut SPSC_VAL: [u8; 1024];
+volatile static mut SPSC_HEAD: u32 = 0u32;
+volatile static mut SPSC_TAIL: u32 = 0u32;
+volatile static mut PENDING_RESET: u8 = 0u8; // 1 = reset, 2 = reset + load test patch
+
+// USB & SysEx parser state (Core 1 owned)
+static mut USB_PENDING_ADDR: u8 = 0u8;
+static mut USB_CONFIGURED: bool = false;
+static mut EP1_OUT_PID: u8 = 0u8;
+static mut EP0_TX_REM: u8 = 0u8;
+static mut EP0_TX_OFF: u8 = 0u8;
+static mut EP0_TX_PID: u8 = 1u8;
+
+// SysEx streaming state
+static mut SYSEX_ACTIVE: bool = false;
+static mut SYSEX_HDR_POS: u8 = 0u8; // 0=expect 0x7D, 1=expect cmd, 2=payload
+static mut SYSEX_CMD: u8 = 0u8;
+static mut SYSEX_BUF: [u8; 8];
+static mut SYSEX_BLEN: u8 = 0u8;
+static mut SYSEX_ADDR_GOT: u8 = 0u8;
+static mut SYSEX_BULK_ADDR: u32 = 0u32;
+static mut SYSEX_PACK_POS: u8 = 0u8;
+static mut SYSEX_PACK_MSB: u8 = 0u8;
+
+// 16-ch MIDI state (matching crates/tsc-vst router)
+static mut MIDI_CUR_NOTE: [u8; 16];
+
+// ---------------------------------------------------------------------------
+// Built-In Test Sine Patch Loader (Immediate Sound Out-of-the-Box)
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn load_builtin_test_patch() {
+    // 1. Write 1024-sample 16-bit sine wave into PCM offset 0 (2048 bytes)
+    core::chip_write_reg(0x053u16, 0u8); // DATA_TGT = PCM
+    core::chip_write_reg(0x050u16, 0u8);
+    core::chip_write_reg(0x051u16, 0u8);
+    core::chip_write_reg(0x052u16, 0u8);
+    for i in 0u16..1024u16 {
+        let s: i16 = SINT[(i >> 2u16) as u8];
+        let u: u16 = s as u16;
+        core::chip_write_reg(0x054u16, (u & 0xFFu16) as u8);
+        core::chip_write_reg(0x054u16, (u >> 8u16) as u8);
+    }
+
+    // 2. Write Sample Table entry 0: START=0, LOOP_START=0, LOOP_END=2048, RATE=450560 (440*1024), FLAGS=Loop|16bit (5)
+    core::chip_write_reg(0x053u16, 1u8); // DATA_TGT = Sample Table
+    core::chip_write_reg(0x050u16, 0u8);
+    core::chip_write_reg(0x051u16, 0u8);
+    core::chip_write_reg(0x052u16, 0u8);
+    // START (0), LOOP_START (0)
+    for _z in 0u8..8u8 { core::chip_write_reg(0x054u16, 0u8); }
+    // LOOP_END = 2048 (0x00000800 LE)
+    core::chip_write_reg(0x054u16, 0x00u8);
+    core::chip_write_reg(0x054u16, 0x08u8);
+    core::chip_write_reg(0x054u16, 0x00u8);
+    core::chip_write_reg(0x054u16, 0x00u8);
+    // RATE = 450560 = 0x06E000 (24-bit LE)
+    core::chip_write_reg(0x054u16, 0x00u8);
+    core::chip_write_reg(0x054u16, 0xE0u8);
+    core::chip_write_reg(0x054u16, 0x06u8);
+    // FLAGS = 0x05 (bit0 Loop | bit2 16-bit)
+    core::chip_write_reg(0x054u16, 0x05u8);
+
+    // 3. Write Patch 0 (65 bytes): clean sine with fast attack, medium decay/release, gentle reverb send
+    core::chip_write_reg(0x053u16, 2u8); // DATA_TGT = Patch Table
+    core::chip_write_reg(0x050u16, 0u8);
+    core::chip_write_reg(0x051u16, 0u8);
+    core::chip_write_reg(0x052u16, 0u8);
+    core::chip_write_reg(0x054u16, 0u8);   // SAMPLE = 0
+    core::chip_write_reg(0x054u16, 8u8);   // LEVEL = 8 (slight headroom)
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_CUTOFF lo
+    core::chip_write_reg(0x054u16, 0x70u8); // FILTER_CUTOFF hi
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_MODE = Through
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_KEYTRACK
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_RESO
+    core::chip_write_reg(0x054u16, 0u8);   // PAN = center
+    core::chip_write_reg(0x054u16, 40u8);  // SEND = 40
+    core::chip_write_reg(0x054u16, 0u8);   // PORTA_TIME
+    core::chip_write_reg(0x054u16, 0u8);   // PORTA_MODE
+    for _l in 0u8..5u8 { core::chip_write_reg(0x054u16, 0u8); } // LFO off
+    // EG0: TIME=[0, 4, 32, 0, 28], LEVEL=[0, 127, 96, 96, 0], KS=0
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 4u8);
+    core::chip_write_reg(0x054u16, 32u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 28u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 127u8);
+    core::chip_write_reg(0x054u16, 96u8);
+    core::chip_write_reg(0x054u16, 96u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    // EG1 & EG2 unused (22 bytes)
+    for _e in 0u8..22u8 { core::chip_write_reg(0x054u16, 0u8); }
+    // Slot 0: EG0 -> Volume (dest=1), depth=127; Slots 1..7 unused (0xC0, 0)
+    core::chip_write_reg(0x054u16, 0x01u8);
+    core::chip_write_reg(0x054u16, 127u8);
+    for _s in 1u8..8u8 {
+        core::chip_write_reg(0x054u16, 0xC0u8);
+        core::chip_write_reg(0x054u16, 0u8);
+    }
+
+    // Light default reverb
+    core::chip_write_reg(0x041u16, 48u8); // REV_LEVEL
+    core::chip_write_reg(0x042u16, 56u8); // REV_TIME
+    core::chip_write_reg(0x043u16, 40u8); // REV_DAMP
+}
+
+// ---------------------------------------------------------------------------
+// Core 0 Helper: Drain SPSC Ring & Handle Pending Reset Commands
+// ---------------------------------------------------------------------------
+#[hot]
+pub fn spsc_drain_to_core() {
+    let rst: u8 = PENDING_RESET;
+    if rst != 0u8 {
+        PENDING_RESET = 0u8;
+        core::chip_reset();
+        if rst == 2u8 {
+            load_builtin_test_patch();
+        }
+    }
+    let mut tail: u32 = SPSC_TAIL;
+    let head: u32 = SPSC_HEAD;
+    while tail != head {
+        let idx: u16 = (tail & 0x3FFu32) as u16;
+        core::chip_write_reg(SPSC_OFF[idx], SPSC_VAL[idx]);
+        tail = tail +% 1u32;
+    }
+    SPSC_TAIL = tail;
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Helpers: SPSC Push, MIDI 16-ch Router, & SysEx Burst Decoder
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+fn spsc_push_reg(offset: u16, val: u8) {
+    let head: u32 = SPSC_HEAD;
+    let next: u32 = head +% 1u32;
+    // Spin briefly if ring is full (backpressure during 256 KB SysEx PCM upload)
+    while (next -% SPSC_TAIL) > 1024u32 {}
+    let idx: u16 = (head & 0x3FFu32) as u16;
+    SPSC_OFF[idx] = offset;
+    SPSC_VAL[idx] = val;
+    SPSC_HEAD = next;
+}
+
+#[space(SramCode)]
+fn handle_sysex_byte(b: u8) {
+    if b == 0xF0u8 {
+        SYSEX_ACTIVE = true;
+        SYSEX_HDR_POS = 0u8;
+        SYSEX_BLEN = 0u8;
+        SYSEX_ADDR_GOT = 0u8;
+        SYSEX_PACK_POS = 0u8;
+        return;
+    }
+    if b == 0xF7u8 {
+        SYSEX_ACTIVE = false;
+        return;
+    }
+    if !SYSEX_ACTIVE || (b & 0x80u8) != 0u8 {
+        return;
+    }
+
+    if SYSEX_HDR_POS == 0u8 {
+        if b == 0x7Du8 {
+            SYSEX_HDR_POS = 1u8;
+        } else {
+            SYSEX_ACTIVE = false;
+        }
+        return;
+    }
+    if SYSEX_HDR_POS == 1u8 {
+        SYSEX_CMD = b;
+        SYSEX_HDR_POS = 2u8;
+        return;
+    }
+
+    match SYSEX_CMD {
+        1u8 => {
+            // Cmd 0x01: Burst register writes [off_lo7, off_hi7, val_lo4, val_hi4]
+            SYSEX_BUF[SYSEX_BLEN] = b;
+            SYSEX_BLEN = SYSEX_BLEN +% 1u8;
+            if SYSEX_BLEN >= 4u8 {
+                let off: u16 = (SYSEX_BUF[0u8] as u16) | (((SYSEX_BUF[1u8] & 3u8) as u16) << 7u16);
+                let val: u8 = (SYSEX_BUF[2u8] & 0x0Fu8) | ((SYSEX_BUF[3u8] & 0x0Fu8) << 4u8);
+                spsc_push_reg(off, val);
+                SYSEX_BLEN = 0u8;
+            }
+        },
+        2u8 => {
+            // Cmd 0x02: 7->8 bit packed bulk DATA port upload
+            // Header: [target(0..3), a0(7b), a1(7b), a2(7b), a3(7b)]
+            if SYSEX_ADDR_GOT == 0u8 {
+                spsc_push_reg(0x053u16, b & 3u8); // DATA_TGT
+                SYSEX_BULK_ADDR = 0u32;
+                SYSEX_ADDR_GOT = 1u8;
+            } else if SYSEX_ADDR_GOT <= 4u8 {
+                let sh: u32 = ((SYSEX_ADDR_GOT -% 1u8) as u32) *% 7u32;
+                SYSEX_BULK_ADDR = SYSEX_BULK_ADDR | ((b as u32) << sh);
+                SYSEX_ADDR_GOT = SYSEX_ADDR_GOT +% 1u8;
+                if SYSEX_ADDR_GOT == 5u8 {
+                    spsc_push_reg(0x050u16, (SYSEX_BULK_ADDR & 0xFFu32) as u8);
+                    spsc_push_reg(0x051u16, ((SYSEX_BULK_ADDR >> 8u32) & 0xFFu32) as u8);
+                    spsc_push_reg(0x052u16, ((SYSEX_BULK_ADDR >> 16u32) & 0xFFu32) as u8);
+                }
+            } else {
+                // 7->8 bit unpack: first byte is MSB mask (bits 0..6 for next 7 data bytes)
+                if SYSEX_PACK_POS == 0u8 {
+                    SYSEX_PACK_MSB = b;
+                    SYSEX_PACK_POS = 1u8;
+                } else {
+                    let bit: u8 = (SYSEX_PACK_MSB >> (SYSEX_PACK_POS -% 1u8)) & 1u8;
+                    spsc_push_reg(0x054u16, b | (bit << 7u8));
+                    if SYSEX_PACK_POS >= 7u8 {
+                        SYSEX_PACK_POS = 0u8;
+                    } else {
+                        SYSEX_PACK_POS = SYSEX_PACK_POS +% 1u8;
+                    }
+                }
+            }
+        },
+        3u8 => {
+            // Cmd 0x03: System control (0=reset, 1=reset + load built-in test patch)
+            if b == 0u8 { PENDING_RESET = 1u8; }
+            else if b == 1u8 { PENDING_RESET = 2u8; }
+            SYSEX_ACTIVE = false;
+        },
+        _ => {},
+    }
+}
+
+#[space(SramCode)]
+fn handle_usb_midi_packet(cin: u8, b0: u8, b1: u8, b2: u8) {
+    let ch: u8 = b0 & 0x0Fu8;
+    let vbase: u16 = 0x100u16 +% ((ch as u16) << 4u16);
+
+    match cin {
+        0x04u8 => {
+            // SysEx start or continue (3 bytes)
+            handle_sysex_byte(b0);
+            handle_sysex_byte(b1);
+            handle_sysex_byte(b2);
+        },
+        0x05u8 => { handle_sysex_byte(b0); },
+        0x06u8 => { handle_sysex_byte(b0); handle_sysex_byte(b1); },
+        0x07u8 => { handle_sysex_byte(b0); handle_sysex_byte(b1); handle_sysex_byte(b2); },
+        0x08u8 => {
+            // Note Off
+            if MIDI_CUR_NOTE[ch] == b1 {
+                spsc_push_reg(vbase, 0x00u8); // KEY off
+                MIDI_CUR_NOTE[ch] = 255u8;
+            }
+        },
+        0x09u8 => {
+            // Note On (vel == 0 -> Note Off)
+            if b2 == 0u8 {
+                if MIDI_CUR_NOTE[ch] == b1 {
+                    spsc_push_reg(vbase, 0x00u8);
+                    MIDI_CUR_NOTE[ch] = 255u8;
+                }
+            } else {
+                MIDI_CUR_NOTE[ch] = b1;
+                spsc_push_reg(vbase +% 2u16, 0u8); // PITCH lo
+                spsc_push_reg(vbase +% 3u16, b1);  // PITCH hi (MIDI note)
+                spsc_push_reg(vbase +% 4u16, b2);  // VOLUME = velocity
+                spsc_push_reg(vbase, 0x80u8);      // KEY on
+            }
+        },
+        0x0Bu8 => {
+            // Control Change
+            match b1 {
+                1u8 => { spsc_push_reg(vbase +% 10u16, b2); },                      // CC1 Mod -> LFO_AMP
+                7u8 => { spsc_push_reg(vbase +% 4u16, b2); },                       // CC7 Volume
+                10u8 => { spsc_push_reg(vbase +% 5u16, (b2 -% 64u8)); },            // CC10 Pan (-64..+63)
+                74u8 => { spsc_push_reg(vbase +% 6u16, (b2 -% 64u8)); },            // CC74 Cutoff offset
+                91u8 => { spsc_push_reg(vbase +% 7u16, b2); },                      // CC91 Reverb Send
+                123u8 => { spsc_push_reg(vbase, 0x00u8); MIDI_CUR_NOTE[ch] = 255u8; }, // All Notes Off
+                _ => {},
+            }
+        },
+        0x0Cu8 => {
+            // Program Change -> PATCH (0..63)
+            spsc_push_reg(vbase +% 1u16, b1 as| u8 in 0..=63);
+        },
+        0x0Eu8 => {
+            // Pitch Bend (+/- 2 semitones = +/- 512 units)
+            let raw14: i32 = ((b1 as i32) | ((b2 as i32) << 7i32)) -% 8192i32;
+            let bend: i16 = (raw14 >> 4i32) as i16;
+            let u: u16 = bend as u16;
+            spsc_push_reg(vbase +% 8u16, (u & 0xFFu16) as u8);
+            spsc_push_reg(vbase +% 9u16, (u >> 8u16) as u8);
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RP2350 USB Device Controller Driver (EP0 Control + EP1 Bulk OUT)
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+fn usb_ep0_send_chunk(src_kind: u8, total_len: u8, offset: u8) {
+    let mut n: u8 = total_len -% offset;
+    if n > 64u8 { n = 64u8; }
+    for i in 0u8..n {
+        let idx: u8 = offset +% i;
+        let byte: u8 = match src_kind {
+            1u8 => DESC_DEVICE[idx],
+            2u8 => DESC_CONFIG[idx],
+            3u8 => DESC_STR0[idx],
+            4u8 => DESC_STR_MFR[idx],
+            5u8 => DESC_STR_PROD[idx],
+            _ => 0u8,
+        };
+        USB_DPSRAM_U8[0x100u16 +% (i as u16)] = byte;
+    }
+    let pid: u32 = if EP0_TX_PID != 0u8 { USB_BUF_PID1 } else { 0u32 };
+    EP0_TX_PID = EP0_TX_PID ^ 1u8;
+    USB_DPSRAM_U32[IDX_EP0_IN_BUF_CTRL] = (n as u32) | USB_BUF_FULL | USB_BUF_AVAIL | pid;
+}
+
+#[space(SramCode)]
+fn usb_ep0_ack_zlp() {
+    USB_DPSRAM_U32[IDX_EP0_IN_BUF_CTRL] = USB_BUF_FULL | USB_BUF_AVAIL | USB_BUF_PID1;
+}
+
+#[space(SramCode)]
+fn usb_arm_ep1_out() {
+    let pid: u32 = if EP1_OUT_PID != 0u8 { USB_BUF_PID1 } else { 0u32 };
+    EP1_OUT_PID = EP1_OUT_PID ^ 1u8;
+    USB_DPSRAM_U32[IDX_EP1_OUT_BUF_CTRL] = 64u32 | USB_BUF_AVAIL | pid;
+}
+
+#[cold]
+pub fn init_usb_midi() {
+    SPSC_HEAD = 0u32;
+    SPSC_TAIL = 0u32;
+    PENDING_RESET = 0u8;
+    USB_PENDING_ADDR = 0u8;
+    USB_CONFIGURED = false;
+    EP1_OUT_PID = 0u8;
+    SYSEX_ACTIVE = false;
+    for ch in 0u8..16u8 { MIDI_CUR_NOTE[ch] = 255u8; }
+
+    // Clear USB DPSRAM
+    for i in 0u32..128u32 { USB_DPSRAM_U32[i] = 0u32; }
+
+    // Route USB PHY to controller, override VBUS detect, enable device controller
+    USB_MUXING = 0x0000_0009u32;    // TO_PHY | SOFTCON
+    USB_PWR = 0x0000_000Cu32;       // VBUS_DETECT | VBUS_DETECT_OVERRIDE_EN
+    USB_MAIN_CTRL = 0x0000_0001u32; // CONTROLLER_EN (device mode)
+    USB_SIE_CTRL = 0x2001_0000u32;  // EP0_INT_1BUF | PULLUP_EN (D+ 1.5k pull-up)
+}
+
+#[space(SramCode)]
+fn usb_handle_setup() {
+    let req: u8 = USB_DPSRAM_U8[1u16];
+    let val_lo: u8 = USB_DPSRAM_U8[2u16];
+    let val_hi: u8 = USB_DPSRAM_U8[3u16];
+    let wlen: u16 = (USB_DPSRAM_U8[6u16] as u16) | ((USB_DPSRAM_U8[7u16] as u16) << 8u16);
+    EP0_TX_PID = 1u8;
+
+    match req {
+        5u8 => {
+            // SET_ADDRESS: apply after status ZLP completes
+            USB_PENDING_ADDR = val_lo & 0x7Fu8;
+            usb_ep0_ack_zlp();
+        },
+        6u8 => {
+            // GET_DESCRIPTOR
+            if val_hi == 1u8 {
+                let n: u8 = if wlen < 18u16 { wlen as u8 } else { 18u8 };
+                EP0_TX_REM = 0u8;
+                usb_ep0_send_chunk(1u8, n, 0u8);
+            } else if val_hi == 2u8 {
+                let n: u8 = if wlen < 72u16 { wlen as u8 } else { 72u8 };
+                if n > 64u8 {
+                    EP0_TX_REM = n -% 64u8;
+                    EP0_TX_OFF = 64u8;
+                } else {
+                    EP0_TX_REM = 0u8;
+                }
+                usb_ep0_send_chunk(2u8, n, 0u8);
+            } else if val_hi == 3u8 {
+                if val_lo == 0u8 {
+                    usb_ep0_send_chunk(3u8, 4u8, 0u8);
+                } else if val_lo == 1u8 {
+                    let n: u8 = if wlen < 14u16 { wlen as u8 } else { 14u8 };
+                    usb_ep0_send_chunk(4u8, n, 0u8);
+                } else {
+                    let n: u8 = if wlen < 24u16 { wlen as u8 } else { 24u8 };
+                    usb_ep0_send_chunk(5u8, n, 0u8);
+                }
+                EP0_TX_REM = 0u8;
+            } else {
+                usb_ep0_ack_zlp();
+            }
+            // Arm EP0 OUT for host status ZLP
+            USB_DPSRAM_U32[IDX_EP0_OUT_BUF_CTRL] = USB_BUF_AVAIL | USB_BUF_PID1;
+        },
+        9u8 => {
+            // SET_CONFIGURATION: enable EP1 Bulk OUT (buffer at DPSRAM 0x180)
+            USB_CONFIGURED = true;
+            EP1_OUT_PID = 0u8;
+            USB_DPSRAM_U32[IDX_EP1_OUT_CTRL] = (1u32 << 31u32) | (2u32 << 26u32) | 0x0180u32;
+            usb_arm_ep1_out();
+            usb_ep0_ack_zlp();
+            SIO_GPIO_OUT_SET = 1u32 << 25u32; // Turn on Pico 2 LED when enumerated
+        },
+        _ => {
+            usb_ep0_ack_zlp();
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Main Loop: Zero-XIP USB-MIDI Polling
+// ---------------------------------------------------------------------------
+#[space(SramCode, recursive)]
+pub fn core1_usb_midi_loop() {
+    loop {
+        let sie: u32 = USB_SIE_STATUS;
+        if (sie & (1u32 << 19u32)) != 0u32 {
+            // BUS_RESET
+            USB_SIE_STATUS = 1u32 << 19u32;
+            USB_ADDR_ENDP = 0u32;
+            USB_PENDING_ADDR = 0u8;
+            USB_CONFIGURED = false;
+            SIO_GPIO_OUT_CLR = 1u32 << 25u32;
+        }
+        if (sie & (1u32 << 17u32)) != 0u32 {
+            // SETUP_REC
+            USB_SIE_STATUS = 1u32 << 17u32;
+            usb_handle_setup();
+        }
+
+        let bs: u32 = USB_BUFF_STATUS;
+        if (bs & 1u32) != 0u32 {
+            // EP0 IN complete
+            USB_BUFF_STATUS = 1u32;
+            if USB_PENDING_ADDR != 0u8 {
+                USB_ADDR_ENDP = USB_PENDING_ADDR as u32;
+                USB_PENDING_ADDR = 0u8;
+            } else if EP0_TX_REM != 0u8 {
+                let rem: u8 = EP0_TX_REM;
+                EP0_TX_REM = 0u8;
+                usb_ep0_send_chunk(2u8, EP0_TX_OFF +% rem, EP0_TX_OFF);
+            }
+        }
+        if (bs & 2u32) != 0u32 {
+            // EP0 OUT complete (status ZLP)
+            USB_BUFF_STATUS = 2u32;
+        }
+        if (bs & (1u32 << 3u32)) != 0u32 {
+            // EP1 OUT Bulk USB-MIDI packet received (at DPSRAM 0x180)
+            USB_BUFF_STATUS = 1u32 << 3u32;
+            let len: u16 = (USB_DPSRAM_U32[IDX_EP1_OUT_BUF_CTRL] & 0x3FFu32) as u16;
+            let mut pos: u16 = 0u16;
+            while (pos +% 4u16) <= len {
+                let base: u16 = 0x180u16 +% pos;
+                let hdr: u8 = USB_DPSRAM_U8[base];
+                let cin: u8 = hdr & 0x0Fu8;
+                let b0: u8 = USB_DPSRAM_U8[base +% 1u16];
+                let b1: u8 = USB_DPSRAM_U8[base +% 2u16];
+                let b2: u8 = USB_DPSRAM_U8[base +% 3u16];
+                handle_usb_midi_packet(cin, b0, b1, b2);
+                pos = pos +% 4u16;
+            }
+            usb_arm_ep1_out();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+pub fn core1_trampoline() {
+    unsafe {
+        asm!(
+            "movw r9, #0x1000\nmovt r9, #0x2008",
+            clobbers(r0)
+        );
+    }
+    core1_usb_midi_loop();
+}
+
+#[cold]
+fn sio_fifo_send_blocking(val: u32) {
+    while (SIO_FIFO_ST & 2u32) == 0u32 {}
+    SIO_FIFO_WR = val;
+    // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
+    unsafe { asm!("nop"); }
+}
+
+#[cold]
+fn sio_fifo_recv_blocking() -> u32 {
+    while (SIO_FIFO_ST & 1u32) == 0u32 {
+        // TODO(toyoshim-i/aun#271): emit `wfe` once aun-arm supports sev/wfe/wfi hints.
+        unsafe { asm!("nop"); }
+    }
+    SIO_FIFO_RD
+}
+
+#[cold]
+pub fn launch_core1() {
+    let vtor: u32 = SCB_VTOR;
+    let core1_sp: u32 = 0x2008_1FFCu32;
+    // TODO(toyoshim-i/aun#271): use `addr_of(core1_trampoline) | 1u32` once aun-arm implements IrInst::AddrFn.
+    let entry: u32 = 0x2000_0001u32;
+
+    let cmd: [u32; 6] = [0u32, 0u32, 1u32, vtor, core1_sp, entry];
+    let mut seq: u8 = 0u8;
+    while seq < 6u8 {
+        let c: u32 = cmd[seq];
+        if c == 0u32 {
+            while (SIO_FIFO_ST & 1u32) != 0u32 {
+                let _discard: u32 = SIO_FIFO_RD;
+            }
+            // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
+            unsafe { asm!("nop"); }
+        }
+        sio_fifo_send_blocking(c);
+        let resp: u32 = sio_fifo_recv_blocking();
+        if resp == c {
+            seq = seq +% 1u8;
+        } else {
+            seq = 0u8;
+        }
+    }
+}

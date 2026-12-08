@@ -10,22 +10,35 @@
 use super::rp2350b_hw::{
     DMA_CH0_COUNT, DMA_CH0_CTRL_TRIG, DMA_CH0_READ, DMA_CH0_WRITE,
     DMA_CH1_COUNT, DMA_CH1_CTRL_TRIG, DMA_CH1_READ, DMA_CH1_WRITE,
-    PWM_EN, PWM_SLICE8_CC, PWM_SLICE8_CSR, PWM_SLICE8_CTR, PWM_SLICE8_DIV, PWM_SLICE8_TOP,
+    PWM_EN,
+    PWM_SLICE1_CC, PWM_SLICE1_CSR, PWM_SLICE1_CTR, PWM_SLICE1_DIV, PWM_SLICE1_TOP,
+    PWM_SLICE2_CC, PWM_SLICE2_CSR, PWM_SLICE2_CTR, PWM_SLICE2_DIV, PWM_SLICE2_TOP,
+    PWM_SLICE8_CC, PWM_SLICE8_CSR, PWM_SLICE8_CTR, PWM_SLICE8_DIV, PWM_SLICE8_TOP,
     PWM_SLICE9_CC, PWM_SLICE9_CSR, PWM_SLICE9_CTR, PWM_SLICE9_DIV, PWM_SLICE9_TOP,
 };
 
-// RP2350 DREQ numbers: PWM_WRAP0 = 24 -> PWM_WRAP8 = 32, PWM_WRAP9 = 33
+// RP2350 DREQ numbers: PWM_WRAP0 = 24
+//   Pico 2 eval (Slice 1/2): PWM_WRAP1 = 25, PWM_WRAP2 = 26
+//   RP2350B     (Slice 8/9): PWM_WRAP8 = 32, PWM_WRAP9 = 33
+const DREQ_PWM_WRAP1: u32 = 25u32;
+const DREQ_PWM_WRAP2: u32 = 26u32;
 const DREQ_PWM_WRAP8: u32 = 32u32;
 const DREQ_PWM_WRAP9: u32 = 33u32;
 
-// PWM CC register addresses
+const PWM_SLICE1_CC_ADDR: u32 = 0x400A_8020u32;
+const PWM_SLICE2_CC_ADDR: u32 = 0x400A_8034u32;
 const PWM_SLICE8_CC_ADDR: u32 = 0x400A_80ACu32;
 const PWM_SLICE9_CC_ADDR: u32 = 0x400A_80C0u32;
 
 // DMA CTRL fields: EN(bit0) | DATA_SIZE(bits2..3) | INCR_READ(bit4) | TREQ_SEL(bits15..20)
-const DMA_CTRL_LR: u32 = 1u32 | (2u32 << 2u32) | (1u32 << 4u32) | (DREQ_PWM_WRAP8 << 15u32);
-const DMA_CTRL_M: u32  = 1u32 | (1u32 << 2u32) | (1u32 << 4u32) | (DREQ_PWM_WRAP9 << 15u32);
+const DMA_CTRL_LR_S1: u32 = 1u32 | (2u32 << 2u32) | (1u32 << 4u32) | (DREQ_PWM_WRAP1 << 15u32);
+const DMA_CTRL_M_S2: u32  = 1u32 | (1u32 << 2u32) | (1u32 << 4u32) | (DREQ_PWM_WRAP2 << 15u32);
+const DMA_CTRL_LR_S8: u32 = 1u32 | (2u32 << 2u32) | (1u32 << 4u32) | (DREQ_PWM_WRAP8 << 15u32);
+const DMA_CTRL_M_S9: u32  = 1u32 | (1u32 << 2u32) | (1u32 << 4u32) | (DREQ_PWM_WRAP9 << 15u32);
 const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
+
+static mut SDM_DMA_CTRL_LR: u32 = DMA_CTRL_LR_S8;
+static mut SDM_DMA_CTRL_M: u32  = DMA_CTRL_M_S9;
 
 // Double buffers: 32 samples * 25 = 800 ticks per block
 // L/R packed as (r_duty << 16) | l_duty for single 32-bit PWM8_CC write
@@ -78,10 +91,53 @@ pub fn init_pwm_sdm() {
     // Enable Slice 8 (bit 8) and Slice 9 (bit 9) synchronously
     PWM_EN = PWM_EN | (1u32 << 8u32) | (1u32 << 9u32);
 
-    // Prime DMA Ch0 (L/R) and Ch1 (Mono) with buffer 0
+    // Prime DMA Ch0 (L/R) and Ch1 (Mono) for Slice 8/9
+    SDM_DMA_CTRL_LR = DMA_CTRL_LR_S8;
+    SDM_DMA_CTRL_M = DMA_CTRL_M_S9;
     DMA_CH0_WRITE = PWM_SLICE8_CC_ADDR;
     DMA_CH0_COUNT = 800u32;
     DMA_CH1_WRITE = PWM_SLICE9_CC_ADDR;
+    DMA_CH1_COUNT = 800u32;
+}
+
+// Pico 2 (RP2350A) evaluation board variant using PWM Slice 1 (GPIO 2/3) and Slice 2 (GPIO 4).
+#[cold]
+pub fn init_pwm_sdm_pico2() {
+    SDM_E1_L = 0i32;
+    SDM_E2_L = 0i32;
+    SDM_E1_R = 0i32;
+    SDM_E2_R = 0i32;
+    SDM_E1_M = 0i32;
+    SDM_E2_M = 0i32;
+    SDM_CUR_BUF = 0u8;
+
+    let center_lr: u32 = 62u32 | (62u32 << 16u32);
+    for i in 0u16..800u16 {
+        SDM_LR_BUF0[i] = center_lr;
+        SDM_LR_BUF1[i] = center_lr;
+        SDM_M_BUF0[i] = 62u16;
+        SDM_M_BUF1[i] = 62u16;
+    }
+
+    PWM_SLICE1_CSR = 0u32;
+    PWM_SLICE1_DIV = 0x0000_0010u32;
+    PWM_SLICE1_CTR = 0u32;
+    PWM_SLICE1_TOP = 124u32;
+    PWM_SLICE1_CC = center_lr;
+
+    PWM_SLICE2_CSR = 0u32;
+    PWM_SLICE2_DIV = 0x0000_0010u32;
+    PWM_SLICE2_CTR = 0u32;
+    PWM_SLICE2_TOP = 124u32;
+    PWM_SLICE2_CC = 62u32;
+
+    PWM_EN = PWM_EN | (1u32 << 1u32) | (1u32 << 2u32);
+
+    SDM_DMA_CTRL_LR = DMA_CTRL_LR_S1;
+    SDM_DMA_CTRL_M = DMA_CTRL_M_S2;
+    DMA_CH0_WRITE = PWM_SLICE1_CC_ADDR;
+    DMA_CH0_COUNT = 800u32;
+    DMA_CH1_WRITE = PWM_SLICE2_CC_ADDR;
     DMA_CH1_COUNT = 800u32;
 }
 
@@ -158,8 +214,8 @@ pub fn sdm_submit_block(
     DMA_CH0_COUNT = 800u32;
     DMA_CH1_READ = m_addr;
     DMA_CH1_COUNT = 800u32;
-    DMA_CH0_CTRL_TRIG = DMA_CTRL_LR;
-    DMA_CH1_CTRL_TRIG = DMA_CTRL_M;
+    DMA_CH0_CTRL_TRIG = SDM_DMA_CTRL_LR;
+    DMA_CH1_CTRL_TRIG = SDM_DMA_CTRL_M;
 
     SDM_CUR_BUF = if use_buf1 { 0u8 } else { 1u8 };
 }

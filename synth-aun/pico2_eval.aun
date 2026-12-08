@@ -1,0 +1,94 @@
+// Raspberry Pi Pico 2 (RP2350A) USB-MIDI + SysEx Evaluation Board Firmware.
+// Shares tables.aun, math.aun, core.aun, rp2350b_hw.aun, and rp2350b_sdm.aun
+// identically with the Famicom/MSX cartridges and macOS AArch64 build.
+//
+// Build UF2 ready for Pico 2 BOOTSEL drag-and-drop:
+//   third_party/aun/target/release/aun build --release synth-aun/pico2_eval.aun -o target/aun-pico2-eval
+//
+// Audio Output (add simple 2nd-order RC LPF + 3.5 mm jack on breadboard):
+//   GPIO 2 : Left  (PWM1 A, 1.2 MHz 2nd-order Sigma-Delta, TOP=124)
+//   GPIO 3 : Right (PWM1 B)
+//   GPIO 4 : Mono  (PWM2 A)
+//   GPIO 25: On-board LED (lit once USB-MIDI enumerates)
+
+target pico2_eval : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                    @ 0x20080800..0x20080FFF;
+}
+
+mod tables;
+mod math;
+mod core;
+mod rp2350b_hw;
+mod rp2350b_sdm;
+mod pico2_usb_midi;
+
+// Hardware 16-bit signed saturation on Cortex-M33 (single SSAT instruction).
+#[hot]
+pub fn sat16(x: i32) -> i16 {
+    let mut res: i32 = 0i32;
+    unsafe {
+        asm!(
+            "ssat r0, #16, r0",
+            in("r0") x,
+            out("r0") res,
+            clobbers(r0)
+        );
+    }
+    res as i16
+}
+
+// Hardware 64-bit MAC for TPT SVF: ((int64_t)a1 * b1 + (int64_t)a2 * b2) >> 28.
+#[hot]
+pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+    let mut res: i32 = 0i32;
+    unsafe {
+        asm!(
+            "smull r4, r5, r0, r1\nsmlal r4, r5, r2, r3\nlsr r0, r4, #28\nlsl r5, r5, #4\norr r0, r0, r5",
+            in("r0") a1,
+            in("r1") b1,
+            in("r2") a2,
+            in("r3") b2,
+            out("r0") res,
+            clobbers(r0, r1, r2, r3, r4, r5)
+        );
+    }
+    res
+}
+
+static mut OUT_L: [i16; 32];
+static mut OUT_R: [i16; 32];
+static mut OUT_M: [i16; 32];
+
+// Core 0 zero-XIP, interrupt-free real-time synthesis & Sigma-Delta loop.
+#[space(SramCode, recursive)]
+fn core0_audio_loop() {
+    unsafe { asm!("cpsid i"); }
+    loop {
+        pico2_usb_midi::spsc_drain_to_core();
+        core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+        rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+    }
+}
+
+pub fn main() {
+    // 1. Bring up 150 MHz PLL_SYS, 48 MHz PLL_USB, and Pico 2 PWM/LED/USB peripherals
+    rp2350b_hw::init_clocks_150mhz();
+    rp2350b_hw::init_usb_clock_48mhz();
+    rp2350b_hw::init_peripherals_pico2_eval();
+
+    // 2. Initialize sound core with built-in test sine patch & start 1.2 MHz Sigma-Delta PWM
+    core::chip_reset();
+    pico2_usb_midi::load_builtin_test_patch();
+    rp2350b_sdm::init_pwm_sdm_pico2();
+
+    // 3. Start USB-MIDI 1.0 + SysEx engine on Core 1
+    pico2_usb_midi::init_usb_midi();
+    pico2_usb_midi::launch_core1();
+
+    // 4. Enter zero-XIP Core 0 real-time synthesis loop (never returns)
+    core0_audio_loop();
+}
