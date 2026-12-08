@@ -1,60 +1,35 @@
-# Cartridge Expansion Sound Chip Specification
+# TSC-16 Sound Chip Core Specification
 
-## Overview & Assumptions
+## Overview
 
-This document specifies the cartridge expansion sound chip architecture, register map, data formats, and bit-exact integer DSP synthesis pipeline.
+This document specifies the host-independent **TSC-16 sound engine core**: its synthesis constants, Sound Block register interface (`+$000..=+$1FF`), memory data formats, and bit-exact integer DSP pipeline.
 
-- **Hardware**: RP2350B (A4 stepping), external QSPI Flash, 12 MHz crystal, 150 MHz system clock (rated)
-- **Hosts**: Famicom (CHR-RAM configuration), MSX. Bus signals mapped contiguously on GPIO 0–31.
-- **Audio Output**: 48 kHz internal synthesis. PWM-based ΣΔ modulation (L=125, ×25 oversampling, 2nd-order noise shaping) producing 3 channels: L, R, and Mono.
-- **Core Assignment**: Core 0 = synthesis and ΣΔ modulation (no interrupts). Core 1 = host I/O, sequencer, and DMA management. No XIP during execution.
-- **SRAM Layout**: Bank cache 72 KB (8 KB × 8 pages + 1 spare), PCM buffer 256 KB, Sequencer 32 KB, Lookup tables ~10 KB.
-- **Synthesis**: 16 voices (channels). Each voice has 1 PCM oscillator (with optional FM modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 8 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
+- **Synthesis**: 16 voices (channels) at fixed **48 kHz** internal rate (32-sample control blocks = 1.5 kHz control rate). Each voice has 1 PCM oscillator (with optional FM phase modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 8 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
+- **Outputs**: 3 signed 16-bit PCM channels per sample — **Left (`outL`)**, **Right (`outR`)**, and **Mono (`outM`)**.
+- **Reference Implementations**: Bit-exact Rust reference (`crates/tsc-synth`) and shared Aun core (`synth-aun/{tables,math,core}.aun`) targeting both RP2350B ARM32 and macOS AArch64.
 
-### Note: CHR Handling (Famicom)
-
-CHR is an external 8 KB SRAM (CHR-RAM) with no CHR bank switching. Pattern data resides in PRG ROM banks and is uploaded by the host via `$2007` (typically with rendering disabled over a few frames).
-
-| Transfer | Bytes | Simple Loop (14 cyc/byte) | 16× Unrolled (~8.3 cyc/byte) |
-| --- | ---: | ---: | ---: |
-| 1 Nametable (+ attributes) | 1,024 | 8.0 ms | 4.8 ms |
-| 2 Nametables | 2,048 | 16.0 ms | 9.5 ms |
-| Full CHR | 8,192 | 64.1 ms (~3.9 frames) | 38.0 ms (~2.3 frames) |
-| Full CHR + 2 Nametables | 10,240 | 80.1 ms (~4.8 frames) | 47.6 ms (~2.9 frames) |
-
-- NTSC, CPU 1.789773 MHz, ~16.64 ms/frame. Unrolled transfers align source data to page boundaries.
-- Active-display VBlank budget is ~200 bytes/frame (~12 tiles).
-
-### Note: Boot Sequence (Famicom)
-
-Because the Famicom reads the reset vector immediately after power-on, boot is split into two stages in case full ROM loading from flash does not finish in time:
-
-1. Immediately after power-on, start PIO + DMA serving a minimal fixed page (`$E000–$FFFF`) containing vectors and a spin loop waiting for `STATUS.READY`.
-2. In parallel, load the ROM image from QSPI flash into SRAM.
-3. Swap the fixed page to the real ROM image and assert `STATUS.READY`.
-4. The host exits the spin loop and proceeds to normal reset execution (the spin loop lives at the same address in both images).
-
-MSX boots from internal BIOS ROM before scanning slots, so this two-stage boot is unnecessary on MSX.
+### Related Specifications
+- **Famicom Cartridge Hardware & RP2350B Firmware** (clocks, CHR-RAM, `$0000–$FFFF` CPU map, `$5000` System block, 2-stage boot, PIO0, ΣΔ PWM): [fc-cartridge-spec.md](fc-cartridge-spec.md)
+- **VST3 / CLAP Plugin Specification**: [vst-spec.md](vst-spec.md)
+- **Aun Compiler Port & Codegen Report**: [aun-report.md](aun-report.md)
 
 ---
 
 ## Constants
 
-Pitch is determined by each sample's reference rate (`RATE`); output sample rate `fs` is encapsulated internally (though fixed to 48 kHz for bit-exact software/hardware matching).
+Pitch is determined by each sample's reference rate (`RATE`); output sample rate `fs` is encapsulated internally (fixed to 48 kHz for bit-exact software/hardware matching).
 
 | Name | Value | Notes |
 | --- | --- | --- |
 | `fs` | 48,000 Hz | Internal synthesis rate (fixed for bit-exactness) |
-| System clock | 150 MHz | 12 MHz × 125 ÷ 5 ÷ 2 |
-| ΣΔ rate | 1.2 MHz | `fs × 25` |
-| PWM levels | 125 (active 1–123) | `TOP = 124` |
 | Block size | 32 samples (~0.667 ms) | 1.5 kHz control rate (EG, LFO, filter/gain updates) |
 | Voices | 16 | Channels 0–15 |
 | `L0` (standard cycle) | 1,024 samples | 1-cycle waveform length for FM |
 | `k` (max FM depth) | ±4 cycles | OPN-equivalent: `int16_y × 4 × L0 / 32768` sample phase shift |
 | Pitch value | 16-bit (`u16`) | High 8 bits = MIDI note, low 8 bits = 1/256 semitone. Note 69 = A4 (`17664`). |
 | Phase | Integer + 32-bit fractional | Q32.32, 4-point Catmull-Rom interpolation |
-| PCM SRAM | 256 KB | 18-bit byte offset. 16-bit samples must be even-aligned. |
+| PCM buffer | 256 KB | 18-bit byte offset. 16-bit samples must be even-aligned. |
+| Sequencer buffer | 32 KB | Target region 3 for `XFER` / `DATA` port |
 
 Playback phase increment:
 
@@ -66,35 +41,13 @@ At `p = 69 * 256 = 17664` (A4), `inc = R_sample / fs` exactly. A 1-cycle FM wave
 
 ---
 
-## Address Map & Registers
+## Sound Block Register Map (`+$000..=+$1FF`)
 
-I/O registers are split into two blocks — **System** (bank switching) and **Sound** — defined by offsets from their respective base addresses. On Famicom, System base is `$5000` and Sound base is `$5100`. Software/VST implementations address the Sound block directly (`+$000..=+$1FF`).
+The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-defined base address (e.g., `$5100` on Famicom; see [fc-cartridge-spec.md](fc-cartridge-spec.md)). Software/VST implementations address this block directly.
 
 - Reads have **no side effects**.
 - Multi-byte registers are **little-endian** and latch when the highest-addressed byte is written (except `XFER_SRC`, `XFER_DST`, and `XFER_LEN`, which take effect when `XFER_CTRL` starts a transfer).
-- Out-of-range writes to Sound block synthesis registers (e.g., `VOLUME > 127`, `REV_TIME > 127`, `PATCH > 63`) are **clamped** to their valid range rather than raising an error.
-
-### CPU Address Space (Famicom)
-
-| Range | Mapping |
-| --- | --- |
-| `$0000–$4FFF` | Unmapped (internal RAM, PPU, APU/IO) |
-| `$5000–$5FFF` | I/O registers (only writable range; writes to `$6000–$FFFF` are ignored) |
-| `$6000–$7FFF` | Switchable ROM page (page 3) |
-| `$8000–$DFFF` | Switchable ROM pages (pages 4–6) |
-| `$E000–$FFFF` | Fixed ROM page (vectors, common routines) |
-
-### System Block (Famicom: `$5000`)
-
-| Offset | R/W | Name | Description |
-| --- | --- | --- | --- |
-| `+$00` | R | `STATUS` | bit0 `READY`, bit1 `BANK_BUSY`, bit7 `ERROR` |
-| `+$01` | R | `ERRCODE` | Last error code (TBD) |
-| `+$10` | W | `BANK_LO` | Bank number low 8 bits |
-| `+$11` | R/W | `BANK_HI` | W: bit7=1 + upper 7 bits to issue; R: bit7=`BUSY` |
-| `+$12` | W | `BANK_PAGE` | Target page number (3–6) |
-
-### Sound Block (Famicom: `$5100`)
+- Out-of-range writes to synthesis registers (e.g., `VOLUME > 127`, `REV_TIME > 127`, `PATCH > 63`) are **clamped** to their valid range rather than raising an error.
 
 | Offset | R/W | Name | Description |
 | --- | --- | --- | --- |
@@ -214,12 +167,10 @@ All synthesis uses two's-complement integer arithmetic with `int64` intermediate
 
 ### Lookup Tables
 
-All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`, `PANL[128]`, `PANR[128]`, `EGT[128]`, `LFOINC[128]`, `SINT[256]`, `DAMPT[128]`, `DECAYT[128][8]`) are distributed as fixed integer arrays in `tsc-synth/src/tables.rs`.
+All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`, `PANL[128]`, `PANR[128]`, `EGT[128]`, `LFOINC[128]`, `SINT[256]`, `DAMPT[128]`, `DECAYT[128][8]`) are distributed as fixed integer arrays in `crates/tsc-synth/src/tables.rs` and `synth-aun/tables.aun`.
 
 ---
 
 ## Open Items (TBD)
 
-- Sequencer data format, `SEQ_CMD` pause/resume/fadeout/stop details, and `ERRCODE` / `SND_ERRCODE` definitions
-- MSX I/O base addresses, `/WAIT` timing, and BIOS RAM-scan write handling
-- Minimal boot-stage fixed page image and flash bank layout mapping
+- Sequencer data format, `SEQ_CMD` pause/resume/fadeout/stop details, and `SND_ERRCODE` definitions
