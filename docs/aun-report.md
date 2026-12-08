@@ -19,9 +19,9 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 | [#261](https://github.com/toyoshim-i/aun/issues/261) | **Fixed & Verified** (`1738386`) | Feature | `> 64 KiB` arrays on 32/64-bit targets (`PCM0..7` unified into `PCM: [u8; 262144]`) |
 | [#262](https://github.com/toyoshim-i/aun/issues/262) | Open | Perf | 64-bit MAC / widened multiply support |
 | [#263](https://github.com/toyoshim-i/aun/issues/263) | **Fixed & Verified** (`8df3636`) | Feature | `aun-arm`: transitive `#[space(SramCode, recursive)]` propagation (58.4 KB core auto-placed in 0-wait SRAM) |
-| [#264](https://github.com/toyoshim-i/aun/issues/264) | Open (`p1`) | Feature | `aun-arm`/`aun-aarch64`: support `IrInst::InlineAsm` with input/output operands |
-| [#265](https://github.com/toyoshim-i/aun/issues/265) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: fuse compare+branch (`cset+cbz`), eliminate ARM32 4-inst branch trampolines and fall-through `b` |
-| [#266](https://github.com/toyoshim-i/aun/issues/266) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
+| [#264](https://github.com/toyoshim-i/aun/issues/264) | **Fixed & Verified** (`35bd80f`) | Feature | `aun-arm`/`aun-aarch64`: support `IrInst::InlineAsm` with input/output operands and DSP mnemonics |
+| [#265](https://github.com/toyoshim-i/aun/issues/265) | **Fixed & Verified** (`0e332ed`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse compare+branch (`cset+cbz`), eliminate ARM32 4-inst branch trampolines and fall-through `b` |
+| [#266](https://github.com/toyoshim-i/aun/issues/266) | **Fixed & Verified** (`cce44a1`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
 | [#267](https://github.com/toyoshim-i/aun/issues/267) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: direct 3-address allocated operands to eliminate `mov` ping-pong (32–35%) and redundant `uxtb`/`uxth` (~8%) |
 | [#268](https://github.com/toyoshim-i/aun/issues/268) | Open | Ergonomics | `aun-front`: infer value range for constant-bound `for` loops (e.g. `for v in 0u8..16u8` → `u8 in 0..=15`) |
 
@@ -31,26 +31,20 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 
 Measured with `size -m` on Mach-O ARM64 object files (`crates/tsc-synth` compiled with `rustc --edition=2024 -O -C codegen-units=1 -C embed-bitcode=no` vs `synth-aun/macos_aarch64.aun` compiled with `aun build --release --format darwin-s --context` + `clang -arch arm64 -c`):
 
-| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (`ebcb83c`, #254–#257) | **Aun (`1738386`, #259/#260/#261/#263)** | Aun / Rust |
+| Section / Metric | Rust (`tsc-synth -O`) | Aun (initial) | Aun (`1738386`) | **Aun (`cce44a1`, speed / `--opt=size`)** | Aun / Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 73,428 B (71.7 KB) | **65,600 B** (64.1 KB) | **2.98×** |
+| `__TEXT,__text` | **21,992 B** (21.5 KB) | 196,648 B (192.0 KB) | 65,616 B (64.1 KB) | **53,572 B / 45,728 B** | **2.44× / 2.08×** |
 | `__TEXT,__const` | **12,008 B** (11.7 KB) | 11,957 B (11.7 KB) | 12,045 B (11.8 KB) | **12,045 B** (11.8 KB) | **1.00×** |
-| `AunState` size | — | 340,848 B | 340,816 B | **334,288 B** (−6,528 B) | — |
-| Proven max stack | — | 96 B | 96 B | **96 B** | — |
+| `AunState` size | — | 340,848 B | 334,304 B | **334,304 B** | — |
+| Proven max stack | — | 96 B | 96 B | **96 B / 112 B** | — |
 
-### Post-`1738386` Breakdown & Remaining Gap to Rust Parity (`≤ 22 KB`)
-- `#259` + `#260` + `#261` + `#263` cut ARM32 Uchiguri frame by **−90.7%** (`4,364 B → 404 B`, 10% of RP2350 `ScratchX`), cut ARM32 `ldr`/`str` by **−62.4%** (`10,235 → 3,851`), eliminated immediate `str`→`ldr` reloads completely (`0`), placed the entire **58,448 B (57.1 KB)** sound core into 0-wait RP2350 SRAM (leaving **64.9 KB** SRAM headroom after the 72 KB PRG cache), and brought macOS AArch64 under 3× Rust (**2.98×**).
-- The new #1 bottleneck is fixed-scratch `mov` ping-pong (`x0`/`x1`, `r0`/`r1`) + redundant `uxtb`/`uxth` ([#267](https://github.com/toyoshim-i/aun/issues/267)):
-
-| Remaining Overhead Category | AArch64 (`65,600 B` / 16,400 insts) | ARM32 (`58,448 B` SRAM / 18,567 insts) | Tracked By |
-| --- | ---: | ---: | --- |
-| Register `mov` ping-pong (fixed scratch `x0/x1` / `r0/r1`) | **5,258 (32.1% = 21.0 KB)** | **6,397 (34.5%)** | [#267](https://github.com/toyoshim-i/aun/issues/267) |
-| Redundant `uxtb` / `uxth` on already zero-extended regs | **1,274 (7.8% = 5.1 KB)** | **823 `uxtb` (4.4%)** | [#267](https://github.com/toyoshim-i/aun/issues/267) |
-| Remaining `ldr*`/`str*` | 3,400 `[x19]` (20.7%) | 3,851 total (20.7%) | [#266](https://github.com/toyoshim-i/aun/issues/266) |
-| ARM32 `movw`/`movt` | — | 2,426 (13.1%) | [#266](https://github.com/toyoshim-i/aun/issues/266) |
-| Branch overhead (`cset+cbz` / 4-inst trampolines / fall-through `b`) | 1,120 `b` + 364 `cbz` | 1,359 `b` + 441 `beq` | [#265](https://github.com/toyoshim-i/aun/issues/265) |
-
-- Addressing [#267](https://github.com/toyoshim-i/aun/issues/267), [#265](https://github.com/toyoshim-i/aun/issues/265), and [#266](https://github.com/toyoshim-i/aun/issues/266) is projected to bring AArch64 into Rust `-O` parity (**~22–28 KB**) and ARM32 to **~30–38 KB** 0-wait SRAM code.
+### Post-`cce44a1` Breakdown & Remaining Gap to Rust Parity (`≤ 22 KB`)
+- `#265` + `#266` cut RP2350 runtime SRAM code from `54,980 B` → **`40,252 B` (39.3 KB, −61.5% vs initial `104.6 KB`, leaving `82.7 KB` SRAM headroom)**, cut ARM32 branches by **−60%** (`2,115 → 847`), cut ARM32 `movw` by **−70%** (`1,928 → 576`), and brought macOS AArch64 to **`53,572 B` (2.44×)** / **`45,728 B` (2.08× under `--opt=size`)**.
+- The sole remaining dominant bottleneck is `#267` (`mov` ping-pong + redundant `uxtb`/`uxth`):
+  - **ARM32 (`14,372` insts / `40.3 KB` SRAM)**: `mov` = **5,138 (35.8%)**, `uxtb/uxth` = **916 (6.4%)** → **42.1%** combined.
+  - **AArch64 `speed` (`13,393` insts / `53.6 KB`)**: `mov` = **4,227 (31.6%)**, `uxtb/uxth` = **947 (7.1%)** → **38.6%** combined.
+  - **AArch64 `--opt=size` (`11,432` insts / `45.7 KB`)**: `mov` = **3,423 (29.9%)**, `uxtb/uxth` = **867 (7.6%)** → **37.5% (`17.2 KB`)** combined.
+- Landing [#267](https://github.com/toyoshim-i/aun/issues/267) is projected to bring AArch64 `--opt=size` down to **~28 KB (~1.3× Rust)** and ARM32 runtime SRAM code down to **~25 KB**!
 
 ---
 
@@ -68,7 +62,7 @@ Comparing `aun build --release synth-aun/pico2_arm.aun` against the original har
 | **Total SRAM data** | **~320 KB** | **333,820 B (326.0 KB)** | **OK** |
 | Famicom PRG bank cache (Core 1) | 72 KB | (reserved: 72.0 KB) | — |
 | Lookup tables | ~10 KB | 12.0 KB (in Flash/ROM or SRAM) | OK |
-| **Sound core code (placed in 0-wait SRAM)** | **~15–25 KB** | **54,980 B (53.7 KB)** via `#[space(SramCode, recursive)]` + `#[cold]` init | **Fits** — leaves **~68.3 KB** for Core 1 / PIO / ΣΔ |
+| **Sound core code (placed in 0-wait SRAM)** | **~15–25 KB** | **40,252 B (39.3 KB)** via `#[space(SramCode, recursive)]` + `#[cold]` init | **Fits** — leaves **~82.7 KB** for Core 1 / PIO / ΣΔ |
 | Uchiguri state frame (`ScratchX` 4,096 B) | ≤ 4 KB | **404 B** (down from 4,364 B, **−90.7%**) | **Excellent** (10% of `ScratchX`) |
 | Proven max hardware stack | — | **156 B** | **Excellent** |
 
