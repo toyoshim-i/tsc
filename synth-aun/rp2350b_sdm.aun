@@ -141,13 +141,98 @@ pub fn init_pwm_sdm_pico2() {
     DMA_CH1_COUNT = 800u32;
 }
 
+// Single-channel 2nd-order Sigma-Delta helpers: keep e1, e2, x in 3 registers (zero spills).
+#[hot]
+fn modulate_ch_u32_lo(
+    src: &[i16; 32],
+    dst: &mut [u32; 800],
+    e1_in: i32,
+    e2_in: i32,
+    e1_out: &mut i32,
+    e2_out: &mut i32,
+) {
+    let mut e1: i32 = e1_in;
+    let mut e2: i32 = e2_in;
+    let mut pos: u16 = 0u16;
+    for n in 0u8..32u8 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u8..25u8 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = q as u32;
+            pos = pos +% 1u16;
+        }
+    }
+    *e1_out = e1;
+    *e2_out = e2;
+}
+
+#[hot]
+fn modulate_ch_u32_hi(
+    src: &[i16; 32],
+    dst: &mut [u32; 800],
+    e1_in: i32,
+    e2_in: i32,
+    e1_out: &mut i32,
+    e2_out: &mut i32,
+) {
+    let mut e1: i32 = e1_in;
+    let mut e2: i32 = e2_in;
+    let mut pos: u16 = 0u16;
+    for n in 0u8..32u8 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u8..25u8 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = dst[pos] | ((q as u32) << 16u32);
+            pos = pos +% 1u16;
+        }
+    }
+    *e1_out = e1;
+    *e2_out = e2;
+}
+
+#[hot]
+fn modulate_ch_u16(
+    src: &[i16; 32],
+    dst: &mut [u16; 800],
+    e1_in: i32,
+    e2_in: i32,
+    e1_out: &mut i32,
+    e2_out: &mut i32,
+) {
+    let mut e1: i32 = e1_in;
+    let mut e2: i32 = e2_in;
+    let mut pos: u16 = 0u16;
+    for n in 0u8..32u8 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u8..25u8 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 1u16;
+        }
+    }
+    *e1_out = e1;
+    *e2_out = e2;
+}
+
 // Modulate a 32-sample 48 kHz block into the back buffer, wait for active DMA, and swap.
+// Each channel runs in its own tight 3-register loop directly into DMA buffers (zero extra RAM).
 #[hot]
 pub fn sdm_submit_block(
     out_l: &[i16; 32],
     out_r: &[i16; 32],
     out_m: &[i16; 32],
 ) {
+    let use_buf1: bool = SDM_CUR_BUF != 0u8;
+
     let mut e1_l: i32 = SDM_E1_L;
     let mut e2_l: i32 = SDM_E2_L;
     let mut e1_r: i32 = SDM_E1_R;
@@ -155,45 +240,14 @@ pub fn sdm_submit_block(
     let mut e1_m: i32 = SDM_E1_M;
     let mut e2_m: i32 = SDM_E2_M;
 
-    let use_buf1: bool = SDM_CUR_BUF != 0u8;
-    let mut pos: u16 = 0u16;
-
-    for n in 0u8..32u8 {
-        // Map i16 (-32768..=32767) -> Q16 duty in 1.0..=123.0 (center 62.0, span +/-61.0)
-        // 61 / 32768 * 65536 = 122
-        let xl: i32 = (62i32 << 16i32) +% ((out_l[n] as i32) *% 122i32);
-        let xr: i32 = (62i32 << 16i32) +% ((out_r[n] as i32) *% 122i32);
-        let xm: i32 = (62i32 << 16i32) +% ((out_m[n] as i32) *% 122i32);
-
-        for _os in 0u8..25u8 {
-            // Left channel 2nd-order noise shaping
-            let ul: i32 = xl +% (e1_l << 1i32) -% e2_l;
-            let ql: i32 = ((ul +% 32768i32) >> 16i32) as| i32 in 1..=123;
-            e2_l = e1_l;
-            e1_l = ul -% (ql << 16i32);
-
-            // Right channel 2nd-order noise shaping
-            let ur: i32 = xr +% (e1_r << 1i32) -% e2_r;
-            let qr: i32 = ((ur +% 32768i32) >> 16i32) as| i32 in 1..=123;
-            e2_r = e1_r;
-            e1_r = ur -% (qr << 16i32);
-
-            // Mono channel 2nd-order noise shaping
-            let um: i32 = xm +% (e1_m << 1i32) -% e2_m;
-            let qm: i32 = ((um +% 32768i32) >> 16i32) as| i32 in 1..=123;
-            e2_m = e1_m;
-            e1_m = um -% (qm << 16i32);
-
-            let lr_packed: u32 = (ql as u32) | ((qr as u32) << 16u32);
-            if use_buf1 {
-                SDM_LR_BUF1[pos] = lr_packed;
-                SDM_M_BUF1[pos] = qm as u16;
-            } else {
-                SDM_LR_BUF0[pos] = lr_packed;
-                SDM_M_BUF0[pos] = qm as u16;
-            }
-            pos = pos +% 1u16;
-        }
+    if use_buf1 {
+        modulate_ch_u32_lo(out_l, &mut SDM_LR_BUF1, e1_l, e2_l, &mut e1_l, &mut e2_l);
+        modulate_ch_u32_hi(out_r, &mut SDM_LR_BUF1, e1_r, e2_r, &mut e1_r, &mut e2_r);
+        modulate_ch_u16(out_m, &mut SDM_M_BUF1, e1_m, e2_m, &mut e1_m, &mut e2_m);
+    } else {
+        modulate_ch_u32_lo(out_l, &mut SDM_LR_BUF0, e1_l, e2_l, &mut e1_l, &mut e2_l);
+        modulate_ch_u32_hi(out_r, &mut SDM_LR_BUF0, e1_r, e2_r, &mut e1_r, &mut e2_r);
+        modulate_ch_u16(out_m, &mut SDM_M_BUF0, e1_m, e2_m, &mut e1_m, &mut e2_m);
     }
 
     SDM_E1_L = e1_l;
