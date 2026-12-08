@@ -24,6 +24,7 @@ All 31,680 differential test samples (330 blocks covering FM, TPT SVF LP/BP/HP, 
 | [#266](https://github.com/toyoshim-i/aun/issues/266) | **Fixed & Verified** (`cce44a1`) | Perf/Size | `aun-arm`/`aun-aarch64`: fuse `IndexAddr`+`Load`/`Store`, use Thumb-2 16-bit `movs`, reduce `movw/movt`, and pass params in registers |
 | [#267](https://github.com/toyoshim-i/aun/issues/267) | **Fixed & Verified** (`dbb3fcd`) | Perf/Size | `aun-arm`/`aun-aarch64`: direct 3-address allocated operands to eliminate `mov` ping-pong (−91–94%) and redundant `uxtb`/`uxth` (−71%) |
 | [#268](https://github.com/toyoshim-i/aun/issues/268) | Open | Ergonomics | `aun-front`: infer value range for constant-bound `for` loops (e.g. `for v in 0u8..16u8` → `u8 in 0..=15`) |
+| [#270](https://github.com/toyoshim-i/aun/issues/270) | Open | Perf/Size | `aun-arm`/`aun-aarch64`: cross-block (function-wide) register allocation for loop-carried locals to match/beat Rust `-O` (`≤ 22 KB`) |
 
 ---
 
