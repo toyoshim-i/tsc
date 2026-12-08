@@ -1,9 +1,10 @@
 // Complete bit-exact TSC-16 sound engine core in Aun.
 // Compiled identically for RP2350 (ARM Cortex-M33) and macOS (Apple Silicon AArch64).
 
+use super::{mac_shr28_i32, sat16};
 use super::math::{
-    clamp_i32, div_q20_u32, div_q28_i32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
-    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
+    clamp_i32, div_q20_u32, div_q28_i32, floor_div_i32, mul_div_i32, mul_shr15_i32,
+    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32,
 };
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
 
