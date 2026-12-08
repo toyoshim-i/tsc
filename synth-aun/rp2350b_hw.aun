@@ -1,0 +1,194 @@
+// RP2350B (A4 stepping) hardware register definitions, pin assignments,
+// 150 MHz clock bring-up (12 MHz XOSC -> PLL_SYS), and GPIO/peripheral init.
+//
+// Pin assignments follow docs/chip-spec.md:
+// - Famicom bus signals mapped contiguously on GPIO 0..=31
+// - 3-channel Sigma-Delta PWM audio (L, R, Mono) on RP2350B GPIO 32..=34
+// Adjust pin constants below to match final PCB routing.
+
+// ---------------------------------------------------------------------------
+// Famicom Bus Pinout (GPIO 0..=31)
+// ---------------------------------------------------------------------------
+pub const PIN_A0: u32 = 0u32;        // GPIO 0..=14 : CPU A0..A14
+pub const PIN_ROMSEL: u32 = 15u32;   // GPIO 15     : /ROMSEL (active low)
+pub const PIN_D0: u32 = 16u32;       // GPIO 16..=23: CPU D0..D7
+pub const PIN_RW: u32 = 24u32;       // GPIO 24     : CPU R/W (1=Read, 0=Write)
+pub const PIN_M2: u32 = 25u32;       // GPIO 25     : CPU M2 clock
+pub const PIN_BUS_DIR: u32 = 26u32;  // GPIO 26     : External transceiver DIR (optional)
+pub const PIN_BUS_OE: u32 = 27u32;   // GPIO 27     : External transceiver /OE (optional)
+
+// ---------------------------------------------------------------------------
+// Audio Sigma-Delta PWM Outputs (RP2350B GPIO 32..=34 -> PWM Slice 8 & 9)
+// ---------------------------------------------------------------------------
+pub const PIN_PWM_L: u32 = 32u32;    // PWM8 A
+pub const PIN_PWM_R: u32 = 33u32;    // PWM8 B
+pub const PIN_PWM_M: u32 = 34u32;    // PWM9 A
+
+// ---------------------------------------------------------------------------
+// Flash Layout Constants (XIP physical base 0x1000_0000)
+// ---------------------------------------------------------------------------
+pub const FLASH_PRG_ROM_BASE: u32 = 0x1004_0000u32; // 8 KiB PRG ROM banks start here
+pub const FLASH_XIP_BASE: u32 = 0x1000_0000u32;
+
+// ---------------------------------------------------------------------------
+// RP2350B MMIO Registers
+// ---------------------------------------------------------------------------
+// RESETS (0x4002_0000)
+pub volatile static mut RESETS_RESET: u32      @ 0x40020000;
+pub volatile static mut RESETS_RESET_DONE: u32 @ 0x40020008;
+
+// XOSC (0x4004_8000)
+pub volatile static mut XOSC_CTRL: u32         @ 0x40048000;
+pub volatile static mut XOSC_STATUS: u32       @ 0x40048004;
+pub volatile static mut XOSC_STARTUP: u32      @ 0x4004800C;
+
+// PLL_SYS (0x4005_0000)
+pub volatile static mut PLL_SYS_CS: u32        @ 0x40050000;
+pub volatile static mut PLL_SYS_PWR: u32       @ 0x40050004;
+pub volatile static mut PLL_SYS_FBDIV: u32     @ 0x40050008;
+pub volatile static mut PLL_SYS_PRIM: u32      @ 0x4005000C;
+
+// CLOCKS (0x4001_0000)
+pub volatile static mut CLK_REF_CTRL: u32      @ 0x40010030;
+pub volatile static mut CLK_REF_SELECTED: u32  @ 0x40010038;
+pub volatile static mut CLK_SYS_CTRL: u32      @ 0x4001003C;
+pub volatile static mut CLK_SYS_DIV: u32       @ 0x40010040;
+pub volatile static mut CLK_SYS_SELECTED: u32  @ 0x40010044;
+pub volatile static mut CLK_PERI_CTRL: u32     @ 0x40010048;
+
+// IO_BANK0 (0x4002_8000): GPIO n CTRL is at 0x4002_8004 + n * 8
+pub volatile static mut IO_BANK0_REGS: [u32; 96]  @ 0x40028000;
+// PADS_BANK0 (0x4003_8000): GPIO n PAD is at 0x4003_8004 + n * 4
+pub volatile static mut PADS_BANK0_REGS: [u32; 49] @ 0x40038000;
+
+// SIO (0xD000_0000)
+pub volatile static mut SIO_CPUID: u32         @ 0xD0000000;
+pub volatile static mut SIO_FIFO_ST: u32       @ 0xD0000050;
+pub volatile static mut SIO_FIFO_WR: u32       @ 0xD0000054;
+pub volatile static mut SIO_FIFO_RD: u32       @ 0xD0000058;
+
+// ARM Cortex-M33 PPB VTOR (0xE000_ED08)
+pub volatile static mut SCB_VTOR: u32          @ 0xE000ED08;
+
+// PWM (0x400A_8000): Slice n registers at base + n * 0x14 (5 x u32)
+//   +0 CSR, +1 DIV, +2 CTR, +3 CC, +4 TOP
+// Slice 8 (GPIO 32/33): 0x400A_80A0, Slice 9 (GPIO 34/35): 0x400A_80B4
+pub volatile static mut PWM_SLICE8_CSR: u32    @ 0x400A80A0;
+pub volatile static mut PWM_SLICE8_DIV: u32    @ 0x400A80A4;
+pub volatile static mut PWM_SLICE8_CTR: u32    @ 0x400A80A8;
+pub volatile static mut PWM_SLICE8_CC: u32     @ 0x400A80AC;
+pub volatile static mut PWM_SLICE8_TOP: u32    @ 0x400A80B0;
+
+pub volatile static mut PWM_SLICE9_CSR: u32    @ 0x400A80B4;
+pub volatile static mut PWM_SLICE9_DIV: u32    @ 0x400A80B8;
+pub volatile static mut PWM_SLICE9_CTR: u32    @ 0x400A80BC;
+pub volatile static mut PWM_SLICE9_CC: u32     @ 0x400A80C0;
+pub volatile static mut PWM_SLICE9_TOP: u32    @ 0x400A80C4;
+
+pub volatile static mut PWM_EN: u32            @ 0x400A80F0;
+
+// DMA (0x5000_0000): Channel n at 0x5000_0000 + n * 0x40
+//   Ch 0: PWM L/R  (0x5000_0000)
+//   Ch 1: PWM Mono (0x5000_0040)
+//   Ch 2: Flash->SRAM PRG Bank / XFER (0x5000_0080)
+pub volatile static mut DMA_CH0_READ: u32      @ 0x50000000;
+pub volatile static mut DMA_CH0_WRITE: u32     @ 0x50000004;
+pub volatile static mut DMA_CH0_COUNT: u32     @ 0x50000008;
+pub volatile static mut DMA_CH0_CTRL_TRIG: u32 @ 0x5000000C;
+
+pub volatile static mut DMA_CH1_READ: u32      @ 0x50000040;
+pub volatile static mut DMA_CH1_WRITE: u32     @ 0x50000044;
+pub volatile static mut DMA_CH1_COUNT: u32     @ 0x50000048;
+pub volatile static mut DMA_CH1_CTRL_TRIG: u32 @ 0x5000004C;
+
+pub volatile static mut DMA_CH2_READ: u32      @ 0x50000080;
+pub volatile static mut DMA_CH2_WRITE: u32     @ 0x50000084;
+pub volatile static mut DMA_CH2_COUNT: u32     @ 0x50000088;
+pub volatile static mut DMA_CH2_CTRL_TRIG: u32 @ 0x5000008C;
+
+// PIO0 (0x5020_0000)
+pub volatile static mut PIO0_CTRL: u32         @ 0x50200000;
+pub volatile static mut PIO0_FSTAT: u32        @ 0x50200004;
+pub volatile static mut PIO0_TXF0: u32         @ 0x50200010;
+pub volatile static mut PIO0_TXF1: u32         @ 0x50200014;
+pub volatile static mut PIO0_RXF0: u32         @ 0x50200020;
+pub volatile static mut PIO0_INSTR_MEM: [u32; 32] @ 0x50200048;
+
+pub volatile static mut PIO0_SM0_CLKDIV: u32   @ 0x502000C8;
+pub volatile static mut PIO0_SM0_EXECCTRL: u32 @ 0x502000CC;
+pub volatile static mut PIO0_SM0_SHIFTCTRL: u32 @ 0x502000D0;
+pub volatile static mut PIO0_SM0_INSTR: u32    @ 0x502000D8;
+pub volatile static mut PIO0_SM0_PINCTRL: u32  @ 0x502000DC;
+
+pub volatile static mut PIO0_SM1_CLKDIV: u32   @ 0x502000E0;
+pub volatile static mut PIO0_SM1_EXECCTRL: u32 @ 0x502000E4;
+pub volatile static mut PIO0_SM1_SHIFTCTRL: u32 @ 0x502000E8;
+pub volatile static mut PIO0_SM1_INSTR: u32    @ 0x502000F0;
+pub volatile static mut PIO0_SM1_PINCTRL: u32  @ 0x502000F4;
+
+// RP2350 RESETS bit masks
+const RESET_DMA_BIT: u32        = 1u32 << 2u32;
+const RESET_IO_BANK0_BIT: u32   = 1u32 << 6u32;
+const RESET_PADS_BANK0_BIT: u32 = 1u32 << 9u32;
+const RESET_PIO0_BIT: u32       = 1u32 << 11u32;
+const RESET_PLL_SYS_BIT: u32    = 1u32 << 14u32;
+const RESET_PWM_BIT: u32        = 1u32 << 16u32;
+
+// ---------------------------------------------------------------------------
+// Clock Bring-Up: 12 MHz XOSC -> PLL_SYS 150 MHz (12 * 125 / 5 / 2)
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn init_clocks_150mhz() {
+    // 1. Start 12 MHz crystal oscillator (XOSC)
+    XOSC_STARTUP = 47u32;                  // ~1 ms startup delay at 12 MHz
+    XOSC_CTRL = 0x00FA_BAA0u32;            // ENABLE (0xFAB) + FREQ_RANGE 1_15MHZ (0xAA0)
+    while (XOSC_STATUS & 0x8000_0000u32) == 0u32 {}
+
+    // 2. Switch CLK_REF to XOSC (SRC = 2)
+    CLK_REF_CTRL = 2u32;
+    while (CLK_REF_SELECTED & 4u32) == 0u32 {}
+
+    // 3. Release PLL_SYS from reset
+    RESETS_RESET = RESETS_RESET & (RESET_PLL_SYS_BIT ^ 0xFFFF_FFFFu32);
+    while (RESETS_RESET_DONE & RESET_PLL_SYS_BIT) == 0u32 {}
+
+    // 4. Configure PLL_SYS: VCO = 12 MHz * 125 = 1500 MHz, POSTDIV1=5, POSTDIV2=2 -> 150 MHz
+    PLL_SYS_PWR = 0x0000_002Du32;          // Power down VCO, postdiv, main
+    PLL_SYS_CS = 1u32;                     // REFDIV = 1
+    PLL_SYS_FBDIV = 125u32;                // FBDIV = 125
+    PLL_SYS_PWR = 0x0000_0008u32;          // Power on VCO & main (keep postdiv off)
+    while (PLL_SYS_CS & 0x8000_0000u32) == 0u32 {} // Wait for LOCK
+    PLL_SYS_PRIM = (5u32 << 16u32) | (2u32 << 12u32); // POSTDIV1=5, POSTDIV2=2
+    PLL_SYS_PWR = 0u32;                    // Power on postdiv
+
+    // 5. Switch CLK_SYS to AUX (PLL_SYS = 150 MHz) with DIV = 1.0
+    CLK_SYS_DIV = 0x0001_0000u32;
+    CLK_SYS_CTRL = 1u32;                   // SRC = 1 (CLKSRC_CLK_SYS_AUX -> PLL_SYS)
+    while (CLK_SYS_SELECTED & 2u32) == 0u32 {}
+
+    // 6. Enable CLK_PERI from CLK_SYS
+    CLK_PERI_CTRL = 0x0000_0800u32;        // ENABLE = 1, AUXSRC = 0 (CLK_SYS)
+}
+
+// ---------------------------------------------------------------------------
+// Peripheral Reset Release & GPIO/Pad Configuration
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn init_peripherals() {
+    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PWM_BIT;
+    RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
+    while (RESETS_RESET_DONE & mask) != mask {}
+
+    // Configure Famicom bus pins (GPIO 0..=27) -> FUNCSEL = 6 (PIO0)
+    // Clear RP2350 pad isolation bit (ISO, bit 8), enable IE (bit 6), fast slew (bit 0), 8mA drive (bits 4..5)
+    for pin in 0u32..28u32 {
+        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0061u32; // IE=1, DRIVE=8mA, SLEWFAST=1, ISO=0
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32;   // FUNCSEL = 6 (PIO0)
+    }
+
+    // Configure 3-ch Sigma-Delta PWM audio pins (GPIO 32..=34) -> FUNCSEL = 4 (PWM)
+    for pin in 32u32..35u32 {
+        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0021u32; // Output, 8mA drive, fast slew, ISO=0
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;   // FUNCSEL = 4 (PWM)
+    }
+}

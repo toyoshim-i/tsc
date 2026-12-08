@@ -1,0 +1,449 @@
+// RP2350B Famicom Cartridge Bus, 2-Stage Boot, 72 KiB PRG Bank Cache,
+// XFER DMA, Lock-Free Core1->Core0 Sound Event Ring, and Core 1 Launcher.
+//
+// Spec (docs/chip-spec.md):
+// - CPU space:
+//     $5000..$50FF : System block (STATUS, ERRCODE, BANK_LO/HI/PAGE)
+//     $5100..$52FF : Sound block  (SND_STATUS, XFER_*, SEQ_*, SFX_*, MASTER/REV, DATA, VOICE[16])
+//     $6000..$7FFF : Switchable PRG ROM page 3 (8 KiB)
+//     $8000..$DFFF : Switchable PRG ROM pages 4..=6 (8 KiB each)
+//     $E000..$FFFF : Fixed PRG ROM page 7 (8 KiB; 2-stage boot stub -> real ROM)
+// - Writes to $6000..$FFFF are ignored (PRG is ROM).
+// - BANK_HI / XFER_CTRL mirror bit7=BUSY immediately on write.
+
+use super::core;
+use super::rp2350b_hw::{
+    DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
+    FLASH_PRG_ROM_BASE, FLASH_XIP_BASE,
+    PIO0_CTRL, PIO0_FSTAT, PIO0_INSTR_MEM, PIO0_RXF0, PIO0_TXF1,
+    PIO0_SM0_CLKDIV, PIO0_SM0_EXECCTRL, PIO0_SM0_INSTR, PIO0_SM0_PINCTRL, PIO0_SM0_SHIFTCTRL,
+    PIO0_SM1_CLKDIV, PIO0_SM1_EXECCTRL, PIO0_SM1_INSTR, PIO0_SM1_PINCTRL, PIO0_SM1_SHIFTCTRL,
+    SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR,
+};
+
+// ---------------------------------------------------------------------------
+// 72 KiB PRG Bank Cache (9 x 8 KiB slots: 5 active pages + spare slots)
+// ---------------------------------------------------------------------------
+static mut PRG_CACHE: [u8; 73728];
+// Page table for CPU $6000..$FFFF (index 0=page3 .. 4=page7) -> slot 0..=8
+static mut PRG_PAGE_SLOT: [u8; 5];
+static mut PRG_SPARE_SLOT: u8 = 5u8;
+
+// ---------------------------------------------------------------------------
+// System & XFER Registers (Core 1 owned, volatile for immediate visibility)
+// ---------------------------------------------------------------------------
+volatile static mut SYS_STATUS: u8 = 0u8;      // bit0=READY, bit1=BANK_BUSY, bit7=ERROR
+volatile static mut SYS_ERRCODE: u8 = 0u8;
+static mut REG_BANK_LO: u8 = 0u8;
+static mut REG_BANK_HI: u8 = 0u8;              // bit7=BUSY mirror
+static mut REG_BANK_PAGE: u8 = 3u8;            // 3..=6
+static mut BANK_DMA_ACTIVE: bool = false;
+static mut BANK_DMA_TARGET_PAGE: u8 = 3u8;
+static mut BANK_DMA_SLOT: u8 = 5u8;
+
+// Sound XFER registers ($5120..$512A)
+static mut XFER_SRC: u32 = 0u32;
+static mut XFER_LEN: u32 = 0u32;
+static mut XFER_DST: u32 = 0u32;
+static mut REG_XFER_CTRL: u8 = 0u8;            // bit7=BUSY mirror
+static mut XFER_DMA_ACTIVE: bool = false;
+volatile static mut SND_STATUS_BUS: u8 = 0u8;  // bit0=XFER_BUSY, bit1=SEQ_PLAYING
+
+// ---------------------------------------------------------------------------
+// Lock-Free SPSC Ring Buffer (Core 1 -> Core 0 Sound Register Writes)
+// ---------------------------------------------------------------------------
+static mut SPSC_OFF: [u16; 256];
+static mut SPSC_VAL: [u8; 256];
+volatile static mut SPSC_HEAD: u32 = 0u32;     // Written by Core 1
+volatile static mut SPSC_TAIL: u32 = 0u32;     // Written by Core 0
+
+// DMA Ch2: 8-bit Flash->SRAM copy (EN | SIZE=BYTE | INCR_READ | INCR_WRITE | TREQ=0x3F unpaced)
+const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 5u32) | (0x3Fu32 << 15u32);
+const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
+
+// ---------------------------------------------------------------------------
+// PIO0 Programs (RP2350 16-bit PIO instructions)
+// ---------------------------------------------------------------------------
+// SM0 (addr 0..=2): Capture Famicom bus on M2 rising edge (GPIO 25)
+//   0: wait 1 gpio 25      -> 0x2099
+//   1: in pins, 26         -> 0x401A  (auto-push 26 bits: A0..14, /ROMSEL, D0..7, R/W, M2)
+//   2: wait 0 gpio 25      -> 0x2019
+const PIO_SM0_PROG: [u32; 3] = [
+    0x2099u32,
+    0x401Au32,
+    0x2019u32,
+];
+
+// SM1 (addr 4..=10): Drive D0..D7 (GPIO 16..23) while M2 is high, then Hi-Z
+//   4: pull block          -> 0x80A0
+//   5: mov x, osr          -> 0xA027  (save data byte in X)
+//   6: mov osr, !null      -> 0xA0EB  (0xFFFFFFFF -> all output)
+//   7: out pindirs, 8      -> 0x6088  (enable D0..D7 outputs)
+//   8: mov pins, x         -> 0xA001  (drive data byte on D0..D7)
+//   9: wait 0 gpio 25      -> 0x2019  (hold until M2 falls)
+//  10: mov pindirs, null   -> 0xA083  (return D0..D7 to Hi-Z input)
+const PIO_SM1_PROG: [u32; 7] = [
+    0x80A0u32,
+    0xA027u32,
+    0xA0EBu32,
+    0x6088u32,
+    0xA001u32,
+    0x2019u32,
+    0xA083u32,
+];
+
+// ---------------------------------------------------------------------------
+// Stage-1 Minimal 6502 Boot Page ($E000..$FFFF -> PRG_CACHE slot 8)
+// ---------------------------------------------------------------------------
+// Places a minimal 6502 reset/NMI/IRQ stub at $FFE0:
+//   $FFE0: AD 00 50   LDA $5000     ; Read System STATUS
+//   $FFE3: 4A         LSR A         ; bit0 (READY) -> Carry
+//   $FFE4: 90 FA      BCC $FFE0     ; Spin until READY == 1
+//   $FFE6: 6C FC FF   JMP ($FFFC)   ; Jump to real ROM reset vector (now swapped in!)
+#[cold]
+pub fn init_stage1_boot_stub() {
+    SYS_STATUS = 0u8;
+    SYS_ERRCODE = 0u8;
+    SND_STATUS_BUS = 0u8;
+    BANK_DMA_ACTIVE = false;
+    XFER_DMA_ACTIVE = false;
+    SPSC_HEAD = 0u32;
+    SPSC_TAIL = 0u32;
+
+    for p in 0u8..5u8 {
+        PRG_PAGE_SLOT[p] = 8u8;
+    }
+    PRG_SPARE_SLOT = 5u8;
+
+    // Slot 8 starts at byte offset 8 * 8192 = 65536
+    let base: u32 = 65536u32;
+    // $FFE0 is offset 0x1FE0 within the 8 KiB page ($E000..$FFFF)
+    PRG_CACHE[base +% 0x1FE0u32] = 0xADu8; // LDA $5000
+    PRG_CACHE[base +% 0x1FE1u32] = 0x00u8;
+    PRG_CACHE[base +% 0x1FE2u32] = 0x50u8;
+    PRG_CACHE[base +% 0x1FE3u32] = 0x4Au8; // LSR A
+    PRG_CACHE[base +% 0x1FE4u32] = 0x90u8; // BCC -6 ($FFE0)
+    PRG_CACHE[base +% 0x1FE5u32] = 0xFAu8;
+    PRG_CACHE[base +% 0x1FE6u32] = 0x6Cu8; // JMP ($FFFC)
+    PRG_CACHE[base +% 0x1FE7u32] = 0xFCu8;
+    PRG_CACHE[base +% 0x1FE8u32] = 0xFFu8;
+
+    // Vectors: NMI ($FFFA), RESET ($FFFC), IRQ ($FFFE) -> $FFE0
+    PRG_CACHE[base +% 0x1FFAu32] = 0xE0u8;
+    PRG_CACHE[base +% 0x1FFBu32] = 0xFFu8;
+    PRG_CACHE[base +% 0x1FFCu32] = 0xE0u8;
+    PRG_CACHE[base +% 0x1FFDu32] = 0xFFu8;
+    PRG_CACHE[base +% 0x1FFEu32] = 0xE0u8;
+    PRG_CACHE[base +% 0x1FFFu32] = 0xFFu8;
+}
+
+#[cold]
+pub fn init_pio_fc_bus() {
+    // Disable SM0 and SM1 while configuring
+    PIO0_CTRL = 0u32;
+
+    // Load SM0 program at 0..=2 and SM1 program at 4..=10
+    for i in 0u32..3u32 {
+        PIO0_INSTR_MEM[i] = PIO_SM0_PROG[i];
+    }
+    for i in 0u32..7u32 {
+        PIO0_INSTR_MEM[4u32 +% i] = PIO_SM1_PROG[i];
+    }
+
+    // SM0: full 150 MHz, wrap 0..2, IN base = GPIO 0, autopush threshold = 26
+    PIO0_SM0_CLKDIV = 0x0001_0000u32;
+    PIO0_SM0_EXECCTRL = (2u32 << 12u32) | (0u32 << 7u32);
+    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (26u32 << 20u32); // AUTOPUSH=1, PUSH_THRESH=26
+    PIO0_SM0_PINCTRL = 0u32; // IN_BASE = GPIO 0
+    PIO0_SM0_INSTR = 0x0000u32; // jmp 0
+
+    // SM1: full 150 MHz, wrap 4..10, OUT/SET base = GPIO 16 (D0..D7), count = 8
+    PIO0_SM1_CLKDIV = 0x0001_0000u32;
+    PIO0_SM1_EXECCTRL = (10u32 << 12u32) | (4u32 << 7u32);
+    PIO0_SM1_SHIFTCTRL = 0u32;
+    PIO0_SM1_PINCTRL = (8u32 << 20u32) | (16u32 << 0u32); // OUT_COUNT=8, OUT_BASE=16
+    PIO0_SM1_INSTR = 0x0004u32; // jmp 4
+
+    // Enable SM0 (bit 0) and SM1 (bit 1)
+    PIO0_CTRL = 0x0000_0003u32;
+}
+
+// ---------------------------------------------------------------------------
+// Stage-2 Boot: Load Initial 5 PRG Pages (40 KiB) from QSPI Flash -> SRAM
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn load_initial_prg_rom() {
+    // Load banks 0..=4 (5 x 8 KiB) into PRG_CACHE slots 0..=4 via DMA Ch2
+    let dst_base: u32 = addr_of(PRG_CACHE);
+    for page in 0u32..5u32 {
+        let src: u32 = FLASH_PRG_ROM_BASE +% (page << 13u32);
+        let dst: u32 = dst_base +% (page << 13u32);
+        DMA_CH2_READ = src;
+        DMA_CH2_WRITE = dst;
+        DMA_CH2_COUNT = 8192u32;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+        PRG_PAGE_SLOT[page] = page as u8;
+    }
+    // Swap complete: assert STATUS.READY (bit 0) so the 6502 exits the spin loop
+    SYS_STATUS = 1u8;
+}
+
+// ---------------------------------------------------------------------------
+// Core 0 Helper: Drain Lock-Free SPSC Queue into Sound Core
+// ---------------------------------------------------------------------------
+#[hot]
+pub fn spsc_drain_to_core() {
+    let mut tail: u32 = SPSC_TAIL;
+    let head: u32 = SPSC_HEAD;
+    while tail != head {
+        let idx: u8 = (tail & 0xFFu32) as u8;
+        core::chip_write_reg(SPSC_OFF[idx], SPSC_VAL[idx]);
+        tail = tail +% 1u32;
+    }
+    SPSC_TAIL = tail;
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Helpers: SPSC Push, Bank Switch & XFER DMA Management
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+fn spsc_push_reg(offset: u16, val: u8) {
+    let head: u32 = SPSC_HEAD;
+    let next: u32 = head +% 1u32;
+    if (next -% SPSC_TAIL) <= 256u32 {
+        let idx: u8 = (head & 0xFFu32) as u8;
+        SPSC_OFF[idx] = offset;
+        SPSC_VAL[idx] = val;
+        SPSC_HEAD = next;
+    }
+}
+
+#[space(SramCode)]
+fn poll_dma_completions() {
+    if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
+        let p_idx: u8 = (BANK_DMA_TARGET_PAGE -% 3u8) as| u8 in 0..=4;
+        let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
+        PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT;
+        PRG_SPARE_SLOT = old_slot;
+        BANK_DMA_ACTIVE = false;
+        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
+        SYS_STATUS = SYS_STATUS & 0xFDu8; // Clear BANK_BUSY (bit 1)
+    }
+    if XFER_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
+        XFER_DMA_ACTIVE = false;
+        REG_XFER_CTRL = REG_XFER_CTRL & 0x7Fu8;
+        SND_STATUS_BUS = SND_STATUS_BUS & 0xFEu8; // Clear XFER_BUSY (bit 0)
+    }
+}
+
+#[space(SramCode)]
+fn start_bank_switch(bank_num: u16, page: u8) {
+    if page < 3u8 || page > 6u8 {
+        SYS_STATUS = SYS_STATUS | 0x80u8; // ERROR
+        SYS_ERRCODE = 1u8;
+        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
+        return;
+    }
+    // Wait for any previous DMA Ch2 transfer
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    poll_dma_completions();
+
+    let slot: u8 = PRG_SPARE_SLOT;
+    let src: u32 = FLASH_PRG_ROM_BASE +% ((bank_num as u32) << 13u32);
+    let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
+
+    BANK_DMA_ACTIVE = true;
+    BANK_DMA_TARGET_PAGE = page;
+    BANK_DMA_SLOT = slot;
+    SYS_STATUS = SYS_STATUS | 0x02u8; // BANK_BUSY
+
+    DMA_CH2_READ = src;
+    DMA_CH2_WRITE = dst;
+    DMA_CH2_COUNT = 8192u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+}
+
+#[space(SramCode)]
+fn handle_sys_read(off: u8) -> u8 {
+    match off {
+        0x00u8 => SYS_STATUS,
+        0x01u8 => SYS_ERRCODE,
+        0x11u8 => REG_BANK_HI, // bit7 = BUSY immediately visible
+        _ => 0u8,
+    }
+}
+
+#[space(SramCode)]
+fn handle_sys_write(off: u8, val: u8) {
+    match off {
+        0x10u8 => { REG_BANK_LO = val; },
+        0x11u8 => {
+            REG_BANK_HI = val;
+            if (val & 0x80u8) != 0u8 {
+                let bnum: u16 = (REG_BANK_LO as u16) | (((val & 0x7Fu8) as u16) << 8u16);
+                start_bank_switch(bnum, REG_BANK_PAGE);
+            }
+        },
+        0x12u8 => { REG_BANK_PAGE = val; },
+        _ => {},
+    }
+}
+
+#[space(SramCode)]
+fn handle_snd_read(off: u16) -> u8 {
+    if off == 0x000u16 {
+        SND_STATUS_BUS | core::chip_read_reg(0x000u16)
+    } else if off == 0x023u16 {
+        REG_XFER_CTRL
+    } else {
+        core::chip_read_reg(off)
+    }
+}
+
+#[space(SramCode)]
+fn handle_snd_write(off: u16, val: u8) {
+    // Handle Flash->SRAM XFER registers ($5120..$512A) on Core 1; forward all others to Core 0
+    if off >= 0x020u16 && off <= 0x02Au16 {
+        match off {
+            0x020u16 => { XFER_SRC = (XFER_SRC & 0xFFFF_FF00u32) | (val as u32); },
+            0x021u16 => { XFER_SRC = (XFER_SRC & 0xFFFF_00FFu32) | ((val as u32) << 8u32); },
+            0x022u16 => { XFER_SRC = (XFER_SRC & 0xFF00_FFFFu32) | ((val as u32) << 16u32); },
+            0x023u16 => {
+                REG_XFER_CTRL = val;
+                if (val & 0x80u8) != 0u8 {
+                    // Mark XFER busy; DMA destination region is resolved via target bits 0..2
+                    SND_STATUS_BUS = SND_STATUS_BUS | 0x01u8;
+                    XFER_DMA_ACTIVE = true;
+                }
+            },
+            0x024u16 => { XFER_LEN = (XFER_LEN & 0xFFFF_FF00u32) | (val as u32); },
+            0x025u16 => { XFER_LEN = (XFER_LEN & 0xFFFF_00FFu32) | ((val as u32) << 8u32); },
+            0x026u16 => { XFER_LEN = (XFER_LEN & 0xFF00_FFFFu32) | ((val as u32) << 16u32); },
+            0x028u16 => { XFER_DST = (XFER_DST & 0xFFFF_FF00u32) | (val as u32); },
+            0x029u16 => { XFER_DST = (XFER_DST & 0xFFFF_00FFu32) | ((val as u32) << 8u32); },
+            0x02Au16 => { XFER_DST = (XFER_DST & 0xFF00_FFFFu32) | ((val as u32) << 16u32); },
+            _ => {},
+        }
+    } else {
+        spsc_push_reg(off, val);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Main Loop: Zero-XIP Famicom Bus Service + DMA Polling
+// ---------------------------------------------------------------------------
+#[space(SramCode, recursive)]
+pub fn core1_bus_loop() {
+    loop {
+        poll_dma_completions();
+
+        // Poll PIO0 SM0 RX FIFO (bit 8 of FSTAT = RXEMPTY0)
+        if (PIO0_FSTAT & (1u32 << 8u32)) == 0u32 {
+            let bus: u32 = PIO0_RXF0;
+            let a14_0: u16 = (bus & 0x7FFFu32) as u16;
+            let romsel_n: bool = (bus & (1u32 << 15u32)) == 0u32; // Active low: $8000..$FFFF
+            let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+            let is_read: bool = (bus & (1u32 << 24u32)) != 0u32;
+
+            if romsel_n {
+                // $8000..$FFFF: PRG ROM pages 4..=7 (writes ignored per spec)
+                if is_read {
+                    let page_idx: u8 = (1u8 +% ((a14_0 >> 13u16) as u8)) as| u8 in 0..=4;
+                    let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
+                    let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
+                    PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+                }
+            } else {
+                // $0000..$7FFF: check $6000..$7FFF (PRG page 3) vs $5000..$5FFF (I/O)
+                let hi3: u16 = a14_0 & 0xE000u16;
+                if hi3 == 0x6000u16 {
+                    if is_read {
+                        let slot: u32 = PRG_PAGE_SLOT[0u8] as u32;
+                        let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
+                        PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+                    }
+                } else if (a14_0 & 0xF000u16) == 0x5000u16 {
+                    let io_off: u16 = a14_0 & 0x0FFFu16;
+                    if io_off < 0x100u16 {
+                        if is_read {
+                            PIO0_TXF1 = handle_sys_read(io_off as u8) as u32;
+                        } else {
+                            handle_sys_write(io_off as u8, data);
+                        }
+                    } else if io_off < 0x300u16 {
+                        let snd_off: u16 = io_off -% 0x100u16;
+                        if is_read {
+                            PIO0_TXF1 = handle_snd_read(snd_off) as u32;
+                        } else {
+                            handle_snd_write(snd_off, data);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
+// ---------------------------------------------------------------------------
+// Sets Core 1's dedicated Uchiguri static base `r9` to ScratchY (0x2008_1000)
+// so Core 1 never collides with Core 0's ScratchX (0x2008_0000).
+#[space(SramCode)]
+pub fn core1_trampoline() {
+    unsafe {
+        asm!(
+            "movw r9, #0x1000\nmovt r9, #0x2008",
+            clobbers(r0)
+        );
+    }
+    core1_bus_loop();
+}
+
+#[cold]
+fn sio_fifo_send_blocking(val: u32) {
+    while (SIO_FIFO_ST & 2u32) == 0u32 {} // Wait RDY (bit 1)
+    SIO_FIFO_WR = val;
+    // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
+    unsafe { asm!("nop"); }
+}
+
+#[cold]
+fn sio_fifo_recv_blocking() -> u32 {
+    while (SIO_FIFO_ST & 1u32) == 0u32 {
+        // TODO(toyoshim-i/aun#271): emit `wfe` once aun-arm supports sev/wfe/wfi hints.
+        unsafe { asm!("nop"); }
+    }
+    SIO_FIFO_RD
+}
+
+#[cold]
+pub fn launch_core1() {
+    // RP2350 Core 1 bootrom FIFO handshake: [0, 0, 1, VTOR, SP, ENTRY]
+    let vtor: u32 = SCB_VTOR;
+    let core1_sp: u32 = 0x2008_1FFCu32; // Top of ScratchY (4 KiB shared by Core 1 r9 + SP)
+    // TODO(toyoshim-i/aun#271): use `addr_of(core1_trampoline) | 1u32` once aun-arm implements IrInst::AddrFn.
+    let entry: u32 = 0x2000_0001u32;
+
+    let cmd: [u32; 6] = [0u32, 0u32, 1u32, vtor, core1_sp, entry];
+    let mut seq: u8 = 0u8;
+    while seq < 6u8 {
+        let c: u32 = cmd[seq];
+        if c == 0u32 {
+            // Drain stale FIFO words
+            while (SIO_FIFO_ST & 1u32) != 0u32 {
+                let _discard: u32 = SIO_FIFO_RD;
+            }
+            // TODO(toyoshim-i/aun#271): emit `sev` once aun-arm supports sev/wfe/wfi hints.
+    unsafe { asm!("nop"); }
+        }
+        sio_fifo_send_blocking(c);
+        let resp: u32 = sio_fifo_recv_blocking();
+        if resp == c {
+            seq = seq +% 1u8;
+        } else {
+            seq = 0u8;
+        }
+    }
+}
