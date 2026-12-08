@@ -155,16 +155,16 @@ fn modulate_ch_u32_lo(
 ) {
     let mut e1: i32 = e1_in;
     let mut e2: i32 = e2_in;
-    let mut pos: u16 = 0u16;
-    for n in 0u8..32u8 {
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
-        for _os in 0u8..25u8 {
+        for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
             let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u32;
-            pos = pos +% 1u16;
+            pos = pos +% 1u32;
         }
     }
     *e1_out = e1;
@@ -182,16 +182,16 @@ fn modulate_ch_u32_hi(
 ) {
     let mut e1: i32 = e1_in;
     let mut e2: i32 = e2_in;
-    let mut pos: u16 = 0u16;
-    for n in 0u8..32u8 {
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
-        for _os in 0u8..25u8 {
+        for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
             let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = dst[pos] | ((q as u32) << 16u32);
-            pos = pos +% 1u16;
+            pos = pos +% 1u32;
         }
     }
     *e1_out = e1;
@@ -209,16 +209,16 @@ fn modulate_ch_u16(
 ) {
     let mut e1: i32 = e1_in;
     let mut e2: i32 = e2_in;
-    let mut pos: u16 = 0u16;
-    for n in 0u8..32u8 {
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
-        for _os in 0u8..25u8 {
+        for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
             let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u16;
-            pos = pos +% 1u16;
+            pos = pos +% 1u32;
         }
     }
     *e1_out = e1;

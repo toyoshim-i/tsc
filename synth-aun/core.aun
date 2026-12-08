@@ -1124,7 +1124,7 @@ static mut PREV_Y: [i16; 32];
 fn render_voice_svf(
     v: u8 in 0..=15,
     fmode: u8,
-    len: u8,
+    len: u32,
 ) {
     let mut ic1: i32 = V_IC1[v];
     let mut ic2: i32 = V_IC2[v];
@@ -1133,7 +1133,7 @@ fn render_voice_svf(
     let svf_a3: i32 = V_SVF_A3[v];
     let svf_k: i32 = V_SVF_K[v];
 
-    for n in 0u8..len {
+    for n in 0u32..len {
         let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
         let v3: i32 = x -% ic2;
         let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
@@ -1157,7 +1157,7 @@ fn render_voice_svf(
 #[hot]
 fn render_voice_mix(
     v: u8 in 0..=15,
-    len: u8,
+    len: u32,
     is_mod_voice: bool,
 ) {
     let p_gl: i32 = V_PREV_GL[v];
@@ -1172,12 +1172,12 @@ fn render_voice_mix(
     if (d_gm | d_gl | d_gr | d_gs) == 0i32 {
         // Steady-state gain fast path (most blocks): zero per-sample ramp math
         if is_mod_voice {
-            for n in 0u8..len {
+            for n in 0u32..len {
                 PREV_Y[n] = sat16(mul_shr16_i32(VOICE_OSC[n] as i32, p_gm));
             }
         } else {
             let has_send: bool = p_gs != 0i32;
-            for n in 0u8..len {
+            for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
                 let y: i16 = sat16(mul_shr16_i32(filt, p_gm));
                 PREV_Y[n] = y;
@@ -1190,9 +1190,9 @@ fn render_voice_mix(
             }
         }
     } else {
-        for n in 0u8..len {
+        for n in 0u32..len {
             let filt: i32 = VOICE_OSC[n] as i32;
-            let n1: i32 = (n +% 1u8) as i32;
+            let n1: i32 = (n +% 1u32) as i32;
             let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
             let y: i16 = sat16(mul_shr16_i32(filt, gm_n));
             PREV_Y[n] = y;
@@ -1207,7 +1207,7 @@ fn render_voice_mix(
             }
         }
     }
-    for n in len..32u8 {
+    for n in len..32u32 {
         PREV_Y[n] = 0i16;
     }
 }
@@ -1243,8 +1243,8 @@ fn render_voice_block(
     let fmode: u8 = if is_sfx { 0u8 } else { V_PBUF[((v as u16) << 7u16) +% 4u16] };
 
     // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len]
-    let mut active_len: u8 = 0u8;
-    for n in 0u8..32u8 {
+    let mut active_len: u32 = 0u32;
+    for n in 0u32..32u32 {
         if !V_ACTIVE[v] {
             break;
         }
@@ -1331,7 +1331,7 @@ fn render_voice_block(
         };
 
         VOICE_OSC[n] = osc;
-        active_len = n +% 1u8;
+        active_len = n +% 1u32;
     }
 
     V_POS_LO[v] = pos_lo;
@@ -1339,7 +1339,7 @@ fn render_voice_block(
     V_ENDED[v] = ended;
 
     // Pass 2: TPT SVF (skipped entirely when bypassed)
-    if fmode != 0u8 && active_len != 0u8 {
+    if fmode != 0u8 && active_len != 0u32 {
         render_voice_svf(v, fmode, active_len);
     }
 
