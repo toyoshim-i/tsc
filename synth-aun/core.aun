@@ -3,7 +3,7 @@
 
 use super::{mac_shr28_i32, sat16};
 use super::math::{
-    clamp_i32, div_q20_u32, div_q28_i32, floor_div_i32, mul_div_i32, mul_shr15_i32,
+    div_q20_u32, div_q28_i32, floor_div_i32, mul_div_i32, mul_shr15_i32,
     mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32,
 };
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
@@ -74,8 +74,8 @@ static mut V_WAS_HELD: [bool; 16];
 static mut V_PEND_ON: [bool; 16];
 static mut V_PEND_OFF: [bool; 16];
 
-// Active patch snapshot (16 x 65 bytes)
-static mut V_PBUF: [u8; 1040];
+// Active patch snapshot (16 x 128 B power-of-2 stride for `<< 7` indexing)
+static mut V_PBUF: [u8; 2048];
 
 // Active sample snapshot
 static mut V_S_START: [i32; 16];
@@ -468,7 +468,7 @@ fn trigger_key_on_single(v: u8 in 0..=15) {
     V_IS_SFX[v] = false;
     V_ENDED[v] = false;
     let pidx: u16 = (V_PATCH_IDX[v] as u16) *% 65u16;
-    let dst: u16 = (v as u16) *% 65u16;
+    let dst: u16 = (v as u16) << 7u16;
     for k in 0u16..65u16 {
         V_PBUF[dst +% k] = PATCH_TABLE[pidx +% k];
     }
@@ -699,82 +699,90 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
     let mut stage: u8 = stage_in;
     let ks: u8 = V_PBUF[pbase +% 10u16];
     loop {
-        if stage == 1u8 {
-            // HOLD
-            let t: u32 = eg_ks_time(V_PBUF[pbase], ks, note);
-            if t == 0u32 { stage = 2u8; continue; }
-            EG_STAGE[ei] = 1u8;
-            EG_START[ei] = EG_V[ei];
-            EG_TARGET[ei] = EG_V[ei];
-            EG_N[ei] = 0u32;
-            EG_TOTAL[ei] = t;
-            return;
-        } else if stage == 2u8 {
-            // ATTACK
-            let t: u32 = eg_ks_time(V_PBUF[pbase +% 1u16], ks, note);
-            let tgt: i32 = ((V_PBUF[pbase +% 6u16] as i8) as i32) << 8i32;
-            if t == 0u32 { EG_V[ei] = tgt; stage = 3u8; continue; }
-            EG_STAGE[ei] = 2u8;
-            EG_START[ei] = EG_V[ei];
-            EG_TARGET[ei] = tgt;
-            EG_N[ei] = 0u32;
-            EG_TOTAL[ei] = t;
-            return;
-        } else if stage == 3u8 {
-            // DECAY1
-            let t: u32 = eg_ks_time(V_PBUF[pbase +% 2u16], ks, note);
-            let tgt: i32 = ((V_PBUF[pbase +% 7u16] as i8) as i32) << 8i32;
-            if t == 0u32 { EG_V[ei] = tgt; stage = 4u8; continue; }
-            EG_STAGE[ei] = 3u8;
-            EG_START[ei] = EG_V[ei];
-            EG_TARGET[ei] = tgt;
-            EG_N[ei] = 0u32;
-            EG_TOTAL[ei] = t;
-            return;
-        } else if stage == 4u8 {
-            // DECAY2
-            let t: u32 = eg_ks_time(V_PBUF[pbase +% 3u16], ks, note);
-            let tgt: i32 = ((V_PBUF[pbase +% 8u16] as i8) as i32) << 8i32;
-            if t == 0u32 {
-                EG_V[ei] = tgt;
-                EG_STAGE[ei] = 5u8; // Sustain
-                EG_START[ei] = tgt;
+        match stage {
+            1u8 => {
+                // HOLD
+                let t: u32 = eg_ks_time(V_PBUF[pbase], ks, note);
+                if t == 0u32 { stage = 2u8; continue; }
+                EG_STAGE[ei] = 1u8;
+                EG_START[ei] = EG_V[ei];
+                EG_TARGET[ei] = EG_V[ei];
+                EG_N[ei] = 0u32;
+                EG_TOTAL[ei] = t;
+                return;
+            },
+            2u8 => {
+                // ATTACK
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 1u16], ks, note);
+                let tgt: i32 = ((V_PBUF[pbase +% 6u16] as i8) as i32) << 8i32;
+                if t == 0u32 { EG_V[ei] = tgt; stage = 3u8; continue; }
+                EG_STAGE[ei] = 2u8;
+                EG_START[ei] = EG_V[ei];
                 EG_TARGET[ei] = tgt;
                 EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = 0u32;
+                EG_TOTAL[ei] = t;
                 return;
-            }
-            EG_STAGE[ei] = 4u8;
-            EG_START[ei] = EG_V[ei];
-            EG_TARGET[ei] = tgt;
-            EG_N[ei] = 0u32;
-            EG_TOTAL[ei] = t;
-            return;
-        } else if stage == 5u8 {
-            EG_STAGE[ei] = 5u8;
-            EG_N[ei] = 0u32;
-            EG_TOTAL[ei] = 0u32;
-            return;
-        } else if stage == 6u8 {
-            // RELEASE
-            let t: u32 = eg_ks_time(V_PBUF[pbase +% 4u16], ks, note);
-            let tgt: i32 = ((V_PBUF[pbase +% 9u16] as i8) as i32) << 8i32;
-            if t == 0u32 {
-                EG_V[ei] = tgt;
-                EG_STAGE[ei] = 0u8; // Idle
+            },
+            3u8 => {
+                // DECAY1
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 2u16], ks, note);
+                let tgt: i32 = ((V_PBUF[pbase +% 7u16] as i8) as i32) << 8i32;
+                if t == 0u32 { EG_V[ei] = tgt; stage = 4u8; continue; }
+                EG_STAGE[ei] = 3u8;
+                EG_START[ei] = EG_V[ei];
+                EG_TARGET[ei] = tgt;
+                EG_N[ei] = 0u32;
+                EG_TOTAL[ei] = t;
+                return;
+            },
+            4u8 => {
+                // DECAY2
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 3u16], ks, note);
+                let tgt: i32 = ((V_PBUF[pbase +% 8u16] as i8) as i32) << 8i32;
+                if t == 0u32 {
+                    EG_V[ei] = tgt;
+                    EG_STAGE[ei] = 5u8; // Sustain
+                    EG_START[ei] = tgt;
+                    EG_TARGET[ei] = tgt;
+                    EG_N[ei] = 0u32;
+                    EG_TOTAL[ei] = 0u32;
+                    return;
+                }
+                EG_STAGE[ei] = 4u8;
+                EG_START[ei] = EG_V[ei];
+                EG_TARGET[ei] = tgt;
+                EG_N[ei] = 0u32;
+                EG_TOTAL[ei] = t;
+                return;
+            },
+            5u8 => {
+                EG_STAGE[ei] = 5u8;
                 EG_N[ei] = 0u32;
                 EG_TOTAL[ei] = 0u32;
                 return;
-            }
-            EG_STAGE[ei] = 6u8;
-            EG_START[ei] = EG_V[ei];
-            EG_TARGET[ei] = tgt;
-            EG_N[ei] = 0u32;
-            EG_TOTAL[ei] = t;
-            return;
-        } else {
-            EG_STAGE[ei] = 0u8;
-            return;
+            },
+            6u8 => {
+                // RELEASE
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 4u16], ks, note);
+                let tgt: i32 = ((V_PBUF[pbase +% 9u16] as i8) as i32) << 8i32;
+                if t == 0u32 {
+                    EG_V[ei] = tgt;
+                    EG_STAGE[ei] = 0u8; // Idle
+                    EG_N[ei] = 0u32;
+                    EG_TOTAL[ei] = 0u32;
+                    return;
+                }
+                EG_STAGE[ei] = 6u8;
+                EG_START[ei] = EG_V[ei];
+                EG_TARGET[ei] = tgt;
+                EG_N[ei] = 0u32;
+                EG_TOTAL[ei] = t;
+                return;
+            },
+            _ => {
+                EG_STAGE[ei] = 0u8;
+                return;
+            },
         }
     }
 }
@@ -811,7 +819,7 @@ fn update_voice_control(v: u8) {
         V_PREV_PITCH[v] = V_PITCH[v];
         return;
     }
-    let pbase: u16 = (v as u16) *% 65u16;
+    let pbase: u16 = (v as u16) << 7u16;
 
     // 1. Portamento
     if V_IS_SFX[v] {
@@ -965,7 +973,7 @@ fn update_voice_control(v: u8) {
             _ => 0i32,
         };
 
-        let a: i32 = clamp_i32((lamp *% 258i32) +% ((V_LFO_AMP[v] as i32) *% 258i32) +% s8, 0i32, 32767i32);
+        let a: i32 = ((lamp *% 258i32) +% ((V_LFO_AMP[v] as i32) *% 258i32) +% s8) as| i32 in 0..=32767;
         let o: i32 = (w *% a) >> 15i32;
         if (lmode & 16u8) != 0u8 {
             lfo_pitch = (o *% lpdep *% 32i32) >> 15i32;
@@ -976,7 +984,7 @@ fn update_voice_control(v: u8) {
     }
 
     // 5. Oscillator increment (Q4.28)
-    let p: i32 = clamp_i32(pk +% s2 +% lfo_pitch, 0i32, 32767i32);
+    let p: i32 = (pk +% s2 +% lfo_pitch) as| i32 in 0..=32767;
     let d: i32 = p -% 17664i32;
     let q: i32 = floor_div_i32(d, 3072i32);
     let r: u16 = (d -% (q *% 3072i32)) as u16;
@@ -989,20 +997,15 @@ fn update_voice_control(v: u8) {
     if !V_IS_SFX[v] && fmode != 0u8 {
         let fcut_raw: u16 = (V_PBUF[pbase +% 2u16] as u16) | ((V_PBUF[pbase +% 3u16] as u16) << 8u16);
         let fkt: i32 = (V_PBUF[pbase +% 5u16] as i8) as i32;
-        let freso_raw: u8 = V_PBUF[pbase +% 6u16];
-        let freso: i32 = if freso_raw > 127u8 { 127i32 } else { freso_raw as i32 };
+        let freso: i32 = (V_PBUF[pbase +% 6u16] as| u8 in 0..=127) as i32;
 
-        let fc: i32 = clamp_i32(
-            (fcut_raw as i32) +% (((pk -% 15360i32) *% fkt) >> 6i32) +% ((V_FILTER_OFS[v] as i32) *% 64i32) +% s3,
-            0i32,
-            34815i32,
-        );
+        let fc: i32 = ((fcut_raw as i32) +% (((pk -% 15360i32) *% fkt) >> 6i32) +% ((V_FILTER_OFS[v] as i32) *% 64i32) +% s3) as| i32 in 0..=34815;
         let idx: u16 = (fc >> 6i32) as u16;
         let frac: i32 = fc & 63i32;
         let g0: i32 = GT[idx];
         let g1: i32 = GT[idx +% 1u16];
         let g: i32 = g0 +% (((g1 -% g0) *% frac) >> 6i32);
-        let k: i32 = KT[clamp_i32(freso +% s4, 0i32, 127i32) as u8];
+        let k: i32 = KT[(freso +% s4) as| u8 in 0..=127];
         let denom: i32 = (1i32 << 28i32) +% mul_shr28_i32(g, g +% k);
         let a1: i32 = div_q28_i32(1i32 << 28i32, denom);
         let a2: i32 = mul_shr28_i32(g, a1);
@@ -1022,17 +1025,15 @@ fn update_voice_control(v: u8) {
         } else {
             (EXPG[(att & 255i32) as u8] >> ((att >> 8i32) as u32)) as i32
         };
-        let pi: u8 = (clamp_i32((V_SFX_PAN[v] as i32) *% 9i32, -64i32, 63i32) +% 64i32) as u8;
+        let pi: u8 = ((((V_SFX_PAN[v] as i32) *% 9i32) as| i32 in -64..=63) +% 64i32) as u8;
         V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
         V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
         V_TGT_GM[v] = gain;
         V_TGT_GS[v] = 0i32;
     } else {
-        let plev_raw: u8 = V_PBUF[pbase +% 1u16];
-        let plev: i32 = if plev_raw > 127u8 { 127i32 } else { plev_raw as i32 };
-        let ppan: i32 = clamp_i32((V_PBUF[pbase +% 7u16] as i8) as i32, -64i32, 63i32);
-        let psend_raw: u8 = V_PBUF[pbase +% 8u16];
-        let psend: i32 = if psend_raw > 127u8 { 127i32 } else { psend_raw as i32 };
+        let plev: i32 = (V_PBUF[pbase +% 1u16] as| u8 in 0..=127) as i32;
+        let ppan: i32 = ((V_PBUF[pbase +% 7u16] as i8) as| i8 in -64..=63) as i32;
+        let psend: i32 = (V_PBUF[pbase +% 8u16] as| u8 in 0..=127) as i32;
         let vvol: i32 = V_VOLUME[v] as i32;
         let vsend: i32 = V_SEND[v] as i32;
 
@@ -1043,7 +1044,7 @@ fn update_voice_control(v: u8) {
             if att < 0i32 { att = 0i32; }
             (EXPG[(att & 255i32) as u8] >> ((att >> 8i32) as u32)) as i32
         };
-        let pi: u8 = (clamp_i32(ppan +% (V_PAN[v] as i32) +% s5, -64i32, 63i32) +% 64i32) as u8;
+        let pi: u8 = (((ppan +% (V_PAN[v] as i32) +% s5) as| i32 in -64..=63) +% 64i32) as u8;
         V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
         V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
         V_TGT_GM[v] = gain;
@@ -1167,7 +1168,7 @@ fn render_voice_filt(v: u8 in 0..=15, fm_mod_y: i16) -> i16 {
         out_osc
     };
 
-    let fmode: u8 = V_PBUF[((v as u16) *% 65u16) +% 4u16];
+    let fmode: u8 = V_PBUF[((v as u16) << 7u16) +% 4u16];
     if V_IS_SFX[v] || fmode == 0u8 {
         osc
     } else {
@@ -1175,8 +1176,8 @@ fn render_voice_filt(v: u8 in 0..=15, fm_mod_y: i16) -> i16 {
         let v3: i32 = x -% V_IC2[v];
         let v1: i32 = mac_shr28_i32(V_SVF_A1[v], V_IC1[v], V_SVF_A2[v], v3);
         let v2: i32 = V_IC2[v] +% mac_shr28_i32(V_SVF_A2[v], V_IC1[v], V_SVF_A3[v], v3);
-        V_IC1[v] = clamp_i32((v1 *% 2i32) -% V_IC1[v], -1073741824i32, 1073741823i32);
-        V_IC2[v] = clamp_i32((v2 *% 2i32) -% V_IC2[v], -1073741824i32, 1073741823i32);
+        V_IC1[v] = ((v1 *% 2i32) -% V_IC1[v]) as| i32 in -1073741824..=1073741823;
+        V_IC2[v] = ((v2 *% 2i32) -% V_IC2[v]) as| i32 in -1073741824..=1073741823;
         let kv: i32 = mul_shr28_i32(V_SVF_K[v], v1);
         let sel: i32 = match fmode {
             1u8 => v2,
