@@ -1,10 +1,11 @@
 // Complete bit-exact TSC-16 sound engine core in Aun.
 // Compiled identically for RP2350 (ARM Cortex-M33) and macOS (Apple Silicon AArch64).
 
-use super::{mac_shr28_i32, sat16};
+#[cfg(arch = "arm")]
+use super::math::read_i16_le_addr;
 use super::math::{
-    div_q20_u32, div_q28_i32, floor_div_i32, mul_div_i32, mul_shr15_i32,
-    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32,
+    div_q20_u32, div_q28_i32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
+    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
 };
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
 
@@ -1100,6 +1101,95 @@ fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
 // ---------------------------------------------------------------------------
 // Per-Voice 32-Sample Block Synthesis (Voice-Outer Loop + Contiguous 4-Pt Fast Path)
 // ---------------------------------------------------------------------------
+#[cfg(arch = "arm")]
+#[hot]
+fn load_pcm_i16(byte_off: u32) -> i32 {
+    read_i16_le_addr(addr_of(PCM), byte_off)
+}
+
+#[cfg(not(arch = "arm"))]
+#[hot]
+fn load_pcm_i16(byte_off: u32) -> i32 {
+    (((PCM[byte_off] as u16) | ((PCM[byte_off +% 1u32] as u16) << 8u16)) as i16) as i32
+}
+
+static mut VOICE_OSC: [i16; 32];
+
+#[hot]
+fn render_voice_svf(
+    v: u8 in 0..=15,
+    fmode: u8,
+    len: u8,
+) {
+    let mut ic1: i32 = V_IC1[v];
+    let mut ic2: i32 = V_IC2[v];
+    let svf_a1: i32 = V_SVF_A1[v];
+    let svf_a2: i32 = V_SVF_A2[v];
+    let svf_a3: i32 = V_SVF_A3[v];
+    let svf_k: i32 = V_SVF_K[v];
+
+    for n in 0u8..len {
+        let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+        let v3: i32 = x -% ic2;
+        let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+        let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+        ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+        ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+        let sel: i32 = match fmode {
+            1u8 => v2,
+            2u8 => v1,
+            3u8 => x -% mul_shr28_i32(svf_k, v1) -% v2,
+            4u8 => x -% mul_shr28_i32(svf_k, v1),
+            _ => x,
+        };
+        VOICE_OSC[n] = sat16(sel >> 8i32);
+    }
+
+    V_IC1[v] = ic1;
+    V_IC2[v] = ic2;
+}
+
+#[hot]
+fn render_voice_mix(
+    v: u8 in 0..=15,
+    len: u8,
+    is_mod_voice: bool,
+    prev_y: &mut [i16; 32],
+    bus_l: &mut [i32; 32],
+    bus_r: &mut [i32; 32],
+    bus_m: &mut [i32; 32],
+    bus_s: &mut [i32; 32],
+) {
+    let p_gl: i32 = V_PREV_GL[v];
+    let p_gr: i32 = V_PREV_GR[v];
+    let p_gm: i32 = V_PREV_GM[v];
+    let p_gs: i32 = V_PREV_GS[v];
+    let d_gl: i32 = V_TGT_GL[v] -% p_gl;
+    let d_gr: i32 = V_TGT_GR[v] -% p_gr;
+    let d_gm: i32 = V_TGT_GM[v] -% p_gm;
+    let d_gs: i32 = V_TGT_GS[v] -% p_gs;
+
+    for n in 0u8..len {
+        let filt: i32 = VOICE_OSC[n] as i32;
+        let n1: i32 = (n +% 1u8) as i32;
+        let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
+        let y: i16 = sat16(mul_shr16_i32(filt, gm_n));
+        prev_y[n] = y;
+        if !is_mod_voice {
+            let gl_n: i32 = p_gl +% ((d_gl *% n1) >> 5i32);
+            let gr_n: i32 = p_gr +% ((d_gr *% n1) >> 5i32);
+            let gs_n: i32 = p_gs +% ((d_gs *% n1) >> 5i32);
+            bus_l[n] = bus_l[n] +% mul_shr16_i32(filt, gl_n);
+            bus_r[n] = bus_r[n] +% mul_shr16_i32(filt, gr_n);
+            bus_m[n] = bus_m[n] +% (y as i32);
+            bus_s[n] = bus_s[n] +% mul_shr16_i32(filt, gs_n);
+        }
+    }
+    for n in len..32u8 {
+        prev_y[n] = 0i16;
+    }
+}
+
 #[hot]
 fn render_voice_block(
     v: u8 in 0..=15,
@@ -1125,6 +1215,8 @@ fn render_voice_block(
     let is_pp: bool = (fl & 2u8) != 0u8;
     let is_16: bool = (fl & 4u8) != 0u8;
     let fast_lo: i32 = if is_loop { ls } else { s };
+    let max_fast_hi: i32 = if is_16 { 131072i32 } else { 262144i32 };
+    let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
     let loop_l: u32 = (le -% ls) as u32;
     let pp_lim: u32 = (ls as u32) +% (loop_l << 1u32);
 
@@ -1133,26 +1225,11 @@ fn render_voice_block(
     let mut ended: bool = V_ENDED[v];
     let fmode: u8 = if is_sfx { 0u8 } else { V_PBUF[((v as u16) << 7u16) +% 4u16] };
 
-    let mut ic1: i32 = V_IC1[v];
-    let mut ic2: i32 = V_IC2[v];
-    let svf_k: i32 = V_SVF_K[v];
-    let svf_a1: i32 = V_SVF_A1[v];
-    let svf_a2: i32 = V_SVF_A2[v];
-    let svf_a3: i32 = V_SVF_A3[v];
-
-    let p_gl: i32 = V_PREV_GL[v];
-    let p_gr: i32 = V_PREV_GR[v];
-    let p_gm: i32 = V_PREV_GM[v];
-    let p_gs: i32 = V_PREV_GS[v];
-    let d_gl: i32 = V_TGT_GL[v] -% p_gl;
-    let d_gr: i32 = V_TGT_GR[v] -% p_gr;
-    let d_gm: i32 = V_TGT_GM[v] -% p_gm;
-    let d_gs: i32 = V_TGT_GS[v] -% p_gs;
-
+    // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len]
+    let mut active_len: u8 = 0u8;
     for n in 0u8..32u8 {
         if !V_ACTIVE[v] {
-            prev_y[n] = 0i16;
-            continue;
+            break;
         }
         let fm_i: i32 = if is_fm_carrier { prev_y[n] as i32 } else { 0i32 };
 
@@ -1184,23 +1261,20 @@ fn render_voice_block(
             let mut b: i32 = 0i32;
             let mut c: i32 = 0i32;
             let mut d: i32 = 0i32;
-            if j0 > fast_lo && (j0 +% 2i32) < le {
-                // Fast path (99.9% of samples): 4 contiguous PCM samples without boundary wrap
+            if j0 > fast_lo && (j0 +% 2i32) < fast_hi {
+                // Fast path (99.9% of samples): 4 contiguous PCM samples, guaranteed in-bounds
                 if is_16 {
-                    let b0: u32 = (((j0 -% 1i32) as u32) << 1u32) & 0x3FFFEu32;
-                    let b1: u32 = (b0 +% 2u32) & 0x3FFFEu32;
-                    let b2: u32 = (b0 +% 4u32) & 0x3FFFEu32;
-                    let b3: u32 = (b0 +% 6u32) & 0x3FFFEu32;
-                    a = (((PCM[b0] as u16) | ((PCM[b0 +% 1u32] as u16) << 8u16)) as i16) as i32;
-                    b = (((PCM[b1] as u16) | ((PCM[b1 +% 1u32] as u16) << 8u16)) as i16) as i32;
-                    c = (((PCM[b2] as u16) | ((PCM[b2 +% 1u32] as u16) << 8u16)) as i16) as i32;
-                    d = (((PCM[b3] as u16) | ((PCM[b3 +% 1u32] as u16) << 8u16)) as i16) as i32;
+                    let b0: u32 = ((j0 -% 1i32) as u32) << 1u32;
+                    a = load_pcm_i16(b0);
+                    b = load_pcm_i16(b0 +% 2u32);
+                    c = load_pcm_i16(b0 +% 4u32);
+                    d = load_pcm_i16(b0 +% 6u32);
                 } else {
-                    let b0: u32 = ((j0 -% 1i32) as u32) & 0x3FFFFu32;
+                    let b0: u32 = (j0 -% 1i32) as u32;
                     a = ((PCM[b0] as i8) as i32) << 8i32;
-                    b = ((PCM[(b0 +% 1u32) & 0x3FFFFu32] as i8) as i32) << 8i32;
-                    c = ((PCM[(b0 +% 2u32) & 0x3FFFFu32] as i8) as i32) << 8i32;
-                    d = ((PCM[(b0 +% 3u32) & 0x3FFFFu32] as i8) as i32) << 8i32;
+                    b = ((PCM[b0 +% 1u32] as i8) as i32) << 8i32;
+                    c = ((PCM[b0 +% 2u32] as i8) as i32) << 8i32;
+                    d = ((PCM[b0 +% 3u32] as i8) as i32) << 8i32;
                 }
             } else {
                 let fm_zero: bool = fm_i == 0i32;
@@ -1239,46 +1313,21 @@ fn render_voice_block(
             out_osc
         };
 
-        let filt: i32 = if fmode == 0u8 {
-            osc as i32
-        } else {
-            let x: i32 = (osc as i32) << 8i32;
-            let v3: i32 = x -% ic2;
-            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
-            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
-            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
-            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
-            let kv: i32 = mul_shr28_i32(svf_k, v1);
-            let sel: i32 = match fmode {
-                1u8 => v2,
-                2u8 => v1,
-                3u8 => x -% kv -% v2,
-                4u8 => x -% kv,
-                _ => x,
-            };
-            sat16(sel >> 8i32) as i32
-        };
-
-        let n1: i32 = (n +% 1u8) as i32;
-        let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
-        let y: i16 = sat16(mul_shr16_i32(filt, gm_n));
-        prev_y[n] = y;
-        if !is_mod_voice {
-            let gl_n: i32 = p_gl +% ((d_gl *% n1) >> 5i32);
-            let gr_n: i32 = p_gr +% ((d_gr *% n1) >> 5i32);
-            let gs_n: i32 = p_gs +% ((d_gs *% n1) >> 5i32);
-            bus_l[n] = bus_l[n] +% mul_shr16_i32(filt, gl_n);
-            bus_r[n] = bus_r[n] +% mul_shr16_i32(filt, gr_n);
-            bus_m[n] = bus_m[n] +% (y as i32);
-            bus_s[n] = bus_s[n] +% mul_shr16_i32(filt, gs_n);
-        }
+        VOICE_OSC[n] = osc;
+        active_len = n +% 1u8;
     }
 
     V_POS_LO[v] = pos_lo;
     V_POS_HI[v] = pos_hi;
     V_ENDED[v] = ended;
-    V_IC1[v] = ic1;
-    V_IC2[v] = ic2;
+
+    // Pass 2: TPT SVF (skipped entirely when bypassed)
+    if fmode != 0u8 && active_len != 0u8 {
+        render_voice_svf(v, fmode, active_len);
+    }
+
+    // Pass 3: Gain ramp + 4-bus accumulate + prev_y update
+    render_voice_mix(v, active_len, is_mod_voice, prev_y, bus_l, bus_r, bus_m, bus_s);
 }
 
 // ---------------------------------------------------------------------------

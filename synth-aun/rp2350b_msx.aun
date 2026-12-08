@@ -27,39 +27,6 @@ mod rp2350b_hw;
 mod rp2350b_sdm;
 mod rp2350b_msx_bus;
 
-// Hardware 16-bit signed saturation on Cortex-M33 (single SSAT instruction).
-#[hot]
-pub fn sat16(x: i32) -> i16 {
-    let mut res: i32 = 0i32;
-    unsafe {
-        asm!(
-            "ssat r0, #16, r0",
-            in("r0") x,
-            out("r0") res,
-            clobbers(r0)
-        );
-    }
-    res as i16
-}
-
-// Hardware 64-bit MAC for TPT SVF: ((int64_t)a1 * b1 + (int64_t)a2 * b2) >> 28.
-#[hot]
-pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
-    let mut res: i32 = 0i32;
-    unsafe {
-        asm!(
-            "smull r4, r5, r0, r1\nsmlal r4, r5, r2, r3\nlsr r0, r4, #28\nlsl r5, r5, #4\norr r0, r0, r5",
-            in("r0") a1,
-            in("r1") b1,
-            in("r2") a2,
-            in("r3") b2,
-            out("r0") res,
-            clobbers(r0, r1, r2, r3, r4, r5)
-        );
-    }
-    res
-}
-
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
 static mut OUT_M: [i16; 32];

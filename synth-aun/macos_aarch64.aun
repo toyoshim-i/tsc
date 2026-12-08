@@ -8,29 +8,6 @@ mod tables;
 mod math;
 mod core;
 
-#[hot]
-pub fn sat16(x: i32) -> i16 {
-    x as| i16
-}
-
-// Hardware 64-bit MAC for TPT SVF: ((int64_t)a1 * b1 + (int64_t)a2 * b2) >> 28.
-#[hot]
-pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
-    let mut res: i32 = 0i32;
-    unsafe {
-        asm!(
-            "smull x0, w0, w1\nsmaddl x0, w2, w3, x0\nasr x0, x0, #28",
-            in("w0") a1,
-            in("w1") b1,
-            in("w2") a2,
-            in("w3") b2,
-            out("w0") res,
-            clobbers(x0, x1, x2, x3)
-        );
-    }
-    res
-}
-
 pub fn tsc_reset() {
     core::chip_reset();
 }
