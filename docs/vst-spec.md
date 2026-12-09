@@ -31,9 +31,9 @@ An independent preset that owns both its **synthesis parameters** and its **own 
   - `root_note: u8` (MIDI note, default 69 = A4)
   - `fine_cents: i16`
   - Computed hardware `RATE = round(source_rate * 2^(((69 - root_note) * 100 - fine_cents) / 1200))`
-- `fm_pair`: Optional authoring metadata used when this patch is selected on an FM 2-op MIDI channel:
-  - `mod_patch: u8` (0–63 slot in Patch Set)
+- `fm_mod`: Optional self-contained FM modulator operator (`Option<FmModulator>`) embedded directly in the patch (zero global Patch Set slot references):
   - `pitch_offset: i16` (in 1/256 semitones; e.g., `0` = ×1, `+3072` = ×2, `+4869` = ×3, `+6144` = ×4, `-3072` = ×0.5, plus fine detune)
+  - `use_noise: bool`, `params: PatchParams`, `sample: Option<StandaloneSample>` (the modulator's own waveform, filter, EGs, LFO, and modulation slots)
 
 ### 2. Patch Set / Bank (`.tscbank`)
 A song/cartridge bank holding up to **64 standalone patches** (`slots: [Option<StandalonePatch>; 64]`), global **Master/Reverb defaults**, and **16 MIDI Channel Routing** settings.
@@ -44,7 +44,7 @@ A song/cartridge bank holding up to **64 standalone patches** (`slots: [Option<S
 1. Walk slots `0..64` and collect all referenced `StandaloneSample` waveforms.
 2. Deduplicate identical waveforms (matching `pcm` bytes + `is_16bit` + loop flags + relative `start`/`loop_start`/`loop_end` + `rate`) so multiple patches sharing a waveform consume only one Sample Table entry and one PCM slice.
 3. Pack unique waveforms contiguously into the 256 KB PCM buffer (`0x00000..0x3FFFF`), aligning 16-bit samples to even byte offsets, and compute absolute `START`, `LOOP_START`, and `LOOP_END` byte offsets.
-4. Emit up to 255 `SampleEntry` records (`0..254`) and 64 hardware `Patch` records (each populated with its assigned `SAMPLE` index or `255` for noise).
+4. Emit up to 255 `SampleEntry` records (`0..254`) and up to 64 hardware `Patch` records (1 entry per 1-op patch, 2 entries per 2-op FM patch for carrier + embedded modulator, each populated with its assigned `SAMPLE` index or `255` for noise).
 5. Report exact budget usage (`used_pcm_bytes / 262144`, `used_samples / 255`, `used_patches / 64`) and surface a clear status error if the 256 KB or 255-sample limit is exceeded.
 6. Upload the packed tables and PCM into `SoundChip` purely through its register interface (`DATA_TGT`, `DATA_ADDR`, `DATA`).
 

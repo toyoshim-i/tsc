@@ -54,7 +54,7 @@ impl Default for TscSynthPlugin {
         let mut router = MidiRouter::new();
         if let Ok(mut st) = shared.lock() {
             st.packed.upload_to_chip(&mut chip);
-            router.sync_from_bank(&st.bank, &mut chip);
+            router.sync_from_bank(&st.bank, &st.packed, &mut chip);
             st.bank_dirty = false;
             st.routing_dirty = false;
         }
@@ -111,7 +111,7 @@ impl TscSynthPlugin {
                 }
             }
             if st.routing_dirty {
-                self.router.sync_from_bank(&st.bank, &mut self.chip);
+                self.router.sync_from_bank(&st.bank, &st.packed, &mut self.chip);
                 st.routing_dirty = false;
             }
             if let Some((patch_slot, key_on)) = st.preview_cmd.take() {
@@ -191,7 +191,7 @@ impl Plugin for TscSynthPlugin {
         self.resample_phase = 0.0;
         if let Ok(mut st) = self.shared.lock() {
             st.packed.upload_to_chip(&mut self.chip);
-            self.router.sync_from_bank(&st.bank, &mut self.chip);
+            self.router.sync_from_bank(&st.bank, &st.packed, &mut self.chip);
             st.bank_dirty = false;
             st.routing_dirty = false;
         }

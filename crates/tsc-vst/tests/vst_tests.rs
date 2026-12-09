@@ -6,24 +6,30 @@ use tsc_vst::wav;
 #[test]
 fn packer_deduplicates_samples_and_computes_sram_offsets() {
     let mut set = PatchSet::default_bank();
-    // Default bank has 21 factory patches (00..=20); FM patches 00..=05 share Sine_1024,
-    // patches 09..=10 share Saw_1024, and patch 20 is Noise (255).
+    // Default bank has 26 factory patches (00..=25); 3 of them (00..=02) are 2-op FM
+    // with embedded modulators, packing into 29 hardware patch entries.
+    // All 3 FM patches (carriers & modulators) share Sample 0 (Sine_1024),
+    // and patch 17 is Noise (255).
     let packed = set.pack();
     assert!(!packed.overflow_pcm);
     assert!(!packed.overflow_samples);
+    assert!(!packed.overflow_patches);
     assert_eq!(packed.used_patches, 29);
     assert!(
         packed.used_pcm_bytes < 128 * 1024,
         "Factory bank should stay compact (<128KB), got {} bytes",
         packed.used_pcm_bytes
     );
-    // FM patches 0..=5 all deduplicate onto Sample 0 (Sine_1024)
+    // FM patches 0..=2 (carriers + embedded modulators) all deduplicate onto Sample 0 (Sine_1024)
     assert_eq!(packed.patch_to_sample[0], Some(0));
     assert_eq!(packed.patch_to_sample[1], Some(0));
-    assert_eq!(packed.patch_to_sample[5], Some(0));
-    assert_eq!(packed.samples[0].ref_patches, vec![0, 1, 2, 3, 4, 5]);
-    // Patch 20 is Noise (sample 255)
-    assert_eq!(packed.patch_to_sample[20], Some(255));
+    assert_eq!(packed.patch_to_sample[2], Some(0));
+    assert!(packed.slot_mod_hw[0].is_some());
+    assert!(packed.slot_mod_hw[1].is_some());
+    assert!(packed.slot_mod_hw[2].is_some());
+    assert_eq!(packed.samples[0].ref_patches, vec![0, 1, 2]);
+    // Patch 17 is Noise (sample 255)
+    assert_eq!(packed.patch_to_sample[17], Some(255));
     // Every 16-bit sample must be even-aligned in SRAM
     for s in &packed.samples {
         if s.is_16bit {
@@ -66,9 +72,9 @@ fn all_factory_presets_produce_audio() {
     let mut chip = SoundChip::new();
     packed.upload_to_chip(&mut chip);
     let mut router = MidiRouter::new();
-    router.sync_from_bank(&set, &mut chip);
+    router.sync_from_bank(&set, &packed, &mut chip);
 
-    for patch_idx in 0..29u8 {
+    for patch_idx in 0..26u8 {
         router.trigger_preview(patch_idx, true, &mut chip);
         let mut peak = 0i32;
         for _ in 0..120 {
@@ -93,9 +99,8 @@ fn router_drives_normal_and_fm_channels_to_audible_output() {
     packed.upload_to_chip(&mut chip);
 
     let mut router = MidiRouter::new();
-    router.sync_from_bank(&set, &mut chip);
-
     // Ch 0 (MIDI Ch 1) is FM 2-op (V0 mod -> V1 car)
+    router.sync_from_bank(&set, &packed, &mut chip);
     router.note_on(0, 69, 100, &mut chip);
     // Ch 1 (MIDI Ch 2) is Normal poly (V4..)
     router.note_on(1, 60, 100, &mut chip);

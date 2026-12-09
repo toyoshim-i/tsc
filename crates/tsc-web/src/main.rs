@@ -115,7 +115,8 @@ mod web_app {
                 self.initial_uploaded = true;
             }
             if st.routing_dirty {
-                self.router.sync_from_bank(&st.bank, &mut self.sink);
+                self.router
+                    .sync_from_bank(&st.bank, &st.packed, &mut self.sink);
                 st.routing_dirty = false;
             }
             if let Some((patch_slot, key_on)) = st.preview_cmd.take() {

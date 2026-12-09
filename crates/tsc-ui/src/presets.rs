@@ -1,7 +1,7 @@
 //! Built-in procedural waveforms and factory standalone patches so the VST3
 //! is immediately playable without external WAV files.
 
-use crate::bank::{FmPairMeta, PatchParams, StandalonePatch, StandaloneSample};
+use crate::bank::{FmModulator, PatchParams, StandalonePatch, StandaloneSample};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
@@ -613,14 +613,14 @@ fn oneshot_drum_patch(name: &str, sample: StandaloneSample, send: u8) -> Standal
         use_noise: false,
         params,
         sample: Some(sample),
-        fm_pair: FmPairMeta::default(),
+        fm_mod: None,
     }
 }
 
 pub fn factory_patches() -> Vec<StandalonePatch> {
     let mut list = Vec::with_capacity(21);
 
-    // 00: FM E.Piano (Carrier) -> pairs with 01 (ratio x1.0 or x3.0)
+    // 00: FM E.Piano (self-contained 2-op FM)
     {
         let mut params = PatchParams {
             level: 6,
@@ -634,38 +634,31 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_time[0] = [0, 3, 56, 76, 44];
         params.eg_level[0] = [0, 127, 92, 36, 0];
         params.eg_ks[0] = 1;
+
+        let mut mod_params = PatchParams {
+            level: 28,
+            send: 0,
+            ..PatchParams::default()
+        };
+        mod_params.eg_time[0] = [0, 2, 46, 62, 34];
+        mod_params.eg_level[0] = [0, 127, 52, 16, 0];
+        mod_params.eg_ks[0] = 2;
+
         list.push(StandalonePatch {
             name: "FM E.Piano".to_string(),
             use_noise: false,
             params,
             sample: Some(wave_sine_1024()),
-            fm_pair: FmPairMeta {
-                mod_patch: 1,
+            fm_mod: Some(FmModulator {
                 pitch_offset: 3072, // x2.0 bell tine shimmer
-            },
+                use_noise: false,
+                params: mod_params,
+                sample: Some(wave_sine_1024()),
+            }),
         });
     }
 
-    // 01: FM EP Mod (Modulator)
-    {
-        let mut params = PatchParams {
-            level: 28,
-            send: 0,
-            ..PatchParams::default()
-        };
-        params.eg_time[0] = [0, 2, 46, 62, 34];
-        params.eg_level[0] = [0, 127, 52, 16, 0];
-        params.eg_ks[0] = 2;
-        list.push(StandalonePatch {
-            name: "FM EP Mod".to_string(),
-            use_noise: false,
-            params,
-            sample: Some(wave_sine_1024()),
-            fm_pair: FmPairMeta::default(),
-        });
-    }
-
-    // 02: FM Brass (Carrier)
+    // 01: FM Brass (self-contained 2-op FM)
     {
         let mut params = PatchParams {
             level: 8,
@@ -674,37 +667,30 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         };
         params.eg_time[0] = [0, 24, 44, 60, 36];
         params.eg_level[0] = [0, 127, 112, 108, 0];
+
+        let mut mod_params = PatchParams {
+            level: 22,
+            send: 0,
+            ..PatchParams::default()
+        };
+        mod_params.eg_time[0] = [0, 34, 48, 60, 32];
+        mod_params.eg_level[0] = [16, 127, 92, 84, 0];
+
         list.push(StandalonePatch {
             name: "FM Brass".to_string(),
             use_noise: false,
             params,
             sample: Some(wave_sine_1024()),
-            fm_pair: FmPairMeta {
-                mod_patch: 3,
+            fm_mod: Some(FmModulator {
                 pitch_offset: 0, // x1.0
-            },
+                use_noise: false,
+                params: mod_params,
+                sample: Some(wave_sine_1024()),
+            }),
         });
     }
 
-    // 03: FM Brass Mod (Swelling modulator)
-    {
-        let mut params = PatchParams {
-            level: 22,
-            send: 0,
-            ..PatchParams::default()
-        };
-        params.eg_time[0] = [0, 34, 48, 60, 32];
-        params.eg_level[0] = [16, 127, 92, 84, 0];
-        list.push(StandalonePatch {
-            name: "FM Brass Mod".to_string(),
-            use_noise: false,
-            params,
-            sample: Some(wave_sine_1024()),
-            fm_pair: FmPairMeta::default(),
-        });
-    }
-
-    // 04: FM Slap Bass (Carrier)
+    // 02: FM Slap Bass (self-contained 2-op FM)
     {
         let mut params = PatchParams {
             level: 4,
@@ -713,33 +699,26 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         };
         params.eg_time[0] = [0, 2, 44, 64, 28];
         params.eg_level[0] = [0, 127, 96, 60, 0];
+
+        let mut mod_params = PatchParams {
+            level: 20,
+            send: 0,
+            ..PatchParams::default()
+        };
+        mod_params.eg_time[0] = [0, 1, 36, 48, 24];
+        mod_params.eg_level[0] = [0, 127, 48, 16, 0];
+
         list.push(StandalonePatch {
             name: "FM Slap Bass".to_string(),
             use_noise: false,
             params,
             sample: Some(wave_sine_1024()),
-            fm_pair: FmPairMeta {
-                mod_patch: 5,
+            fm_mod: Some(FmModulator {
                 pitch_offset: 3072, // x2.0
-            },
-        });
-    }
-
-    // 05: FM Bass Mod
-    {
-        let mut params = PatchParams {
-            level: 20,
-            send: 0,
-            ..PatchParams::default()
-        };
-        params.eg_time[0] = [0, 1, 36, 48, 24];
-        params.eg_level[0] = [0, 127, 48, 16, 0];
-        list.push(StandalonePatch {
-            name: "FM Bass Mod".to_string(),
-            use_noise: false,
-            params,
-            sample: Some(wave_sine_1024()),
-            fm_pair: FmPairMeta::default(),
+                use_noise: false,
+                params: mod_params,
+                sample: Some(wave_sine_1024()),
+            }),
         });
     }
 
@@ -761,7 +740,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_pulse_1024("Pulse25_1024", 0.25)),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -785,7 +764,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_pulse_1024("Pulse12_1024", 0.125)),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -803,7 +782,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_triangle_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -830,7 +809,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_saw_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -857,7 +836,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_saw_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -879,7 +858,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_organ_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -897,7 +876,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_pluck_ks()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -915,7 +894,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_bell_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -957,7 +936,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: true,
             params,
             sample: None,
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -979,7 +958,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_sfc_choir_aah()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -1001,7 +980,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_sfc_strings()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -1028,7 +1007,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_sfc_flute()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 
@@ -1049,7 +1028,7 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             use_noise: false,
             params,
             sample: Some(wave_sfc_dist_guitar()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         });
     }
 

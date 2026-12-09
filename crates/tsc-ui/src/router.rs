@@ -4,7 +4,7 @@
 //! 2 adjacent voices `(mod, car)` per note for FM 2-op). All voices within a MIDI channel share
 //! that channel's current Program (changeable mid-song via MIDI Program Change).
 
-use crate::bank::{MidiChannelConfig, PatchSet};
+use crate::bank::{MidiChannelConfig, PackedBank, PatchSet};
 use crate::ChipSink;
 use tsc_synth::{NUM_VOICES, reg};
 
@@ -49,7 +49,8 @@ impl Default for MidiChannelRuntime {
 pub struct MidiRouter {
     configs: [MidiChannelConfig; 16],
     ranges: [Option<(usize, usize)>; 16],
-    fm_mod_patch: [u8; 64],
+    slot_carrier_hw: [u8; 64],
+    slot_mod_hw: [Option<u8>; 64],
     fm_pitch_offset: [i16; 64],
     ch_state: [MidiChannelRuntime; 16],
     voice_state: [SlotVoiceState; NUM_VOICES],
@@ -64,10 +65,15 @@ impl Default for MidiRouter {
 
 impl MidiRouter {
     pub fn new() -> Self {
+        let mut slot_carrier_hw = [0u8; 64];
+        for (i, v) in slot_carrier_hw.iter_mut().enumerate() {
+            *v = i as u8;
+        }
         Self {
             configs: [MidiChannelConfig::default(); 16],
             ranges: [None; 16],
-            fm_mod_patch: [1; 64],
+            slot_carrier_hw,
+            slot_mod_hw: [None; 64],
             fm_pitch_offset: [0; 64],
             ch_state: [MidiChannelRuntime::default(); 16],
             voice_state: [SlotVoiceState::default(); NUM_VOICES],
@@ -75,17 +81,27 @@ impl MidiRouter {
         }
     }
 
-    /// Synchronize static routing, default programs, and FM pairing metadata from a `PatchSet`.
-    pub fn sync_from_bank<C: ChipSink>(&mut self, bank: &PatchSet, chip: &mut C) {
+    /// Synchronize static routing, default programs, and packed hardware carrier/modulator indices.
+    pub fn sync_from_bank<C: ChipSink>(
+        &mut self,
+        bank: &PatchSet,
+        packed: &PackedBank,
+        chip: &mut C,
+    ) {
         self.configs = bank.midi_channels;
         let (ranges, _) = bank.compute_voice_ranges();
         self.ranges = ranges;
 
-        for (i, slot) in bank.patches.iter().take(64).enumerate() {
-            if let Some(p) = slot {
-                self.fm_mod_patch[i] = p.fm_pair.mod_patch.min(63);
-                self.fm_pitch_offset[i] = p.fm_pair.pitch_offset;
-            }
+        for i in 0..64 {
+            self.slot_carrier_hw[i] = packed.slot_carrier_hw[i].unwrap_or(0);
+            self.slot_mod_hw[i] = packed.slot_mod_hw[i];
+            self.fm_pitch_offset[i] = bank
+                .patches
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .and_then(|p| p.fm_mod.as_ref())
+                .map(|m| m.pitch_offset)
+                .unwrap_or(0);
         }
 
         for ch in 0..16 {
@@ -163,25 +179,41 @@ impl MidiRouter {
         };
 
         let st = self.ch_state[ch];
-        let prog = st.program.min(63);
+        let prog = st.program.min(63) as usize;
+        let car_hw = self.slot_carrier_hw[prog];
         let pitch = (note as u16) << 8;
         let vol = Self::compute_volume(velocity, st.cc_volume, st.cc_expr);
 
         if fm {
-            let mod_v = car_v - 1;
-            let mod_prog = self.fm_mod_patch[prog as usize];
-            let mod_pitch = (pitch as i32 + self.fm_pitch_offset[prog as usize] as i32)
-                .clamp(0, 32_767) as u16;
-            self.write_voice_params(mod_v, mod_prog, mod_pitch, 127, 0, 0, 0, st.pitch_bend, 0, 0, chip);
-            chip.write_reg(reg::voice_reg(mod_v, reg::voice::LINK), 0);
-            chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 1);
+            if let Some(mod_hw) = self.slot_mod_hw[prog] {
+                let mod_v = car_v - 1;
+                let mod_pitch = (pitch as i32 + self.fm_pitch_offset[prog] as i32)
+                    .clamp(0, 32_767) as u16;
+                self.write_voice_params(
+                    mod_v,
+                    mod_hw,
+                    mod_pitch,
+                    127,
+                    0,
+                    0,
+                    0,
+                    st.pitch_bend,
+                    0,
+                    0,
+                    chip,
+                );
+                chip.write_reg(reg::voice_reg(mod_v, reg::voice::LINK), 0);
+                chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 1);
+            } else {
+                chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 0);
+            }
         } else {
             chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 0);
         }
 
         self.write_voice_params(
             car_v,
-            prog,
+            car_hw,
             pitch,
             vol,
             st.cc_pan,
@@ -285,15 +317,28 @@ impl MidiRouter {
         }
     }
 
-    /// Trigger a quick preview of a specific patch slot at A4 on voice 15.
+    /// Trigger a quick preview of a specific patch slot at A4 on voice 15 (or 14->15 for 2-op FM).
     pub fn trigger_preview<C: ChipSink>(&mut self, patch_slot: u8, key_on: bool, chip: &mut C) {
-        let v = NUM_VOICES - 1;
+        let slot = patch_slot.min(63) as usize;
+        let car_v = NUM_VOICES - 1;
+        let mod_v = NUM_VOICES - 2;
         if key_on {
-            chip.write_reg(reg::voice_reg(v, reg::voice::LINK), 0);
-            self.write_voice_params(v, patch_slot.min(63), 69 * 256, 110, 0, 0, 32, 0, 0, 0, chip);
-            chip.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x80);
+            let car_hw = self.slot_carrier_hw[slot];
+            let pitch = 69 * 256;
+            if let Some(mod_hw) = self.slot_mod_hw[slot] {
+                let mod_pitch = (pitch as i32 + self.fm_pitch_offset[slot] as i32)
+                    .clamp(0, 32_767) as u16;
+                self.write_voice_params(mod_v, mod_hw, mod_pitch, 127, 0, 0, 0, 0, 0, 0, chip);
+                chip.write_reg(reg::voice_reg(mod_v, reg::voice::LINK), 0);
+                chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 1);
+            } else {
+                chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 0);
+            }
+            self.write_voice_params(car_v, car_hw, pitch, 110, 0, 0, 32, 0, 0, 0, chip);
+            chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x80);
         } else {
-            chip.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x00);
+            chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x00);
+            chip.write_reg(reg::voice_reg(mod_v, reg::voice::KEY), 0x00);
         }
     }
 

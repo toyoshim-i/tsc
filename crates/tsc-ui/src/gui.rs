@@ -102,9 +102,17 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
                     smpl.pcm.len() as f32 / 1024.0
                 );
                 if let Some(Some(patch)) = st.bank.patches.get_mut(slot) {
-                    patch.sample = Some(smpl);
-                    patch.use_noise = false;
-                    st.repack();
+                    if ui_state.editing_modulator {
+                        if let Some(m) = patch.fm_mod.as_mut() {
+                            m.sample = Some(smpl);
+                            m.use_noise = false;
+                            st.repack();
+                        }
+                    } else {
+                        patch.sample = Some(smpl);
+                        patch.use_noise = false;
+                        st.repack();
+                    }
                 }
             }
             Err(e) => ui_state.status = e,
@@ -127,6 +135,7 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
 pub struct UiState {
     pub tab: ViewTab,
     pub active_patch: usize,
+    pub editing_modulator: bool,
     pub active_eg: usize,
     pub bank_selected_slot: usize,
     pub status: String,
@@ -139,6 +148,7 @@ impl Default for UiState {
         Self {
             tab: ViewTab::Patch,
             active_patch: 0,
+            editing_modulator: false,
             active_eg: 0,
             bank_selected_slot: 0,
             status: "Ready".to_string(),
@@ -709,6 +719,21 @@ fn draw_patch_view(
         return;
     };
 
+    if patch.fm_mod.is_none() {
+        ui_state.editing_modulator = false;
+    }
+    let fm_enabled = patch.fm_mod.is_some();
+    let fm_pitch_offset = patch.fm_mod.as_ref().map(|m| m.pitch_offset).unwrap_or(0);
+    let mut toggle_fm: Option<bool> = None;
+    let mut new_fm_offset: Option<i16> = None;
+
+    let (op_use_noise, op_params, op_sample) = if ui_state.editing_modulator {
+        let m = patch.fm_mod.as_mut().unwrap();
+        (&mut m.use_noise, &mut m.params, &mut m.sample)
+    } else {
+        (&mut patch.use_noise, &mut patch.params, &mut patch.sample)
+    };
+
     let total_w = ui.available_width();
     let total_h = ui.available_height();
     let gap = 8.0;
@@ -733,13 +758,18 @@ fn draw_patch_view(
                 module_frame().show(ui, |ui| {
                     ui.set_min_size(Vec2::new(w_osc - 20.0, row1_h - 20.0));
                     ui.horizontal(|ui| {
-                        section_title(ui, "OSC / WAVEFORM");
-                        if ui.checkbox(&mut patch.use_noise, "Noise").changed() {
+                        let osc_title = if ui_state.editing_modulator {
+                            "MODULATOR OSC / WAVEFORM"
+                        } else {
+                            "OSC / WAVEFORM"
+                        };
+                        section_title(ui, osc_title);
+                        if ui.checkbox(op_use_noise, "Noise").changed() {
                             *need_repack = true;
                         }
-                        let mut leg = (patch.params.porta_mode & 1) != 0;
+                        let mut leg = (op_params.porta_mode & 1) != 0;
                         if ui.checkbox(&mut leg, "Legato").changed() {
-                            patch.params.porta_mode = if leg { 1 } else { 0 };
+                            op_params.porta_mode = if leg { 1 } else { 0 };
                             *need_repack = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -751,7 +781,7 @@ fn draw_patch_view(
                                     Some((ui_state.active_patch as u8, ui_state.previewing));
                             }
                             if ui.button("Export").clicked() {
-                                if let Some(s) = &patch.sample {
+                                if let Some(s) = op_sample.as_ref() {
                                     match wav::export_wav_bytes(s) {
                                         Ok(bytes) => {
                                             ui_state.pending_file_req =
@@ -772,8 +802,8 @@ fn draw_patch_view(
                             ui.menu_button("Built-in", |ui| {
                                 for (name, gen_fn) in crate::presets::builtin_waveforms() {
                                     if ui.button(name).clicked() {
-                                        patch.sample = Some(gen_fn());
-                                        patch.use_noise = false;
+                                        *op_sample = Some(gen_fn());
+                                        *op_use_noise = false;
                                         *need_repack = true;
                                         ui.close_menu();
                                     }
@@ -785,11 +815,11 @@ fn draw_patch_view(
 
                     // Hero waveform canvas (takes all freed vertical space!)
                     let wave_h = (row1_h - 146.0).max(88.0);
-                    draw_inline_waveform_canvas(ui, patch.sample.as_ref(), patch.use_noise, wave_h);
+                    draw_inline_waveform_canvas(ui, op_sample.as_ref(), *op_use_noise, wave_h);
 
                     // Compact format & DSP strip
-                    if !patch.use_noise {
-                        if let Some(sample) = patch.sample.as_mut() {
+                    if !*op_use_noise {
+                        if let Some(sample) = op_sample.as_mut() {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if ui.checkbox(&mut sample.loop_enabled, "Loop").changed()
@@ -850,14 +880,14 @@ fn draw_patch_view(
                     // Combined OSC + Sample Tuning knobs (fixed tight intra-group gap, clear inter-group gap)
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut lvl = patch.params.level as i32;
+                        let mut lvl = op_params.level as i32;
                         if rotary_knob(ui, "LEVEL", &mut lvl, 0, 127, 8, 30.0, false, |v| {
                             format!("-{:.1}", v as f32 * 0.75)
                         }) {
-                            patch.params.level = lvl as u8;
+                            op_params.level = lvl as u8;
                             *need_repack = true;
                         }
-                        let mut pan = patch.params.pan as i32;
+                        let mut pan = op_params.pan as i32;
                         if rotary_knob(ui, "PAN", &mut pan, -64, 63, 0, 30.0, true, |v| {
                             if v == 0 {
                                 "C".to_string()
@@ -867,21 +897,21 @@ fn draw_patch_view(
                                 format!("R{v}")
                             }
                         }) {
-                            patch.params.pan = pan as i8;
+                            op_params.pan = pan as i8;
                             *need_repack = true;
                         }
-                        let mut send = patch.params.send as i32;
+                        let mut send = op_params.send as i32;
                         if rotary_knob(ui, "SEND", &mut send, 0, 127, 32, 30.0, false, |v| {
                             v.to_string()
                         }) {
-                            patch.params.send = send as u8;
+                            op_params.send = send as u8;
                             *need_repack = true;
                         }
-                        let mut porta = patch.params.porta_time as i32;
+                        let mut porta = op_params.porta_time as i32;
                         if rotary_knob(ui, "PORTA", &mut porta, 0, 127, 0, 30.0, false, |v| {
                             v.to_string()
                         }) {
-                            patch.params.porta_time = porta as u8;
+                            op_params.porta_time = porta as u8;
                             *need_repack = true;
                         }
 
@@ -889,8 +919,8 @@ fn draw_patch_view(
                         ui.separator();
                         ui.add_space(10.0);
 
-                        if !patch.use_noise {
-                            if let Some(sample) = patch.sample.as_mut() {
+                        if !*op_use_noise {
+                            if let Some(sample) = op_sample.as_mut() {
                                 let max_smpl = sample.sample_count().max(1) as i32;
                                 let mut s = sample.start as i32;
                                 if rotary_knob(
@@ -999,7 +1029,7 @@ fn draw_patch_view(
                                         |ui| {
                                             let modes = ["OFF", "LP", "BP", "HP", "Notch"];
                                             let mut fm =
-                                                (patch.params.filter_mode as usize).min(4);
+                                                (op_params.filter_mode as usize).min(4);
                                             egui::ComboBox::from_id_salt("filter_mode_cb")
                                                 .selected_text(modes[fm])
                                                 .width(72.0)
@@ -1009,7 +1039,7 @@ fn draw_patch_view(
                                                             .selectable_value(&mut fm, i, *lbl)
                                                             .changed()
                                                         {
-                                                            patch.params.filter_mode = fm as u8;
+                                                            op_params.filter_mode = fm as u8;
                                                             *need_repack = true;
                                                         }
                                                     }
@@ -1020,7 +1050,7 @@ fn draw_patch_view(
                                 ui.separator();
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    let mut cut = (patch.params.filter_cutoff >> 8) as i32;
+                                    let mut cut = (op_params.filter_cutoff >> 8) as i32;
                                     if rotary_knob(
                                         ui,
                                         "CUTOFF",
@@ -1037,10 +1067,10 @@ fn draw_patch_view(
                                             )
                                         },
                                     ) {
-                                        patch.params.filter_cutoff = (cut as u16) << 8;
+                                        op_params.filter_cutoff = (cut as u16) << 8;
                                         *need_repack = true;
                                     }
-                                    let mut reso = patch.params.filter_reso as i32;
+                                    let mut reso = op_params.filter_reso as i32;
                                     if rotary_knob(
                                         ui,
                                         "RESO",
@@ -1052,10 +1082,10 @@ fn draw_patch_view(
                                         false,
                                         |v| format!("Q{:.1}", 0.5 * 40.0f32.powf(v as f32 / 127.0)),
                                     ) {
-                                        patch.params.filter_reso = reso as u8;
+                                        op_params.filter_reso = reso as u8;
                                         *need_repack = true;
                                     }
-                                    let mut kt = patch.params.filter_keytrack as i32;
+                                    let mut kt = op_params.filter_keytrack as i32;
                                     if rotary_knob(
                                         ui,
                                         "KEYTRK",
@@ -1067,7 +1097,7 @@ fn draw_patch_view(
                                         true,
                                         |v| format!("{}%", (v * 100) / 64),
                                     ) {
-                                        patch.params.filter_keytrack = kt as i8;
+                                        op_params.filter_keytrack = kt as i8;
                                         *need_repack = true;
                                     }
                                 });
@@ -1075,7 +1105,7 @@ fn draw_patch_view(
                         },
                     );
 
-                    // FM MOD
+                    // FM MOD (self-contained 2-op toggle, Carrier/Mod editor switch, Ratio & Offset)
                     ui.allocate_ui_with_layout(
                         Vec2::new(w_fm, sub_h),
                         egui::Layout::top_down(egui::Align::LEFT),
@@ -1083,92 +1113,100 @@ fn draw_patch_view(
                             module_frame().show(ui, |ui| {
                                 ui.set_min_size(Vec2::new(w_fm - 20.0, sub_h - 20.0));
                                 ui.horizontal(|ui| {
-                                    section_title(ui, "FM MOD");
+                                    section_title(ui, "FM 2-OP");
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let mut mp = patch.fm_pair.mod_patch as usize;
-                                            egui::ComboBox::from_id_salt("fm_mod_cb")
-                                                .selected_text(format!("P{:02}", mp))
-                                                .width(56.0)
-                                                .show_ui(ui, |ui| {
-                                                    for i in 0..PATCH_COUNT {
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut mp,
-                                                                i,
-                                                                format!("P{:02}", i),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            patch.fm_pair.mod_patch = mp as u8;
-                                                            *need_repack = true;
-                                                        }
-                                                    }
-                                                });
+                                            let mut en = fm_enabled;
+                                            if ui.checkbox(&mut en, "ON").changed() {
+                                                toggle_fm = Some(en);
+                                            }
                                         },
                                     );
                                 });
                                 ui.separator();
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                                        let ratios_top: &[(&str, i16)] =
-                                            &[("×.5", -3072), ("×1", 0), ("×2", 3072)];
-                                        let ratios_bot: &[(&str, i16)] =
-                                            &[("×3", 4869), ("×4", 6144)];
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 3.0;
-                                            for &(lbl, ofs) in ratios_top {
+                                if fm_enabled {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
                                                 if pill_btn(
                                                     ui,
-                                                    patch.fm_pair.pitch_offset == ofs,
-                                                    lbl,
+                                                    !ui_state.editing_modulator,
+                                                    "CAR",
                                                 )
                                                 .clicked()
                                                 {
-                                                    patch.fm_pair.pitch_offset = ofs;
-                                                    *need_repack = true;
+                                                    ui_state.editing_modulator = false;
                                                 }
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 3.0;
-                                            for &(lbl, ofs) in ratios_bot {
                                                 if pill_btn(
                                                     ui,
-                                                    patch.fm_pair.pitch_offset == ofs,
-                                                    lbl,
+                                                    ui_state.editing_modulator,
+                                                    "MOD",
                                                 )
                                                 .clicked()
                                                 {
-                                                    patch.fm_pair.pitch_offset = ofs;
-                                                    *need_repack = true;
+                                                    ui_state.editing_modulator = true;
                                                 }
-                                            }
+                                            });
+                                            let ratios: &[(&str, i16)] = &[
+                                                ("×0.5", -3072),
+                                                ("×1.0", 0),
+                                                ("×2.0", 3072),
+                                                ("×3.0", 4869),
+                                                ("×4.0", 6144),
+                                            ];
+                                            let cur_lbl = ratios
+                                                .iter()
+                                                .find(|&&(_, o)| o == fm_pitch_offset)
+                                                .map(|&(l, _)| l)
+                                                .unwrap_or("Custom");
+                                            egui::ComboBox::from_id_salt("fm_ratio_cb")
+                                                .selected_text(cur_lbl)
+                                                .width(74.0)
+                                                .show_ui(ui, |ui| {
+                                                    for &(lbl, ofs) in ratios {
+                                                        if ui
+                                                            .selectable_label(
+                                                                fm_pitch_offset == ofs,
+                                                                lbl,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            new_fm_offset = Some(ofs);
+                                                        }
+                                                    }
+                                                });
                                         });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let mut po = fm_pitch_offset as i32;
+                                                if rotary_knob(
+                                                    ui,
+                                                    "OFFSET",
+                                                    &mut po,
+                                                    -6144,
+                                                    6144,
+                                                    0,
+                                                    32.0,
+                                                    true,
+                                                    |v| format!("{:+.1}st", v as f32 / 256.0),
+                                                ) {
+                                                    new_fm_offset = Some(po as i16);
+                                                }
+                                            },
+                                        );
                                     });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let mut po = patch.fm_pair.pitch_offset as i32;
-                                            if rotary_knob(
-                                                ui,
-                                                "OFFSET",
-                                                &mut po,
-                                                -6144,
-                                                6144,
-                                                0,
-                                                32.0,
-                                                true,
-                                                |v| format!("{:+.1}st", v as f32 / 256.0),
-                                            ) {
-                                                patch.fm_pair.pitch_offset = po as i16;
-                                                *need_repack = true;
-                                            }
-                                        },
+                                } else {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new("1-op PCM / Noise")
+                                            .size(10.5)
+                                            .color(MUTED_COL),
                                     );
-                                });
+                                }
                             });
                         },
                     );
@@ -1186,15 +1224,15 @@ fn draw_patch_view(
                                 section_title(ui, "LFO");
                                 let waves =
                                     ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "S&H"];
-                                let mut wf = (patch.params.lfo_mode & 0x07).min(5) as usize;
+                                let mut wf = (op_params.lfo_mode & 0x07).min(5) as usize;
                                 egui::ComboBox::from_id_salt("lfo_wave_cb")
                                     .selected_text(waves[wf])
                                     .width(86.0)
                                     .show_ui(ui, |ui| {
                                         for (i, w) in waves.iter().enumerate() {
                                             if ui.selectable_value(&mut wf, i, *w).changed() {
-                                                patch.params.lfo_mode =
-                                                    (patch.params.lfo_mode & !0x07) | (wf as u8);
+                                                op_params.lfo_mode =
+                                                    (op_params.lfo_mode & !0x07) | (wf as u8);
                                                 *need_repack = true;
                                             }
                                         }
@@ -1203,14 +1241,14 @@ fn draw_patch_view(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        let mut a_on = (patch.params.lfo_mode & (1 << 5)) != 0;
-                                        let mut p_on = (patch.params.lfo_mode & (1 << 4)) != 0;
-                                        let mut sync = (patch.params.lfo_mode & (1 << 3)) != 0;
+                                        let mut a_on = (op_params.lfo_mode & (1 << 5)) != 0;
+                                        let mut p_on = (op_params.lfo_mode & (1 << 4)) != 0;
+                                        let mut sync = (op_params.lfo_mode & (1 << 3)) != 0;
                                         if ui.checkbox(&mut a_on, "A").changed()
                                             | ui.checkbox(&mut p_on, "P").changed()
                                             | ui.checkbox(&mut sync, "Sync").changed()
                                         {
-                                            patch.params.lfo_mode = (patch.params.lfo_mode & 0x07)
+                                            op_params.lfo_mode = (op_params.lfo_mode & 0x07)
                                                 | if sync { 1 << 3 } else { 0 }
                                                 | if p_on { 1 << 4 } else { 0 }
                                                 | if a_on { 1 << 5 } else { 0 };
@@ -1222,7 +1260,7 @@ fn draw_patch_view(
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                let mut rate = patch.params.lfo_rate as i32;
+                                let mut rate = op_params.lfo_rate as i32;
                                 if rotary_knob(
                                     ui,
                                     "RATE",
@@ -1234,20 +1272,20 @@ fn draw_patch_view(
                                     false,
                                     |v| format!("{:.1}Hz", 0.03 * 2.0f32.powf(v as f32 / 12.0)),
                                 ) {
-                                    patch.params.lfo_rate = rate as u8;
+                                    op_params.lfo_rate = rate as u8;
                                     *need_repack = true;
                                 }
-                                let mut amp = patch.params.lfo_amp as i32;
+                                let mut amp = op_params.lfo_amp as i32;
                                 if rotary_knob(ui, "AMP", &mut amp, 0, 127, 0, 34.0, false, |v| {
                                     v.to_string()
                                 }) {
-                                    patch.params.lfo_amp = amp as u8;
+                                    op_params.lfo_amp = amp as u8;
                                     *need_repack = true;
                                 }
                                 ui.add_space(10.0);
                                 ui.separator();
                                 ui.add_space(10.0);
-                                let mut pd = patch.params.lfo_pitch_depth as i32;
+                                let mut pd = op_params.lfo_pitch_depth as i32;
                                 if rotary_knob(
                                     ui,
                                     "P.DEP",
@@ -1259,10 +1297,10 @@ fn draw_patch_view(
                                     false,
                                     |v| v.to_string(),
                                 ) {
-                                    patch.params.lfo_pitch_depth = pd as u8;
+                                    op_params.lfo_pitch_depth = pd as u8;
                                     *need_repack = true;
                                 }
-                                let mut ad = patch.params.lfo_amp_depth as i32;
+                                let mut ad = op_params.lfo_amp_depth as i32;
                                 if rotary_knob(
                                     ui,
                                     "A.DEP",
@@ -1274,7 +1312,7 @@ fn draw_patch_view(
                                     false,
                                     |v| v.to_string(),
                                 ) {
-                                    patch.params.lfo_amp_depth = ad as u8;
+                                    op_params.lfo_amp_depth = ad as u8;
                                     *need_repack = true;
                                 }
                             });
@@ -1311,7 +1349,7 @@ fn draw_patch_view(
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let eg_i = ui_state.active_eg;
-                            let mut ks = patch.params.eg_ks[eg_i];
+                            let mut ks = op_params.eg_ks[eg_i];
                             egui::ComboBox::from_id_salt("eg_ks_cb")
                                 .selected_text(format!("KS {ks}"))
                                 .width(60.0)
@@ -1321,7 +1359,7 @@ fn draw_patch_view(
                                             .selectable_value(&mut ks, k, format!("KS {k}"))
                                             .changed()
                                         {
-                                            patch.params.eg_ks[eg_i] = ks;
+                                            op_params.eg_ks[eg_i] = ks;
                                             *need_repack = true;
                                         }
                                     }
@@ -1334,8 +1372,8 @@ fn draw_patch_view(
                     let curve_h = (row2_h - 122.0).max(96.0);
                     draw_eg_curve(
                         ui,
-                        &patch.params.eg_time[eg_i],
-                        &patch.params.eg_level[eg_i],
+                        &op_params.eg_time[eg_i],
+                        &op_params.eg_level[eg_i],
                         curve_h,
                     );
 
@@ -1343,11 +1381,11 @@ fn draw_patch_view(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for (k, lbl) in ["HLD", "ATK", "DC1", "DC2", "REL"].iter().enumerate() {
-                            let mut v = patch.params.eg_time[eg_i][k] as i32;
+                            let mut v = op_params.eg_time[eg_i][k] as i32;
                             if rotary_knob(ui, lbl, &mut v, 0, 127, 24, 30.0, false, |x| {
                                 x.to_string()
                             }) {
-                                patch.params.eg_time[eg_i][k] = v as u8;
+                                op_params.eg_time[eg_i][k] = v as u8;
                                 *need_repack = true;
                             }
                         }
@@ -1355,11 +1393,11 @@ fn draw_patch_view(
                         ui.separator();
                         ui.add_space(8.0);
                         for (k, lbl) in ["INI", "ALV", "D1L", "SUS", "RLV"].iter().enumerate() {
-                            let mut v = patch.params.eg_level[eg_i][k] as i32;
+                            let mut v = op_params.eg_level[eg_i][k] as i32;
                             if rotary_knob(ui, lbl, &mut v, -128, 127, 0, 30.0, true, |x| {
                                 x.to_string()
                             }) {
-                                patch.params.eg_level[eg_i][k] = v as i8;
+                                op_params.eg_level[eg_i][k] = v as i8;
                                 *need_repack = true;
                             }
                         }
@@ -1414,7 +1452,7 @@ fn draw_patch_view(
                                                             10.0,
                                                             MUTED_COL,
                                                         );
-                                                        let mut src = patch.params.slot_eg[s].min(3);
+                                                        let mut src = op_params.slot_eg[s].min(3);
                                                         egui::ComboBox::from_id_salt(format!(
                                                             "slot_eg_{s}"
                                                         ))
@@ -1437,13 +1475,13 @@ fn draw_patch_view(
                                                                     )
                                                                     .changed()
                                                                 {
-                                                                    patch.params.slot_eg[s] = src;
+                                                                    op_params.slot_eg[s] = src;
                                                                     *need_repack = true;
                                                                 }
                                                             }
                                                         });
 
-                                                        let mut dst = (patch.params.slot_dest[s]
+                                                        let mut dst = (op_params.slot_dest[s]
                                                             as usize)
                                                             .min(dests.len() - 1);
                                                         egui::ComboBox::from_id_salt(format!(
@@ -1460,7 +1498,7 @@ fn draw_patch_view(
                                                                     )
                                                                     .changed()
                                                                 {
-                                                                    patch.params.slot_dest[s] =
+                                                                    op_params.slot_dest[s] =
                                                                         dst as u8;
                                                                     *need_repack = true;
                                                                 }
@@ -1474,7 +1512,7 @@ fn draw_patch_view(
                                                         ),
                                                         |ui| {
                                                             let mut depth =
-                                                                patch.params.slot_depth[s] as i32;
+                                                                op_params.slot_depth[s] as i32;
                                                             if rotary_knob(
                                                                 ui,
                                                                 "DEPTH",
@@ -1486,7 +1524,7 @@ fn draw_patch_view(
                                                                 true,
                                                                 |v| format!("{v:+}"),
                                                             ) {
-                                                                patch.params.slot_depth[s] =
+                                                                op_params.slot_depth[s] =
                                                                     depth as i8;
                                                                 *need_repack = true;
                                                             }
@@ -1506,6 +1544,25 @@ fn draw_patch_view(
             },
         );
     });
+
+    if let Some(en) = toggle_fm {
+        if en {
+            if patch.fm_mod.is_none() {
+                patch.fm_mod = Some(crate::bank::FmModulator::default_sine());
+                *need_repack = true;
+            }
+        } else {
+            patch.fm_mod = None;
+            ui_state.editing_modulator = false;
+            *need_repack = true;
+        }
+    }
+    if let Some(ofs) = new_fm_offset {
+        if let Some(m) = patch.fm_mod.as_mut() {
+            m.pitch_offset = ofs;
+            *need_repack = true;
+        }
+    }
 }
 
 fn draw_inline_waveform_canvas(
@@ -1754,7 +1811,12 @@ fn draw_patch_set_view(
                                 .as_ref()
                                 .map(|p| p.name.as_str())
                                 .unwrap_or("(Empty)");
-                            format!("{i:02}: {pname:<17} [{s_tag}]")
+                            let fm_tag = if st.packed.slot_mod_hw[i].is_some() {
+                                " 2OP"
+                            } else {
+                                ""
+                            };
+                            format!("{i:02}: {pname:<17} [{s_tag}]{fm_tag}")
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;

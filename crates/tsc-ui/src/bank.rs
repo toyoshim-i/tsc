@@ -116,21 +116,39 @@ impl StandaloneSample {
     }
 }
 
-/// Optional FM 2-op pairing metadata stored with a standalone patch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FmPairMeta {
-    /// Modulator patch slot (0..63) within the active Patch Set.
-    pub mod_patch: u8,
+/// Self-contained FM modulator operator embedded inside a 2-op `StandalonePatch`.
+/// Holds its own synthesis parameters, waveform, and pitch offset relative to the carrier,
+/// with no dependency on global Patch Set slot indices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FmModulator {
     /// Modulator pitch offset in 1/256 semitones (0 = x1, 3072 = x2, 4869 = x3, 6144 = x4).
     pub pitch_offset: i16,
+    pub use_noise: bool,
+    pub params: PatchParams,
+    pub sample: Option<StandaloneSample>,
 }
 
-impl Default for FmPairMeta {
-    fn default() -> Self {
+impl FmModulator {
+    pub fn default_sine() -> Self {
+        let mut params = PatchParams {
+            level: 24,
+            send: 0,
+            ..PatchParams::default()
+        };
+        params.eg_time[0] = [0, 4, 46, 60, 32];
+        params.eg_level[0] = [0, 127, 64, 32, 0];
         Self {
-            mod_patch: 1,
             pitch_offset: 0,
+            use_noise: false,
+            params,
+            sample: Some(StandaloneSample::builtin_sine_1024()),
         }
+    }
+}
+
+impl Default for FmModulator {
+    fn default() -> Self {
+        Self::default_sine()
     }
 }
 
@@ -239,14 +257,16 @@ impl PatchParams {
     }
 }
 
-/// Standalone VST patch (`.tscpatch`), independent of any global SRAM layout.
+/// Standalone VST patch (`.tscpatch`), completely independent of any global SRAM or Patch Set layout.
+/// May be 1-op (`fm_mod: None`) or 2-op FM (`fm_mod: Some(...)` with embedded modulator operator).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandalonePatch {
     pub name: String,
     pub use_noise: bool,
     pub params: PatchParams,
     pub sample: Option<StandaloneSample>,
-    pub fm_pair: FmPairMeta,
+    #[serde(default)]
+    pub fm_mod: Option<FmModulator>,
 }
 
 impl StandalonePatch {
@@ -256,23 +276,7 @@ impl StandalonePatch {
             use_noise: false,
             params: PatchParams::default(),
             sample: Some(StandaloneSample::builtin_sine_1024()),
-            fm_pair: FmPairMeta::default(),
-        }
-    }
-
-    pub fn default_fm_mod() -> Self {
-        let mut params = PatchParams {
-            level: 24,
-            ..PatchParams::default()
-        };
-        params.eg_time[0] = [0, 4, 46, 60, 32];
-        params.eg_level[0] = [0, 127, 64, 32, 0];
-        Self {
-            name: "FM Mod".to_string(),
-            use_noise: false,
-            params,
-            sample: Some(StandaloneSample::builtin_sine_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         }
     }
 
@@ -296,7 +300,7 @@ impl StandalonePatch {
             use_noise: false,
             params,
             sample: Some(StandaloneSample::builtin_saw_1024()),
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         }
     }
 
@@ -315,7 +319,7 @@ impl StandalonePatch {
             use_noise: true,
             params,
             sample: None,
-            fm_pair: FmPairMeta::default(),
+            fm_mod: None,
         }
     }
 }
@@ -380,40 +384,40 @@ impl PatchSet {
             enabled: true,
             fm_2op: false,
             polyphony: 4,
-            program: 9,
+            program: 6,
         };
         // Ch 3: NES Pulse 25% (Normal x 2 poly = 2 voices)
         midi_channels[2] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
             polyphony: 2,
-            program: 6,
+            program: 3,
         };
         // Ch 4: Sub Triangle Bass (Normal x 1 poly = 1 voice)
         midi_channels[3] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
             polyphony: 1,
-            program: 8,
+            program: 5,
         };
         // Ch 5..7: Kick / Snare / HiHat (3 voices; 2 voices left for SFX)
         midi_channels[4] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
             polyphony: 1,
-            program: 14,
+            program: 11,
         };
         midi_channels[5] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
             polyphony: 1,
-            program: 15,
+            program: 12,
         };
         midi_channels[6] = MidiChannelConfig {
             enabled: true,
             fm_2op: false,
             polyphony: 1,
-            program: 16,
+            program: 13,
         };
 
         Self {
@@ -464,86 +468,119 @@ impl PatchSet {
         let mut samples = Vec::<PackedSampleInfo>::new();
         let mut dedup: HashMap<SampleKey, u8> = HashMap::new();
         let mut patch_to_sample = [None; PATCH_COUNT];
-
-        let mut used_patches = 0usize;
+        let mut slot_carrier_hw = [None; PATCH_COUNT];
+        let mut slot_mod_hw = [None; PATCH_COUNT];
+        let mut next_hw_patch = 0usize;
         let mut overflow_pcm = false;
         let mut overflow_samples = false;
+        let mut overflow_patches = false;
+
+        let mut pack_sample = |use_noise: bool,
+                               smpl_opt: Option<&StandaloneSample>,
+                               ref_slot: u8|
+         -> u8 {
+            if use_noise {
+                return NOISE_SAMPLE;
+            }
+            let Some(smpl) = smpl_opt else {
+                return 0;
+            };
+            let rate = smpl.computed_rate();
+            let flags = smpl.flags();
+            let key = SampleKey {
+                pcm: smpl.pcm.clone(),
+                flags,
+                start: smpl.start,
+                loop_start: smpl.loop_start,
+                loop_end: smpl.loop_end,
+                rate,
+            };
+            if let Some(&existing_id) = dedup.get(&key) {
+                let refs = &mut samples[existing_id as usize].ref_patches;
+                if !refs.contains(&ref_slot) {
+                    refs.push(ref_slot);
+                }
+                existing_id
+            } else if samples.len() >= 255 {
+                overflow_samples = true;
+                0
+            } else {
+                if smpl.is_16bit && (pcm.len() & 1) != 0 {
+                    pcm.push(0);
+                }
+                let base_offset = pcm.len();
+                if base_offset + smpl.pcm.len() > PCM_SIZE {
+                    overflow_pcm = true;
+                    0
+                } else {
+                    let id = samples.len() as u8;
+                    pcm.extend_from_slice(&smpl.pcm);
+
+                    let shift = if smpl.is_16bit { 1 } else { 0 };
+                    let entry = SampleEntry {
+                        start: (base_offset as u32) + (smpl.start << shift),
+                        loop_start: (base_offset as u32) + (smpl.loop_start << shift),
+                        loop_end: (base_offset as u32) + (smpl.loop_end << shift),
+                        rate,
+                        flags,
+                    };
+                    let t_off = (id as usize) * SAMPLE_ENTRY_SIZE;
+                    sample_table[t_off..t_off + SAMPLE_ENTRY_SIZE]
+                        .copy_from_slice(&entry.to_bytes());
+
+                    samples.push(PackedSampleInfo {
+                        id,
+                        name: smpl.name.clone(),
+                        sram_offset: base_offset as u32,
+                        byte_len: smpl.pcm.len() as u32,
+                        is_16bit: smpl.is_16bit,
+                        rate,
+                        ref_patches: vec![ref_slot],
+                    });
+                    dedup.insert(key, id);
+                    id
+                }
+            }
+        };
 
         for (slot_idx, slot) in self.patches.iter().take(PATCH_COUNT).enumerate() {
             let Some(patch) = slot else {
                 continue;
             };
-            used_patches += 1;
+            let car_sample_idx = pack_sample(patch.use_noise, patch.sample.as_ref(), slot_idx as u8);
+            patch_to_sample[slot_idx] = Some(car_sample_idx);
 
-            let sample_idx: u8 = if patch.use_noise {
-                NOISE_SAMPLE
-            } else if let Some(smpl) = &patch.sample {
-                let rate = smpl.computed_rate();
-                let flags = smpl.flags();
-                let key = SampleKey {
-                    pcm: smpl.pcm.clone(),
-                    flags,
-                    start: smpl.start,
-                    loop_start: smpl.loop_start,
-                    loop_end: smpl.loop_end,
-                    rate,
-                };
-                if let Some(&existing_id) = dedup.get(&key) {
-                    samples[existing_id as usize].ref_patches.push(slot_idx as u8);
-                    existing_id
-                } else if samples.len() >= 255 {
-                    overflow_samples = true;
-                    0
-                } else {
-                    // Align 16-bit samples to even byte offset
-                    if smpl.is_16bit && (pcm.len() & 1) != 0 {
-                        pcm.push(0);
-                    }
-                    let base_offset = pcm.len();
-                    if base_offset + smpl.pcm.len() > PCM_SIZE {
-                        overflow_pcm = true;
-                        0
-                    } else {
-                        let id = samples.len() as u8;
-                        pcm.extend_from_slice(&smpl.pcm);
-
-                        let shift = if smpl.is_16bit { 1 } else { 0 };
-                        let entry = SampleEntry {
-                            start: (base_offset as u32) + (smpl.start << shift),
-                            loop_start: (base_offset as u32) + (smpl.loop_start << shift),
-                            loop_end: (base_offset as u32) + (smpl.loop_end << shift),
-                            rate,
-                            flags,
-                        };
-                        let t_off = (id as usize) * SAMPLE_ENTRY_SIZE;
-                        sample_table[t_off..t_off + SAMPLE_ENTRY_SIZE]
-                            .copy_from_slice(&entry.to_bytes());
-
-                        samples.push(PackedSampleInfo {
-                            id,
-                            name: smpl.name.clone(),
-                            sram_offset: base_offset as u32,
-                            byte_len: smpl.pcm.len() as u32,
-                            is_16bit: smpl.is_16bit,
-                            rate,
-                            ref_patches: vec![slot_idx as u8],
-                        });
-                        dedup.insert(key, id);
-                        id
-                    }
-                }
+            if next_hw_patch < PATCH_COUNT {
+                let hw_idx = next_hw_patch;
+                next_hw_patch += 1;
+                slot_carrier_hw[slot_idx] = Some(hw_idx as u8);
+                let chip_patch = patch.params.to_chip_patch(car_sample_idx);
+                let p_off = hw_idx * PATCH_SIZE;
+                patch_table[p_off..p_off + PATCH_SIZE].copy_from_slice(&chip_patch.to_bytes());
             } else {
-                0
-            };
+                overflow_patches = true;
+            }
 
-            patch_to_sample[slot_idx] = Some(sample_idx);
-            let chip_patch = patch.params.to_chip_patch(sample_idx);
-            let p_off = slot_idx * PATCH_SIZE;
-            patch_table[p_off..p_off + PATCH_SIZE].copy_from_slice(&chip_patch.to_bytes());
+            if let Some(fm_mod) = &patch.fm_mod {
+                let mod_sample_idx =
+                    pack_sample(fm_mod.use_noise, fm_mod.sample.as_ref(), slot_idx as u8);
+                if next_hw_patch < PATCH_COUNT {
+                    let hw_idx = next_hw_patch;
+                    next_hw_patch += 1;
+                    slot_mod_hw[slot_idx] = Some(hw_idx as u8);
+                    let chip_patch = fm_mod.params.to_chip_patch(mod_sample_idx);
+                    let p_off = hw_idx * PATCH_SIZE;
+                    patch_table[p_off..p_off + PATCH_SIZE]
+                        .copy_from_slice(&chip_patch.to_bytes());
+                } else {
+                    overflow_patches = true;
+                }
+            }
         }
 
         let used_pcm_bytes = pcm.len();
         let used_samples = samples.len();
+        let used_patches = next_hw_patch;
 
         PackedBank {
             pcm,
@@ -551,11 +588,14 @@ impl PatchSet {
             patch_table,
             samples,
             patch_to_sample,
+            slot_carrier_hw,
+            slot_mod_hw,
             used_pcm_bytes,
             used_samples,
             used_patches,
             overflow_pcm,
             overflow_samples,
+            overflow_patches,
         }
     }
 }
@@ -580,11 +620,14 @@ pub struct PackedBank {
     pub patch_table: Vec<u8>,
     pub samples: Vec<PackedSampleInfo>,
     pub patch_to_sample: [Option<u8>; PATCH_COUNT],
+    pub slot_carrier_hw: [Option<u8>; PATCH_COUNT],
+    pub slot_mod_hw: [Option<u8>; PATCH_COUNT],
     pub used_pcm_bytes: usize,
     pub used_samples: usize,
     pub used_patches: usize,
     pub overflow_pcm: bool,
     pub overflow_samples: bool,
+    pub overflow_patches: bool,
 }
 
 impl PackedBank {
