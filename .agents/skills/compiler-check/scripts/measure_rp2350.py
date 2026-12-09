@@ -12,7 +12,7 @@ def parse_asm(path: Path):
     cur_fn = None
     cur_bb = "entry"
     for line in text.splitlines():
-        m_fn = re.match(r"^// fn (.+)$", line.strip())
+        m_fn = re.match(r"^// fn (\S+)", line.strip())
         if m_fn:
             cur_fn = m_fn.group(1).strip()
             cur_bb = "entry"
