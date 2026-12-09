@@ -1,0 +1,63 @@
+// WebAssembly (wasm32) target for TSC-16 sound core (AudioWorklet / browser).
+// Build standalone .wasm + .wat + .d.ts:
+//   third_party/aun/target/release/aun build --release --format wasm synth-aun/wasm32.aun -o target/aun-wasm
+
+target tsc_wasm32 : wasm32 {}
+
+mod tables;
+mod math;
+mod core;
+
+static mut OUT_L: [i16; 32];
+static mut OUT_R: [i16; 32];
+static mut OUT_M: [i16; 32];
+
+pub fn tsc_reset() {
+    core::chip_reset();
+}
+
+pub fn tsc_write_reg(offset: u16, value: u8) {
+    core::chip_write_reg(offset, value);
+}
+
+pub fn tsc_read_reg(offset: u16) -> u8 {
+    core::chip_read_reg(offset)
+}
+
+pub fn tsc_is_voice_active(voice: u8) -> bool {
+    core::chip_is_voice_active(voice)
+}
+
+pub fn tsc_voice_active_mask() -> u16 {
+    let mut mask: u16 = 0u16;
+    for v in 0u8..16u8 {
+        if core::chip_is_voice_active(v) {
+            mask = mask | (1u16 << (v as u16));
+        }
+    }
+    mask
+}
+
+pub fn tsc_render_block(
+    out_l: &mut [i16; 32],
+    out_r: &mut [i16; 32],
+    out_m: &mut [i16; 32],
+) {
+    core::chip_render_block(out_l, out_r, out_m);
+}
+
+pub fn tsc_render_block_internal() {
+    core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+}
+
+pub fn tsc_out_l_ptr() -> u32 {
+    addr_of(OUT_L)
+}
+
+pub fn tsc_out_r_ptr() -> u32 {
+    addr_of(OUT_R)
+}
+
+pub fn tsc_out_m_ptr() -> u32 {
+    addr_of(OUT_M)
+}
