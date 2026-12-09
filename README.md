@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/tsc16-logo.png" alt="TSC-16 Cartridge Expansion Sound Chip" width="280" />
+</p>
+
 # TSC-16 — Virtual Cartridge Expansion Sound Chip
 
 **TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, and a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`).
@@ -111,6 +115,7 @@ See [docs/vst-spec.md](docs/vst-spec.md) for the full plugin and MIDI CC specifi
 | `xtask/` | `nih_plug_xtask` bundler for building `.vst3` and `.clap` packages |
 | `third_party/aun` | Git submodule for the Aun compiler |
 | `docs/` | Hardware, chip, VST, and compiler specifications & reports |
+| `assets/` | TSC-16 expansion cartridge logo & icon assets (`tsc16-logo.png`, `tsc16-icon.png`) |
 
 ---
 

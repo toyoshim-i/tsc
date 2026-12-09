@@ -24,7 +24,7 @@
       ctx = new AudioCtx({ sampleRate: 48000, latencyHint: "interactive" });
       actualSr = ctx.sampleRate;
       await ctx.audioWorklet.addModule("./tsc-worklet.js");
-      const resp = await fetch("./tsc-synth.wasm");
+      const resp = await fetch("./tsc-synth.wasm", { cache: "no-store" });
       if (!resp.ok) throw new Error("Failed to fetch tsc-synth.wasm (" + resp.status + ")");
       const wasmBytes = await resp.arrayBuffer();
 

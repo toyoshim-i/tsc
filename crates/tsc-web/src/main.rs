@@ -84,6 +84,7 @@ mod web_app {
         active_mouse_note: Option<u8>,
         held_keys: [bool; 128],
         kbd_channel: u8,
+        active_audition_prog: u8,
         initial_uploaded: bool,
     }
 
@@ -94,10 +95,11 @@ mod web_app {
                 ui_state: UiState::default(),
                 router: MidiRouter::new(),
                 sink: RemoteChipSink::new(),
-                base_octave: 4,
+                base_octave: 2,
                 active_mouse_note: None,
                 held_keys: [false; 128],
                 kbd_channel: 0,
+                active_audition_prog: 0,
                 initial_uploaded: false,
             }
         }
@@ -124,6 +126,11 @@ mod web_app {
                 self.router
                     .trigger_preview(patch_slot, key_on, &mut self.sink);
             }
+            self.active_audition_prog = st
+                .bank
+                .find_slot_for_pool(self.ui_state.active_patch)
+                .map(|s| s as u8)
+                .unwrap_or(tsc_ui::router::AUDITION_PROGRAM);
         }
 
         fn process_web_midi(&mut self) {
@@ -266,7 +273,7 @@ mod web_app {
                 (egui::Key::I, 24),
             ];
             let base = (self.base_octave as i32 + 1) * 12;
-            let active_patch = self.ui_state.active_patch as u8;
+            let active_prog = self.active_audition_program();
             let ch = self.kbd_channel;
 
             ctx.input(|inp| {
@@ -276,7 +283,7 @@ mod web_app {
                     if down && !self.held_keys[note as usize] {
                         self.held_keys[note as usize] = true;
                         audio_start();
-                        self.router.program_change(ch, active_patch);
+                        self.router.program_change(ch, active_prog);
                         self.router.note_on(ch, note, 110, &mut self.sink);
                     } else if !down && self.held_keys[note as usize] {
                         self.held_keys[note as usize] = false;
@@ -286,18 +293,25 @@ mod web_app {
             });
         }
 
-        fn draw_web_controls(&mut self, ui: &mut egui::Ui) {
+        fn active_audition_program(&self) -> u8 {
+            self.active_audition_prog
+        }
+
+        fn draw_web_header_controls(ui: &mut egui::Ui) {
             let running = audio_is_running();
             let sr = audio_sample_rate() as u32;
             let audio_btn = if running {
                 egui::Button::new(
                     egui::RichText::new(format!("Audio ON ({sr} Hz)"))
+                        .size(10.5)
                         .color(egui::Color32::WHITE),
                 )
                 .fill(egui::Color32::from_rgb(35, 110, 75))
             } else {
                 egui::Button::new(
-                    egui::RichText::new("▶ Start Audio").color(egui::Color32::WHITE),
+                    egui::RichText::new("▶ Start Audio")
+                        .size(10.5)
+                        .color(egui::Color32::WHITE),
                 )
                 .fill(egui::Color32::from_rgb(79, 143, 247))
             };
@@ -308,22 +322,21 @@ mod web_app {
             if !err.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             }
-
-            ui.separator();
             ui.label(
                 egui::RichText::new(midi_status())
-                    .small()
+                    .size(10.0)
                     .color(egui::Color32::from_rgb(148, 156, 170)),
             );
+        }
 
-            ui.separator();
+        fn draw_web_keyboard_controls(&mut self, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("Oct").small());
             if ui.small_button("−").clicked() {
-                self.base_octave = (self.base_octave - 1).clamp(1, 7);
+                self.base_octave = (self.base_octave - 1).clamp(1, 5);
             }
             ui.label(format!("C{}", self.base_octave));
             if ui.small_button("+").clicked() {
-                self.base_octave = (self.base_octave + 1).clamp(1, 7);
+                self.base_octave = (self.base_octave + 1).clamp(1, 5);
             }
 
             ui.separator();
@@ -331,9 +344,15 @@ mod web_app {
         }
 
         fn draw_mini_piano(&mut self, ui: &mut egui::Ui) {
-            // 2 octaves + top C (25 semitones, 15 white keys)
-            let white_semis: [u8; 15] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];
-            let black_after: [(usize, u8); 10] = [
+            // 4 octaves + top C (49 semitones, 29 white keys)
+            let white_semis: [u8; 29] = [
+                0, 2, 4, 5, 7, 9, 11, // oct 0
+                12, 14, 16, 17, 19, 21, 23, // oct 1
+                24, 26, 28, 29, 31, 33, 35, // oct 2
+                36, 38, 40, 41, 43, 45, 47, // oct 3
+                48, // top C
+            ];
+            let black_after: [(usize, u8); 20] = [
                 (0, 1),
                 (1, 3),
                 (3, 6),
@@ -344,14 +363,24 @@ mod web_app {
                 (10, 18),
                 (11, 20),
                 (12, 22),
+                (14, 25),
+                (15, 27),
+                (17, 30),
+                (18, 32),
+                (19, 34),
+                (21, 37),
+                (22, 39),
+                (24, 42),
+                (25, 44),
+                (26, 46),
             ];
-            let w_key = 22.0f32;
-            let h_key = 40.0f32;
+            let w_key = 24.5f32;
+            let h_key = 48.0f32;
             let total_w = w_key * white_semis.len() as f32;
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(total_w, h_key), egui::Sense::click_and_drag());
             let painter = ui.painter_at(rect);
-            let base = ((self.base_octave as i32 + 1) * 12).clamp(0, 100) as u8;
+            let base = ((self.base_octave as i32 + 1) * 12).clamp(0, 78) as u8;
 
             // Hit test (black keys take precedence)
             let mut hovered_note: Option<u8> = None;
@@ -378,7 +407,7 @@ mod web_app {
             }
 
             let pointer_down = ui.input(|i| i.pointer.primary_down()) && hovered_note.is_some();
-            let active_patch = self.ui_state.active_patch as u8;
+            let active_prog = self.active_audition_program();
             let ch = self.kbd_channel;
             if pointer_down {
                 if self.active_mouse_note != hovered_note {
@@ -387,7 +416,7 @@ mod web_app {
                     }
                     if let Some(n) = hovered_note {
                         audio_start();
-                        self.router.program_change(ch, active_patch);
+                        self.router.program_change(ch, active_prog);
                         self.router.note_on(ch, n, 110, &mut self.sink);
                         self.active_mouse_note = Some(n);
                     }
@@ -417,6 +446,20 @@ mod web_app {
                     egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 50, 60)),
                     egui::StrokeKind::Inside,
                 );
+                if semi % 12 == 0 {
+                    let oct = self.base_octave + (semi / 12) as i8;
+                    painter.text(
+                        egui::pos2(krect.center().x, krect.bottom() - 3.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        format!("C{oct}"),
+                        egui::FontId::monospace(8.5),
+                        if pressed {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_rgb(95, 102, 116)
+                        },
+                    );
+                }
             }
             // Draw black keys
             for &(w_idx, semi) in &black_after {
@@ -455,9 +498,17 @@ mod web_app {
 
             let shared = self.shared.clone();
             let mut ui_state = std::mem::take(&mut self.ui_state);
-            gui::draw_gui_with_bottom_left(ctx, &shared, &mut ui_state, |ui| {
-                self.draw_web_controls(ui);
-            });
+            gui::draw_gui_with_host_slots(
+                ctx,
+                &shared,
+                &mut ui_state,
+                |ui| {
+                    Self::draw_web_header_controls(ui);
+                },
+                |ui| {
+                    self.draw_web_keyboard_controls(ui);
+                },
+            );
             self.ui_state = ui_state;
 
             if let Some(req) = self.ui_state.pending_file_req.take() {
