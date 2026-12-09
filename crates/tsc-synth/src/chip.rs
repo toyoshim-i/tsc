@@ -2,8 +2,8 @@
 
 use crate::registers::{
     BLOCK_SIZE, DataTarget, NOISE_SAMPLE, NUM_VOICES, PATCH_COUNT, PATCH_SIZE, PATCH_TABLE_SIZE,
-    PCM_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_ENTRIES, SAMPLE_TABLE_SIZE, SEQ_SIZE,
-    SampleEntry, reg, sat16,
+    PCM_SIZE, PCM_TOTAL_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_ENTRIES, SAMPLE_TABLE_SIZE,
+    SEQ_SIZE, SampleEntry, builtin_sample_entry, fill_builtin_pcm, reg, sat16,
 };
 use crate::reverb::Reverb;
 use crate::tables::EXPG;
@@ -92,8 +92,10 @@ impl SoundChip {
             m[reg::voice::VOLUME as usize] = 127;
             m[reg::voice::SEND as usize] = 127;
         }
+        let mut pcm = vec![0u8; PCM_TOTAL_SIZE];
+        fill_builtin_pcm(&mut pcm);
         Self {
-            pcm: vec![0u8; PCM_SIZE],
+            pcm,
             sample_table: vec![0u8; SAMPLE_TABLE_SIZE],
             patch_table: vec![0u8; PATCH_TABLE_SIZE],
             seq_data: vec![0u8; SEQ_SIZE],
@@ -237,7 +239,7 @@ impl SoundChip {
         let addr = self.data_addr as usize;
         match DataTarget::from_u8(self.data_tgt) {
             Some(DataTarget::Pcm) => {
-                if addr < self.pcm.len() {
+                if addr < PCM_SIZE {
                     self.pcm[addr] = value;
                 } else {
                     self.snd_status |= 0x80;
@@ -285,6 +287,9 @@ impl SoundChip {
     fn decode_sample(&self, sample_num: u8) -> SampleEntry {
         if sample_num == NOISE_SAMPLE {
             return SampleEntry::default();
+        }
+        if let Some(builtin) = builtin_sample_entry(sample_num) {
+            return builtin;
         }
         let idx = (sample_num as usize).min(SAMPLE_TABLE_ENTRIES - 1);
         let start = idx * SAMPLE_ENTRY_SIZE;

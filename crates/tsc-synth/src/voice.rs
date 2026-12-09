@@ -477,7 +477,7 @@ impl Voice {
         let was_held = self.key_on_held;
         self.key_on_held = false;
         if self.active {
-            if !self.has_vol_eg && self.is_noise {
+            if !self.has_vol_eg && (self.is_noise || self.sample_entry.is_loop()) {
                 self.active = false;
             } else if was_held {
                 self.pending_key_off = true;
@@ -702,13 +702,13 @@ impl Voice {
             (lp, la)
         };
 
-        // 5. Oscillator increment (Q4.28)
+        // 5. Oscillator increment (Q10.22)
         let p = (pk as i64 + slot_sum[2] + lfo_pitch).clamp(0, 32_767) as i32;
         let d = p - 17_664;
         let q = d.div_euclid(3072);
         let r = (d - q * 3072) as usize;
         let e = ((SEMI[r >> 8] as u64) * (FINE[r & 255] as u64)) >> 30;
-        let shift = (22 - q) as u32;
+        let shift = (28 - q) as u32;
         self.inc = ((((self.base_inc_q20 as u128) * (e as u128)) >> shift)
             .min(0xFFFF_FFFF)) as u32;
 
@@ -788,12 +788,23 @@ impl Voice {
 
     #[inline]
     fn read_pcm_sample(&self, pcm: &[u8], idx: i64) -> i64 {
+        if idx < 0 {
+            return 0;
+        }
         if self.sample_entry.is_16bit() {
-            let byte_off = ((idx as usize) << 1) & (pcm.len() - 2);
-            i16::from_le_bytes([pcm[byte_off], pcm[byte_off + 1]]) as i64
+            let byte_off = (idx as usize) << 1;
+            if byte_off + 1 < pcm.len() {
+                i16::from_le_bytes([pcm[byte_off], pcm[byte_off + 1]]) as i64
+            } else {
+                0
+            }
         } else {
-            let byte_off = (idx as usize) & (pcm.len() - 1);
-            ((pcm[byte_off] as i8) as i64) << 8
+            let byte_off = idx as usize;
+            if byte_off < pcm.len() {
+                ((pcm[byte_off] as i8) as i64) << 8
+            } else {
+                0
+            }
         }
     }
 
@@ -850,7 +861,7 @@ impl Voice {
             0
         } else if self.is_noise {
             let old_int = self.pos >> 32;
-            self.pos = self.pos.wrapping_add((self.inc as u64) << 4);
+            self.pos = self.pos.wrapping_add((self.inc as u64) << 10);
             if (self.pos >> 32) != old_int {
                 self.noise_osc = self.next_noise();
             }
@@ -877,7 +888,7 @@ impl Voice {
             let out_osc = sat16(b + u);
 
             // Advance phase & wrap/end
-            self.pos = self.pos.wrapping_add((self.inc as u64) << 4);
+            self.pos = self.pos.wrapping_add((self.inc as u64) << 10);
             let ls = self.sample_entry.loop_start_samples() as u64;
             let le = self.sample_entry.loop_end_samples() as u64;
             if self.sample_entry.is_loop() {

@@ -111,13 +111,16 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | 12 | 3 | `RATE` | Reference playback rate at A4 (Hz, 24-bit; 0 = invalid) |
 | 15 | 1 | `FLAGS` | bit0 Loop, bit1 Ping-Pong, bit2 16-bit |
 
-- Sample **255** is reserved for the built-in 32-bit Marsaglia xorshift noise generator (`x ^= x << 13; x ^= x >> 17; x ^= x << 5; sample = (int16_t)(x >> 16)`), seeded per voice at boot with `0x12345678 ^ (n * 0x9E3779B9)` and treated as `RATE = 48,000 Hz`.
+- Samples **240–255** (`0xF0..=0xFF`) are reserved for **16 built-in chip waveforms** (leaving `0–239` for user Sample Table entries). Waveforms `240–254` are generated deterministically at reset in a hidden 15,008-byte tail appended immediately after the 256 KB user PCM SRAM (`262,144..277,152`, not writable via `DATA_PORT`), so playback uses the exact same Catmull-Rom / FM oscillator path with zero extra hot-loop branches:
+  - `240–246` (OPL3 / MA-5 FM set, 16-bit 1,024 samples = 2,048 B each, `RATE = 450,560 Hz`, `LOOP | 16BIT`): `240` Sine (WS0), `241` Half-Sine (WS1), `242` Abs-Sine (WS2), `243` Pulse-Sine (WS3), `244` Even-Sine (WS4), `245` Abs-Even-Sine (WS5), `246` Log-Saw (WS7).
+  - `247–254` (Compact retro PSG / chip set, 8-bit `LOOP`): `247` Square 50% (64 B), `248` Pulse 25% (64 B), `249` Pulse 12.5% (64 B), `250` Triangle (64 B), `251` Saw (64 B), `252` NES Tri 4-bit 16-step (32 B, `RATE = 14,080 Hz`), `253` Pulse 6.25% (64 B), `254` Metallic Noise (256 B, `RATE = 24,000 Hz`).
+  - `255`: Built-in 32-bit Marsaglia xorshift noise generator (`x ^= x << 13; x ^= x >> 17; x ^= x << 5; sample = (int16_t)(x >> 16)`), seeded per voice at boot with `0x12345678 ^ (n * 0x9E3779B9)` and treated as `RATE = 48,000 Hz`.
 
 ### Patch Data (65 bytes × 64 = 4,160 bytes)
 
 | Offset | Size | Name | Description |
 | --- | --- | --- | --- |
-| 0 | 1 | `SAMPLE` | Sample index (0–254, 255 = noise) |
+| 0 | 1 | `SAMPLE` | Sample index (0–239 user table, 240–254 built-in ROM, 255 = noise) |
 | 1 | 1 | `LEVEL` | Attenuation (0–127, 32 units = 1/8 octave ≈ 0.75 dB, OPM TL-style) |
 | 2 | 2 | `FILTER_CUTOFF` | Base cutoff in pitch units (`u16` LE) |
 | 4 | 1 | `FILTER_MODE` | 0 Through, 1 LP, 2 BP, 3 HP, 4 Notch |
@@ -159,10 +162,10 @@ All synthesis uses two's-complement integer arithmetic with `int64` intermediate
 
 ### Key Formulas
 
-- **Increment**: `base = (RATE << 20) / 48000`; `d = clamp(p, 0, 32767) - 17664`; `q = floor_div(d, 3072)`; `r = d - q * 3072`; `e = (SEMI[r>>8] * FINE[r&255]) >> 30`; `inc = min((base * e) >> (22 - q), 0xFFFFFFFF)` (Q4.28).
+- **Increment**: `base = (RATE << 20) / 48000`; `d = clamp(p, 0, 32767) - 17664`; `q = floor_div(d, 3072)`; `r = d - q * 3072`; `e = (SEMI[r>>8] * FINE[r&255]) >> 30`; `inc = min((base * e) >> (28 - q), 0xFFFFFFFF)` (Q10.22).
 - **Phase & FM**: `m = (int64_t)pos + ((int64_t)fm_y << 29)`; `j0 = m >> 32`; `t = (uint32_t)m >> 17`. 4-point Catmull-Rom interpolation on `j0-1..j0+2`. One-shot with `fm == 0` clamps `j < S` to `S` and `j >= LE` to `0`.
 - **TPT SVF**: Q28 coefficients `g` (from `GT[545]`), `k` (from `KT[128]`), `D = (1<<28) + ((g*(g+k))>>28)`, `a1 = (1<<56)/D`, `a2 = (g*a1)>>28`, `a3 = (g*a2)>>28`. States `ic1`, `ic2` clamped to `[-2^30, 2^30 - 1]`.
-- **EG**: `v = level * 256`. Key-on holds `INITIAL` on block 0 and advances `n` on subsequent blocks. Key-off enters `RELEASE` from current `v` without advancing the prior stage. Key-scale: `c' = clamp(c - (KS * (note - 60)) / 6, 1, 127)`. Voices with destination-1 slots release when all such EGs finish `RELEASE`; voices without destination-1 slots release at sample end (or key-off for noise).
+- **EG**: `v = level * 256`. Key-on holds `INITIAL` on block 0 and advances `n` on subsequent blocks. Key-off enters `RELEASE` from current `v` without advancing the prior stage. Key-scale: `c' = clamp(c - (KS * (note - 60)) / 6, 1, 127)`. Voices with destination-1 slots release when all such EGs finish `RELEASE`; voices without destination-1 slots release at sample end for one-shot samples, or on key-off for looped samples and noise.
 - **LFO**: 6 waveforms (0 Sine, 1 Tri, 2 SawUp, 3 SawDn, 4 Square, 5 S&H using voice xorshift). `A = clamp(LFO.AMP*258 + reg_lfo_amp*258 + slot[8], 0, 32767)`; `o = (w * A) >> 15`; `lfo_pitch = (o * PITCH_DEPTH * 32) >> 15`; `lfo_att = ((A - o) * AMP_DEPTH * 16) >> 16`.
 - **Gain & Master**: `gX_n = prevX + (((gX - prevX) * (n + 1)) >> 5)`. `outL = sat16(((busL + revL) * MG) >> 16)`, `outR = sat16(((busR + revR) * MG) >> 16)`, `outM = sat16(((busM + ((revL + revR) >> 1)) * MG) >> 16)`.
 - **Reverb (24 kHz FDN)**: Predelay `Dp = min(REV_PREDLY, 100) * 24` → 4 series allpass `(114,24576), (86,24576), (306,20480), (223,20480)` → 8-line FDN `N = {601, 691, 797, 919, 1063, 1201, 1361, 1499}` with ±8-sample sine modulation on lines 0 (0.5 Hz) and 4 (0.7 Hz), 1-pole LP damping (`DAMPT`), decay (`DECAYT`), fast Hadamard transform scaled by `11585 >> 15`, linear 48 kHz upsampling with 1-sample delay.

@@ -376,3 +376,119 @@ fn wasm_parity_portamento_pingpong_8bit_and_sfx() {
         dual.wasm.read_reg(reg::voice_reg(15, reg::voice::SEND))
     );
 }
+
+#[test]
+fn wasm_parity_no_vol_eg_with_pitch_eg_loops_until_key_off() {
+    let mut dual = DualWasmChip::new();
+
+    // 1024-sample 16-bit looped sine
+    let mut pcm_bytes = Vec::with_capacity(1024 * 2);
+    for i in 0..1024 {
+        let s = (30000.0 * (2.0 * std::f64::consts::PI * (i as f64) / 1024.0).sin()).round() as i16;
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    dual.write_data(DataTarget::Pcm, 0, &pcm_bytes);
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 1024 * 2,
+        rate: 440 * 1024,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    // EG0 -> None, EG1 -> Pitch (+64)
+    let mut p = basic_patch(0);
+    p.slots[0].dest = 0; // EG0 -> None
+    p.slots[1].eg = 1;
+    p.slots[1].dest = 2; // EG1 -> Pitch
+    p.slots[1].depth = 64;
+    p.eg[1] = EgParams {
+        time: [0, 10, 40, 0, 20],
+        level: [0, 127, 64, 64, 0],
+        ks: 0,
+    };
+    dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    dual.write_pitch(0, 60 * 256);
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+
+    // 150 blocks = 4800 samples (~100 ms): must keep looping and stay active in BOTH Rust and Wasm
+    dual.assert_blocks_exact(150, "wasm no-vol-eg pitch-eg sustain");
+    assert!(dual.rust.is_voice_active(0));
+    assert!(dual.wasm.is_voice_active(0));
+
+    // Key-off stops immediately (silent on next block)
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    let r = dual.rust.render_block();
+    let w = dual.wasm.render_block();
+    assert_eq!(r.m, w.m);
+    assert!(!dual.rust.is_voice_active(0));
+    assert!(!dual.wasm.is_voice_active(0));
+}
+
+#[test]
+fn wasm_parity_svf_max_cutoff_no_overflow() {
+    let mut dual = DualWasmChip::new();
+
+    // 1024-sample 16-bit looped saw
+    let mut pcm_bytes = Vec::with_capacity(1024 * 2);
+    for i in 0..1024 {
+        let s = (((i as i32) * 60 - 30720).clamp(-32768, 32767)) as i16;
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    dual.write_data(DataTarget::Pcm, 0, &pcm_bytes);
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 1024 * 2,
+        rate: 440 * 1024,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    // Test LP (1), BP (2), HP (3), Notch (4) at max cutoff (135*256 + EG -> clamped to 34815)
+    for mode in 1u8..=4u8 {
+        let mut p = basic_patch(0);
+        p.filter_mode = mode;
+        p.filter_cutoff = 135 * 256;
+        p.filter_reso = 0; // worst-case k = KT[0] = 2.0 in Q28 -> largest denom (~1.03e10)
+        p.slots[1].eg = 0;
+        p.slots[1].dest = 3; // Cutoff EG (+24576 -> clamps fc to 34815)
+        p.slots[1].depth = 127;
+        dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+        dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        dual.write_pitch(0, 60 * 256);
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+        dual.assert_blocks_exact(16, &format!("wasm svf-max-cutoff mode={mode}"));
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+        for _ in 0..20 {
+            let r = dual.rust.render_block();
+            let w = dual.wasm.render_block();
+            assert_eq!(r.m, w.m);
+        }
+    }
+}
+
+#[test]
+fn wasm_parity_all_16_builtin_rom_waveforms() {
+    let mut dual = DualWasmChip::new();
+
+    // Test every built-in waveform 240..=255 with ZERO user PCM uploaded!
+    for snum in 240u8..=255u8 {
+        let p = basic_patch(snum);
+        dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+        dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        dual.write_pitch(0, 60 * 256);
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+        dual.assert_blocks_exact(8, &format!("wasm builtin-rom snum={snum}"));
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+        for _ in 0..16 {
+            let r = dual.rust.render_block();
+            let w = dual.wasm.render_block();
+            assert_eq!(r.m, w.m);
+        }
+    }
+}

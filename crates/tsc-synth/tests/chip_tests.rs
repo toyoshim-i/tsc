@@ -507,3 +507,94 @@ fn redundant_key_off_during_release_does_not_freeze_eg() {
         "Redundant KEY=0x00 during Release must not stall EG release"
     );
 }
+
+#[test]
+fn no_vol_eg_looped_sample_sustains_until_key_off() {
+    let mut chip = SoundChip::new();
+
+    // 64-sample 16-bit sample WITH loop + ping-pong flags set
+    let mut pcm_bytes = Vec::with_capacity(64 * 2);
+    for _ in 0..64 {
+        pcm_bytes.extend_from_slice(&16000i16.to_le_bytes());
+    }
+    write_data_via_regs(&mut chip, DataTarget::Pcm, 0, &pcm_bytes);
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 64 * 2,
+        rate: 48_000,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_PING_PONG | SampleEntry::FLAG_16BIT,
+    };
+    write_data_via_regs(&mut chip, DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    // Patch with NO Volume EG (dest 1) assigned
+    let mut p = make_basic_patch(0);
+    for s in &mut p.slots {
+        s.eg = 3;
+        s.dest = 0;
+        s.depth = 0;
+    }
+    write_data_via_regs(&mut chip, DataTarget::Patch, 0, &p.to_bytes());
+
+    chip.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    write_pitch(&mut chip, 0, 69 * 256); // 1:1 playback at 48 kHz -> 64 samples = 2 blocks
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+
+    // While key is held, looped PCM keeps looping past 64 samples
+    for _ in 0..4 {
+        let b = chip.render_block();
+        assert!(chip.is_voice_active(0));
+        assert!(b.m.iter().any(|&s| s != 0));
+    }
+
+    // Key-off releases immediately (same as noise without Vol EG)
+    chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    chip.render_block();
+    assert!(
+        !chip.is_voice_active(0),
+        "Looped PCM without Volume EG must stop immediately on key-off"
+    );
+}
+
+#[test]
+fn q10_22_increment_preserves_pitch_above_750hz_with_pitch_eg() {
+    let measure_zero_crossings = |midi_note: u16| -> usize {
+        let mut chip = SoundChip::new();
+        load_sine_sample(&mut chip, 0, 0); // 1024-sample 1-cycle sine (RATE = 450,560 Hz)
+
+        let mut p = make_basic_patch(0);
+        // Add EG0 -> Pitch (+127 = +4 octaves): C4 -> C8 (~4186 Hz), E4 -> E8 (~5274 Hz)
+        p.slots[1].eg = 0;
+        p.slots[1].dest = 2;
+        p.slots[1].depth = 127;
+        write_data_via_regs(&mut chip, DataTarget::Patch, 0, &p.to_bytes());
+
+        chip.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        write_pitch(&mut chip, 0, midi_note * 256);
+        chip.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+
+        let mut prev = 0i16;
+        let mut zc = 0usize;
+        for _ in 0..30 {
+            let b = chip.render_block();
+            for &s in &b.m {
+                if prev <= 0 && s > 0 {
+                    zc += 1;
+                }
+                prev = s;
+            }
+        }
+        zc
+    };
+
+    let zc_c4 = measure_zero_crossings(60); // ~4186 Hz over 20 ms -> ~83 cycles
+    let zc_e4 = measure_zero_crossings(64); // ~5274 Hz over 20 ms -> ~105 cycles
+    assert!(
+        zc_c4 > 70 && zc_c4 < 95,
+        "Expected ~83 cycles for C8, got {zc_c4}"
+    );
+    assert!(
+        zc_e4 > zc_c4 + 15,
+        "Expected E8 ({zc_e4}) to be distinctly higher than C8 ({zc_c4})"
+    );
+}

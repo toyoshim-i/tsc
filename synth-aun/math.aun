@@ -118,6 +118,9 @@ pub fn umul_hi_u32(a: u32, b: u32) -> u32 {
 pub fn mul_shr_sat_u32(a: u32, b: u32, shift: u32) -> u32 {
     let lo: u32 = a *% b;
     let hi: u32 = umul_hi_u32(a, b);
+    if shift >= 32u32 {
+        return hi >> (shift -% 32u32);
+    }
     if (hi >> shift) != 0u32 {
         return 0xFFFF_FFFFu32;
     }
@@ -203,6 +206,41 @@ pub fn div_u64_u32(hi_in: u32, lo_in: u32, d: u32) -> u32 {
         }
     }
     quo
+}
+
+// Exact TPT SVF coefficient a1 = (1 << 56) / ((1 << 28) + ((g * (g + k)) >> 28)).
+// Handles full GT[0..544] range where denom can exceed i32::MAX (up to ~1.03e10 < 2^34).
+pub fn svf_a1_q28(g: i32, k: i32) -> i32 {
+    let ug: u32 = g as u32;
+    let ugk: u32 = (g +% k) as u32;
+    let p_lo: u32 = ug *% ugk;
+    let p_hi: u32 = umul_hi_u32(ug, ugk);
+    let ggk_lo: u32 = (p_lo >> 28u32) | (p_hi << 4u32);
+    let ggk_hi: u32 = p_hi >> 28u32;
+
+    let d_lo: u32 = ggk_lo +% (1u32 << 28u32);
+    let d_hi: u32 = ggk_hi +% (if d_lo < ggk_lo { 1u32 } else { 0u32 });
+
+    if d_hi == 0u32 {
+        return div_u64_u32(1u32 << 24u32, 0u32, d_lo) as i32;
+    }
+
+    // d >= 2^32, so a1 = floor(2^56 / d) <= 2^24 (25 bits: bit 24 down to 0).
+    let mut rem_hi: u32 = 1u32;
+    let mut rem_lo: u32 = 0u32;
+    let mut q: u32 = 0u32;
+    for _i in 0u8..25u8 {
+        q = q << 1u32;
+        if rem_hi > d_hi || (rem_hi == d_hi && rem_lo >= d_lo) {
+            let borrow: u32 = if rem_lo < d_lo { 1u32 } else { 0u32 };
+            rem_lo = rem_lo -% d_lo;
+            rem_hi = rem_hi -% d_hi -% borrow;
+            q = q | 1u32;
+        }
+        rem_hi = (rem_hi << 1u32) | (rem_lo >> 31u32);
+        rem_lo = rem_lo << 1u32;
+    }
+    q as i32
 }
 
 // Exact signed (a * b) / d with 64-bit intermediate, truncating toward zero (C semantics).

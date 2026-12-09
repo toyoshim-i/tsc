@@ -12,7 +12,8 @@ pub mod voice;
 
 pub use chip::{BlockOutput, SoundChip};
 pub use registers::{
-    BLOCK_SIZE, DataTarget, EgParams, LfoParams, NOISE_SAMPLE, NUM_VOICES, PATCH_COUNT, PATCH_SIZE,
-    PATCH_TABLE_SIZE, PCM_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_RATE, SAMPLE_TABLE_ENTRIES,
-    SAMPLE_TABLE_SIZE, SEQ_SIZE, SampleEntry, reg, sat16,
+    BLOCK_SIZE, BUILTIN_PCM_SIZE, BUILTIN_SAMPLE_START, DataTarget, EgParams, LfoParams,
+    NOISE_SAMPLE, NUM_VOICES, PATCH_COUNT, PATCH_SIZE, PATCH_TABLE_SIZE, PCM_SIZE, PCM_TOTAL_SIZE,
+    Patch, SAMPLE_ENTRY_SIZE, SAMPLE_RATE, SAMPLE_TABLE_ENTRIES, SAMPLE_TABLE_SIZE, SEQ_SIZE,
+    SampleEntry, builtin_sample_entry, builtin_sample_name, fill_builtin_pcm, reg, sat16,
 };

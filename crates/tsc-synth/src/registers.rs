@@ -6,6 +6,11 @@ pub const BLOCK_SIZE: usize = 32;
 pub const NUM_VOICES: usize = 16;
 
 pub const PCM_SIZE: usize = 256 * 1024;
+/// Hidden built-in ROM waveforms (`240..=254`) appended immediately after the 256 KB user PCM SRAM.
+pub const BUILTIN_SAMPLE_START: u8 = 240;
+pub const BUILTIN_PCM_SIZE: usize = 15_008;
+pub const PCM_TOTAL_SIZE: usize = PCM_SIZE + BUILTIN_PCM_SIZE;
+
 pub const SAMPLE_TABLE_ENTRIES: usize = 256;
 pub const SAMPLE_ENTRY_SIZE: usize = 16;
 pub const SAMPLE_TABLE_SIZE: usize = SAMPLE_TABLE_ENTRIES * SAMPLE_ENTRY_SIZE;
@@ -17,6 +22,134 @@ pub const PATCH_TABLE_SIZE: usize = PATCH_COUNT * PATCH_SIZE;
 pub const SEQ_SIZE: usize = 32 * 1024;
 
 pub const NOISE_SAMPLE: u8 = 255;
+
+/// Human-readable name for built-in chip waveform IDs `240..=255`.
+pub fn builtin_sample_name(snum: u8) -> Option<&'static str> {
+    match snum {
+        240 => Some("Sine (FM)"),
+        241 => Some("Half-Sine (FM)"),
+        242 => Some("Abs-Sine (FM)"),
+        243 => Some("Pulse-Sine (FM)"),
+        244 => Some("Even-Sine (FM)"),
+        245 => Some("Abs-Even-Sine (FM)"),
+        246 => Some("Log-Saw (FM)"),
+        247 => Some("Square 50%"),
+        248 => Some("Pulse 25%"),
+        249 => Some("Pulse 12.5%"),
+        250 => Some("Triangle"),
+        251 => Some("Saw"),
+        252 => Some("NES Tri (4-bit)"),
+        253 => Some("Pulse 6.25%"),
+        254 => Some("Metallic Noise"),
+        255 => Some("Noise (LFSR)"),
+        _ => None,
+    }
+}
+
+/// Hardware `SampleEntry` for built-in ROM waveforms `240..=254` in the hidden PCM tail.
+pub fn builtin_sample_entry(snum: u8) -> Option<SampleEntry> {
+    let base = PCM_SIZE as u32;
+    let f16 = SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT;
+    let f8 = SampleEntry::FLAG_LOOP;
+    let (off, len, rate, flags) = match snum {
+        240 => (0, 2048, 440 * 1024, f16),
+        241 => (2048, 2048, 440 * 1024, f16),
+        242 => (4096, 2048, 440 * 1024, f16),
+        243 => (6144, 2048, 440 * 1024, f16),
+        244 => (8192, 2048, 440 * 1024, f16),
+        245 => (10240, 2048, 440 * 1024, f16),
+        246 => (12288, 2048, 440 * 1024, f16),
+        247 => (14336, 64, 440 * 64, f8),
+        248 => (14400, 64, 440 * 64, f8),
+        249 => (14464, 64, 440 * 64, f8),
+        250 => (14528, 64, 440 * 64, f8),
+        251 => (14592, 64, 440 * 64, f8),
+        252 => (14656, 32, 440 * 32, f8),
+        253 => (14688, 64, 440 * 64, f8),
+        254 => (14752, 256, 24_000, f8),
+        _ => return None,
+    };
+    Some(SampleEntry {
+        start: base + off,
+        loop_start: base + off,
+        loop_end: base + off + len,
+        rate,
+        flags,
+    })
+}
+
+/// Deterministically fills the hidden built-in ROM tail (`pcm[PCM_SIZE..PCM_TOTAL_SIZE]`)
+/// using pure integer math from `tables::SINT` so Rust and Aun stay 100% bit-exact.
+pub fn fill_builtin_pcm(pcm: &mut [u8]) {
+    if pcm.len() < PCM_TOTAL_SIZE {
+        return;
+    }
+    let sint = &crate::tables::SINT;
+    let sine_1024 = |i: usize| -> i16 {
+        let idx = (i >> 2) & 255;
+        let frac = (i & 3) as i32;
+        let s0 = sint[idx] as i32;
+        let s1 = sint[(idx + 1) & 255] as i32;
+        (s0 + (((s1 - s0) * frac) >> 2)) as i16
+    };
+    let mut write_i16 = |off: usize, i: usize, v: i16| {
+        let p = PCM_SIZE + off + i * 2;
+        let b = v.to_le_bytes();
+        pcm[p] = b[0];
+        pcm[p + 1] = b[1];
+    };
+
+    // 240..=246: OPL3 / MA-5 16-bit 1024-sample FM waveforms
+    for i in 0..1024usize {
+        let s = sine_1024(i);
+        write_i16(0, i, s); // 240: Sine (WS0)
+        write_i16(2048, i, if i < 512 { s } else { 0 }); // 241: Half-Sine (WS1)
+        write_i16(4096, i, sine_1024(i & 511)); // 242: Abs-Sine (WS2)
+        write_i16(6144, i, if (i & 256) == 0 { sine_1024(i & 255) } else { 0 }); // 243: Pulse-Sine (WS3)
+        write_i16(8192, i, if i < 512 { sine_1024((i * 2) & 1023) } else { 0 }); // 244: Even-Sine (WS4)
+        write_i16(10240, i, if i < 512 { sine_1024((i * 2) & 511) } else { 0 }); // 245: Abs-Even-Sine (WS5)
+        let log_saw = if i < 512 {
+            let t = (511 - i) as i32;
+            ((t * t) >> 3) as i16
+        } else {
+            let t = (i - 512) as i32;
+            (-((t * t) >> 3)) as i16
+        };
+        write_i16(12288, i, log_saw); // 246: Log-Saw (WS7)
+    }
+
+    // 247..=251, 253: Compact 8-bit 64-sample retro PSG waveforms
+    for i in 0..64usize {
+        pcm[PCM_SIZE + 14336 + i] = if i < 32 { 120i8 } else { -120i8 } as u8; // 247: Square 50%
+        pcm[PCM_SIZE + 14400 + i] = if i < 16 { 120i8 } else { -120i8 } as u8; // 248: Pulse 25%
+        pcm[PCM_SIZE + 14464 + i] = if i < 8 { 120i8 } else { -120i8 } as u8; // 249: Pulse 12.5%
+        let tri: i32 = if i < 16 {
+            (i as i32) * 8
+        } else if i < 48 {
+            127 - ((i as i32 - 16) * 8)
+        } else {
+            -128 + ((i as i32 - 48) * 8)
+        };
+        pcm[PCM_SIZE + 14528 + i] = (tri.clamp(-127, 127) as i8) as u8; // 250: Triangle
+        pcm[PCM_SIZE + 14592 + i] = ((i as i32 * 4 - 126) as i8) as u8; // 251: Saw
+        pcm[PCM_SIZE + 14688 + i] = if i < 4 { 120i8 } else { -120i8 } as u8; // 253: Pulse 6.25%
+    }
+
+    // 252: NES 2A03 4-bit 16-step triangle (32 samples)
+    for i in 0..32usize {
+        let step: i32 = if i < 16 { 15 - (i as i32) } else { (i as i32) - 16 };
+        pcm[PCM_SIZE + 14656 + i] = ((step * 16 - 120) as i8) as u8;
+    }
+
+    // 254: Short-period 256-sample metallic noise (8-bit)
+    let mut x: u32 = 0xACE1_1234;
+    for i in 0..256usize {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        pcm[PCM_SIZE + 14752 + i] = (x >> 24) as u8;
+    }
+}
 
 /// Sound block register offsets (relative to sound block base, e.g. `$5100` on Famicom).
 pub mod reg {
