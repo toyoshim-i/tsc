@@ -44,6 +44,9 @@ impl Default for MidiChannelRuntime {
     }
 }
 
+/// Program ID reserved for auditioning an unassigned patch from the unlimited Patch Pool.
+pub const AUDITION_PROGRAM: u8 = 64;
+
 /// Routes MIDI events into `SoundChip` register writes according to a `PatchSet`'s static routing.
 #[derive(Debug, Clone)]
 pub struct MidiRouter {
@@ -52,6 +55,9 @@ pub struct MidiRouter {
     slot_carrier_hw: [u8; 64],
     slot_mod_hw: [Option<u8>; 64],
     fm_pitch_offset: [i16; 64],
+    audition_carrier_hw: u8,
+    audition_mod_hw: Option<u8>,
+    audition_fm_offset: i16,
     ch_state: [MidiChannelRuntime; 16],
     voice_state: [SlotVoiceState; NUM_VOICES],
     clock: u64,
@@ -75,6 +81,9 @@ impl MidiRouter {
             slot_carrier_hw,
             slot_mod_hw: [None; 64],
             fm_pitch_offset: [0; 64],
+            audition_carrier_hw: 0,
+            audition_mod_hw: None,
+            audition_fm_offset: 0,
             ch_state: [MidiChannelRuntime::default(); 16],
             voice_state: [SlotVoiceState::default(); NUM_VOICES],
             clock: 0,
@@ -103,6 +112,9 @@ impl MidiRouter {
                 .map(|m| m.pitch_offset)
                 .unwrap_or(0);
         }
+        self.audition_carrier_hw = packed.audition_carrier_hw.unwrap_or(0);
+        self.audition_mod_hw = packed.audition_mod_hw;
+        self.audition_fm_offset = packed.audition_fm_offset;
 
         for ch in 0..16 {
             self.ch_state[ch].program = self.configs[ch].program.min(63);
@@ -179,16 +191,27 @@ impl MidiRouter {
         };
 
         let st = self.ch_state[ch];
-        let prog = st.program.min(63) as usize;
-        let car_hw = self.slot_carrier_hw[prog];
+        let (car_hw, mod_hw_opt, fm_ofs) = if st.program == AUDITION_PROGRAM {
+            (
+                self.audition_carrier_hw,
+                self.audition_mod_hw,
+                self.audition_fm_offset,
+            )
+        } else {
+            let prog = st.program.min(63) as usize;
+            (
+                self.slot_carrier_hw[prog],
+                self.slot_mod_hw[prog],
+                self.fm_pitch_offset[prog],
+            )
+        };
         let pitch = (note as u16) << 8;
         let vol = Self::compute_volume(velocity, st.cc_volume, st.cc_expr);
 
         if fm {
-            if let Some(mod_hw) = self.slot_mod_hw[prog] {
+            if let Some(mod_hw) = mod_hw_opt {
                 let mod_v = car_v - 1;
-                let mod_pitch = (pitch as i32 + self.fm_pitch_offset[prog] as i32)
-                    .clamp(0, 32_767) as u16;
+                let mod_pitch = (pitch as i32 + fm_ofs as i32).clamp(0, 32_767) as u16;
                 self.write_voice_params(
                     mod_v,
                     mod_hw,
@@ -250,7 +273,7 @@ impl MidiRouter {
 
     pub fn program_change(&mut self, channel: u8, program: u8) {
         let ch = (channel & 0x0F) as usize;
-        self.ch_state[ch].program = program.min(63);
+        self.ch_state[ch].program = program.min(AUDITION_PROGRAM);
     }
 
     /// Pitch bend in normalized `-1.0..=1.0` (±2 semitones = ±512 units).

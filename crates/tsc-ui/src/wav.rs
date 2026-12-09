@@ -93,6 +93,8 @@ pub fn import_wav_bytes(name: &str, bytes: &[u8]) -> Result<StandaloneSample, St
         source_rate: spec.sample_rate,
         root_note: 69,
         fine_cents: 0,
+        pack_16bit: None,
+        pack_rate: None,
     })
 }
 

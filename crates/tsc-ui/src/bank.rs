@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tsc_synth::{
-    DataTarget, EgParams, LfoParams, NOISE_SAMPLE, PATCH_COUNT, PATCH_SIZE, PATCH_TABLE_SIZE,
-    PCM_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_SIZE, SampleEntry, reg,
+    BUILTIN_SAMPLE_START, DataTarget, EgParams, LfoParams, NOISE_SAMPLE, PATCH_COUNT, PATCH_SIZE,
+    PATCH_TABLE_SIZE, PCM_SIZE, PCM_TOTAL_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_SIZE,
+    SampleEntry, builtin_sample_entry, fill_builtin_pcm, reg,
 };
 use crate::ChipSink;
 
@@ -33,6 +34,12 @@ pub struct StandaloneSample {
     pub root_note: u8,
     /// Fine tuning offset in cents (-100..=100).
     pub fine_cents: i16,
+    /// Non-destructive target bit depth when packing to chip PCM SRAM (`None` = same as source).
+    #[serde(default)]
+    pub pack_16bit: Option<bool>,
+    /// Non-destructive target sample rate in Hz when packing to chip PCM SRAM (`None` = original).
+    #[serde(default)]
+    pub pack_rate: Option<u32>,
 }
 
 impl StandaloneSample {
@@ -64,6 +71,48 @@ impl StandaloneSample {
         f
     }
 
+    pub fn effective_pack_16bit(&self) -> bool {
+        self.pack_16bit.unwrap_or(self.is_16bit)
+    }
+
+    pub fn effective_pack_rate(&self) -> u32 {
+        self.pack_rate.unwrap_or(self.source_rate)
+    }
+
+    /// Estimated byte size in chip PCM SRAM after applying non-destructive pack settings.
+    pub fn packed_byte_len(&self) -> usize {
+        let src_len = self.sample_count() as f64;
+        let target_rate = self.effective_pack_rate();
+        let dst_len = if target_rate == self.source_rate || self.source_rate == 0 {
+            self.sample_count() as usize
+        } else {
+            (src_len * (target_rate as f64) / (self.source_rate as f64))
+                .round()
+                .max(2.0) as usize
+        };
+        if self.effective_pack_16bit() {
+            dst_len * 2
+        } else {
+            dst_len
+        }
+    }
+
+    /// Non-destructively materialize the sample in its target pack format (rate + bit depth).
+    pub fn materialize_for_pack(&self) -> Self {
+        let target_16 = self.effective_pack_16bit();
+        let target_rate = self.effective_pack_rate();
+        let mut out = self.clone();
+        if target_rate != out.source_rate && target_rate > 0 {
+            crate::wav::resample(&mut out, target_rate);
+        }
+        if target_16 != out.is_16bit {
+            crate::wav::convert_bit_depth(&mut out, target_16);
+        }
+        out.pack_16bit = None;
+        out.pack_rate = None;
+        out
+    }
+
     /// Built-in 1024-sample 16-bit sine cycle (L0 = 1024, RATE = 450,560 Hz at A4).
     pub fn builtin_sine_1024() -> Self {
         let mut pcm = Vec::with_capacity(1024 * 2);
@@ -84,6 +133,8 @@ impl StandaloneSample {
             source_rate: 440 * 1024,
             root_note: 69,
             fine_cents: 0,
+            pack_16bit: None,
+            pack_rate: None,
         }
     }
 
@@ -112,7 +163,32 @@ impl StandaloneSample {
             source_rate: 440 * 1024,
             root_note: 69,
             fine_cents: 0,
+            pack_16bit: None,
+            pack_rate: None,
         }
+    }
+}
+
+/// Returns decoded `f32` preview samples (`-1.0..1.0`) for built-in chip ROM waveforms `240..=254`.
+pub fn builtin_waveform_preview_f32(snum: u8) -> Option<(Vec<f32>, bool, u32)> {
+    let entry = builtin_sample_entry(snum)?;
+    let mut pcm = vec![0u8; PCM_TOTAL_SIZE];
+    fill_builtin_pcm(&mut pcm);
+    let start = entry.start as usize;
+    let end = entry.loop_end as usize;
+    if entry.is_16bit() {
+        let mut out = Vec::with_capacity((end - start) / 2);
+        for chunk in pcm[start..end].chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            out.push(s as f32 / 32768.0);
+        }
+        Some((out, true, entry.rate))
+    } else {
+        let mut out = Vec::with_capacity(end - start);
+        for &b in &pcm[start..end] {
+            out.push((b as i8) as f32 / 128.0);
+        }
+        Some((out, false, entry.rate))
     }
 }
 
@@ -123,12 +199,20 @@ impl StandaloneSample {
 pub struct FmModulator {
     /// Modulator pitch offset in 1/256 semitones (0 = x1, 3072 = x2, 4869 = x3, 6144 = x4).
     pub pitch_offset: i16,
+    #[serde(default)]
+    pub builtin_sample: Option<u8>,
+    #[serde(default)]
     pub use_noise: bool,
     pub params: PatchParams,
     pub sample: Option<StandaloneSample>,
 }
 
 impl FmModulator {
+    pub fn effective_builtin(&self) -> Option<u8> {
+        self.builtin_sample
+            .or(if self.use_noise { Some(NOISE_SAMPLE) } else { None })
+    }
+
     pub fn default_sine() -> Self {
         let mut params = PatchParams {
             level: 24,
@@ -139,9 +223,10 @@ impl FmModulator {
         params.eg_level[0] = [0, 127, 64, 32, 0];
         Self {
             pitch_offset: 0,
+            builtin_sample: Some(240), // Built-in ROM Sine (FM, 0 KB user SRAM)
             use_noise: false,
             params,
-            sample: Some(StandaloneSample::builtin_sine_1024()),
+            sample: None,
         }
     }
 }
@@ -257,26 +342,58 @@ impl PatchParams {
     }
 }
 
+/// Per-patch saved reverb settings applied to the global FDN reverb when selected in `PATCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchReverb {
+    pub level: u8,
+    pub time: u8,
+    pub damp: u8,
+    pub predly: u8,
+}
+
+impl Default for PatchReverb {
+    fn default() -> Self {
+        Self {
+            level: 72,
+            time: 64,
+            damp: 32,
+            predly: 16,
+        }
+    }
+}
+
 /// Standalone VST patch (`.tscpatch`), completely independent of any global SRAM or Patch Set layout.
 /// May be 1-op (`fm_mod: None`) or 2-op FM (`fm_mod: Some(...)` with embedded modulator operator).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandalonePatch {
     pub name: String,
+    #[serde(default)]
+    pub builtin_sample: Option<u8>,
+    #[serde(default)]
     pub use_noise: bool,
     pub params: PatchParams,
     pub sample: Option<StandaloneSample>,
     #[serde(default)]
     pub fm_mod: Option<FmModulator>,
+    #[serde(default)]
+    pub reverb: PatchReverb,
 }
 
 impl StandalonePatch {
+    pub fn effective_builtin(&self) -> Option<u8> {
+        self.builtin_sample
+            .or(if self.use_noise { Some(NOISE_SAMPLE) } else { None })
+    }
+
     pub fn default_sine(name: &str) -> Self {
         Self {
             name: name.to_string(),
+            builtin_sample: None,
             use_noise: false,
             params: PatchParams::default(),
             sample: Some(StandaloneSample::builtin_sine_1024()),
             fm_mod: None,
+            reverb: PatchReverb::default(),
         }
     }
 
@@ -297,10 +414,12 @@ impl StandalonePatch {
         params.slot_depth[1] = 40;
         Self {
             name: "Warm Pad".to_string(),
+            builtin_sample: None,
             use_noise: false,
             params,
             sample: Some(StandaloneSample::builtin_saw_1024()),
             fm_mod: None,
+            reverb: PatchReverb::default(),
         }
     }
 
@@ -316,10 +435,12 @@ impl StandalonePatch {
         params.eg_level[0] = [0, 127, 40, 0, 0];
         Self {
             name: "Noise Perc".to_string(),
+            builtin_sample: Some(NOISE_SAMPLE),
             use_noise: true,
             params,
             sample: None,
             fm_mod: None,
+            reverb: PatchReverb::default(),
         }
     }
 }
@@ -344,9 +465,17 @@ impl Default for MidiChannelConfig {
     }
 }
 
-/// Song / cartridge Patch Set (`.tscbank`) holding up to 64 standalone patches + global routing.
+/// Song / cartridge Patch Set (`.tscbank`) holding an unlimited Patch Pool (`pool`),
+/// up to 64 hardware Patch Set slots (`patches`), and global MIDI routing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatchSet {
+    /// Unlimited library/pool of standalone patches editable in the `PATCH` tab.
+    #[serde(default)]
+    pub pool: Vec<StandalonePatch>,
+    /// Optional link from each of the 64 hardware `PATCH SET` slots to an index in `pool`.
+    #[serde(default)]
+    pub slot_refs: Vec<Option<usize>>,
+    /// The 64 hardware `PATCH SET` slots packed into the chip's 64-entry Patch Table.
     pub patches: Vec<Option<StandalonePatch>>,
     pub master_vol: u8,
     pub rev_level: u8,
@@ -364,10 +493,13 @@ impl Default for PatchSet {
 
 impl PatchSet {
     pub fn default_bank() -> Self {
+        let pool = crate::presets::factory_patches();
         let mut patches: Vec<Option<StandalonePatch>> = vec![None; PATCH_COUNT];
-        for (i, p) in crate::presets::factory_patches().into_iter().enumerate() {
+        let mut slot_refs: Vec<Option<usize>> = vec![None; PATCH_COUNT];
+        for (i, p) in pool.iter().enumerate() {
             if i < PATCH_COUNT {
-                patches[i] = Some(p);
+                patches[i] = Some(p.clone());
+                slot_refs[i] = Some(i);
             }
         }
 
@@ -421,6 +553,8 @@ impl PatchSet {
         };
 
         Self {
+            pool,
+            slot_refs,
             patches,
             master_vol: 127,
             rev_level: 72,
@@ -429,6 +563,128 @@ impl PatchSet {
             rev_predly: 16,
             midi_channels,
         }
+    }
+
+    /// Ensures `pool` and `slot_refs` are initialized (e.g. after deserializing a legacy `.tscbank`).
+    pub fn ensure_pool_initialized(&mut self) {
+        if self.patches.len() < PATCH_COUNT {
+            self.patches.resize(PATCH_COUNT, None);
+        }
+        if self.slot_refs.len() < PATCH_COUNT {
+            self.slot_refs.resize(PATCH_COUNT, None);
+        }
+        if self.pool.is_empty() {
+            for i in 0..PATCH_COUNT {
+                if let Some(p) = &self.patches[i] {
+                    let idx = self.pool.len();
+                    self.pool.push(p.clone());
+                    self.slot_refs[i] = Some(idx);
+                }
+            }
+            if self.pool.is_empty() {
+                self.pool.push(StandalonePatch::default_sine("Init 00"));
+            }
+        }
+    }
+
+    /// Applies the saved reverb settings of `pool[pool_idx]` to the global FDN reverb registers.
+    pub fn apply_patch_reverb(&mut self, pool_idx: usize) {
+        if let Some(p) = self.pool.get(pool_idx) {
+            self.rev_level = p.reverb.level;
+            self.rev_time = p.reverb.time;
+            self.rev_damp = p.reverb.damp;
+            self.rev_predly = p.reverb.predly;
+        }
+    }
+
+    /// Propagates edits to `pool[pool_idx]` into every `PATCH SET` slot referencing it.
+    pub fn sync_pool_to_slots(&mut self, pool_idx: usize) {
+        let Some(p) = self.pool.get(pool_idx).cloned() else {
+            return;
+        };
+        if self.slot_refs.len() < PATCH_COUNT {
+            self.slot_refs.resize(PATCH_COUNT, None);
+        }
+        for s in 0..PATCH_COUNT {
+            if self.slot_refs[s] == Some(pool_idx) {
+                self.patches[s] = Some(p.clone());
+            }
+        }
+    }
+
+    /// Assigns `pool[pool_idx]` to hardware `PATCH SET` slot `0..64`.
+    pub fn assign_pool_to_slot(&mut self, slot: usize, pool_idx: usize) {
+        if slot >= PATCH_COUNT {
+            return;
+        }
+        if let Some(p) = self.pool.get(pool_idx).cloned() {
+            if self.slot_refs.len() < PATCH_COUNT {
+                self.slot_refs.resize(PATCH_COUNT, None);
+            }
+            self.patches[slot] = Some(p);
+            self.slot_refs[slot] = Some(pool_idx);
+        }
+    }
+
+    /// Clears hardware `PATCH SET` slot `0..64`.
+    pub fn clear_slot(&mut self, slot: usize) {
+        if slot >= PATCH_COUNT {
+            return;
+        }
+        if self.slot_refs.len() < PATCH_COUNT {
+            self.slot_refs.resize(PATCH_COUNT, None);
+        }
+        self.patches[slot] = None;
+        self.slot_refs[slot] = None;
+    }
+
+    /// Appends a new patch to the unlimited pool and returns its index.
+    pub fn add_to_pool(&mut self, patch: StandalonePatch) -> usize {
+        let idx = self.pool.len();
+        self.pool.push(patch);
+        idx
+    }
+
+    /// Removes `pool[pool_idx]` (keeping at least 1 patch in pool) and updates `slot_refs`.
+    pub fn remove_from_pool(&mut self, pool_idx: usize) {
+        if self.pool.len() <= 1 || pool_idx >= self.pool.len() {
+            return;
+        }
+        self.pool.remove(pool_idx);
+        for r in &mut self.slot_refs {
+            match *r {
+                Some(idx) if idx == pool_idx => *r = None,
+                Some(idx) if idx > pool_idx => *r = Some(idx - 1),
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns the first `PATCH SET` slot (`0..64`) currently referencing `pool_idx`, if any.
+    pub fn find_slot_for_pool(&self, pool_idx: usize) -> Option<usize> {
+        self.slot_refs
+            .iter()
+            .take(PATCH_COUNT)
+            .position(|r| *r == Some(pool_idx))
+    }
+
+    /// Ensures `patches[slot]` exists in `pool` and returns its `pool` index (for `Edit` in `PATCH SET`).
+    pub fn ensure_slot_in_pool(&mut self, slot: usize) -> Option<usize> {
+        if slot >= PATCH_COUNT {
+            return None;
+        }
+        if self.slot_refs.len() < PATCH_COUNT {
+            self.slot_refs.resize(PATCH_COUNT, None);
+        }
+        if let Some(pi) = self.slot_refs[slot] {
+            if pi < self.pool.len() {
+                return Some(pi);
+            }
+        }
+        let p = self.patches[slot].clone()?;
+        let pi = self.add_to_pool(p);
+        self.slot_refs[slot] = Some(pi);
+        Some(pi)
     }
 
     /// Computes contiguous hardware voice assignments `(start_voice, count)` for each MIDI ch.
@@ -449,9 +705,15 @@ impl PatchSet {
         (ranges, cursor)
     }
 
-    /// Packs up to 64 standalone patches into the hardware 256 KB PCM buffer,
-    /// Sample Table (0..=254), and 64×65 B Patch Table.
     pub fn pack(&self) -> PackedBank {
+        self.pack_with_audition(None)
+    }
+
+    /// Packs up to 64 `PATCH SET` slots into the hardware 256 KB PCM buffer,
+    /// Sample Table (`0..=239`, `240..=255` built-in ROM), and 64×65 B Patch Table.
+    /// If `audition_pool_idx` points to a pool patch not yet assigned to any `PATCH SET` slot,
+    /// also packs it into an ephemeral audition slot for live keyboard preview in `PATCH`.
+    pub fn pack_with_audition(&self, audition_pool_idx: Option<usize>) -> PackedBank {
         #[derive(PartialEq, Eq, Hash)]
         struct SampleKey {
             pcm: Vec<u8>,
@@ -467,6 +729,7 @@ impl PatchSet {
         let mut patch_table = vec![0u8; PATCH_TABLE_SIZE];
         let mut samples = Vec::<PackedSampleInfo>::new();
         let mut dedup: HashMap<SampleKey, u8> = HashMap::new();
+        let mut pcm_dedup: HashMap<(Vec<u8>, bool), usize> = HashMap::new();
         let mut patch_to_sample = [None; PATCH_COUNT];
         let mut slot_carrier_hw = [None; PATCH_COUNT];
         let mut slot_mod_hw = [None; PATCH_COUNT];
@@ -475,16 +738,17 @@ impl PatchSet {
         let mut overflow_samples = false;
         let mut overflow_patches = false;
 
-        let mut pack_sample = |use_noise: bool,
+        let mut pack_sample = |builtin_id: Option<u8>,
                                smpl_opt: Option<&StandaloneSample>,
                                ref_slot: u8|
          -> u8 {
-            if use_noise {
-                return NOISE_SAMPLE;
+            if let Some(id) = builtin_id {
+                return id;
             }
-            let Some(smpl) = smpl_opt else {
+            let Some(raw_smpl) = smpl_opt else {
                 return 0;
             };
+            let smpl = raw_smpl.materialize_for_pack();
             let rate = smpl.computed_rate();
             let flags = smpl.flags();
             let key = SampleKey {
@@ -501,45 +765,51 @@ impl PatchSet {
                     refs.push(ref_slot);
                 }
                 existing_id
-            } else if samples.len() >= 255 {
+            } else if samples.len() >= BUILTIN_SAMPLE_START as usize {
                 overflow_samples = true;
                 0
             } else {
-                if smpl.is_16bit && (pcm.len() & 1) != 0 {
-                    pcm.push(0);
-                }
-                let base_offset = pcm.len();
-                if base_offset + smpl.pcm.len() > PCM_SIZE {
-                    overflow_pcm = true;
-                    0
+                let pcm_key = (smpl.pcm.clone(), smpl.is_16bit);
+                let base_offset = if let Some(&existing_off) = pcm_dedup.get(&pcm_key) {
+                    existing_off
                 } else {
-                    let id = samples.len() as u8;
+                    if smpl.is_16bit && (pcm.len() & 1) != 0 {
+                        pcm.push(0);
+                    }
+                    let off = pcm.len();
+                    if off + smpl.pcm.len() > PCM_SIZE {
+                        overflow_pcm = true;
+                        return 0;
+                    }
                     pcm.extend_from_slice(&smpl.pcm);
+                    pcm_dedup.insert(pcm_key, off);
+                    off
+                };
 
-                    let shift = if smpl.is_16bit { 1 } else { 0 };
-                    let entry = SampleEntry {
-                        start: (base_offset as u32) + (smpl.start << shift),
-                        loop_start: (base_offset as u32) + (smpl.loop_start << shift),
-                        loop_end: (base_offset as u32) + (smpl.loop_end << shift),
-                        rate,
-                        flags,
-                    };
-                    let t_off = (id as usize) * SAMPLE_ENTRY_SIZE;
-                    sample_table[t_off..t_off + SAMPLE_ENTRY_SIZE]
-                        .copy_from_slice(&entry.to_bytes());
+                let id = samples.len() as u8;
+                let shift = if smpl.is_16bit { 1 } else { 0 };
+                let entry = SampleEntry {
+                    start: (base_offset as u32) + (smpl.start << shift),
+                    loop_start: (base_offset as u32) + (smpl.loop_start << shift),
+                    loop_end: (base_offset as u32) + (smpl.loop_end << shift),
+                    rate,
+                    flags,
+                };
+                let t_off = (id as usize) * SAMPLE_ENTRY_SIZE;
+                sample_table[t_off..t_off + SAMPLE_ENTRY_SIZE]
+                    .copy_from_slice(&entry.to_bytes());
 
-                    samples.push(PackedSampleInfo {
-                        id,
-                        name: smpl.name.clone(),
-                        sram_offset: base_offset as u32,
-                        byte_len: smpl.pcm.len() as u32,
-                        is_16bit: smpl.is_16bit,
-                        rate,
-                        ref_patches: vec![ref_slot],
-                    });
-                    dedup.insert(key, id);
-                    id
-                }
+                samples.push(PackedSampleInfo {
+                    id,
+                    name: smpl.name.clone(),
+                    sram_offset: base_offset as u32,
+                    byte_len: smpl.pcm.len() as u32,
+                    is_16bit: smpl.is_16bit,
+                    rate,
+                    ref_patches: vec![ref_slot],
+                });
+                dedup.insert(key, id);
+                id
             }
         };
 
@@ -547,7 +817,8 @@ impl PatchSet {
             let Some(patch) = slot else {
                 continue;
             };
-            let car_sample_idx = pack_sample(patch.use_noise, patch.sample.as_ref(), slot_idx as u8);
+            let car_sample_idx =
+                pack_sample(patch.effective_builtin(), patch.sample.as_ref(), slot_idx as u8);
             patch_to_sample[slot_idx] = Some(car_sample_idx);
 
             if next_hw_patch < PATCH_COUNT {
@@ -562,8 +833,11 @@ impl PatchSet {
             }
 
             if let Some(fm_mod) = &patch.fm_mod {
-                let mod_sample_idx =
-                    pack_sample(fm_mod.use_noise, fm_mod.sample.as_ref(), slot_idx as u8);
+                let mod_sample_idx = pack_sample(
+                    fm_mod.effective_builtin(),
+                    fm_mod.sample.as_ref(),
+                    slot_idx as u8,
+                );
                 if next_hw_patch < PATCH_COUNT {
                     let hw_idx = next_hw_patch;
                     next_hw_patch += 1;
@@ -578,9 +852,49 @@ impl PatchSet {
             }
         }
 
+        let used_patches = next_hw_patch;
+
+        // Optional audition patch for editing pool patches not yet assigned to any PATCH SET slot
+        let mut audition_carrier_hw: Option<u8> = None;
+        let mut audition_mod_hw: Option<u8> = None;
+        let mut audition_fm_offset: i16 = 0;
+        if let Some(pi) = audition_pool_idx {
+            if self.find_slot_for_pool(pi).is_none() {
+                if let Some(patch) = self.pool.get(pi) {
+                    let car_s = pack_sample(patch.effective_builtin(), patch.sample.as_ref(), 63);
+                    let car_hw = if next_hw_patch < PATCH_COUNT {
+                        let h = next_hw_patch;
+                        next_hw_patch += 1;
+                        h
+                    } else {
+                        PATCH_COUNT - 1
+                    };
+                    let chip_patch = patch.params.to_chip_patch(car_s);
+                    let p_off = car_hw * PATCH_SIZE;
+                    patch_table[p_off..p_off + PATCH_SIZE].copy_from_slice(&chip_patch.to_bytes());
+                    audition_carrier_hw = Some(car_hw as u8);
+
+                    if let Some(fm_mod) = &patch.fm_mod {
+                        let mod_s =
+                            pack_sample(fm_mod.effective_builtin(), fm_mod.sample.as_ref(), 63);
+                        let mod_hw = if next_hw_patch < PATCH_COUNT {
+                            next_hw_patch
+                        } else {
+                            PATCH_COUNT - 2
+                        };
+                        let chip_patch = fm_mod.params.to_chip_patch(mod_s);
+                        let p_off = mod_hw * PATCH_SIZE;
+                        patch_table[p_off..p_off + PATCH_SIZE]
+                            .copy_from_slice(&chip_patch.to_bytes());
+                        audition_mod_hw = Some(mod_hw as u8);
+                        audition_fm_offset = fm_mod.pitch_offset;
+                    }
+                }
+            }
+        }
+
         let used_pcm_bytes = pcm.len();
         let used_samples = samples.len();
-        let used_patches = next_hw_patch;
 
         PackedBank {
             pcm,
@@ -590,6 +904,9 @@ impl PatchSet {
             patch_to_sample,
             slot_carrier_hw,
             slot_mod_hw,
+            audition_carrier_hw,
+            audition_mod_hw,
+            audition_fm_offset,
             used_pcm_bytes,
             used_samples,
             used_patches,
@@ -622,6 +939,9 @@ pub struct PackedBank {
     pub patch_to_sample: [Option<u8>; PATCH_COUNT],
     pub slot_carrier_hw: [Option<u8>; PATCH_COUNT],
     pub slot_mod_hw: [Option<u8>; PATCH_COUNT],
+    pub audition_carrier_hw: Option<u8>,
+    pub audition_mod_hw: Option<u8>,
+    pub audition_fm_offset: i16,
     pub used_pcm_bytes: usize,
     pub used_samples: usize,
     pub used_patches: usize,

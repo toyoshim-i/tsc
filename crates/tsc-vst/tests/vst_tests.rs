@@ -50,6 +50,8 @@ fn packer_deduplicates_samples_and_computes_sram_offsets() {
         source_rate: 24_000,
         root_note: 69,
         fine_cents: 0,
+        pack_16bit: None,
+        pack_rate: None,
     };
     let mut p30 = StandalonePatch::default_sine("Odd8Patch");
     p30.sample = Some(odd_8bit);
@@ -63,6 +65,27 @@ fn packer_deduplicates_samples_and_computes_sram_offsets() {
     let packed2 = set.pack();
     let last = packed2.samples.last().unwrap();
     assert_eq!(last.sram_offset % 2, 0, "16-bit sample after odd 8-bit must be even-aligned");
+
+    // Two patches with identical PCM bytes but different loop_start / root_note must share SRAM bytes
+    let pcm_bytes_before = packed2.used_pcm_bytes;
+    let mut p32 = set.patches[0].clone().unwrap();
+    p32.name = "SineDiffLoop".to_string();
+    p32.fm_mod = None;
+    if let Some(s) = &mut p32.sample {
+        s.loop_start = 128;
+        s.root_note = 60;
+    }
+    set.patches[32] = Some(p32);
+    let packed3 = set.pack();
+    assert_eq!(
+        packed3.used_pcm_bytes, pcm_bytes_before,
+        "Identical PCM bytes with different loop/root must not duplicate PCM SRAM"
+    );
+    let s32 = packed3.patch_to_sample[32].unwrap() as usize;
+    assert_eq!(
+        packed3.samples[s32].sram_offset, packed3.samples[0].sram_offset,
+        "Sample table entry must reuse the exact SRAM offset of the shared PCM data"
+    );
 }
 
 #[test]

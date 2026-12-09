@@ -1,7 +1,7 @@
 //! Built-in procedural waveforms and factory standalone patches so the VST3
 //! is immediately playable without external WAV files.
 
-use crate::bank::{FmModulator, PatchParams, StandalonePatch, StandaloneSample};
+use crate::bank::{FmModulator, PatchParams, PatchReverb, StandalonePatch, StandaloneSample};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
@@ -27,6 +27,8 @@ fn make_cycle_1024(name: &str, f: impl Fn(f64) -> f64) -> StandaloneSample {
         source_rate: 440 * 1024,
         root_note: 69,
         fine_cents: 0,
+        pack_16bit: None,
+        pack_rate: None,
     }
 }
 
@@ -123,6 +125,8 @@ fn encode_8bit_oneshot(name: &str, sr: u32, samples: &[f64]) -> StandaloneSample
         source_rate: sr,
         root_note: 69,
         fine_cents: 0,
+        pack_16bit: None,
+        pack_rate: None,
     }
 }
 
@@ -246,6 +250,8 @@ pub fn wave_pluck_ks() -> StandaloneSample {
         source_rate: sr,
         root_note: 57, // A3 -> RATE automatically scales to A4
         fine_cents: 0,
+        pack_16bit: None,
+        pack_rate: None,
     }
 }
 
@@ -331,6 +337,8 @@ fn encode_16bit_sample(
         source_rate: sr,
         root_note,
         fine_cents: 0,
+        pack_16bit: None,
+        pack_rate: None,
     }
 }
 
@@ -610,10 +618,12 @@ fn oneshot_drum_patch(name: &str, sample: StandaloneSample, send: u8) -> Standal
     params.slot_depth = [0; 8];
     StandalonePatch {
         name: name.to_string(),
+        builtin_sample: None,
         use_noise: false,
         params,
         sample: Some(sample),
         fm_mod: None,
+        reverb: PatchReverb::default(),
     }
 }
 
@@ -646,15 +656,18 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
 
         list.push(StandalonePatch {
             name: "FM E.Piano".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sine_1024()),
             fm_mod: Some(FmModulator {
                 pitch_offset: 3072, // x2.0 bell tine shimmer
-                use_noise: false,
+                builtin_sample: None,
+        use_noise: false,
                 params: mod_params,
                 sample: Some(wave_sine_1024()),
             }),
+            reverb: PatchReverb::default(),
         });
     }
 
@@ -678,15 +691,18 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
 
         list.push(StandalonePatch {
             name: "FM Brass".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sine_1024()),
             fm_mod: Some(FmModulator {
                 pitch_offset: 0, // x1.0
-                use_noise: false,
+                builtin_sample: None,
+        use_noise: false,
                 params: mod_params,
                 sample: Some(wave_sine_1024()),
             }),
+            reverb: PatchReverb::default(),
         });
     }
 
@@ -710,15 +726,18 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
 
         list.push(StandalonePatch {
             name: "FM Slap Bass".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sine_1024()),
             fm_mod: Some(FmModulator {
                 pitch_offset: 3072, // x2.0
-                use_noise: false,
+                builtin_sample: None,
+        use_noise: false,
                 params: mod_params,
                 sample: Some(wave_sine_1024()),
             }),
+            reverb: PatchReverb::default(),
         });
     }
 
@@ -737,10 +756,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 108, 96, 0];
         list.push(StandalonePatch {
             name: "NES Pulse 25%".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_pulse_1024("Pulse25_1024", 0.25)),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -761,10 +782,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 112, 104, 0];
         list.push(StandalonePatch {
             name: "NES Pulse 12%".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_pulse_1024("Pulse12_1024", 0.125)),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -779,10 +802,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 120, 116, 0];
         list.push(StandalonePatch {
             name: "Sub Triangle".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_triangle_1024()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -806,10 +831,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.slot_depth[1] = 48;
         list.push(StandalonePatch {
             name: "Warm Saw Pad".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_saw_1024()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -833,10 +860,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.slot_depth[1] = 64;
         list.push(StandalonePatch {
             name: "Synth Brass".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_saw_1024()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -855,10 +884,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 127, 127, 0];
         list.push(StandalonePatch {
             name: "Drawbar Organ".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_organ_1024()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -873,10 +904,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 84, 24, 0];
         list.push(StandalonePatch {
             name: "Plucked Harp".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_pluck_ks()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -891,10 +924,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 68, 12, 0];
         list.push(StandalonePatch {
             name: "Crystal Bell".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_bell_1024()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -933,10 +968,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.slot_depth[1] = 64;
         list.push(StandalonePatch {
             name: "Wind Noise".to_string(),
+            builtin_sample: Some(255),
             use_noise: true,
             params,
             sample: None,
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -955,10 +992,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [44, 127, 118, 114, 0];
         list.push(StandalonePatch {
             name: "SFC Choir Aah".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sfc_choir_aah()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -977,10 +1016,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [48, 127, 116, 112, 0];
         list.push(StandalonePatch {
             name: "SFC Strings".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sfc_strings()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -1004,10 +1045,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.slot_depth[1] = 100;
         list.push(StandalonePatch {
             name: "SFC Flute".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sfc_flute()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
@@ -1025,10 +1068,12 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         params.eg_level[0] = [0, 127, 108, 88, 0];
         list.push(StandalonePatch {
             name: "SFC Dist Gtr".to_string(),
-            use_noise: false,
+            builtin_sample: None,
+        use_noise: false,
             params,
             sample: Some(wave_sfc_dist_guitar()),
             fm_mod: None,
+        reverb: PatchReverb::default(),
         });
     }
 
