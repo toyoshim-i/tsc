@@ -60,21 +60,18 @@ type UQ20 = fixed<u32, 20>;
 type UQ30 = fixed<u32, 30>;
 
 // Hardware 64-bit signed multiply + arithmetic right shift (SMULL on ARM32, SXTW+MUL+ASR on AArch64).
-#[inline(always)]
 pub fn mul_shr15_i32(a: i32, b: i32) -> i32 {
     let fa: Q15 = Q15::from_raw(a);
     let fb: Q15 = Q15::from_raw(b);
     (fa * fb).raw()
 }
 
-#[inline(always)]
 pub fn mul_shr16_i32(a: i32, b: i32) -> i32 {
     let fa: Q16 = Q16::from_raw(a);
     let fb: Q16 = Q16::from_raw(b);
     (fa * fb).raw()
 }
 
-#[inline(always)]
 pub fn mul_shr28_i32(a: i32, b: i32) -> i32 {
     let fa: Q28 = Q28::from_raw(a);
     let fb: Q28 = Q28::from_raw(b);
