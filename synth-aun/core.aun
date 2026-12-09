@@ -1229,6 +1229,44 @@ fn render_voice_mix(
     }
 }
 
+// Dedicated 16-bit PCM Catmull-Rom fast path for blocks guaranteed in-bounds with
+// no loop wrap, no FM, and no noise (99%+ of blocks): only 5 loop-live values.
+#[hot]
+#[inline(never)]
+fn render_osc_16bit_fast(
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_hi: u32,
+    inc_lo: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in 0u32..32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = (pos_hi -% 1u32) << 1u32;
+        let a: i32 = load_pcm_i16(b0);
+        let b: i32 = load_pcm_i16(b0 +% 2u32);
+        let c: i32 = load_pcm_i16(b0 +% 4u32);
+        let d: i32 = load_pcm_i16(b0 +% 6u32);
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
 #[hot]
 fn render_voice_block(
     v: u8 in 0..=15,
@@ -1261,6 +1299,19 @@ fn render_voice_block(
 
     // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len]
     let mut active_len: u32 = 0u32;
+    let max_adv: u32 = (inc >> 23u32) +% 2u32;
+    if likely(
+        !ended
+            && !is_noise
+            && !is_fm_carrier
+            && is_16
+            && (pos_hi as i32) > fast_lo
+            && (pos_hi as i32) < fast_hi
+            && ((pos_hi +% max_adv) as i32) +% 2i32 < fast_hi
+    ) {
+        render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+        active_len = 32u32;
+    } else {
     for n in 0u32..32u32 {
         if !V_ACTIVE[v] {
             break;
@@ -1289,8 +1340,7 @@ fn render_voice_block(
                 let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
                 j0 = j0 +% fm_hi +% m_carry;
             }
-            let t16: i16 = (m_lo >> 17u32) as i16;
-            let t: i32 = t16 as i32;
+            let t: i32 = (m_lo >> 17u32) as i32;
 
             let mut a: i32 = 0i32;
             let mut b: i32 = 0i32;
@@ -1349,6 +1399,7 @@ fn render_voice_block(
 
         VOICE_OSC[n] = osc;
         active_len = n +% 1u32;
+    }
     }
 
     V_POS_LO[v] = pos_lo;

@@ -96,6 +96,7 @@ def main():
     print("\n=== 3. Hot Function Totals (rp2350b_fc.asm) ===")
     for name in [
         "core__update_voice_control",
+        "core__render_osc_16bit_fast",
         "core__render_voice_block",
         "core__render_voice_svf",
         "core__render_voice_mix",
@@ -135,7 +136,7 @@ def main():
 
     print("\n=== 5. Core 0 Hot Loops (per-iteration cycles) ===")
     for fn, bbs in [
-        ("core__render_voice_block", ["bb45", "bb43"]),
+        ("core__render_osc_16bit_fast", ["bb1", "bb2", "bb6", "bb7"]),
         ("core__render_voice_svf", ["bb4", "bb5", "bb12", "bb17"]),
         ("core__render_voice_mix", ["bb14", "bb15"]),
         ("core__render_voice_mix", ["bb18", "bb19"]),
