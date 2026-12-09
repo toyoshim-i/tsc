@@ -223,7 +223,7 @@ fn spsc_push_reg(offset: u16, val: u8) {
     }
 }
 
-#[cold]
+#[inline(never)]
 #[space(SramCode)]
 fn poll_dma_completions() {
     if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
@@ -338,7 +338,7 @@ fn handle_snd_write(off: u16, val: u8) {
     }
 }
 
-#[cold]
+#[inline(never)]
 #[space(SramCode)]
 fn handle_fc_slow_cycle(bus: u32) {
     // Handles writes to $8000..$FFFF (ignored), $6000..$7FFF (PRG page 3), and $5000..$52FF (I/O)
@@ -380,7 +380,7 @@ fn handle_fc_slow_cycle(bus: u32) {
 #[space(SramCode, recursive)]
 pub fn core1_bus_loop() {
     loop {
-        if !DMA_ANY_ACTIVE {
+        if likely(!DMA_ANY_ACTIVE) {
             while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
         } else {
             poll_dma_completions();
@@ -390,7 +390,7 @@ pub fn core1_bus_loop() {
         }
 
         let bus: u32 = PIO0_RXF0;
-        if (bus & FC_PRG_READ_MASK) == FC_PRG_READ_VAL {
+        if likely((bus & FC_PRG_READ_MASK) == FC_PRG_READ_VAL) {
             // Fast path: $8000..$FFFF PRG ROM read (/ROMSEL=0, R/W=1)
             let a14_0: u32 = bus & 0x7FFFu32;
             let page_idx: u32 = 1u32 +% (a14_0 >> 13u32);

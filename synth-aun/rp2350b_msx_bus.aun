@@ -192,7 +192,7 @@ fn spsc_push_reg(offset: u16, val: u8) {
     }
 }
 
-#[cold]
+#[inline(never)]
 #[space(SramCode)]
 fn poll_dma_completions() {
     if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
@@ -338,7 +338,7 @@ fn handle_snd_write(off: u16, val: u8) {
     }
 }
 
-#[cold]
+#[inline(never)]
 #[space(SramCode)]
 fn handle_ext_io_read(addr: u16) {
     if addr < 0x5100u16 {
@@ -348,7 +348,7 @@ fn handle_ext_io_read(addr: u16) {
     }
 }
 
-#[cold]
+#[inline(never)]
 #[space(SramCode)]
 fn handle_msx_slow_cycle(bus: u32) {
     if (bus & (1u32 << 28u32)) == 0u32 {
@@ -398,7 +398,7 @@ fn handle_msx_slow_cycle(bus: u32) {
 #[space(SramCode, recursive)]
 pub fn core1_msx_bus_loop() {
     loop {
-        if !DMA_ANY_ACTIVE {
+        if likely(!DMA_ANY_ACTIVE) {
             while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
         } else {
             poll_dma_completions();
@@ -408,12 +408,12 @@ pub fn core1_msx_bus_loop() {
         }
 
         let bus: u32 = PIO0_RXF0;
-        if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
+        if likely((bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL) {
             // Fast path: Memory Read (/RESET=1, /MREQ=0, /RD=0)
             let addr: u16 = (bus & 0xFFFFu32) as u16;
             let rel: u16 = addr -% 0x4000u16;
-            if rel < 0x8000u16 {
-                if (addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
+            if likely(rel < 0x8000u16) {
+                if unlikely((addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED) {
                     handle_ext_io_read(addr);
                 } else {
                     let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
