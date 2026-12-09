@@ -2,7 +2,7 @@
 
 use crate::bank::{PackedBank, PatchSet, StandalonePatch, StandaloneSample};
 use crate::wav;
-use nih_plug_egui::egui::{
+use egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
     Vec2,
 };
@@ -55,6 +55,75 @@ impl Default for SharedState {
     }
 }
 
+/// Platform-agnostic file I/O requests emitted by the GUI so native (`rfd`)
+/// and Web (`<input type="file">` / Blob download) hosts can fulfill them.
+#[derive(Debug, Clone)]
+pub enum FileRequest {
+    LoadPatch { slot: usize },
+    SavePatch { filename: String, json: String },
+    ImportWav { slot: usize },
+    ExportWav { filename: String, bytes: Vec<u8> },
+    ExportChipRom { pcm: Vec<u8>, samples: Vec<u8>, patches: Vec<u8> },
+    SaveBank { filename: String, json: String },
+    LoadBank,
+}
+
+/// Completed asynchronous/synchronous file I/O result delivered back to the GUI.
+#[derive(Debug, Clone)]
+pub enum FileResult {
+    PatchLoaded { slot: usize, json: String },
+    WavImported { slot: usize, name: String, bytes: Vec<u8> },
+    BankLoaded { name: String, json: String },
+    Status(String),
+}
+
+/// Apply a completed `FileResult` to `UiState` and `SharedState`.
+pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>>, res: FileResult) {
+    let Ok(mut st) = shared.lock() else {
+        return;
+    };
+    match res {
+        FileResult::PatchLoaded { slot, json } => {
+            match serde_json::from_str::<StandalonePatch>(&json) {
+                Ok(patch) => {
+                    ui_state.status = format!("Loaded patch '{}'", patch.name);
+                    if slot < PATCH_COUNT {
+                        st.bank.patches[slot] = Some(patch);
+                        st.repack();
+                    }
+                }
+                Err(e) => ui_state.status = format!("Load failed: {e}"),
+            }
+        }
+        FileResult::WavImported { slot, name, bytes } => match wav::import_wav_bytes(&name, &bytes) {
+            Ok(smpl) => {
+                ui_state.status = format!(
+                    "Imported {} ({:.1} KB)",
+                    smpl.name,
+                    smpl.pcm.len() as f32 / 1024.0
+                );
+                if let Some(Some(patch)) = st.bank.patches.get_mut(slot) {
+                    patch.sample = Some(smpl);
+                    patch.use_noise = false;
+                    st.repack();
+                }
+            }
+            Err(e) => ui_state.status = e,
+        },
+        FileResult::BankLoaded { name, json } => match serde_json::from_str::<PatchSet>(&json) {
+            Ok(bank) => {
+                st.bank = bank;
+                ui_state.status = format!("Loaded {name}");
+                st.repack();
+            }
+            Err(e) => ui_state.status = format!("Load failed: {e}"),
+        },
+        FileResult::Status(msg) => {
+            ui_state.status = msg;
+        }
+    }
+}
+
 /// Local UI-only state (selected tab, patch, EG tab, status bar text).
 pub struct UiState {
     pub tab: ViewTab,
@@ -63,6 +132,7 @@ pub struct UiState {
     pub bank_selected_slot: usize,
     pub status: String,
     pub previewing: bool,
+    pub pending_file_req: Option<FileRequest>,
 }
 
 impl Default for UiState {
@@ -74,6 +144,7 @@ impl Default for UiState {
             bank_selected_slot: 0,
             status: "Ready".to_string(),
             previewing: false,
+            pending_file_req: None,
         }
     }
 }
@@ -106,86 +177,98 @@ fn rotary_knob(
     fmt: impl Fn(i32) -> String,
 ) -> bool {
     let mut changed = false;
-    ui.vertical_centered(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(egui::RichText::new(label).size(9.5).color(MUTED_COL));
+    let col_w = (size + 10.0).max(44.0);
+    let col_h = size + 28.0;
+    ui.allocate_ui_with_layout(
+        Vec2::new(col_w, col_h),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(egui::RichText::new(label).size(9.5).color(MUTED_COL));
 
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
-        if resp.dragged() {
-            let dy = -resp.drag_delta().y;
-            let span = (max - min) as f32;
-            let delta = (dy / 120.0 * span).round() as i32;
-            if delta != 0 {
-                let next = (*value + delta).clamp(min, max);
-                if next != *value {
-                    *value = next;
-                    changed = true;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
+            if resp.dragged() {
+                let dy = -resp.drag_delta().y;
+                let span = (max - min) as f32;
+                let delta = (dy / 120.0 * span).round() as i32;
+                if delta != 0 {
+                    let next = (*value + delta).clamp(min, max);
+                    if next != *value {
+                        *value = next;
+                        changed = true;
+                    }
                 }
             }
-        }
-        if resp.double_clicked() && *value != default_val {
-            *value = default_val;
-            changed = true;
-        }
-
-        let painter = ui.painter();
-        let center = rect.center();
-        let r = size * 0.34;
-        let tick_r1 = size * 0.43;
-        let tick_r2 = size * 0.49;
-
-        // 11 tick marks from -135 deg to +135 deg
-        for i in 0..=10 {
-            let deg = -135.0f32 + (i as f32) * 27.0;
-            let rad = (deg - 90.0).to_radians();
-            let p1 = Pos2::new(center.x + tick_r1 * rad.cos(), center.y + tick_r1 * rad.sin());
-            let p2 = Pos2::new(center.x + tick_r2 * rad.cos(), center.y + tick_r2 * rad.sin());
-            let major = i % 5 == 0;
-            painter.line_segment(
-                [p1, p2],
-                Stroke::new(
-                    if major { 1.3_f32 } else { 0.8_f32 },
-                    if major { MUTED_COL } else { BORDER_COL },
-                ),
-            );
-        }
-
-        // Body
-        painter.circle(center, r, CARD_BG, Stroke::new(1.3_f32, BORDER_COL));
-
-        // Active arc
-        let norm = ((*value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
-        let end_deg = -135.0 + norm * 270.0;
-        let start_deg = if bipolar { 0.0 } else { -135.0 };
-        let steps = 20;
-        if (end_deg - start_deg).abs() > 1.0 {
-            let mut pts = Vec::with_capacity(steps + 1);
-            for s in 0..=steps {
-                let t = s as f32 / steps as f32;
-                let deg = start_deg + (end_deg - start_deg) * t;
-                let rad = (deg - 90.0).to_radians();
-                pts.push(Pos2::new(
-                    center.x + (r + 1.8) * rad.cos(),
-                    center.y + (r + 1.8) * rad.sin(),
-                ));
+            if resp.double_clicked() && *value != default_val {
+                *value = default_val;
+                changed = true;
             }
-            painter.add(Shape::line(pts, Stroke::new(2.0_f32, ACCENT)));
-        }
 
-        // Pointer
-        let rad = (end_deg - 90.0).to_radians();
-        let p1 = Pos2::new(
-            center.x + r * 0.25 * rad.cos(),
-            center.y + r * 0.25 * rad.sin(),
-        );
-        let p2 = Pos2::new(
-            center.x + r * 0.86 * rad.cos(),
-            center.y + r * 0.86 * rad.sin(),
-        );
-        painter.line_segment([p1, p2], Stroke::new(1.8_f32, Color32::WHITE));
+            let painter = ui.painter();
+            let center = rect.center();
+            let r = size * 0.34;
+            let tick_r1 = size * 0.43;
+            let tick_r2 = size * 0.49;
 
-        ui.label(egui::RichText::new(fmt(*value)).size(9.5).monospace());
-    });
+            // 11 tick marks from -135 deg to +135 deg
+            for i in 0..=10 {
+                let deg = -135.0f32 + (i as f32) * 27.0;
+                let rad = (deg - 90.0).to_radians();
+                let p1 = Pos2::new(
+                    center.x + tick_r1 * rad.cos(),
+                    center.y + tick_r1 * rad.sin(),
+                );
+                let p2 = Pos2::new(
+                    center.x + tick_r2 * rad.cos(),
+                    center.y + tick_r2 * rad.sin(),
+                );
+                let major = i % 5 == 0;
+                painter.line_segment(
+                    [p1, p2],
+                    Stroke::new(
+                        if major { 1.3_f32 } else { 0.8_f32 },
+                        if major { MUTED_COL } else { BORDER_COL },
+                    ),
+                );
+            }
+
+            // Body
+            painter.circle(center, r, CARD_BG, Stroke::new(1.3_f32, BORDER_COL));
+
+            // Active arc
+            let norm = ((*value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
+            let end_deg = -135.0 + norm * 270.0;
+            let start_deg = if bipolar { 0.0 } else { -135.0 };
+            let steps = 20;
+            if (end_deg - start_deg).abs() > 1.0 {
+                let mut pts = Vec::with_capacity(steps + 1);
+                for s in 0..=steps {
+                    let t = s as f32 / steps as f32;
+                    let deg = start_deg + (end_deg - start_deg) * t;
+                    let rad = (deg - 90.0).to_radians();
+                    pts.push(Pos2::new(
+                        center.x + (r + 1.8) * rad.cos(),
+                        center.y + (r + 1.8) * rad.sin(),
+                    ));
+                }
+                painter.add(Shape::line(pts, Stroke::new(2.0_f32, ACCENT)));
+            }
+
+            // Pointer
+            let rad = (end_deg - 90.0).to_radians();
+            let p1 = Pos2::new(
+                center.x + r * 0.25 * rad.cos(),
+                center.y + r * 0.25 * rad.sin(),
+            );
+            let p2 = Pos2::new(
+                center.x + r * 0.86 * rad.cos(),
+                center.y + r * 0.86 * rad.sin(),
+            );
+            painter.line_segment([p1, p2], Stroke::new(1.8_f32, Color32::WHITE));
+
+            ui.label(egui::RichText::new(fmt(*value)).size(9.5).monospace());
+        },
+    );
     changed
 }
 
@@ -193,11 +276,107 @@ fn module_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(PANEL_BG)
         .stroke(Stroke::new(1.0_f32, BORDER_COL))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(8.0)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(10.0)
+}
+
+/// Renders crisp bold text even with egui's Light-weight default font
+/// by double-striking the laid-out galley with a subpixel horizontal offset.
+fn bold_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(size), color);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + Vec2::new(1.0, 0.0), Sense::hover());
+    ui.painter().galley(rect.min, galley.clone(), color);
+    ui.painter()
+        .galley(rect.min + Vec2::new(0.7, 0.0), galley, color);
+}
+
+fn bold_mono_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::monospace(size), color);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + Vec2::new(1.0, 0.0), Sense::hover());
+    ui.painter().galley(rect.min, galley.clone(), color);
+    ui.painter()
+        .galley(rect.min + Vec2::new(0.7, 0.0), galley, color);
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 12.0), Sense::hover());
+        ui.painter()
+            .rect_filled(dot_rect, CornerRadius::same(2), ACCENT);
+        bold_label(ui, title, 11.5, Color32::from_rgb(242, 246, 252));
+    });
+}
+
+fn pill_btn(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let (fill, stroke, text_col) = if selected {
+        (ACCENT, Stroke::new(1.0_f32, ACCENT), Color32::WHITE)
+    } else {
+        (
+            CARD_BG,
+            Stroke::new(1.0_f32, BORDER_COL),
+            Color32::from_rgb(210, 216, 226),
+        )
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(11.0).color(text_col))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(4)),
+    )
+}
+
+fn dark_synth_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL_BG;
+    v.window_fill = PANEL_BG;
+    v.extreme_bg_color = Color32::from_rgb(20, 22, 27);
+    v.faint_bg_color = CARD_BG;
+    v.override_text_color = Some(Color32::from_rgb(228, 232, 240));
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.noninteractive.bg_fill = PANEL_BG;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_COL);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(210, 216, 226));
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    v.widgets.inactive.bg_fill = CARD_BG;
+    v.widgets.inactive.weak_bg_fill = CARD_BG;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_COL);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(224, 228, 236));
+    v.widgets.inactive.corner_radius = CornerRadius::same(4);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(50, 56, 68);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(50, 56, 68);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.hovered.corner_radius = CornerRadius::same(4);
+    v.widgets.active.bg_fill = ACCENT;
+    v.widgets.active.weak_bg_fill = ACCENT;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.corner_radius = CornerRadius::same(4);
+    v
+}
+
+pub fn apply_theme(ctx: &egui::Context) {
+    ctx.set_visuals(dark_synth_visuals());
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 5.0);
+        s.spacing.button_padding = Vec2::new(8.0, 3.5);
+        s.spacing.interact_size = Vec2::new(32.0, 22.0);
+        s.spacing.slider_width = 160.0;
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(11.5));
+        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(11.0));
+        s.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(11.0));
+        s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(10.0));
+    });
 }
 
 pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state: &mut UiState) {
+    apply_theme(ctx);
     let Ok(mut st) = shared.lock() else {
         return;
     };
@@ -223,19 +402,14 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_centered(|ui| {
                 // Brand + Nav
                 egui::Frame::NONE
                     .fill(ACCENT)
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("TSC-16")
-                                .strong()
-                                .monospace()
-                                .color(Color32::WHITE),
-                        );
+                        bold_mono_label(ui, "TSC-16", 12.5, Color32::WHITE);
                     });
 
                 ui.add_space(4.0);
@@ -245,8 +419,7 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
                     (ViewTab::PatchSet, "PATCH SET"),
                     (ViewTab::Routing, "ROUTING"),
                 ] {
-                    let selected = ui_state.tab == tab;
-                    if ui.selectable_label(selected, title).clicked() {
+                    if pill_btn(ui, ui_state.tab == tab, title).clicked() {
                         ui_state.tab = tab;
                     }
                 }
@@ -278,37 +451,20 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
                 }
 
                 if ui.button("Load").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("TSC Patch", &["tscpatch", "json"])
-                        .pick_file()
-                    {
-                        match std::fs::read_to_string(&path)
-                            .map_err(|e| e.to_string())
-                            .and_then(|s| serde_json::from_str::<StandalonePatch>(&s).map_err(|e| e.to_string()))
-                        {
-                            Ok(patch) => {
-                                ui_state.status = format!("Loaded patch '{}'", patch.name);
-                                st.bank.patches[ui_state.active_patch] = Some(patch);
-                                need_repack = true;
-                            }
-                            Err(e) => ui_state.status = format!("Load failed: {e}"),
-                        }
-                    }
+                    ui_state.pending_file_req = Some(FileRequest::LoadPatch {
+                        slot: ui_state.active_patch,
+                    });
                 }
                 if ui.button("Save").clicked() {
                     if let Some(patch) = &st.bank.patches[ui_state.active_patch] {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(format!("{}.tscpatch", patch.name))
-                            .add_filter("TSC Patch", &["tscpatch"])
-                            .save_file()
-                        {
-                            match serde_json::to_string_pretty(patch)
-                                .map_err(|e| e.to_string())
-                                .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
-                            {
-                                Ok(()) => ui_state.status = format!("Saved {}", path.display()),
-                                Err(e) => ui_state.status = format!("Save failed: {e}"),
+                        match serde_json::to_string_pretty(patch) {
+                            Ok(json) => {
+                                ui_state.pending_file_req = Some(FileRequest::SavePatch {
+                                    filename: format!("{}.tscpatch", patch.name),
+                                    json,
+                                });
                             }
+                            Err(e) => ui_state.status = format!("Save failed: {e}"),
                         }
                     }
                 }
@@ -453,8 +609,9 @@ fn draw_patch_view(
     ui.columns(4, |cols| {
         // Col 0: OSC / SAMPLE
         module_frame().show(&mut cols[0], |ui| {
+            ui.set_min_height(176.0);
             ui.horizontal(|ui| {
-                ui.strong("OSC / SAMPLE");
+                section_title(ui, "OSC / SAMPLE");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Wave").clicked() {
                         ui_state.tab = ViewTab::Waveform;
@@ -467,7 +624,13 @@ fn draw_patch_view(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Name");
-                if ui.text_edit_singleline(&mut patch.name).changed() {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut patch.name)
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed()
+                {
                     *need_repack = true;
                 }
             });
@@ -530,21 +693,22 @@ fn draw_patch_view(
 
         // Col 1: FILTER (SVF)
         module_frame().show(&mut cols[1], |ui| {
-            ui.strong("FILTER (SVF)");
+            ui.set_min_height(176.0);
+            section_title(ui, "FILTER (SVF)");
             ui.separator();
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for (m, lbl) in [(0, "OFF"), (1, "LP"), (2, "BP"), (3, "HP"), (4, "NT")] {
-                    if ui
-                        .selectable_label(patch.params.filter_mode == m, lbl)
-                        .clicked()
-                    {
+                    if pill_btn(ui, patch.params.filter_mode == m, lbl).clicked() {
                         patch.params.filter_mode = m;
                         *need_repack = true;
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.add_space(14.0);
                 let mut cut = (patch.params.filter_cutoff >> 8) as i32;
                 if rotary_knob(ui, "CUTOFF", &mut cut, 0, 135, 100, 42.0, false, |v| {
                     format!("{:.0}Hz", 440.0 * 2.0f32.powf((v as f32 - 69.0) / 12.0))
@@ -571,8 +735,9 @@ fn draw_patch_view(
 
         // Col 2: LFO
         module_frame().show(&mut cols[2], |ui| {
+            ui.set_min_height(176.0);
             ui.horizontal(|ui| {
-                ui.strong("LFO");
+                section_title(ui, "LFO");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut a_on = (patch.params.lfo_mode & (1 << 5)) != 0;
                     let mut p_on = (patch.params.lfo_mode & (1 << 4)) != 0;
@@ -637,7 +802,8 @@ fn draw_patch_view(
 
         // Col 3: FM MODULATOR PAIRING
         module_frame().show(&mut cols[3], |ui| {
-            ui.strong("FM MOD PAIR");
+            ui.set_min_height(176.0);
+            section_title(ui, "FM MOD PAIR");
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Mod");
@@ -665,23 +831,25 @@ fn draw_patch_view(
                 ("×4.0", 6144),
             ];
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 for &(lbl, ofs) in ratios {
-                    if ui
-                        .selectable_label(patch.fm_pair.pitch_offset == ofs, lbl)
-                        .clicked()
-                    {
+                    if pill_btn(ui, patch.fm_pair.pitch_offset == ofs, lbl).clicked() {
                         patch.fm_pair.pitch_offset = ofs;
                         *need_repack = true;
                     }
                 }
             });
-            let mut po = patch.fm_pair.pitch_offset as i32;
-            if rotary_knob(ui, "OFFSET", &mut po, -6144, 6144, 0, 38.0, true, |v| {
-                format!("{:+.1}st", v as f32 / 256.0)
-            }) {
-                patch.fm_pair.pitch_offset = po as i16;
-                *need_repack = true;
-            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 52.0).max(0.0) * 0.5);
+                let mut po = patch.fm_pair.pitch_offset as i32;
+                if rotary_knob(ui, "OFFSET", &mut po, -6144, 6144, 0, 38.0, true, |v| {
+                    format!("{:+.1}st", v as f32 / 256.0)
+                }) {
+                    patch.fm_pair.pitch_offset = po as i16;
+                    *need_repack = true;
+                }
+            });
         });
     });
 
@@ -690,13 +858,12 @@ fn draw_patch_view(
     // Row 2: 5-STAGE EG x3 (Left) + MOD SLOTS x8 (Right)
     ui.columns(2, |cols| {
         module_frame().show(&mut cols[0], |ui| {
+            ui.set_min_height(266.0);
             ui.horizontal(|ui| {
-                ui.strong("5-STAGE EG");
+                section_title(ui, "5-STAGE EG");
+                ui.add_space(6.0);
                 for i in 0..3 {
-                    if ui
-                        .selectable_label(ui_state.active_eg == i, format!("EG {i}"))
-                        .clicked()
-                    {
+                    if pill_btn(ui, ui_state.active_eg == i, &format!("EG {i}")).clicked() {
                         ui_state.active_eg = i;
                     }
                 }
@@ -721,7 +888,15 @@ fn draw_patch_view(
             let eg_i = ui_state.active_eg;
             draw_eg_curve(ui, &patch.params.eg_time[eg_i], &patch.params.eg_level[eg_i]);
 
+            let gap = ((ui.available_width() - 42.0 - 5.0 * 48.0) / 4.0).clamp(12.0, 48.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_sized(
+                    [34.0, 60.0],
+                    egui::Label::new(
+                        egui::RichText::new("TIME").size(9.5).monospace().color(MUTED_COL),
+                    ),
+                );
                 for (k, lbl) in ["HOLD", "ATK", "DCY1", "DCY2", "REL"].iter().enumerate() {
                     let mut v = patch.params.eg_time[eg_i][k] as i32;
                     if rotary_knob(ui, lbl, &mut v, 0, 127, 24, 38.0, false, |x| x.to_string()) {
@@ -731,6 +906,13 @@ fn draw_patch_view(
                 }
             });
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_sized(
+                    [34.0, 60.0],
+                    egui::Label::new(
+                        egui::RichText::new("LVL").size(9.5).monospace().color(MUTED_COL),
+                    ),
+                );
                 for (k, lbl) in ["INIT", "ATK L", "DCY1 L", "SUS L", "REL L"]
                     .iter()
                     .enumerate()
@@ -747,59 +929,70 @@ fn draw_patch_view(
         });
 
         module_frame().show(&mut cols[1], |ui| {
-            ui.strong("MOD SLOTS (×8)");
+            ui.set_min_height(266.0);
+            section_title(ui, "MOD SLOTS (×8)");
             ui.separator();
             let dests = [
                 "None", "Volume", "Pitch", "Cutoff", "Reso", "Pan", "Send", "LFO Rate", "LFO Amp",
             ];
-            for s in 0..8 {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("S{s}")).monospace().color(MUTED_COL));
-                    let mut src = patch.params.slot_eg[s].min(3);
-                    egui::ComboBox::from_id_salt(format!("slot_eg_{s}"))
-                        .selected_text(if src < 3 {
-                            format!("EG {src}")
-                        } else {
-                            "Off".to_string()
-                        })
-                        .width(62.0)
-                        .show_ui(ui, |ui| {
-                            for e in 0..=3 {
-                                let t = if e < 3 {
-                                    format!("EG {e}")
-                                } else {
-                                    "Off".to_string()
-                                };
-                                if ui.selectable_value(&mut src, e, t).changed() {
-                                    patch.params.slot_eg[s] = src;
-                                    *need_repack = true;
-                                }
-                            }
-                        });
+            egui::Grid::new("mod_slots_grid")
+                .striped(true)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    bold_label(ui, "SLOT", 10.0, MUTED_COL);
+                    bold_label(ui, "SOURCE", 10.0, MUTED_COL);
+                    bold_label(ui, "TARGET", 10.0, MUTED_COL);
+                    bold_label(ui, "DEPTH", 10.0, MUTED_COL);
+                    ui.end_row();
 
-                    let mut dst = (patch.params.slot_dest[s] as usize).min(dests.len() - 1);
-                    egui::ComboBox::from_id_salt(format!("slot_dst_{s}"))
-                        .selected_text(dests[dst])
-                        .width(96.0)
-                        .show_ui(ui, |ui| {
-                            for (di, d) in dests.iter().enumerate() {
-                                if ui.selectable_value(&mut dst, di, *d).changed() {
-                                    patch.params.slot_dest[s] = dst as u8;
-                                    *need_repack = true;
+                    for s in 0..8 {
+                        ui.label(egui::RichText::new(format!("S{s}")).monospace().color(MUTED_COL));
+                        let mut src = patch.params.slot_eg[s].min(3);
+                        egui::ComboBox::from_id_salt(format!("slot_eg_{s}"))
+                            .selected_text(if src < 3 {
+                                format!("EG {src}")
+                            } else {
+                                "Off".to_string()
+                            })
+                            .width(68.0)
+                            .show_ui(ui, |ui| {
+                                for e in 0..=3 {
+                                    let t = if e < 3 {
+                                        format!("EG {e}")
+                                    } else {
+                                        "Off".to_string()
+                                    };
+                                    if ui.selectable_value(&mut src, e, t).changed() {
+                                        patch.params.slot_eg[s] = src;
+                                        *need_repack = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
 
-                    let mut depth = patch.params.slot_depth[s];
-                    if ui
-                        .add(egui::DragValue::new(&mut depth).range(-128..=127))
-                        .changed()
-                    {
-                        patch.params.slot_depth[s] = depth;
-                        *need_repack = true;
+                        let mut dst = (patch.params.slot_dest[s] as usize).min(dests.len() - 1);
+                        egui::ComboBox::from_id_salt(format!("slot_dst_{s}"))
+                            .selected_text(dests[dst])
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for (di, d) in dests.iter().enumerate() {
+                                    if ui.selectable_value(&mut dst, di, *d).changed() {
+                                        patch.params.slot_dest[s] = dst as u8;
+                                        *need_repack = true;
+                                    }
+                                }
+                            });
+
+                        let mut depth = patch.params.slot_depth[s];
+                        if ui
+                            .add(egui::Slider::new(&mut depth, -128..=127).show_value(true))
+                            .changed()
+                        {
+                            patch.params.slot_depth[s] = depth;
+                            *need_repack = true;
+                        }
+                        ui.end_row();
                     }
                 });
-            }
         });
     });
 }
@@ -885,37 +1078,21 @@ fn draw_waveform_view(
                 }
                 if ui.button("Export WAV").clicked() {
                     if let Some(s) = &patch.sample {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(format!("{}.wav", s.name))
-                            .add_filter("WAV", &["wav"])
-                            .save_file()
-                        {
-                            match wav::export_wav(&path, s) {
-                                Ok(()) => ui_state.status = format!("Exported {}", path.display()),
-                                Err(e) => ui_state.status = e,
-                            }
-                        }
-                    }
-                }
-                if ui.button("Import WAV").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("WAV", &["wav"])
-                        .pick_file()
-                    {
-                        match wav::import_wav(&path) {
-                            Ok(smpl) => {
-                                ui_state.status = format!(
-                                    "Imported {} ({:.1} KB)",
-                                    smpl.name,
-                                    smpl.pcm.len() as f32 / 1024.0
-                                );
-                                patch.sample = Some(smpl);
-                                patch.use_noise = false;
-                                *need_repack = true;
+                        match wav::export_wav_bytes(s) {
+                            Ok(bytes) => {
+                                ui_state.pending_file_req = Some(FileRequest::ExportWav {
+                                    filename: format!("{}.wav", s.name),
+                                    bytes,
+                                });
                             }
                             Err(e) => ui_state.status = e,
                         }
                     }
+                }
+                if ui.button("Import WAV").clicked() {
+                    ui_state.pending_file_req = Some(FileRequest::ImportWav {
+                        slot: ui_state.active_patch,
+                    });
                 }
                 ui.menu_button("Built-in", |ui| {
                     for (name, gen_fn) in crate::presets::builtin_waveforms() {
@@ -985,20 +1162,29 @@ fn draw_waveform_view(
         }
         p.add(Shape::line(pts, Stroke::new(1.2_f32, Color32::from_rgb(220, 226, 238))));
 
-        // Markers
-        for (pos, col, lbl) in [
+        // Markers (staggered Y and right-aligned near right edge to prevent overlap/clipping)
+        for (row, (pos, col, lbl)) in [
             (sample.start, SERIES_COLORS[1], "START"),
             (sample.loop_start, SERIES_COLORS[0], "LOOP_S"),
             (sample.loop_end, SERIES_COLORS[3], "LOOP_E"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let x = x_of(pos);
             p.line_segment(
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
                 Stroke::new(1.8_f32, col),
             );
+            let near_right = x > rect.right() - 56.0;
+            let (tx, align) = if near_right {
+                (x - 3.0, Align2::RIGHT_TOP)
+            } else {
+                (x + 3.0, Align2::LEFT_TOP)
+            };
             p.text(
-                Pos2::new(x + 3.0, rect.top() + 4.0),
-                Align2::LEFT_TOP,
+                Pos2::new(tx, rect.top() + 4.0 + row as f32 * 13.0),
+                align,
                 lbl,
                 FontId::monospace(10.0),
                 col,
@@ -1012,8 +1198,10 @@ fn draw_waveform_view(
     let max_smpl = sample.sample_count().max(1) as i32;
     ui.columns(2, |cols| {
         module_frame().show(&mut cols[0], |ui| {
+            ui.set_min_height(152.0);
             ui.horizontal(|ui| {
-                ui.strong("LOOP & TUNING");
+                section_title(ui, "LOOP & TUNING");
+                ui.add_space(8.0);
                 if ui.checkbox(&mut sample.loop_enabled, "Loop").changed()
                     | ui.checkbox(&mut sample.ping_pong, "Ping-Pong").changed()
                 {
@@ -1021,7 +1209,9 @@ fn draw_waveform_view(
                 }
             });
             ui.separator();
+            let gap = ((ui.available_width() - 5.0 * 50.0) / 4.0).clamp(10.0, 56.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 let mut s = sample.start as i32;
                 if rotary_knob(ui, "START", &mut s, 0, max_smpl - 1, 0, 40.0, false, |v| {
                     v.to_string()
@@ -1074,15 +1264,13 @@ fn draw_waveform_view(
         });
 
         module_frame().show(&mut cols[1], |ui| {
-            ui.strong("PROCESS / FORMAT");
+            ui.set_min_height(152.0);
+            section_title(ui, "PROCESS / FORMAT");
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Resample");
                 for sr in [48_000u32, 32_000, 24_000, 16_000, 12_000] {
-                    if ui
-                        .selectable_label(sample.source_rate == sr, format!("{}k", sr / 1000))
-                        .clicked()
-                    {
+                    if pill_btn(ui, sample.source_rate == sr, &format!("{}k", sr / 1000)).clicked() {
                         wav::resample(sample, sr);
                         ui_state.status = format!("Resampled to {sr} Hz");
                         *need_repack = true;
@@ -1091,11 +1279,11 @@ fn draw_waveform_view(
             });
             ui.horizontal(|ui| {
                 ui.label("Depth");
-                if ui.selectable_label(sample.is_16bit, "16-bit").clicked() && !sample.is_16bit {
+                if pill_btn(ui, sample.is_16bit, "16-bit").clicked() && !sample.is_16bit {
                     wav::convert_bit_depth(sample, true);
                     *need_repack = true;
                 }
-                if ui.selectable_label(!sample.is_16bit, "8-bit").clicked() && sample.is_16bit {
+                if pill_btn(ui, !sample.is_16bit, "8-bit").clicked() && sample.is_16bit {
                     wav::convert_bit_depth(sample, false);
                     *need_repack = true;
                 }
@@ -1132,12 +1320,12 @@ fn draw_patch_set_view(
     st: &mut SharedState,
     ui_state: &mut UiState,
     need_repack: &mut bool,
-    need_routing: &mut bool,
+    _need_routing: &mut bool,
 ) {
     // Top 256KB SRAM layout bar + Set Save/Load/Export ROM
     module_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.strong("PACKED CHIP MEMORY (256 KB PCM)");
+            section_title(ui, "PACKED CHIP MEMORY (256 KB PCM)");
             ui.label(
                 egui::RichText::new(format!(
                     "PCM {:.1}/256.0 KB · Samples {}/255 · Patches {}/64",
@@ -1150,51 +1338,25 @@ fn draw_patch_set_view(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Export ROM Bin").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        let r1 = std::fs::write(dir.join("pcm.bin"), &st.packed.pcm);
-                        let r2 = std::fs::write(dir.join("samples.bin"), &st.packed.sample_table);
-                        let r3 = std::fs::write(dir.join("patches.bin"), &st.packed.patch_table);
-                        match (r1, r2, r3) {
-                            (Ok(()), Ok(()), Ok(())) => {
-                                ui_state.status = format!("Exported ROM binaries to {}", dir.display());
-                            }
-                            _ => ui_state.status = "ROM export failed".to_string(),
-                        }
-                    }
+                    ui_state.pending_file_req = Some(FileRequest::ExportChipRom {
+                        pcm: st.packed.pcm.clone(),
+                        samples: st.packed.sample_table.clone(),
+                        patches: st.packed.patch_table.clone(),
+                    });
                 }
                 if ui.button("Save Set").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("bank.tscbank")
-                        .add_filter("TSC Bank", &["tscbank"])
-                        .save_file()
-                    {
-                        match serde_json::to_string_pretty(&st.bank)
-                            .map_err(|e| e.to_string())
-                            .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
-                        {
-                            Ok(()) => ui_state.status = format!("Saved {}", path.display()),
-                            Err(e) => ui_state.status = format!("Save failed: {e}"),
+                    match serde_json::to_string_pretty(&st.bank) {
+                        Ok(json) => {
+                            ui_state.pending_file_req = Some(FileRequest::SaveBank {
+                                filename: "bank.tscbank".to_string(),
+                                json,
+                            });
                         }
+                        Err(e) => ui_state.status = format!("Save failed: {e}"),
                     }
                 }
                 if ui.button("Load Set").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("TSC Bank", &["tscbank", "json"])
-                        .pick_file()
-                    {
-                        match std::fs::read_to_string(&path)
-                            .map_err(|e| e.to_string())
-                            .and_then(|s| serde_json::from_str::<PatchSet>(&s).map_err(|e| e.to_string()))
-                        {
-                            Ok(bank) => {
-                                st.bank = bank;
-                                ui_state.status = format!("Loaded {}", path.display());
-                                *need_repack = true;
-                                *need_routing = true;
-                            }
-                            Err(e) => ui_state.status = format!("Load failed: {e}"),
-                        }
-                    }
+                    ui_state.pending_file_req = Some(FileRequest::LoadBank);
                 }
             });
         });
@@ -1212,8 +1374,11 @@ fn draw_patch_set_view(
         );
         for (i, s) in st.packed.samples.iter().enumerate() {
             let x0 = rect.left() + (s.sram_offset as f32 / PCM_SIZE as f32) * rect.width();
-            let w = (s.byte_len as f32 / PCM_SIZE as f32) * rect.width();
-            let sr = Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(w.max(2.0), rect.height()));
+            let max_w = (rect.right() - x0).max(0.0);
+            let w = ((s.byte_len as f32 / PCM_SIZE as f32) * rect.width())
+                .max(2.0)
+                .min(max_w);
+            let sr = Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(w, rect.height()));
             p.rect_filled(sr, CornerRadius::ZERO, SERIES_COLORS[i % SERIES_COLORS.len()]);
         }
     });
@@ -1224,7 +1389,7 @@ fn draw_patch_set_view(
         // Left: 64 Patch Slots
         module_frame().show(&mut cols[0], |ui| {
             ui.horizontal(|ui| {
-                ui.strong("PATCH SLOTS (00–63)");
+                section_title(ui, "PATCH SLOTS (00–63)");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Clear").clicked() {
                         st.bank.patches[ui_state.bank_selected_slot] = None;
@@ -1237,7 +1402,11 @@ fn draw_patch_set_view(
                 });
             });
             ui.separator();
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("patch_slots_scroll")
+                .max_height(355.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 for i in 0..PATCH_COUNT {
                     let selected = ui_state.bank_selected_slot == i;
                     let text = match &st.bank.patches[i] {
@@ -1263,9 +1432,13 @@ fn draw_patch_set_view(
 
         // Right: Auto-Packed Sample Table (000..=254)
         module_frame().show(&mut cols[1], |ui| {
-            ui.strong("PACKED SAMPLE TABLE (000–254)");
+            section_title(ui, "PACKED SAMPLE TABLE (000–254)");
             ui.separator();
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("sample_table_scroll")
+                .max_height(355.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 for s in &st.packed.samples {
                     let refs: Vec<String> = s.ref_patches.iter().map(|r| format!("P{r:02}")).collect();
                     ui.label(
@@ -1293,7 +1466,7 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
     // 16-Voice Hardware Strip
     module_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.strong("HARDWARE VOICES (V0–V15)");
+            section_title(ui, "HARDWARE VOICES (V0–V15)");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     egui::RichText::new(format!("BGM {used}/16 · SFX {}", 16 - used)).monospace(),
@@ -1331,12 +1504,32 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
                     .inner_margin(3.0)
                     .show(col, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(format!("V{v}")).size(10.0).monospace());
+                            let fg = if is_active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(228, 232, 240)
+                            };
+                            let sub_fg = if is_active {
+                                Color32::from_rgb(235, 242, 255)
+                            } else {
+                                MUTED_COL
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("V{v}"))
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(fg),
+                            );
                             let sub = match owner[v] {
                                 Some((ch, role)) => format!("{} {}", ch + 1, role),
                                 None => "SFX".to_string(),
                             };
-                            ui.label(egui::RichText::new(sub).size(8.5).monospace().color(MUTED_COL));
+                            ui.label(
+                                egui::RichText::new(sub)
+                                    .size(8.5)
+                                    .monospace()
+                                    .color(sub_fg),
+                            );
                         });
                     });
             }
@@ -1349,16 +1542,17 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
     ui.columns(2, |cols| {
         for (half, col) in cols.iter_mut().enumerate() {
             module_frame().show(col, |ui| {
+                ui.set_min_width(ui.available_width());
                 egui::Grid::new(format!("midi_grid_{half}"))
                     .striped(true)
-                    .spacing([8.0, 4.0])
+                    .spacing([18.0, 6.0])
                     .show(ui, |ui| {
-                        ui.strong("CH");
-                        ui.strong("ON");
-                        ui.strong("MODE");
-                        ui.strong("POLY");
-                        ui.strong("VOICES");
-                        ui.strong("PROG");
+                        bold_label(ui, "CH", 10.5, MUTED_COL);
+                        bold_label(ui, "ON", 10.5, MUTED_COL);
+                        bold_label(ui, "MODE", 10.5, MUTED_COL);
+                        bold_label(ui, "POLY", 10.5, MUTED_COL);
+                        bold_label(ui, "VOICES", 10.5, MUTED_COL);
+                        bold_label(ui, "PROG", 10.5, MUTED_COL);
                         ui.end_row();
 
                         for (ch, range) in ranges

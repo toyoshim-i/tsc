@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tsc_synth::{
     DataTarget, EgParams, LfoParams, NOISE_SAMPLE, PATCH_COUNT, PATCH_SIZE, PATCH_TABLE_SIZE,
-    PCM_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_SIZE, SampleEntry, SoundChip, reg,
+    PCM_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_SIZE, SampleEntry, reg,
 };
+use crate::ChipSink;
 
 /// Standalone waveform owned by a single patch (relative sample offsets, no SRAM address).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -587,10 +588,10 @@ pub struct PackedBank {
 }
 
 impl PackedBank {
-    /// Uploads PCM, Sample Table, and Patch Table into `SoundChip` exclusively via
+    /// Uploads PCM, Sample Table, and Patch Table into a `ChipSink` exclusively via
     /// the chip's register data port (`DATA_TGT`, `DATA_ADDR`, `DATA`).
-    pub fn upload_to_chip(&self, chip: &mut SoundChip) {
-        fn write_region(chip: &mut SoundChip, target: DataTarget, bytes: &[u8]) {
+    pub fn upload_to_chip<C: ChipSink>(&self, chip: &mut C) {
+        fn write_region<C: ChipSink>(chip: &mut C, target: DataTarget, bytes: &[u8]) {
             chip.write_reg(reg::DATA_TGT, target as u8);
             chip.write_reg(reg::DATA_ADDR_0, 0);
             chip.write_reg(reg::DATA_ADDR_1, 0);

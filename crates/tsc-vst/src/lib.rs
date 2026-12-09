@@ -1,12 +1,8 @@
 //! TSC-16 VST3 / CLAP plugin entry point wrapping `tsc-synth`.
 
-pub mod bank;
-pub mod gui;
-pub mod presets;
-pub mod router;
-pub mod wav;
+pub use tsc_ui::{bank, gui, presets, router, wav};
 
-use gui::{SharedState, UiState};
+use gui::{FileRequest, FileResult, SharedState, UiState};
 use nih_plug::prelude::*;
 use nih_plug_egui::{EguiState, create_egui_editor};
 use router::MidiRouter;
@@ -157,6 +153,11 @@ impl Plugin for TscSynthPlugin {
             |_, _| {},
             move |egui_ctx, _setter, ui_state| {
                 gui::draw_gui(egui_ctx, &shared, ui_state);
+                if let Some(req) = ui_state.pending_file_req.take() {
+                    if let Some(res) = handle_native_file_request(req) {
+                        gui::apply_file_result(ui_state, &shared, res);
+                    }
+                }
             },
         )
     }
@@ -294,6 +295,91 @@ impl Vst3Plugin for TscSynthPlugin {
     const VST3_CLASS_ID: [u8; 16] = *b"TSC16CartSynth01";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
         &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
+}
+
+fn handle_native_file_request(req: FileRequest) -> Option<FileResult> {
+    match req {
+        FileRequest::LoadPatch { slot } => {
+            let path = rfd::FileDialog::new()
+                .add_filter("TSC Patch", &["tscpatch", "json"])
+                .pick_file()?;
+            match std::fs::read_to_string(&path) {
+                Ok(json) => Some(FileResult::PatchLoaded { slot, json }),
+                Err(e) => Some(FileResult::Status(format!("Load failed: {e}"))),
+            }
+        }
+        FileRequest::SavePatch { filename, json } => {
+            let path = rfd::FileDialog::new()
+                .set_file_name(&filename)
+                .add_filter("TSC Patch", &["tscpatch"])
+                .save_file()?;
+            match std::fs::write(&path, json) {
+                Ok(()) => Some(FileResult::Status(format!("Saved {}", path.display()))),
+                Err(e) => Some(FileResult::Status(format!("Save failed: {e}"))),
+            }
+        }
+        FileRequest::ImportWav { slot } => {
+            let path = rfd::FileDialog::new()
+                .add_filter("WAV", &["wav"])
+                .pick_file()?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Imported.wav")
+                .to_string();
+            match std::fs::read(&path) {
+                Ok(bytes) => Some(FileResult::WavImported { slot, name, bytes }),
+                Err(e) => Some(FileResult::Status(format!("WAV open failed: {e}"))),
+            }
+        }
+        FileRequest::ExportWav { filename, bytes } => {
+            let path = rfd::FileDialog::new()
+                .set_file_name(&filename)
+                .add_filter("WAV", &["wav"])
+                .save_file()?;
+            match std::fs::write(&path, bytes) {
+                Ok(()) => Some(FileResult::Status(format!("Exported {}", path.display()))),
+                Err(e) => Some(FileResult::Status(format!("Export failed: {e}"))),
+            }
+        }
+        FileRequest::ExportChipRom {
+            pcm,
+            samples,
+            patches,
+        } => {
+            let dir = rfd::FileDialog::new().pick_folder()?;
+            let r1 = std::fs::write(dir.join("pcm.bin"), &pcm);
+            let r2 = std::fs::write(dir.join("samples.bin"), &samples);
+            let r3 = std::fs::write(dir.join("patches.bin"), &patches);
+            match (r1, r2, r3) {
+                (Ok(()), Ok(()), Ok(())) => Some(FileResult::Status(format!(
+                    "Exported ROM binaries to {}",
+                    dir.display()
+                ))),
+                _ => Some(FileResult::Status("ROM export failed".to_string())),
+            }
+        }
+        FileRequest::SaveBank { filename, json } => {
+            let path = rfd::FileDialog::new()
+                .set_file_name(&filename)
+                .add_filter("TSC Bank", &["tscbank"])
+                .save_file()?;
+            match std::fs::write(&path, json) {
+                Ok(()) => Some(FileResult::Status(format!("Saved {}", path.display()))),
+                Err(e) => Some(FileResult::Status(format!("Save failed: {e}"))),
+            }
+        }
+        FileRequest::LoadBank => {
+            let path = rfd::FileDialog::new()
+                .add_filter("TSC Bank", &["tscbank", "json"])
+                .pick_file()?;
+            let name = path.display().to_string();
+            match std::fs::read_to_string(&path) {
+                Ok(json) => Some(FileResult::BankLoaded { name, json }),
+                Err(e) => Some(FileResult::Status(format!("Load failed: {e}"))),
+            }
+        }
+    }
 }
 
 nih_export_clap!(TscSynthPlugin);

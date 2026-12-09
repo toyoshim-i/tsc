@@ -5,7 +5,8 @@
 //! that channel's current Program (changeable mid-song via MIDI Program Change).
 
 use crate::bank::{MidiChannelConfig, PatchSet};
-use tsc_synth::{NUM_VOICES, SoundChip, reg};
+use crate::ChipSink;
+use tsc_synth::{NUM_VOICES, reg};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SlotVoiceState {
@@ -75,7 +76,7 @@ impl MidiRouter {
     }
 
     /// Synchronize static routing, default programs, and FM pairing metadata from a `PatchSet`.
-    pub fn sync_from_bank(&mut self, bank: &PatchSet, chip: &mut SoundChip) {
+    pub fn sync_from_bank<C: ChipSink>(&mut self, bank: &PatchSet, chip: &mut C) {
         self.configs = bank.midi_channels;
         let (ranges, _) = bank.compute_voice_ranges();
         self.ranges = ranges;
@@ -114,7 +115,7 @@ impl MidiRouter {
         chip.write_reg(reg::REV_PREDLY, bank.rev_predly.min(100));
     }
 
-    pub fn note_on(&mut self, channel: u8, note: u8, velocity: u8, chip: &mut SoundChip) {
+    pub fn note_on<C: ChipSink>(&mut self, channel: u8, note: u8, velocity: u8, chip: &mut C) {
         if velocity == 0 {
             self.note_off(channel, note, chip);
             return;
@@ -194,7 +195,7 @@ impl MidiRouter {
         chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x80);
     }
 
-    pub fn note_off(&mut self, channel: u8, note: u8, chip: &mut SoundChip) {
+    pub fn note_off<C: ChipSink>(&mut self, channel: u8, note: u8, chip: &mut C) {
         let ch = (channel & 0x0F) as usize;
         let Some((start, count)) = self.ranges[ch] else {
             return;
@@ -221,7 +222,7 @@ impl MidiRouter {
     }
 
     /// Pitch bend in normalized `-1.0..=1.0` (±2 semitones = ±512 units).
-    pub fn pitch_bend(&mut self, channel: u8, normalized: f32, chip: &mut SoundChip) {
+    pub fn pitch_bend<C: ChipSink>(&mut self, channel: u8, normalized: f32, chip: &mut C) {
         let ch = (channel & 0x0F) as usize;
         let bend = (normalized.clamp(-1.0, 1.0) * 512.0).round() as i16;
         self.ch_state[ch].pitch_bend = bend;
@@ -235,7 +236,7 @@ impl MidiRouter {
         }
     }
 
-    pub fn control_change(&mut self, channel: u8, cc: u8, value: u8, chip: &mut SoundChip) {
+    pub fn control_change<C: ChipSink>(&mut self, channel: u8, cc: u8, value: u8, chip: &mut C) {
         let ch = (channel & 0x0F) as usize;
         let val = value.min(127);
         match cc {
@@ -285,7 +286,7 @@ impl MidiRouter {
     }
 
     /// Trigger a quick preview of a specific patch slot at A4 on voice 15.
-    pub fn trigger_preview(&mut self, patch_slot: u8, key_on: bool, chip: &mut SoundChip) {
+    pub fn trigger_preview<C: ChipSink>(&mut self, patch_slot: u8, key_on: bool, chip: &mut C) {
         let v = NUM_VOICES - 1;
         if key_on {
             chip.write_reg(reg::voice_reg(v, reg::voice::LINK), 0);
@@ -301,7 +302,7 @@ impl MidiRouter {
         v.min(127) as u8
     }
 
-    fn apply_channel_volume(&self, ch: usize, chip: &mut SoundChip) {
+    fn apply_channel_volume<C: ChipSink>(&self, ch: usize, chip: &mut C) {
         let Some((start, count)) = self.ranges[ch] else {
             return;
         };
@@ -316,7 +317,7 @@ impl MidiRouter {
         }
     }
 
-    fn apply_carrier_reg(&self, ch: usize, field: u16, value: u8, chip: &mut SoundChip) {
+    fn apply_carrier_reg<C: ChipSink>(&self, ch: usize, field: u16, value: u8, chip: &mut C) {
         let Some((start, count)) = self.ranges[ch] else {
             return;
         };
@@ -341,7 +342,7 @@ impl MidiRouter {
         bend: i16,
         lfo_amp: i8,
         lfo_rate: i8,
-        chip: &mut SoundChip,
+        chip: &mut impl ChipSink,
     ) {
         let p_le = pitch.to_le_bytes();
         let b_le = bend.to_le_bytes();

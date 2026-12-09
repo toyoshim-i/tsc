@@ -42,7 +42,18 @@ pub fn encode_f32(samples: &[f32], is_16bit: bool) -> Vec<u8> {
 
 /// Import an external WAV file (mono or stereo, int or float) into a standalone 16-bit mono sample.
 pub fn import_wav(path: &Path) -> Result<StandaloneSample, String> {
-    let mut reader = hound::WavReader::open(path).map_err(|e| format!("WAV open failed: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("WAV open failed: {e}"))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported.wav");
+    import_wav_bytes(name, &bytes)
+}
+
+/// Import WAV bytes (mono or stereo, int or float) into a standalone 16-bit mono sample.
+pub fn import_wav_bytes(name: &str, bytes: &[u8]) -> Result<StandaloneSample, String> {
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("WAV decode failed: {e}"))?;
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
 
@@ -70,14 +81,8 @@ pub fn import_wav(path: &Path) -> Result<StandaloneSample, String> {
     }
 
     let len = mono_f32.len() as u32;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Imported.wav")
-        .to_string();
-
     Ok(StandaloneSample {
-        name,
+        name: name.to_string(),
         pcm: encode_f32(&mono_f32, true),
         is_16bit: true,
         loop_enabled: false,
@@ -102,25 +107,35 @@ fn mix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Export a `StandaloneSample` back to an external 16-bit mono WAV file.
-pub fn export_wav(path: &Path, sample: &StandaloneSample) -> Result<(), String> {
+/// Encode a `StandaloneSample` to 16-bit mono WAV bytes in memory.
+pub fn export_wav_bytes(sample: &StandaloneSample) -> Result<Vec<u8>, String> {
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: sample.source_rate.max(1),
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer =
-        hound::WavWriter::create(path, spec).map_err(|e| format!("WAV create failed: {e}"))?;
-    for s in decode_f32(sample) {
-        let v = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)
+            .map_err(|e| format!("WAV create failed: {e}"))?;
+        for s in decode_f32(sample) {
+            let v = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            writer
+                .write_sample(v)
+                .map_err(|e| format!("WAV write failed: {e}"))?;
+        }
         writer
-            .write_sample(v)
-            .map_err(|e| format!("WAV write failed: {e}"))?;
+            .finalize()
+            .map_err(|e| format!("WAV finalize failed: {e}"))?;
     }
-    writer
-        .finalize()
-        .map_err(|e| format!("WAV finalize failed: {e}"))
+    Ok(cursor.into_inner())
+}
+
+/// Export a `StandaloneSample` back to an external 16-bit mono WAV file.
+pub fn export_wav(path: &Path, sample: &StandaloneSample) -> Result<(), String> {
+    let bytes = export_wav_bytes(sample)?;
+    std::fs::write(path, bytes).map_err(|e| format!("WAV write failed: {e}"))
 }
 
 /// Trim PCM to `start..loop_end` and rebase markers to 0.
