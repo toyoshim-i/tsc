@@ -1,0 +1,148 @@
+// TSC-16 AudioWorkletProcessor running the Aun-compiled wasm32 sound core.
+// 48 kHz AudioContext runs 4 x 32-sample blocks = 128 samples with zero resampling
+// (100% bit-exact pass-through). Other sample rates use lightweight linear resampling.
+
+const BLOCK_SIZE = 32;
+const CHIP_SR = 48000;
+const INV_32768 = 1.0 / 32768.0;
+
+class Tsc16Processor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ex = null;
+    this.outL = null;
+    this.outR = null;
+    this.blockPos = BLOCK_SIZE;
+    this.resamplePhase = 0.0;
+    this.prevL = 0.0;
+    this.prevR = 0.0;
+    this.curL = 0.0;
+    this.curR = 0.0;
+    this.lastMask = -1;
+    this.maskCounter = 0;
+    this.pendingMsgs = [];
+
+    this.port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (msg.type === "init") {
+        try {
+          const mod = new WebAssembly.Module(msg.wasmBytes);
+          const inst = new WebAssembly.Instance(mod, {});
+          this.ex = inst.exports;
+          this.ex.tsc_reset();
+          this.outL = new Int16Array(this.ex.memory.buffer, this.ex.tsc_out_l_ptr(), BLOCK_SIZE);
+          this.outR = new Int16Array(this.ex.memory.buffer, this.ex.tsc_out_r_ptr(), BLOCK_SIZE);
+          this.blockPos = BLOCK_SIZE;
+          for (const q of this.pendingMsgs) {
+            this.handleCmd(q);
+          }
+          this.pendingMsgs.length = 0;
+          this.port.postMessage({ type: "ready", sampleRate });
+        } catch (err) {
+          this.port.postMessage({ type: "error", message: String(err) });
+        }
+        return;
+      }
+      if (!this.ex) {
+        this.pendingMsgs.push(msg);
+        return;
+      }
+      this.handleCmd(msg);
+    };
+  }
+
+  handleCmd(msg) {
+    const ex = this.ex;
+    if (msg.type === "regs") {
+      const data = msg.data;
+      for (let i = 0; i < data.length; i++) {
+        const packed = data[i];
+        ex.tsc_write_reg(packed >>> 8, packed & 0xff);
+      }
+    } else if (msg.type === "bulk") {
+      const { target, addr, bytes } = msg;
+      ex.tsc_write_reg(0x053, target & 0xff);
+      ex.tsc_write_reg(0x050, addr & 0xff);
+      ex.tsc_write_reg(0x051, (addr >>> 8) & 0xff);
+      ex.tsc_write_reg(0x052, (addr >>> 16) & 0xff);
+      for (let i = 0; i < bytes.length; i++) {
+        ex.tsc_write_reg(0x054, bytes[i]);
+      }
+    } else if (msg.type === "reset") {
+      ex.tsc_reset();
+      this.blockPos = BLOCK_SIZE;
+    }
+  }
+
+  nextChipSample() {
+    if (this.blockPos >= BLOCK_SIZE) {
+      this.ex.tsc_render_block_internal();
+      this.blockPos = 0;
+    }
+    const idx = this.blockPos++;
+    return [this.outL[idx] * INV_32768, this.outR[idx] * INV_32768];
+  }
+
+  process(_inputs, outputs) {
+    const output = outputs[0];
+    if (!output || output.length === 0) return true;
+    const chL = output[0];
+    const chR = output.length > 1 ? output[1] : null;
+
+    if (!this.ex) {
+      chL.fill(0);
+      if (chR) chR.fill(0);
+      return true;
+    }
+
+    const frames = chL.length;
+    const exact48k = Math.abs(sampleRate - CHIP_SR) < 1.0;
+
+    if (exact48k && frames % BLOCK_SIZE === 0) {
+      for (let base = 0; base < frames; base += BLOCK_SIZE) {
+        this.ex.tsc_render_block_internal();
+        const outL = this.outL;
+        const outR = this.outR;
+        if (chR) {
+          for (let i = 0; i < BLOCK_SIZE; i++) {
+            chL[base + i] = outL[i] * INV_32768;
+            chR[base + i] = outR[i] * INV_32768;
+          }
+        } else {
+          for (let i = 0; i < BLOCK_SIZE; i++) {
+            chL[base + i] = outL[i] * INV_32768;
+          }
+        }
+      }
+    } else {
+      const step = CHIP_SR / sampleRate;
+      for (let i = 0; i < frames; i++) {
+        while (this.resamplePhase >= 1.0) {
+          this.resamplePhase -= 1.0;
+          this.prevL = this.curL;
+          this.prevR = this.curR;
+          const [nl, nr] = this.nextChipSample();
+          this.curL = nl;
+          this.curR = nr;
+        }
+        const f = this.resamplePhase;
+        chL[i] = this.prevL + (this.curL - this.prevL) * f;
+        if (chR) chR[i] = this.prevR + (this.curR - this.prevR) * f;
+        this.resamplePhase += step;
+      }
+    }
+
+    if (++this.maskCounter >= 4) {
+      this.maskCounter = 0;
+      const mask = this.ex.tsc_voice_active_mask() & 0xffff;
+      if (mask !== this.lastMask) {
+        this.lastMask = mask;
+        this.port.postMessage({ type: "mask", mask });
+      }
+    }
+
+    return true;
+  }
+}
+
+registerProcessor("tsc16-processor", Tsc16Processor);

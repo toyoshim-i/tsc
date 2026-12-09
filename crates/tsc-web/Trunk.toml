@@ -1,0 +1,15 @@
+[build]
+target = "index.html"
+dist = "../../target/tsc-web-dist"
+
+[watch]
+watch = ["src", "../tsc-ui/src", "index.html", "assets/tsc-worklet.js", "assets/tsc-bridge.js", "../../synth-aun"]
+ignore = ["assets/tsc-synth.wasm"]
+
+[[hooks]]
+stage = "pre_build"
+command = "sh"
+command_arguments = [
+    "-c",
+    "../../third_party/aun/target/release/aun build --release --format wasm ../../synth-aun/wasm32.aun -o ../../target/aun-wasm && (cmp -s ../../target/aun-wasm/wasm32.wasm assets/tsc-synth.wasm || cp ../../target/aun-wasm/wasm32.wasm assets/tsc-synth.wasm)"
+]

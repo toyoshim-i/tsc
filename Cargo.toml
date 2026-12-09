@@ -5,6 +5,7 @@ members = [
     "crates/tsc-synth-aun",
     "crates/tsc-ui",
     "crates/tsc-vst",
+    "crates/tsc-web",
     "xtask",
 ]
 
