@@ -40,10 +40,11 @@ const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
 static mut SDM_DMA_CTRL_LR: u32 = DMA_CTRL_LR_S8;
 static mut SDM_DMA_CTRL_M: u32  = DMA_CTRL_M_S9;
 
-// Double buffers: 32 samples * 25 = 800 ticks per block
-// L/R packed as (r_duty << 16) | l_duty for single 32-bit PWM8_CC write
-static mut SDM_LR_BUF0: [u32; 800];
-static mut SDM_LR_BUF1: [u32; 800];
+// Double buffers: 32 samples * 25 = 800 ticks per block.
+// L/R stored as interleaved u16 pairs [L0, R0, L1, R1, ...] (3200 B, 4-byte aligned)
+// so DMA Ch0 still performs single 32-bit PWM_CC writes while R uses plain strh (no RMW).
+static mut SDM_LR_BUF0: [u16; 1600];
+static mut SDM_LR_BUF1: [u16; 1600];
 static mut SDM_M_BUF0: [u16; 800];
 static mut SDM_M_BUF1: [u16; 800];
 static mut SDM_CUR_BUF: u8 = 0u8;
@@ -69,9 +70,11 @@ pub fn init_pwm_sdm() {
 
     // Pre-fill silence (duty = 62) in both buffers
     let center_lr: u32 = 62u32 | (62u32 << 16u32);
+    for i in 0u16..1600u16 {
+        SDM_LR_BUF0[i] = 62u16;
+        SDM_LR_BUF1[i] = 62u16;
+    }
     for i in 0u16..800u16 {
-        SDM_LR_BUF0[i] = center_lr;
-        SDM_LR_BUF1[i] = center_lr;
         SDM_M_BUF0[i] = 62u16;
         SDM_M_BUF1[i] = 62u16;
     }
@@ -114,9 +117,11 @@ pub fn init_pwm_sdm() {
     SDM_CUR_BUF = 0u8;
 
     let center_lr: u32 = 62u32 | (62u32 << 16u32);
+    for i in 0u16..1600u16 {
+        SDM_LR_BUF0[i] = 62u16;
+        SDM_LR_BUF1[i] = 62u16;
+    }
     for i in 0u16..800u16 {
-        SDM_LR_BUF0[i] = center_lr;
-        SDM_LR_BUF1[i] = center_lr;
         SDM_M_BUF0[i] = 62u16;
         SDM_M_BUF1[i] = 62u16;
     }
@@ -143,11 +148,16 @@ pub fn init_pwm_sdm() {
     DMA_CH1_COUNT = 800u32;
 }
 
-// Single-channel 2nd-order Sigma-Delta helpers: keep e1, e2, x in 3 registers (zero spills).
+// Single-channel 2nd-order Sigma-Delta helpers:
+// Note: src[n] in [-32768, 32767] * 122 gives x/65536 in [1.0, 123.0], so with
+// 2nd-order error feedback (2*e1 - e2 in [-1.5, +1.5]), round(u) is strictly in
+// [0, 124] (<= TOP = 124). Clamping with `as| i32 in 0..=127` lowers to a single
+// Thumb-2 `usat rD, #7, rN, asr #16` instruction while preserving full safety.
 #[hot]
-fn modulate_ch_u32_lo(
+fn modulate_ch_u16_strided(
     src: &[i16; 32],
-    dst: &mut [u32; 800],
+    dst: &mut [u16; 1600],
+    start_pos: u32,
     e1_in: i32,
     e2_in: i32,
     e1_out: &mut i32,
@@ -155,43 +165,16 @@ fn modulate_ch_u32_lo(
 ) {
     let mut e1: i32 = e1_in;
     let mut e2: i32 = e2_in;
-    let mut pos: u32 = 0u32;
+    let mut pos: u32 = start_pos;
     for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
         for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
             e2 = e1;
             e1 = u -% (q << 16i32);
-            dst[pos] = q as u32;
-            pos = pos +% 1u32;
-        }
-    }
-    *e1_out = e1;
-    *e2_out = e2;
-}
-
-#[hot]
-fn modulate_ch_u32_hi(
-    src: &[i16; 32],
-    dst: &mut [u32; 800],
-    e1_in: i32,
-    e2_in: i32,
-    e1_out: &mut i32,
-    e2_out: &mut i32,
-) {
-    let mut e1: i32 = e1_in;
-    let mut e2: i32 = e2_in;
-    let mut pos: u32 = 0u32;
-    for n in 0u32..32u32 {
-        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
-        for _os in 0u32..25u32 {
-            let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
-            e2 = e1;
-            e1 = u -% (q << 16i32);
-            dst[pos] = dst[pos] | ((q as u32) << 16u32);
-            pos = pos +% 1u32;
+            dst[pos] = q as u16;
+            pos = pos +% 2u32;
         }
     }
     *e1_out = e1;
@@ -214,7 +197,7 @@ fn modulate_ch_u16(
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
         for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 1..=123;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u16;
@@ -243,12 +226,12 @@ pub fn sdm_submit_block(
     let mut e2_m: i32 = SDM_E2_M;
 
     if use_buf1 {
-        modulate_ch_u32_lo(out_l, &mut SDM_LR_BUF1, e1_l, e2_l, &mut e1_l, &mut e2_l);
-        modulate_ch_u32_hi(out_r, &mut SDM_LR_BUF1, e1_r, e2_r, &mut e1_r, &mut e2_r);
+        modulate_ch_u16_strided(out_l, &mut SDM_LR_BUF1, 0u32, e1_l, e2_l, &mut e1_l, &mut e2_l);
+        modulate_ch_u16_strided(out_r, &mut SDM_LR_BUF1, 1u32, e1_r, e2_r, &mut e1_r, &mut e2_r);
         modulate_ch_u16(out_m, &mut SDM_M_BUF1, e1_m, e2_m, &mut e1_m, &mut e2_m);
     } else {
-        modulate_ch_u32_lo(out_l, &mut SDM_LR_BUF0, e1_l, e2_l, &mut e1_l, &mut e2_l);
-        modulate_ch_u32_hi(out_r, &mut SDM_LR_BUF0, e1_r, e2_r, &mut e1_r, &mut e2_r);
+        modulate_ch_u16_strided(out_l, &mut SDM_LR_BUF0, 0u32, e1_l, e2_l, &mut e1_l, &mut e2_l);
+        modulate_ch_u16_strided(out_r, &mut SDM_LR_BUF0, 1u32, e1_r, e2_r, &mut e1_r, &mut e2_r);
         modulate_ch_u16(out_m, &mut SDM_M_BUF0, e1_m, e2_m, &mut e1_m, &mut e2_m);
     }
 

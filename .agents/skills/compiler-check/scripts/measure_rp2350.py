@@ -89,7 +89,7 @@ def main():
             print(f"  {lbl:12s}: max [r9, #off] = {mx:4d} / 2048 B ({100*mx/2048:4.1f}%)")
 
     print("\n=== 2. Cortex-M33 DSP & Bit-Op Mnemonics (rp2350b_fc.asm) ===")
-    mns = ["smulwb", "smlawb", "smulwt", "smlawt", "pkhbt", "ssat", "rsb", "tst", "ubfx", "ldrsh"]
+    mns = ["smulwb", "smlawb", "smulwt", "smlawt", "pkhbt", "ssat", "usat", "rsb", "tst", "ubfx", "ldrsh"]
     counts = [f"{m}={len(re.findall(rf'^\s+{m}\b', fc_text, re.M))}" for m in mns]
     print("  " + "  ".join(counts))
 
@@ -100,8 +100,7 @@ def main():
         "core__render_voice_svf",
         "core__render_voice_mix",
         "core__reverb_process_24k",
-        "rp2350b_sdm__modulate_ch_u32_lo",
-        "rp2350b_sdm__modulate_ch_u32_hi",
+        "rp2350b_sdm__modulate_ch_u16_strided",
         "rp2350b_sdm__modulate_ch_u16",
         "rp2350b_fc_bus__core1_bus_loop",
     ]:
@@ -138,7 +137,8 @@ def main():
     for fn, bbs in [
         ("core__render_voice_block", ["bb45", "bb43"]),
         ("core__render_voice_svf", ["bb4", "bb5", "bb12", "bb17"]),
-        ("core__render_voice_mix", ["bb11", "bb12", "bb13", "bb15"]),
+        ("core__render_voice_mix", ["bb14", "bb15"]),
+        ("core__render_voice_mix", ["bb18", "bb19"]),
     ]:
         if fn in fc:
             tc = tr9 = 0
@@ -151,7 +151,7 @@ def main():
                     parts.append(f"{bb}:{nc}c({nr9}r9)")
             print(f"  {fn:34s}: ~{tc:3d} cyc/sample ({tr9:2d}r9) -> {tc*512:7d} cyc/block | {' '.join(parts)}")
 
-    for fn in ["rp2350b_sdm__modulate_ch_u32_lo", "rp2350b_sdm__modulate_ch_u32_hi", "rp2350b_sdm__modulate_ch_u16"]:
+    for fn in ["rp2350b_sdm__modulate_ch_u16_strided", "rp2350b_sdm__modulate_ch_u16"]:
         if fn in fc:
             # Sum all loop-body BBs (exclude entry, bb0..bb4)
             loop_bbs = [b for b in fc[fn] if b.startswith("bb") and int(b[2:]) >= 5]

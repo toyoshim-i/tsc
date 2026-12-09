@@ -1183,18 +1183,24 @@ fn render_voice_mix(
             for n in 0u32..len {
                 PREV_Y[n] = sat16(mul_shr16_i32(VOICE_OSC[n] as i32, p_gm));
             }
-        } else {
-            let has_send: bool = p_gs != 0i32;
+        } else if p_gs == 0i32 {
+            // Steady-state non-modulator without reverb send (no dead PREV_Y write)
             for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
                 let y: i16 = sat16(mul_shr16_i32(filt, p_gm));
-                PREV_Y[n] = y;
                 BUS_L[n] = BUS_L[n] +% mul_shr16_i32(filt, p_gl);
                 BUS_R[n] = BUS_R[n] +% mul_shr16_i32(filt, p_gr);
                 BUS_M[n] = BUS_M[n] +% (y as i32);
-                if has_send {
-                    BUS_S[n] = BUS_S[n] +% mul_shr16_i32(filt, p_gs);
-                }
+            }
+        } else {
+            // Steady-state non-modulator with reverb send (no dead PREV_Y write)
+            for n in 0u32..len {
+                let filt: i32 = VOICE_OSC[n] as i32;
+                let y: i16 = sat16(mul_shr16_i32(filt, p_gm));
+                BUS_L[n] = BUS_L[n] +% mul_shr16_i32(filt, p_gl);
+                BUS_R[n] = BUS_R[n] +% mul_shr16_i32(filt, p_gr);
+                BUS_M[n] = BUS_M[n] +% (y as i32);
+                BUS_S[n] = BUS_S[n] +% mul_shr16_i32(filt, p_gs);
             }
         }
     } else {
@@ -1203,8 +1209,9 @@ fn render_voice_mix(
             let n1: i32 = (n +% 1u32) as i32;
             let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
             let y: i16 = sat16(mul_shr16_i32(filt, gm_n));
-            PREV_Y[n] = y;
-            if !is_mod_voice {
+            if is_mod_voice {
+                PREV_Y[n] = y;
+            } else {
                 let gl_n: i32 = p_gl +% ((d_gl *% n1) >> 5i32);
                 let gr_n: i32 = p_gr +% ((d_gr *% n1) >> 5i32);
                 let gs_n: i32 = p_gs +% ((d_gs *% n1) >> 5i32);
@@ -1215,8 +1222,10 @@ fn render_voice_mix(
             }
         }
     }
-    for n in len..32u32 {
-        PREV_Y[n] = 0i16;
+    if is_mod_voice {
+        for n in len..32u32 {
+            PREV_Y[n] = 0i16;
+        }
     }
 }
 
