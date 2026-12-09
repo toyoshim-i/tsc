@@ -1,0 +1,162 @@
+# TSC-16 — Virtual Cartridge Expansion Sound Chip
+
+**TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, and a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`).
+
+The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`synth-aun/`) targeting RP2350 (ARM Cortex-M33) and macOS Apple Silicon (AArch64).
+
+---
+
+## Features
+
+- **16-Voice Integer DSP Core**: Fixed 48 kHz internal sample rate with 32-sample (1.5 kHz) control blocks for 100% bit-exact software/hardware matching.
+- **Per-Voice Synthesis**:
+  - PCM oscillator (signed 8-bit / 16-bit, loop & ping-pong, Q32.32 phase with 4-point Catmull-Rom interpolation) + built-in 32-bit xorshift noise generator (sample `255`).
+  - Adjacent-voice FM phase modulation chains (`voice n-1 → voice n`, up to ±4 cycles).
+  - TPT SVF filter (Off / LP / BP / HP / Notch) with resonance and key tracking.
+  - 3× 5-stage Time/Level envelope generators, 8 modulation routing slots, LFO, and portamento.
+- **Shared Effects & Memory**: Mono-in / stereo-out 24 kHz FDN reverb, 256 KiB PCM SRAM, 256-entry Sample Table, and 64-entry Patch Table.
+- **3-Channel Audio Output**: Left (`L`), Right (`R`), and Mono (`M`) — rendered via 1.2 MHz 2nd-order noise-shaping ΣΔ PWM on RP2350 hardware.
+- **VST3 / CLAP Plugin**: Single-instance 16-channel multi-timbral synth (`nih-plug` + `egui`) with rotary-knob UI, standalone `.tscpatch` / `.tscbank` authoring, WAV import/processing, automatic 256 KiB SRAM packing, and Chip ROM export.
+
+---
+
+## VST3 / CLAP Plugin: Build & Install
+
+The plugin crate (`crates/tsc-vst`) is pure Rust and does not require the `third_party/aun` submodule.
+
+### Prerequisites
+
+- [Rust toolchain](https://rustup.rs/) (stable, supporting Rust 2024 edition)
+- Platform C/C++ build tools (e.g., Xcode Command Line Tools on macOS, MSVC Build Tools on Windows, `build-essential` / system GUI libraries on Linux)
+
+### 1. Build the Plugin Bundles
+
+```bash
+git clone https://github.com/toyoshim-i/tsc.git
+cd tsc
+cargo run -p xtask -- bundle tsc-vst --release
+```
+
+On macOS, you can also build a universal (`aarch64` + `x86_64`) bundle if both Rust targets are installed:
+
+```bash
+cargo run -p xtask -- bundle-universal tsc-vst --release
+```
+
+This produces:
+
+- `target/bundled/tsc-vst.vst3`
+- `target/bundled/tsc-vst.clap`
+
+### 2. Install into Your DAW's Plugin Folder
+
+Copy the `.vst3` and/or `.clap` bundle into your OS plugin directory, then rescan plugins in your DAW.
+
+#### macOS
+
+```bash
+# User-level install (recommended)
+mkdir -p ~/Library/Audio/Plug-Ins/VST3 ~/Library/Audio/Plug-Ins/CLAP
+cp -R target/bundled/tsc-vst.vst3 ~/Library/Audio/Plug-Ins/VST3/
+cp -R target/bundled/tsc-vst.clap ~/Library/Audio/Plug-Ins/CLAP/
+```
+
+*(For system-wide installation, copy to `/Library/Audio/Plug-Ins/VST3/` and `/Library/Audio/Plug-Ins/CLAP/` instead.)*
+
+If macOS Gatekeeper flags the locally built bundle when loading in a DAW, clear extended attributes and ad-hoc sign it:
+
+```bash
+xattr -cr ~/Library/Audio/Plug-Ins/VST3/tsc-vst.vst3
+codesign --force --deep --sign - ~/Library/Audio/Plug-Ins/VST3/tsc-vst.vst3
+```
+
+#### Windows (PowerShell)
+
+```powershell
+# System-wide standard VST3 / CLAP folders (run as Administrator if needed)
+Copy-Item -Recurse -Force target\bundled\tsc-vst.vst3 "$env:CommonProgramFiles\VST3\"
+Copy-Item -Recurse -Force target\bundled\tsc-vst.clap "$env:CommonProgramFiles\CLAP\"
+```
+
+#### Linux
+
+```bash
+mkdir -p ~/.vst3 ~/.clap
+cp -r target/bundled/tsc-vst.vst3 ~/.vst3/
+cp -r target/bundled/tsc-vst.clap ~/.clap/
+```
+
+### 3. Using the Plugin
+
+- In your DAW, load **TSC-16 Cartridge Synth** (VST3 or CLAP).
+- Set your DAW project sample rate to **48 kHz** for bit-exact pass-through (other sample rates are supported via lightweight linear resampling).
+- Use the four top-bar views:
+  - **`PATCH`**: Edit oscillator, filter, LFO, FM modulator link, 5-stage EGs, and modulation slots.
+  - **`WAVEFORM`**: Import/export WAV files, configure loop/ping-pong points and tuning, resample, trim, normalize, and zero-cross snap.
+  - **`PATCH SET`**: Assemble up to 64 patches (`.tscbank`), inspect live 256 KiB SRAM packing, and export Chip ROM binaries.
+  - **`ROUTING`**: Configure per-MIDI-channel polyphony, FM 2-op voice pairs, and SFX voice reservations across the 16 hardware voices.
+
+See [docs/vst-spec.md](docs/vst-spec.md) for the full plugin and MIDI CC specification.
+
+---
+
+## Repository Structure
+
+| Path | Description |
+| --- | --- |
+| `crates/tsc-synth` | Bit-exact Rust reference implementation of the TSC-16 sound chip |
+| `crates/tsc-vst` | VST3 / CLAP DAW plugin (`nih-plug` + `nih_plug_egui`) |
+| `crates/tsc-synth-aun` | Rust FFI wrapper & bit-exact differential test harness for the Aun AArch64 core (macOS Apple Silicon) |
+| `synth-aun/` | Shared Aun sound core (`tables.aun`, `math.aun`, `core.aun`) and RP2350 / macOS targets |
+| `xtask/` | `nih_plug_xtask` bundler for building `.vst3` and `.clap` packages |
+| `third_party/aun` | Git submodule for the Aun compiler |
+| `docs/` | Hardware, chip, VST, and compiler specifications & reports |
+
+---
+
+## Building RP2350 Firmware (Aun)
+
+Initialize the Aun compiler submodule and build `aun-cli`:
+
+```bash
+git submodule update --init --recursive
+cargo build --release --manifest-path third_party/aun/Cargo.toml -p aun-cli
+```
+
+Build the UF2 firmware image for your target board:
+
+```bash
+# Raspberry Pi Pico 2 (RP2350A) USB-MIDI Evaluation Board
+third_party/aun/target/release/aun build --release synth-aun/pico2_eval.aun -o target/aun-pico2-eval
+
+# RP2350B Famicom Cartridge
+third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
+
+# RP2350B MSX Cartridge
+third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
+```
+
+To flash a Pico 2 evaluation board, hold **BOOTSEL** while plugging in USB and drag `target/aun-pico2-eval/pico2_eval.uf2` onto the `RP2350` drive.
+
+---
+
+## Running Tests
+
+```bash
+# Cross-platform Rust core & VST unit tests
+cargo test -p tsc-synth -p tsc-vst
+
+# Bit-exact differential test: Rust reference vs. Aun AArch64 core (macOS Apple Silicon; requires submodule)
+cargo test -p tsc-synth-aun
+```
+
+---
+
+## Documentation
+
+- [Chip Core Specification](docs/chip-spec.md) — Registers (`+$000..=+$1FF`), sample/patch formats, and integer DSP pipeline
+- [VST3 / CLAP Plugin Specification](docs/vst-spec.md) — Data model (`.tscpatch` / `.tscbank`), SRAM packer, MIDI mapping, and GUI
+- [Pico 2 USB-MIDI Evaluation Board](docs/pico2-eval-spec.md) — Breadboard RC LPF circuit, USB-MIDI / SysEx protocol, and flashing
+- [Famicom Cartridge Hardware & Firmware](docs/fc-cartridge-spec.md) — RP2350B pinout, level shifting, bus interface, and dual-core layout
+- [MSX Cartridge Hardware & Firmware](docs/msx-cartridge-spec.md) — ASCII8 upward-compatible mapper, `/WAIT` timing, and `SOUNDIN` mixing
+- [Aun Compiler Port & Codegen Report](docs/aun-report.md) — Footprint, cycle budgets, and compiler verification results
