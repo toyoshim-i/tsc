@@ -87,7 +87,7 @@ def main():
 
     print("\n=== 2. Cortex-M33 DSP & Bit-Op Mnemonics (rp2350b_fc.asm) ===")
     mns = ["smulwb", "smlawb", "smulwt", "smlawt", "pkhbt", "ssat", "rsb", "tst", "ubfx", "ldrsh"]
-    counts = [f"{m}={len(re.findall(rf'^\\s+{m}\\b', fc_text, re.M))}" for m in mns]
+    counts = [f"{m}={len(re.findall(rf'^\s+{m}\b', fc_text, re.M))}" for m in mns]
     print("  " + "  ".join(counts))
 
     print("\n=== 3. Hot Function Totals (rp2350b_fc.asm) ===")
