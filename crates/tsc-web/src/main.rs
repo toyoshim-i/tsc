@@ -285,59 +285,48 @@ mod web_app {
             });
         }
 
-        fn draw_web_piano_bar(&mut self, ctx: &egui::Context) {
-            egui::TopBottomPanel::bottom("tsc_web_bar")
-                .exact_height(52.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(24, 27, 32))
-                        .inner_margin(egui::Margin::symmetric(10, 4)),
+        fn draw_web_controls(&mut self, ui: &mut egui::Ui) {
+            let running = audio_is_running();
+            let sr = audio_sample_rate() as u32;
+            let audio_btn = if running {
+                egui::Button::new(
+                    egui::RichText::new(format!("Audio ON ({sr} Hz)"))
+                        .color(egui::Color32::WHITE),
                 )
-                .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        let running = audio_is_running();
-                        let sr = audio_sample_rate() as u32;
-                        let audio_btn = if running {
-                            egui::Button::new(
-                                egui::RichText::new(format!("Audio ON ({sr} Hz)"))
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(35, 110, 75))
-                        } else {
-                            egui::Button::new(
-                                egui::RichText::new("▶ Start Audio").color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(79, 143, 247))
-                        };
-                        if ui.add(audio_btn).clicked() {
-                            audio_start();
-                        }
-                        let err = audio_error();
-                        if !err.is_empty() {
-                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
-                        }
+                .fill(egui::Color32::from_rgb(35, 110, 75))
+            } else {
+                egui::Button::new(
+                    egui::RichText::new("▶ Start Audio").color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(79, 143, 247))
+            };
+            if ui.add(audio_btn).clicked() {
+                audio_start();
+            }
+            let err = audio_error();
+            if !err.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            }
 
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(midi_status())
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 156, 170)),
-                        );
+            ui.separator();
+            ui.label(
+                egui::RichText::new(midi_status())
+                    .small()
+                    .color(egui::Color32::from_rgb(148, 156, 170)),
+            );
 
-                        ui.separator();
-                        ui.label(egui::RichText::new("Oct").small());
-                        if ui.small_button("−").clicked() {
-                            self.base_octave = (self.base_octave - 1).clamp(1, 7);
-                        }
-                        ui.label(format!("C{}", self.base_octave));
-                        if ui.small_button("+").clicked() {
-                            self.base_octave = (self.base_octave + 1).clamp(1, 7);
-                        }
+            ui.separator();
+            ui.label(egui::RichText::new("Oct").small());
+            if ui.small_button("−").clicked() {
+                self.base_octave = (self.base_octave - 1).clamp(1, 7);
+            }
+            ui.label(format!("C{}", self.base_octave));
+            if ui.small_button("+").clicked() {
+                self.base_octave = (self.base_octave + 1).clamp(1, 7);
+            }
 
-                        ui.separator();
-                        self.draw_mini_piano(ui);
-                    });
-                });
+            ui.separator();
+            self.draw_mini_piano(ui);
         }
 
         fn draw_mini_piano(&mut self, ui: &mut egui::Ui) {
@@ -463,9 +452,12 @@ mod web_app {
             self.process_web_midi();
             self.handle_computer_keyboard(ctx);
 
-            // Render bottom web control/piano bar first so CentralPanel sits above it
-            self.draw_web_piano_bar(ctx);
-            gui::draw_gui(ctx, &self.shared, &mut self.ui_state);
+            let shared = self.shared.clone();
+            let mut ui_state = std::mem::take(&mut self.ui_state);
+            gui::draw_gui_with_bottom_left(ctx, &shared, &mut ui_state, |ui| {
+                self.draw_web_controls(ui);
+            });
+            self.ui_state = ui_state;
 
             if let Some(req) = self.ui_state.pending_file_req.take() {
                 self.dispatch_file_request(req);

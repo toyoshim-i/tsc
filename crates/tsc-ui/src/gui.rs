@@ -13,7 +13,6 @@ use tsc_synth::{PATCH_COUNT, PCM_SIZE};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
     Patch,
-    Waveform,
     PatchSet,
     Routing,
 }
@@ -375,7 +374,80 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+/// True workspace pane tab: flush to the bottom edge of the header strip,
+/// with a top accent indicator and seamless surface connection when active.
+fn pane_tab(ui: &mut egui::Ui, selected: bool, title: &str) -> egui::Response {
+    let text_col = if selected {
+        Color32::WHITE
+    } else {
+        MUTED_COL
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_string(), FontId::proportional(11.5), text_col);
+    let tab_w = (galley.size().x + 28.0).max(88.0);
+    let tab_h = 30.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, tab_h), Sense::click());
+    let p = ui.painter();
+
+    let radius = CornerRadius {
+        nw: 5,
+        ne: 5,
+        sw: 0,
+        se: 0,
+    };
+    if selected {
+        p.rect_filled(rect, radius, PANEL_BG);
+        // Side + top border (open at bottom to merge into toolbar below)
+        p.line_segment(
+            [Pos2::new(rect.left(), rect.top() + 2.0), rect.left_bottom()],
+            Stroke::new(1.0_f32, BORDER_COL),
+        );
+        p.line_segment(
+            [Pos2::new(rect.right(), rect.top() + 2.0), rect.right_bottom()],
+            Stroke::new(1.0_f32, BORDER_COL),
+        );
+        // Top accent bar
+        p.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.5)),
+            CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            ACCENT,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, radius, Color32::from_rgb(32, 36, 44));
+    }
+
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5 + 1.0,
+    );
+    let draw_col = if selected || resp.hovered() {
+        Color32::WHITE
+    } else {
+        MUTED_COL
+    };
+    p.galley(text_pos, galley.clone(), draw_col);
+    if selected {
+        p.galley(text_pos + Vec2::new(0.7, 0.0), galley, draw_col);
+    }
+    resp
+}
+
 pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state: &mut UiState) {
+    draw_gui_with_bottom_left(ctx, shared, ui_state, |_| {});
+}
+
+pub fn draw_gui_with_bottom_left(
+    ctx: &egui::Context,
+    shared: &Arc<Mutex<SharedState>>,
+    ui_state: &mut UiState,
+    bottom_left: impl FnOnce(&mut egui::Ui),
+) {
     apply_theme(ctx);
     let Ok(mut st) = shared.lock() else {
         return;
@@ -393,116 +465,82 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
         need_repack = true;
     }
 
-    // ---- TOP BAR ----
-    egui::TopBottomPanel::top("top_bar")
+    // ---- GLOBAL HEADER: BRAND + 4 WORKSPACE PANE TABS (CLEAN SINGLE STRIP) ----
+    egui::TopBottomPanel::top("nav_bar")
+        .exact_height(38.0)
         .frame(
             egui::Frame::NONE
-                .fill(PANEL_BG)
-                .stroke(Stroke::new(1.0_f32, BORDER_COL))
-                .inner_margin(egui::Margin::symmetric(10, 6)),
+                .fill(Color32::from_rgb(19, 21, 26))
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 6,
+                    bottom: 0,
+                }),
         )
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                // Brand + Nav
+            let panel_rect = ui.max_rect();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(panel_rect.left() - 12.0, panel_rect.bottom()),
+                    Pos2::new(panel_rect.right() + 12.0, panel_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, BORDER_COL),
+            );
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 egui::Frame::NONE
                     .fill(ACCENT)
                     .corner_radius(CornerRadius::same(4))
-                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .outer_margin(egui::Margin {
+                        left: 0,
+                        right: 10,
+                        top: 2,
+                        bottom: 4,
+                    })
                     .show(ui, |ui| {
-                        bold_mono_label(ui, "TSC-16", 12.5, Color32::WHITE);
+                        bold_mono_label(ui, "TSC-16", 12.0, Color32::WHITE);
                     });
 
-                ui.add_space(4.0);
                 for (tab, title) in [
                     (ViewTab::Patch, "PATCH"),
-                    (ViewTab::Waveform, "WAVEFORM"),
                     (ViewTab::PatchSet, "PATCH SET"),
                     (ViewTab::Routing, "ROUTING"),
                 ] {
-                    if pill_btn(ui, ui_state.tab == tab, title).clicked() {
+                    if pane_tab(ui, ui_state.tab == tab, title).clicked() {
                         ui_state.tab = tab;
                     }
                 }
+            });
+        });
 
-                ui.separator();
-
-                // Active standalone patch selector
-                if ui.button("◀").clicked() {
-                    ui_state.active_patch = (ui_state.active_patch + PATCH_COUNT - 1) % PATCH_COUNT;
-                }
-                let cur_name = st.bank.patches[ui_state.active_patch]
-                    .as_ref()
-                    .map(|p| format!("{:02}: {}", ui_state.active_patch, p.name))
-                    .unwrap_or_else(|| format!("{:02}: (Empty)", ui_state.active_patch));
-                egui::ComboBox::from_id_salt("active_patch_cb")
-                    .selected_text(cur_name)
-                    .width(145.0)
-                    .show_ui(ui, |ui| {
-                        for i in 0..PATCH_COUNT {
-                            let lbl = st.bank.patches[i]
-                                .as_ref()
-                                .map(|p| format!("{:02}: {}", i, p.name))
-                                .unwrap_or_else(|| format!("{:02}: —", i));
-                            if ui.selectable_value(&mut ui_state.active_patch, i, lbl).clicked() {}
-                        }
-                    });
-                if ui.button("▶").clicked() {
-                    ui_state.active_patch = (ui_state.active_patch + 1) % PATCH_COUNT;
-                }
-
-                if ui.button("Load").clicked() {
-                    ui_state.pending_file_req = Some(FileRequest::LoadPatch {
-                        slot: ui_state.active_patch,
-                    });
-                }
-                if ui.button("Save").clicked() {
-                    if let Some(patch) = &st.bank.patches[ui_state.active_patch] {
-                        match serde_json::to_string_pretty(patch) {
-                            Ok(json) => {
-                                ui_state.pending_file_req = Some(FileRequest::SavePatch {
-                                    filename: format!("{}.tscpatch", patch.name),
-                                    json,
-                                });
-                            }
-                            Err(e) => ui_state.status = format!("Save failed: {e}"),
-                        }
-                    }
-                }
-                if ui.button("Init").clicked() {
-                    st.bank.patches[ui_state.active_patch] =
-                        Some(StandalonePatch::default_sine(&format!(
-                            "Init {:02}",
-                            ui_state.active_patch
-                        )));
-                    ui_state.status = format!("Initialized patch {:02}", ui_state.active_patch);
-                    need_repack = true;
-                }
-                ui.menu_button("Presets", |ui| {
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for (pi, fp) in crate::presets::factory_patches().into_iter().enumerate() {
-                            if ui.button(format!("{pi:02}: {}", fp.name)).clicked() {
-                                ui_state.status = format!(
-                                    "Loaded preset '{}' into slot {:02}",
-                                    fp.name, ui_state.active_patch
-                                );
-                                st.bank.patches[ui_state.active_patch] = Some(fp);
-                                need_repack = true;
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                });
+    // ---- BOTTOM GLOBAL BAR: HOST/KEYBOARD CONTROLS (LEFT) | MASTER & REVERB KNOBS (RIGHT) ----
+    egui::TopBottomPanel::bottom("global_output_bar")
+        .exact_height(64.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(24, 27, 32))
+                .stroke(Stroke::new(1.0_f32, BORDER_COL))
+                .inner_margin(egui::Margin::symmetric(12, 4)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                bottom_left(ui);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
                     let mut pre = st.bank.rev_predly as i32;
-                    if rotary_knob(ui, "PRE", &mut pre, 0, 100, 16, 32.0, false, |v| {
+                    if rotary_knob(ui, "PRE", &mut pre, 0, 100, 16, 30.0, false, |v| {
                         format!("{v}ms")
                     }) {
                         st.bank.rev_predly = pre as u8;
                         need_routing = true;
                     }
                     let mut damp = st.bank.rev_damp as i32;
-                    if rotary_knob(ui, "DAMP", &mut damp, 0, 127, 32, 32.0, false, |v| {
+                    if rotary_knob(ui, "DAMP", &mut damp, 0, 127, 32, 30.0, false, |v| {
                         let fc = 12000.0 * 2.0f32.powf(-(v as f32) / 24.0);
                         if fc >= 1000.0 {
                             format!("{:.1}k", fc / 1000.0)
@@ -514,14 +552,14 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
                         need_routing = true;
                     }
                     let mut rtime = st.bank.rev_time as i32;
-                    if rotary_knob(ui, "TIME", &mut rtime, 0, 127, 64, 32.0, false, |v| {
+                    if rotary_knob(ui, "TIME", &mut rtime, 0, 127, 64, 30.0, false, |v| {
                         format!("{:.1}s", 0.2 * 2.0f32.powf((v as f32) / 24.0))
                     }) {
                         st.bank.rev_time = rtime as u8;
                         need_routing = true;
                     }
                     let mut rlvl = st.bank.rev_level as i32;
-                    if rotary_knob(ui, "REV", &mut rlvl, 0, 127, 72, 32.0, false, |v| {
+                    if rotary_knob(ui, "REV", &mut rlvl, 0, 127, 72, 30.0, false, |v| {
                         if v == 0 {
                             "OFF".to_string()
                         } else {
@@ -531,8 +569,11 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
                         st.bank.rev_level = rlvl as u8;
                         need_routing = true;
                     }
+
+                    ui.separator();
+
                     let mut mvol = st.bank.master_vol as i32;
-                    if rotary_knob(ui, "MASTER", &mut mvol, 0, 127, 127, 32.0, false, |v| {
+                    if rotary_knob(ui, "MASTER", &mut mvol, 0, 127, 127, 30.0, false, |v| {
                         if v == 0 {
                             "-inf".to_string()
                         } else {
@@ -546,42 +587,11 @@ pub fn draw_gui(ctx: &egui::Context, shared: &Arc<Mutex<SharedState>>, ui_state:
             });
         });
 
-    // ---- DEDICATED BOTTOM STATUS BAR ----
-    egui::TopBottomPanel::bottom("status_bar")
-        .frame(
-            egui::Frame::NONE
-                .fill(PANEL_BG)
-                .stroke(Stroke::new(1.0_f32, BORDER_COL))
-                .inner_margin(egui::Margin::symmetric(10, 4)),
-        )
-        .show(ctx, |ui| {
-            let (_, used_voices) = st.bank.compute_voice_ranges();
-            let used_kb = st.packed.used_pcm_bytes as f32 / 1024.0;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&ui_state.status).monospace().color(MUTED_COL));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let sram_col = if st.packed.overflow_pcm || st.packed.overflow_samples {
-                        Color32::from_rgb(248, 113, 113)
-                    } else {
-                        MUTED_COL
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "VOICES {used_voices}/16 · PCM {used_kb:.1}/256.0 KB"
-                        ))
-                        .monospace()
-                        .color(sram_col),
-                    );
-                });
-            });
-        });
-
     // ---- CENTRAL VIEW ----
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(Color32::from_rgb(22, 24, 29)).inner_margin(10.0))
+        .frame(egui::Frame::NONE.fill(Color32::from_rgb(22, 24, 29)).inner_margin(8.0))
         .show(ctx, |ui| match ui_state.tab {
             ViewTab::Patch => draw_patch_view(ui, &mut st, ui_state, &mut need_repack),
-            ViewTab::Waveform => draw_waveform_view(ui, &mut st, ui_state, &mut need_repack),
             ViewTab::PatchSet => {
                 draw_patch_set_view(ui, &mut st, ui_state, &mut need_repack, &mut need_routing)
             }
@@ -601,404 +611,1020 @@ fn draw_patch_view(
     ui_state: &mut UiState,
     need_repack: &mut bool,
 ) {
+    // Row 0: Patch Selector & Name Bar
+    egui::Frame::NONE
+        .fill(PANEL_BG)
+        .stroke(Stroke::new(1.0_f32, BORDER_COL))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "PATCH");
+                if ui.button("◀").clicked() {
+                    ui_state.active_patch = (ui_state.active_patch + PATCH_COUNT - 1) % PATCH_COUNT;
+                }
+                let cur_name = st.bank.patches[ui_state.active_patch]
+                    .as_ref()
+                    .map(|p| format!("{:02}: {}", ui_state.active_patch, p.name))
+                    .unwrap_or_else(|| format!("{:02}: (Empty)", ui_state.active_patch));
+                egui::ComboBox::from_id_salt("active_patch_cb")
+                    .selected_text(cur_name)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for i in 0..PATCH_COUNT {
+                            let lbl = st.bank.patches[i]
+                                .as_ref()
+                                .map(|p| format!("{:02}: {}", i, p.name))
+                                .unwrap_or_else(|| format!("{:02}: —", i));
+                            if ui.selectable_value(&mut ui_state.active_patch, i, lbl).clicked() {}
+                        }
+                    });
+                if ui.button("▶").clicked() {
+                    ui_state.active_patch = (ui_state.active_patch + 1) % PATCH_COUNT;
+                }
+
+                ui.separator();
+                ui.label(egui::RichText::new("Name").size(10.5).color(MUTED_COL));
+                if let Some(patch) = st.bank.patches[ui_state.active_patch].as_mut() {
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut patch.name).desired_width(140.0))
+                        .changed()
+                    {
+                        *need_repack = true;
+                    }
+                }
+
+                ui.menu_button("Presets", |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (pi, fp) in crate::presets::factory_patches().into_iter().enumerate() {
+                            if ui.button(format!("{pi:02}: {}", fp.name)).clicked() {
+                                ui_state.status = format!(
+                                    "Loaded preset '{}' into slot {:02}",
+                                    fp.name, ui_state.active_patch
+                                );
+                                st.bank.patches[ui_state.active_patch] = Some(fp);
+                                *need_repack = true;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Init").clicked() {
+                        st.bank.patches[ui_state.active_patch] =
+                            Some(StandalonePatch::default_sine(&format!(
+                                "Init {:02}",
+                                ui_state.active_patch
+                            )));
+                        ui_state.status =
+                            format!("Initialized patch {:02}", ui_state.active_patch);
+                        *need_repack = true;
+                    }
+                    if ui.button("Save .tscpatch").clicked() {
+                        if let Some(patch) = &st.bank.patches[ui_state.active_patch] {
+                            match serde_json::to_string_pretty(patch) {
+                                Ok(json) => {
+                                    ui_state.pending_file_req = Some(FileRequest::SavePatch {
+                                        filename: format!("{}.tscpatch", patch.name),
+                                        json,
+                                    });
+                                }
+                                Err(e) => ui_state.status = format!("Save failed: {e}"),
+                            }
+                        }
+                    }
+                    if ui.button("Load .tscpatch").clicked() {
+                        ui_state.pending_file_req = Some(FileRequest::LoadPatch {
+                            slot: ui_state.active_patch,
+                        });
+                    }
+                });
+            });
+        });
+
+    ui.add_space(6.0);
+
     let Some(patch) = st.bank.patches[ui_state.active_patch].as_mut() else {
         return;
     };
 
-    // Row 1: OSC / FILTER / LFO / FM
-    ui.columns(4, |cols| {
-        // Col 0: OSC / SAMPLE
-        module_frame().show(&mut cols[0], |ui| {
-            ui.set_min_height(176.0);
-            ui.horizontal(|ui| {
-                section_title(ui, "OSC / SAMPLE");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Wave").clicked() {
-                        ui_state.tab = ViewTab::Waveform;
-                    }
-                    if ui.checkbox(&mut patch.use_noise, "Noise").changed() {
-                        *need_repack = true;
-                    }
-                });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut patch.name)
-                            .desired_width(ui.available_width()),
-                    )
-                    .changed()
-                {
-                    *need_repack = true;
-                }
-            });
-            let info = if patch.use_noise {
-                "Built-in Noise (255)".to_string()
-            } else if let Some(s) = &patch.sample {
-                format!(
-                    "{} · {}b · {:.1}KB",
-                    s.name,
-                    if s.is_16bit { 16 } else { 8 },
-                    s.pcm.len() as f32 / 1024.0
-                )
-            } else {
-                "(No Sample)".to_string()
-            };
-            ui.label(egui::RichText::new(info).size(10.0).monospace().color(MUTED_COL));
+    let total_w = ui.available_width();
+    let total_h = ui.available_height();
+    let gap = 8.0;
 
-            ui.horizontal(|ui| {
-                let mut lvl = patch.params.level as i32;
-                if rotary_knob(ui, "LEVEL", &mut lvl, 0, 127, 8, 38.0, false, |v| {
-                    format!("-{:.1}", v as f32 * 0.75)
-                }) {
-                    patch.params.level = lvl as u8;
-                    *need_repack = true;
-                }
-                let mut pan = patch.params.pan as i32;
-                if rotary_knob(ui, "PAN", &mut pan, -64, 63, 0, 38.0, true, |v| {
-                    if v == 0 {
-                        "C".to_string()
-                    } else if v < 0 {
-                        format!("L{}", -v)
-                    } else {
-                        format!("R{v}")
-                    }
-                }) {
-                    patch.params.pan = pan as i8;
-                    *need_repack = true;
-                }
-                let mut send = patch.params.send as i32;
-                if rotary_knob(ui, "SEND", &mut send, 0, 127, 32, 38.0, false, |v| {
-                    v.to_string()
-                }) {
-                    patch.params.send = send as u8;
-                    *need_repack = true;
-                }
-                let mut porta = patch.params.porta_time as i32;
-                if rotary_knob(ui, "PORTA", &mut porta, 0, 127, 0, 38.0, false, |v| {
-                    v.to_string()
-                }) {
-                    patch.params.porta_time = porta as u8;
-                    *need_repack = true;
-                }
-            });
-            let mut leg = (patch.params.porta_mode & 1) != 0;
-            if ui.checkbox(&mut leg, "Legato").changed() {
-                patch.params.porta_mode = if leg { 1 } else { 0 };
-                *need_repack = true;
-            }
-        });
+    // ---- ROW 1: OSC / WAVEFORM (takes all remaining width) | Right stack sized tightly to FILTER(3 knobs) + FM ----
+    let row1_h = ((total_h - gap) * 0.505).floor().max(248.0);
+    let row2_h = (total_h - gap - row1_h).max(244.0);
+    let w_flt = 176.0_f32; // Exact width for 3 knobs (3*44 + 2*8 + 20 padding)
+    let w_fm = 178.0_f32;
+    let w_right = w_flt + gap + w_fm; // 362 px
+    let w_osc = (total_w - gap - w_right).max(480.0);
+    let sub_h = ((row1_h - gap) * 0.5).floor();
 
-        // Col 1: FILTER (SVF)
-        module_frame().show(&mut cols[1], |ui| {
-            ui.set_min_height(176.0);
-            section_title(ui, "FILTER (SVF)");
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (m, lbl) in [(0, "OFF"), (1, "LP"), (2, "BP"), (3, "HP"), (4, "NT")] {
-                    if pill_btn(ui, patch.params.filter_mode == m, lbl).clicked() {
-                        patch.params.filter_mode = m;
-                        *need_repack = true;
-                    }
-                }
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.0;
-                ui.add_space(14.0);
-                let mut cut = (patch.params.filter_cutoff >> 8) as i32;
-                if rotary_knob(ui, "CUTOFF", &mut cut, 0, 135, 100, 42.0, false, |v| {
-                    format!("{:.0}Hz", 440.0 * 2.0f32.powf((v as f32 - 69.0) / 12.0))
-                }) {
-                    patch.params.filter_cutoff = (cut as u16) << 8;
-                    *need_repack = true;
-                }
-                let mut reso = patch.params.filter_reso as i32;
-                if rotary_knob(ui, "RESO", &mut reso, 0, 127, 0, 42.0, false, |v| {
-                    format!("Q{:.1}", 0.5 * 40.0f32.powf(v as f32 / 127.0))
-                }) {
-                    patch.params.filter_reso = reso as u8;
-                    *need_repack = true;
-                }
-                let mut kt = patch.params.filter_keytrack as i32;
-                if rotary_knob(ui, "KEYTRK", &mut kt, -128, 127, 0, 42.0, true, |v| {
-                    format!("{}%", (v * 100) / 64)
-                }) {
-                    patch.params.filter_keytrack = kt as i8;
-                    *need_repack = true;
-                }
-            });
-        });
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
 
-        // Col 2: LFO
-        module_frame().show(&mut cols[2], |ui| {
-            ui.set_min_height(176.0);
-            ui.horizontal(|ui| {
-                section_title(ui, "LFO");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut a_on = (patch.params.lfo_mode & (1 << 5)) != 0;
-                    let mut p_on = (patch.params.lfo_mode & (1 << 4)) != 0;
-                    let mut sync = (patch.params.lfo_mode & (1 << 3)) != 0;
-                    if ui.checkbox(&mut a_on, "A").changed()
-                        | ui.checkbox(&mut p_on, "P").changed()
-                        | ui.checkbox(&mut sync, "Sync").changed()
-                    {
-                        patch.params.lfo_mode = (patch.params.lfo_mode & 0x07)
-                            | if sync { 1 << 3 } else { 0 }
-                            | if p_on { 1 << 4 } else { 0 }
-                            | if a_on { 1 << 5 } else { 0 };
-                        *need_repack = true;
-                    }
-                });
-            });
-            ui.separator();
-            let waves = ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "S&H"];
-            let mut wf = (patch.params.lfo_mode & 0x07).min(5) as usize;
-            egui::ComboBox::from_id_salt("lfo_wave_cb")
-                .selected_text(waves[wf])
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (i, w) in waves.iter().enumerate() {
-                        if ui.selectable_value(&mut wf, i, *w).changed() {
-                            patch.params.lfo_mode = (patch.params.lfo_mode & !0x07) | (wf as u8);
+        // LEFT: OSC / WAVEFORM (Hero canvas + format/DSP strip + 9 knobs)
+        ui.allocate_ui_with_layout(
+            Vec2::new(w_osc, row1_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                module_frame().show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(w_osc - 20.0, row1_h - 20.0));
+                    ui.horizontal(|ui| {
+                        section_title(ui, "OSC / WAVEFORM");
+                        if ui.checkbox(&mut patch.use_noise, "Noise").changed() {
                             *need_repack = true;
                         }
-                    }
-                });
-            ui.horizontal(|ui| {
-                let mut rate = patch.params.lfo_rate as i32;
-                if rotary_knob(ui, "RATE", &mut rate, 0, 127, 84, 36.0, false, |v| {
-                    format!("{:.1}Hz", 0.03 * 2.0f32.powf(v as f32 / 12.0))
-                }) {
-                    patch.params.lfo_rate = rate as u8;
-                    *need_repack = true;
-                }
-                let mut amp = patch.params.lfo_amp as i32;
-                if rotary_knob(ui, "AMP", &mut amp, 0, 127, 0, 36.0, false, |v| {
-                    v.to_string()
-                }) {
-                    patch.params.lfo_amp = amp as u8;
-                    *need_repack = true;
-                }
-                let mut pd = patch.params.lfo_pitch_depth as i32;
-                if rotary_knob(ui, "P.DEP", &mut pd, 0, 127, 8, 36.0, false, |v| {
-                    v.to_string()
-                }) {
-                    patch.params.lfo_pitch_depth = pd as u8;
-                    *need_repack = true;
-                }
-                let mut ad = patch.params.lfo_amp_depth as i32;
-                if rotary_knob(ui, "A.DEP", &mut ad, 0, 127, 0, 36.0, false, |v| {
-                    v.to_string()
-                }) {
-                    patch.params.lfo_amp_depth = ad as u8;
-                    *need_repack = true;
-                }
-            });
-        });
+                        let mut leg = (patch.params.porta_mode & 1) != 0;
+                        if ui.checkbox(&mut leg, "Legato").changed() {
+                            patch.params.porta_mode = if leg { 1 } else { 0 };
+                            *need_repack = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let prev_lbl = if ui_state.previewing { "■ Stop" } else { "▶ Play" };
+                            if ui.button(prev_lbl).clicked() {
+                                ui_state.previewing = !ui_state.previewing;
+                                st.preview_cmd =
+                                    Some((ui_state.active_patch as u8, ui_state.previewing));
+                            }
+                            if ui.button("Export").clicked() {
+                                if let Some(s) = &patch.sample {
+                                    match wav::export_wav_bytes(s) {
+                                        Ok(bytes) => {
+                                            ui_state.pending_file_req =
+                                                Some(FileRequest::ExportWav {
+                                                    filename: format!("{}.wav", s.name),
+                                                    bytes,
+                                                });
+                                        }
+                                        Err(e) => ui_state.status = e,
+                                    }
+                                }
+                            }
+                            if ui.button("Import").clicked() {
+                                ui_state.pending_file_req = Some(FileRequest::ImportWav {
+                                    slot: ui_state.active_patch,
+                                });
+                            }
+                            ui.menu_button("Built-in", |ui| {
+                                for (name, gen_fn) in crate::presets::builtin_waveforms() {
+                                    if ui.button(name).clicked() {
+                                        patch.sample = Some(gen_fn());
+                                        patch.use_noise = false;
+                                        *need_repack = true;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.separator();
 
-        // Col 3: FM MODULATOR PAIRING
-        module_frame().show(&mut cols[3], |ui| {
-            ui.set_min_height(176.0);
-            section_title(ui, "FM MOD PAIR");
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Mod");
-                let mut mp = patch.fm_pair.mod_patch as usize;
-                egui::ComboBox::from_id_salt("fm_mod_cb")
-                    .selected_text(format!("P{:02}", mp))
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for i in 0..PATCH_COUNT {
-                            if ui
-                                .selectable_value(&mut mp, i, format!("P{:02}", i))
-                                .changed()
-                            {
-                                patch.fm_pair.mod_patch = mp as u8;
+                    // Hero waveform canvas (takes all freed vertical space!)
+                    let wave_h = (row1_h - 146.0).max(88.0);
+                    draw_inline_waveform_canvas(ui, patch.sample.as_ref(), patch.use_noise, wave_h);
+
+                    // Compact format & DSP strip
+                    if !patch.use_noise {
+                        if let Some(sample) = patch.sample.as_mut() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui.checkbox(&mut sample.loop_enabled, "Loop").changed()
+                                    | ui.checkbox(&mut sample.ping_pong, "PP").changed()
+                                {
+                                    *need_repack = true;
+                                }
+                                ui.separator();
+                                if pill_btn(ui, sample.is_16bit, "16b").clicked() && !sample.is_16bit
+                                {
+                                    wav::convert_bit_depth(sample, true);
+                                    *need_repack = true;
+                                }
+                                if pill_btn(ui, !sample.is_16bit, "8b").clicked() && sample.is_16bit
+                                {
+                                    wav::convert_bit_depth(sample, false);
+                                    *need_repack = true;
+                                }
+                                ui.separator();
+                                for sr in [48_000u32, 32_000, 24_000, 16_000, 12_000] {
+                                    if pill_btn(
+                                        ui,
+                                        sample.source_rate == sr,
+                                        &format!("{}k", sr / 1000),
+                                    )
+                                    .clicked()
+                                    {
+                                        wav::resample(sample, sr);
+                                        *need_repack = true;
+                                    }
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if ui.small_button("0-X").clicked() {
+                                            wav::snap_loops_to_zero_crossing(sample);
+                                            *need_repack = true;
+                                        }
+                                        if ui.small_button("DC").clicked() {
+                                            wav::remove_dc(sample);
+                                            *need_repack = true;
+                                        }
+                                        if ui.small_button("Norm").clicked() {
+                                            wav::normalize(sample);
+                                            *need_repack = true;
+                                        }
+                                        if ui.small_button("Trim").clicked() {
+                                            wav::trim_to_markers(sample);
+                                            *need_repack = true;
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+
+                    // Combined OSC + Sample Tuning knobs (fixed tight intra-group gap, clear inter-group gap)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut lvl = patch.params.level as i32;
+                        if rotary_knob(ui, "LEVEL", &mut lvl, 0, 127, 8, 30.0, false, |v| {
+                            format!("-{:.1}", v as f32 * 0.75)
+                        }) {
+                            patch.params.level = lvl as u8;
+                            *need_repack = true;
+                        }
+                        let mut pan = patch.params.pan as i32;
+                        if rotary_knob(ui, "PAN", &mut pan, -64, 63, 0, 30.0, true, |v| {
+                            if v == 0 {
+                                "C".to_string()
+                            } else if v < 0 {
+                                format!("L{}", -v)
+                            } else {
+                                format!("R{v}")
+                            }
+                        }) {
+                            patch.params.pan = pan as i8;
+                            *need_repack = true;
+                        }
+                        let mut send = patch.params.send as i32;
+                        if rotary_knob(ui, "SEND", &mut send, 0, 127, 32, 30.0, false, |v| {
+                            v.to_string()
+                        }) {
+                            patch.params.send = send as u8;
+                            *need_repack = true;
+                        }
+                        let mut porta = patch.params.porta_time as i32;
+                        if rotary_knob(ui, "PORTA", &mut porta, 0, 127, 0, 30.0, false, |v| {
+                            v.to_string()
+                        }) {
+                            patch.params.porta_time = porta as u8;
+                            *need_repack = true;
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        if !patch.use_noise {
+                            if let Some(sample) = patch.sample.as_mut() {
+                                let max_smpl = sample.sample_count().max(1) as i32;
+                                let mut s = sample.start as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "START",
+                                    &mut s,
+                                    0,
+                                    max_smpl - 1,
+                                    0,
+                                    30.0,
+                                    false,
+                                    |v| v.to_string(),
+                                ) {
+                                    sample.start = s as u32;
+                                    *need_repack = true;
+                                }
+                                let mut ls = sample.loop_start as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "LOOP S",
+                                    &mut ls,
+                                    0,
+                                    max_smpl - 1,
+                                    0,
+                                    30.0,
+                                    false,
+                                    |v| v.to_string(),
+                                ) {
+                                    sample.loop_start = ls as u32;
+                                    *need_repack = true;
+                                }
+                                let mut le = sample.loop_end as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "LOOP E",
+                                    &mut le,
+                                    1,
+                                    max_smpl,
+                                    max_smpl,
+                                    30.0,
+                                    false,
+                                    |v| v.to_string(),
+                                ) {
+                                    sample.loop_end = le as u32;
+                                    *need_repack = true;
+                                }
+                                let mut root = sample.root_note as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "ROOT",
+                                    &mut root,
+                                    0,
+                                    127,
+                                    69,
+                                    30.0,
+                                    false,
+                                    |v| format!("N{v}"),
+                                ) {
+                                    sample.root_note = root as u8;
+                                    *need_repack = true;
+                                }
+                                let mut fine = sample.fine_cents as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "FINE",
+                                    &mut fine,
+                                    -100,
+                                    100,
+                                    0,
+                                    30.0,
+                                    true,
+                                    |v| format!("{v:+}c"),
+                                ) {
+                                    sample.fine_cents = fine as i16;
+                                    *need_repack = true;
+                                }
+                            }
+                        }
+                    });
+                });
+            },
+        );
+
+        // RIGHT STACK: Top = FILTER (SVF) + FM MOD | Bottom = LFO (tight, zero wasted space)
+        ui.allocate_ui_with_layout(
+            Vec2::new(w_right, row1_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+
+                // Top half: FILTER (exact 3-knob width) + FM MOD side-by-side
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+
+                    // FILTER (SVF)
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w_flt, sub_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            module_frame().show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(w_flt - 20.0, sub_h - 20.0));
+                                ui.horizontal(|ui| {
+                                    section_title(ui, "FILTER");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let modes = ["OFF", "LP", "BP", "HP", "Notch"];
+                                            let mut fm =
+                                                (patch.params.filter_mode as usize).min(4);
+                                            egui::ComboBox::from_id_salt("filter_mode_cb")
+                                                .selected_text(modes[fm])
+                                                .width(72.0)
+                                                .show_ui(ui, |ui| {
+                                                    for (i, lbl) in modes.iter().enumerate() {
+                                                        if ui
+                                                            .selectable_value(&mut fm, i, *lbl)
+                                                            .changed()
+                                                        {
+                                                            patch.params.filter_mode = fm as u8;
+                                                            *need_repack = true;
+                                                        }
+                                                    }
+                                                });
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let mut cut = (patch.params.filter_cutoff >> 8) as i32;
+                                    if rotary_knob(
+                                        ui,
+                                        "CUTOFF",
+                                        &mut cut,
+                                        0,
+                                        135,
+                                        100,
+                                        34.0,
+                                        false,
+                                        |v| {
+                                            format!(
+                                                "{:.0}Hz",
+                                                440.0 * 2.0f32.powf((v as f32 - 69.0) / 12.0)
+                                            )
+                                        },
+                                    ) {
+                                        patch.params.filter_cutoff = (cut as u16) << 8;
+                                        *need_repack = true;
+                                    }
+                                    let mut reso = patch.params.filter_reso as i32;
+                                    if rotary_knob(
+                                        ui,
+                                        "RESO",
+                                        &mut reso,
+                                        0,
+                                        127,
+                                        0,
+                                        34.0,
+                                        false,
+                                        |v| format!("Q{:.1}", 0.5 * 40.0f32.powf(v as f32 / 127.0)),
+                                    ) {
+                                        patch.params.filter_reso = reso as u8;
+                                        *need_repack = true;
+                                    }
+                                    let mut kt = patch.params.filter_keytrack as i32;
+                                    if rotary_knob(
+                                        ui,
+                                        "KEYTRK",
+                                        &mut kt,
+                                        -128,
+                                        127,
+                                        0,
+                                        34.0,
+                                        true,
+                                        |v| format!("{}%", (v * 100) / 64),
+                                    ) {
+                                        patch.params.filter_keytrack = kt as i8;
+                                        *need_repack = true;
+                                    }
+                                });
+                            });
+                        },
+                    );
+
+                    // FM MOD
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w_fm, sub_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            module_frame().show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(w_fm - 20.0, sub_h - 20.0));
+                                ui.horizontal(|ui| {
+                                    section_title(ui, "FM MOD");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let mut mp = patch.fm_pair.mod_patch as usize;
+                                            egui::ComboBox::from_id_salt("fm_mod_cb")
+                                                .selected_text(format!("P{:02}", mp))
+                                                .width(56.0)
+                                                .show_ui(ui, |ui| {
+                                                    for i in 0..PATCH_COUNT {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut mp,
+                                                                i,
+                                                                format!("P{:02}", i),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            patch.fm_pair.mod_patch = mp as u8;
+                                                            *need_repack = true;
+                                                        }
+                                                    }
+                                                });
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                                        let ratios_top: &[(&str, i16)] =
+                                            &[("×.5", -3072), ("×1", 0), ("×2", 3072)];
+                                        let ratios_bot: &[(&str, i16)] =
+                                            &[("×3", 4869), ("×4", 6144)];
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            for &(lbl, ofs) in ratios_top {
+                                                if pill_btn(
+                                                    ui,
+                                                    patch.fm_pair.pitch_offset == ofs,
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                                {
+                                                    patch.fm_pair.pitch_offset = ofs;
+                                                    *need_repack = true;
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            for &(lbl, ofs) in ratios_bot {
+                                                if pill_btn(
+                                                    ui,
+                                                    patch.fm_pair.pitch_offset == ofs,
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                                {
+                                                    patch.fm_pair.pitch_offset = ofs;
+                                                    *need_repack = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let mut po = patch.fm_pair.pitch_offset as i32;
+                                            if rotary_knob(
+                                                ui,
+                                                "OFFSET",
+                                                &mut po,
+                                                -6144,
+                                                6144,
+                                                0,
+                                                32.0,
+                                                true,
+                                                |v| format!("{:+.1}st", v as f32 / 256.0),
+                                            ) {
+                                                patch.fm_pair.pitch_offset = po as i16;
+                                                *need_repack = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        },
+                    );
+                });
+
+                // Bottom half: LFO (full width of right column, tight 1-row knobs)
+                let lfo_h = row1_h - gap - sub_h;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w_right, lfo_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        module_frame().show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(w_right - 20.0, lfo_h - 20.0));
+                            ui.horizontal(|ui| {
+                                section_title(ui, "LFO");
+                                let waves =
+                                    ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "S&H"];
+                                let mut wf = (patch.params.lfo_mode & 0x07).min(5) as usize;
+                                egui::ComboBox::from_id_salt("lfo_wave_cb")
+                                    .selected_text(waves[wf])
+                                    .width(86.0)
+                                    .show_ui(ui, |ui| {
+                                        for (i, w) in waves.iter().enumerate() {
+                                            if ui.selectable_value(&mut wf, i, *w).changed() {
+                                                patch.params.lfo_mode =
+                                                    (patch.params.lfo_mode & !0x07) | (wf as u8);
+                                                *need_repack = true;
+                                            }
+                                        }
+                                    });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let mut a_on = (patch.params.lfo_mode & (1 << 5)) != 0;
+                                        let mut p_on = (patch.params.lfo_mode & (1 << 4)) != 0;
+                                        let mut sync = (patch.params.lfo_mode & (1 << 3)) != 0;
+                                        if ui.checkbox(&mut a_on, "A").changed()
+                                            | ui.checkbox(&mut p_on, "P").changed()
+                                            | ui.checkbox(&mut sync, "Sync").changed()
+                                        {
+                                            patch.params.lfo_mode = (patch.params.lfo_mode & 0x07)
+                                                | if sync { 1 << 3 } else { 0 }
+                                                | if p_on { 1 << 4 } else { 0 }
+                                                | if a_on { 1 << 5 } else { 0 };
+                                            *need_repack = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let mut rate = patch.params.lfo_rate as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "RATE",
+                                    &mut rate,
+                                    0,
+                                    127,
+                                    84,
+                                    34.0,
+                                    false,
+                                    |v| format!("{:.1}Hz", 0.03 * 2.0f32.powf(v as f32 / 12.0)),
+                                ) {
+                                    patch.params.lfo_rate = rate as u8;
+                                    *need_repack = true;
+                                }
+                                let mut amp = patch.params.lfo_amp as i32;
+                                if rotary_knob(ui, "AMP", &mut amp, 0, 127, 0, 34.0, false, |v| {
+                                    v.to_string()
+                                }) {
+                                    patch.params.lfo_amp = amp as u8;
+                                    *need_repack = true;
+                                }
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(10.0);
+                                let mut pd = patch.params.lfo_pitch_depth as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "P.DEP",
+                                    &mut pd,
+                                    0,
+                                    127,
+                                    8,
+                                    34.0,
+                                    false,
+                                    |v| v.to_string(),
+                                ) {
+                                    patch.params.lfo_pitch_depth = pd as u8;
+                                    *need_repack = true;
+                                }
+                                let mut ad = patch.params.lfo_amp_depth as i32;
+                                if rotary_knob(
+                                    ui,
+                                    "A.DEP",
+                                    &mut ad,
+                                    0,
+                                    127,
+                                    0,
+                                    34.0,
+                                    false,
+                                    |v| v.to_string(),
+                                ) {
+                                    patch.params.lfo_amp_depth = ad as u8;
+                                    *need_repack = true;
+                                }
+                            });
+                        });
+                    },
+                );
+            },
+        );
+    });
+
+    ui.add_space(gap);
+
+    // ---- ROW 2: 5-STAGE EG (Left 48%, huge EG curve + 10 inline knobs) | MOD SLOTS 4x2 knob grid (Right 52%) ----
+    let w_eg = ((total_w - gap) * 0.48).floor();
+    let w_mod = (total_w - gap - w_eg).max(480.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // 5-STAGE EG
+        ui.allocate_ui_with_layout(
+            Vec2::new(w_eg, row2_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                module_frame().show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(w_eg - 20.0, row2_h - 20.0));
+                    ui.horizontal(|ui| {
+                        section_title(ui, "5-STAGE EG");
+                        ui.add_space(4.0);
+                        for i in 0..3 {
+                            if pill_btn(ui, ui_state.active_eg == i, &format!("EG {i}")).clicked() {
+                                ui_state.active_eg = i;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let eg_i = ui_state.active_eg;
+                            let mut ks = patch.params.eg_ks[eg_i];
+                            egui::ComboBox::from_id_salt("eg_ks_cb")
+                                .selected_text(format!("KS {ks}"))
+                                .width(60.0)
+                                .show_ui(ui, |ui| {
+                                    for k in 0..=3 {
+                                        if ui
+                                            .selectable_value(&mut ks, k, format!("KS {k}"))
+                                            .changed()
+                                        {
+                                            patch.params.eg_ks[eg_i] = ks;
+                                            *need_repack = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    ui.separator();
+
+                    let eg_i = ui_state.active_eg;
+                    let curve_h = (row2_h - 122.0).max(96.0);
+                    draw_eg_curve(
+                        ui,
+                        &patch.params.eg_time[eg_i],
+                        &patch.params.eg_level[eg_i],
+                        curve_h,
+                    );
+
+                    // All 10 knobs: fixed tight 4px gap within TIME and within LEVEL, clear 12px gap between groups
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (k, lbl) in ["HLD", "ATK", "DC1", "DC2", "REL"].iter().enumerate() {
+                            let mut v = patch.params.eg_time[eg_i][k] as i32;
+                            if rotary_knob(ui, lbl, &mut v, 0, 127, 24, 30.0, false, |x| {
+                                x.to_string()
+                            }) {
+                                patch.params.eg_time[eg_i][k] = v as u8;
+                                *need_repack = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        for (k, lbl) in ["INI", "ALV", "D1L", "SUS", "RLV"].iter().enumerate() {
+                            let mut v = patch.params.eg_level[eg_i][k] as i32;
+                            if rotary_knob(ui, lbl, &mut v, -128, 127, 0, 30.0, true, |x| {
+                                x.to_string()
+                            }) {
+                                patch.params.eg_level[eg_i][k] = v as i8;
                                 *need_repack = true;
                             }
                         }
                     });
-            });
-            let ratios: &[(&str, i16)] = &[
-                ("×0.5", -3072),
-                ("×1.0", 0),
-                ("×2.0", 3072),
-                ("×3.0", 4869),
-                ("×4.0", 6144),
-            ];
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for &(lbl, ofs) in ratios {
-                    if pill_btn(ui, patch.fm_pair.pitch_offset == ofs, lbl).clicked() {
-                        patch.fm_pair.pitch_offset = ofs;
-                        *need_repack = true;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 52.0).max(0.0) * 0.5);
-                let mut po = patch.fm_pair.pitch_offset as i32;
-                if rotary_knob(ui, "OFFSET", &mut po, -6144, 6144, 0, 38.0, true, |v| {
-                    format!("{:+.1}st", v as f32 / 256.0)
-                }) {
-                    patch.fm_pair.pitch_offset = po as i16;
-                    *need_repack = true;
-                }
-            });
-        });
-    });
+                });
+            },
+        );
 
-    ui.add_space(8.0);
+        // MOD SLOTS (x8): 4x2 compact tile grid with rotary DEPTH knobs (no stretched sliders!)
+        ui.allocate_ui_with_layout(
+            Vec2::new(w_mod, row2_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                module_frame().show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(w_mod - 20.0, row2_h - 20.0));
+                    section_title(ui, "MOD SLOTS (×8)");
+                    ui.separator();
+                    let dests = [
+                        "None", "Volume", "Pitch", "Cutoff", "Reso", "Pan", "Send", "LFO Rate",
+                        "LFO Amp",
+                    ];
+                    let inner_w = ui.available_width();
+                    let cell_gap = 6.0;
+                    let cell_w = ((inner_w - cell_gap * 3.0) / 4.0).floor();
+                    let cell_h = ((row2_h - 68.0) / 2.0).floor().max(84.0);
 
-    // Row 2: 5-STAGE EG x3 (Left) + MOD SLOTS x8 (Right)
-    ui.columns(2, |cols| {
-        module_frame().show(&mut cols[0], |ui| {
-            ui.set_min_height(266.0);
-            ui.horizontal(|ui| {
-                section_title(ui, "5-STAGE EG");
-                ui.add_space(6.0);
-                for i in 0..3 {
-                    if pill_btn(ui, ui_state.active_eg == i, &format!("EG {i}")).clicked() {
-                        ui_state.active_eg = i;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let eg_i = ui_state.active_eg;
-                    let mut ks = patch.params.eg_ks[eg_i];
-                    egui::ComboBox::from_id_salt("eg_ks_cb")
-                        .selected_text(format!("KS {ks}"))
-                        .width(64.0)
-                        .show_ui(ui, |ui| {
-                            for k in 0..=3 {
-                                if ui.selectable_value(&mut ks, k, format!("KS {k}")).changed() {
-                                    patch.params.eg_ks[eg_i] = ks;
-                                    *need_repack = true;
-                                }
+                    for row in 0..2 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = cell_gap;
+                            for col in 0..4 {
+                                let s = row * 4 + col;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(cell_w, cell_h),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(CARD_BG)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_COL))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(6.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_size(Vec2::new(
+                                                    cell_w - 12.0,
+                                                    cell_h - 12.0,
+                                                ));
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                                        bold_mono_label(
+                                                            ui,
+                                                            &format!("S{s}"),
+                                                            10.0,
+                                                            MUTED_COL,
+                                                        );
+                                                        let mut src = patch.params.slot_eg[s].min(3);
+                                                        egui::ComboBox::from_id_salt(format!(
+                                                            "slot_eg_{s}"
+                                                        ))
+                                                        .selected_text(if src < 3 {
+                                                            format!("EG {src}")
+                                                        } else {
+                                                            "Off".to_string()
+                                                        })
+                                                        .width(66.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for e in 0..=3 {
+                                                                let t = if e < 3 {
+                                                                    format!("EG {e}")
+                                                                } else {
+                                                                    "Off".to_string()
+                                                                };
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut src, e, t,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    patch.params.slot_eg[s] = src;
+                                                                    *need_repack = true;
+                                                                }
+                                                            }
+                                                        });
+
+                                                        let mut dst = (patch.params.slot_dest[s]
+                                                            as usize)
+                                                            .min(dests.len() - 1);
+                                                        egui::ComboBox::from_id_salt(format!(
+                                                            "slot_dst_{s}"
+                                                        ))
+                                                        .selected_text(dests[dst])
+                                                        .width(66.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for (di, d) in dests.iter().enumerate()
+                                                            {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut dst, di, *d,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    patch.params.slot_dest[s] =
+                                                                        dst as u8;
+                                                                    *need_repack = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let mut depth =
+                                                                patch.params.slot_depth[s] as i32;
+                                                            if rotary_knob(
+                                                                ui,
+                                                                "DEPTH",
+                                                                &mut depth,
+                                                                -128,
+                                                                127,
+                                                                0,
+                                                                32.0,
+                                                                true,
+                                                                |v| format!("{v:+}"),
+                                                            ) {
+                                                                patch.params.slot_depth[s] =
+                                                                    depth as i8;
+                                                                *need_repack = true;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                    },
+                                );
                             }
                         });
-                });
-            });
-            ui.separator();
-
-            let eg_i = ui_state.active_eg;
-            draw_eg_curve(ui, &patch.params.eg_time[eg_i], &patch.params.eg_level[eg_i]);
-
-            let gap = ((ui.available_width() - 42.0 - 5.0 * 48.0) / 4.0).clamp(12.0, 48.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.add_sized(
-                    [34.0, 60.0],
-                    egui::Label::new(
-                        egui::RichText::new("TIME").size(9.5).monospace().color(MUTED_COL),
-                    ),
-                );
-                for (k, lbl) in ["HOLD", "ATK", "DCY1", "DCY2", "REL"].iter().enumerate() {
-                    let mut v = patch.params.eg_time[eg_i][k] as i32;
-                    if rotary_knob(ui, lbl, &mut v, 0, 127, 24, 38.0, false, |x| x.to_string()) {
-                        patch.params.eg_time[eg_i][k] = v as u8;
-                        *need_repack = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.add_sized(
-                    [34.0, 60.0],
-                    egui::Label::new(
-                        egui::RichText::new("LVL").size(9.5).monospace().color(MUTED_COL),
-                    ),
-                );
-                for (k, lbl) in ["INIT", "ATK L", "DCY1 L", "SUS L", "REL L"]
-                    .iter()
-                    .enumerate()
-                {
-                    let mut v = patch.params.eg_level[eg_i][k] as i32;
-                    if rotary_knob(ui, lbl, &mut v, -128, 127, 0, 38.0, true, |x| {
-                        x.to_string()
-                    }) {
-                        patch.params.eg_level[eg_i][k] = v as i8;
-                        *need_repack = true;
-                    }
-                }
-            });
-        });
-
-        module_frame().show(&mut cols[1], |ui| {
-            ui.set_min_height(266.0);
-            section_title(ui, "MOD SLOTS (×8)");
-            ui.separator();
-            let dests = [
-                "None", "Volume", "Pitch", "Cutoff", "Reso", "Pan", "Send", "LFO Rate", "LFO Amp",
-            ];
-            egui::Grid::new("mod_slots_grid")
-                .striped(true)
-                .spacing([10.0, 4.0])
-                .show(ui, |ui| {
-                    bold_label(ui, "SLOT", 10.0, MUTED_COL);
-                    bold_label(ui, "SOURCE", 10.0, MUTED_COL);
-                    bold_label(ui, "TARGET", 10.0, MUTED_COL);
-                    bold_label(ui, "DEPTH", 10.0, MUTED_COL);
-                    ui.end_row();
-
-                    for s in 0..8 {
-                        ui.label(egui::RichText::new(format!("S{s}")).monospace().color(MUTED_COL));
-                        let mut src = patch.params.slot_eg[s].min(3);
-                        egui::ComboBox::from_id_salt(format!("slot_eg_{s}"))
-                            .selected_text(if src < 3 {
-                                format!("EG {src}")
-                            } else {
-                                "Off".to_string()
-                            })
-                            .width(68.0)
-                            .show_ui(ui, |ui| {
-                                for e in 0..=3 {
-                                    let t = if e < 3 {
-                                        format!("EG {e}")
-                                    } else {
-                                        "Off".to_string()
-                                    };
-                                    if ui.selectable_value(&mut src, e, t).changed() {
-                                        patch.params.slot_eg[s] = src;
-                                        *need_repack = true;
-                                    }
-                                }
-                            });
-
-                        let mut dst = (patch.params.slot_dest[s] as usize).min(dests.len() - 1);
-                        egui::ComboBox::from_id_salt(format!("slot_dst_{s}"))
-                            .selected_text(dests[dst])
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for (di, d) in dests.iter().enumerate() {
-                                    if ui.selectable_value(&mut dst, di, *d).changed() {
-                                        patch.params.slot_dest[s] = dst as u8;
-                                        *need_repack = true;
-                                    }
-                                }
-                            });
-
-                        let mut depth = patch.params.slot_depth[s];
-                        if ui
-                            .add(egui::Slider::new(&mut depth, -128..=127).show_value(true))
-                            .changed()
-                        {
-                            patch.params.slot_depth[s] = depth;
-                            *need_repack = true;
+                        if row == 0 {
+                            ui.add_space(cell_gap);
                         }
-                        ui.end_row();
                     }
                 });
-        });
+            },
+        );
     });
 }
 
-fn draw_eg_curve(ui: &mut egui::Ui, time: &[u8; 5], level: &[i8; 5]) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 90.0), Sense::hover());
+fn draw_inline_waveform_canvas(
+    ui: &mut egui::Ui,
+    sample: Option<&StandaloneSample>,
+    use_noise: bool,
+    height: f32,
+) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(4),
+        CARD_BG,
+        Stroke::new(1.0_f32, BORDER_COL),
+        StrokeKind::Outside,
+    );
+
+    if use_noise {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "BUILT-IN 32-BIT XORSHIFT NOISE (SAMPLE 255)",
+            FontId::monospace(11.0),
+            MUTED_COL,
+        );
+        return;
+    }
+
+    let Some(sample) = sample else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "(No Waveform — choose Built-in or Import WAV)",
+            FontId::monospace(10.5),
+            MUTED_COL,
+        );
+        return;
+    };
+
+    let data = wav::decode_f32(sample);
+    let len = data.len().max(1) as f32;
+    let x_of = |idx: u32| rect.left() + (idx as f32 / len).clamp(0.0, 1.0) * rect.width();
+
+    if sample.loop_enabled && sample.loop_end > sample.loop_start {
+        let lr = Rect::from_min_max(
+            Pos2::new(x_of(sample.loop_start), rect.top()),
+            Pos2::new(x_of(sample.loop_end), rect.bottom()),
+        );
+        p.rect_filled(
+            lr,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(79, 143, 247, 36),
+        );
+    }
+
+    let cols = (rect.width() as usize).max(1);
+    let mid = rect.center().y;
+    let amp = rect.height() * 0.42;
+    let mut pts = Vec::with_capacity(cols);
+    for c in 0..cols {
+        let idx = (c * data.len()) / cols;
+        let v = data.get(idx).copied().unwrap_or(0.0);
+        pts.push(Pos2::new(rect.left() + c as f32, mid - v * amp));
+    }
+    p.add(Shape::line(
+        pts,
+        Stroke::new(1.2_f32, Color32::from_rgb(220, 226, 238)),
+    ));
+
+    for (row, (pos, col, lbl)) in [
+        (sample.start, SERIES_COLORS[1], "START"),
+        (sample.loop_start, SERIES_COLORS[0], "LOOP_S"),
+        (sample.loop_end, SERIES_COLORS[3], "LOOP_E"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = x_of(pos);
+        p.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.6_f32, col),
+        );
+        let near_right = x > rect.right() - 56.0;
+        let (tx, align) = if near_right {
+            (x - 3.0, Align2::RIGHT_TOP)
+        } else {
+            (x + 3.0, Align2::LEFT_TOP)
+        };
+        p.text(
+            Pos2::new(tx, rect.top() + 3.0 + row as f32 * 12.0),
+            align,
+            lbl,
+            FontId::monospace(9.5),
+            col,
+        );
+    }
+
+    // Compact sample info overlay bottom-right
+    let meta = format!(
+        "{} · {}Hz · {}b · {:.1}KB",
+        sample.name,
+        sample.source_rate,
+        if sample.is_16bit { 16 } else { 8 },
+        sample.pcm.len() as f32 / 1024.0
+    );
+    p.text(
+        Pos2::new(rect.right() - 6.0, rect.bottom() - 4.0),
+        Align2::RIGHT_BOTTOM,
+        meta,
+        FontId::monospace(9.5),
+        MUTED_COL,
+    );
+}
+
+fn draw_eg_curve(ui: &mut egui::Ui, time: &[u8; 5], level: &[i8; 5], height: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let p = ui.painter();
     p.rect(rect, CornerRadius::same(4), CARD_BG, Stroke::new(1.0_f32, BORDER_COL), StrokeKind::Outside);
 
@@ -1034,285 +1660,6 @@ fn draw_eg_curve(ui: &mut egui::Ui, time: &[u8; 5], level: &[i8; 5]) {
     for pt in pts {
         p.circle_filled(pt, 3.0, ACCENT);
     }
-}
-
-fn draw_waveform_view(
-    ui: &mut egui::Ui,
-    st: &mut SharedState,
-    ui_state: &mut UiState,
-    need_repack: &mut bool,
-) {
-    let Some(patch) = st.bank.patches[ui_state.active_patch].as_mut() else {
-        return;
-    };
-
-    // Top action bar for this standalone patch's sample
-    module_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if let Some(s) = &patch.sample {
-                ui.strong(&s.name);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} Hz · {}-bit · {:.1} KB ({} smpl)",
-                        s.source_rate,
-                        if s.is_16bit { 16 } else { 8 },
-                        s.pcm.len() as f32 / 1024.0,
-                        s.sample_count()
-                    ))
-                    .monospace()
-                    .color(MUTED_COL),
-                );
-            } else {
-                ui.strong("(No Waveform)");
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let prev_lbl = if ui_state.previewing {
-                    "■ Stop"
-                } else {
-                    "▶ Preview"
-                };
-                if ui.button(prev_lbl).clicked() {
-                    ui_state.previewing = !ui_state.previewing;
-                    st.preview_cmd = Some((ui_state.active_patch as u8, ui_state.previewing));
-                }
-                if ui.button("Export WAV").clicked() {
-                    if let Some(s) = &patch.sample {
-                        match wav::export_wav_bytes(s) {
-                            Ok(bytes) => {
-                                ui_state.pending_file_req = Some(FileRequest::ExportWav {
-                                    filename: format!("{}.wav", s.name),
-                                    bytes,
-                                });
-                            }
-                            Err(e) => ui_state.status = e,
-                        }
-                    }
-                }
-                if ui.button("Import WAV").clicked() {
-                    ui_state.pending_file_req = Some(FileRequest::ImportWav {
-                        slot: ui_state.active_patch,
-                    });
-                }
-                ui.menu_button("Built-in", |ui| {
-                    for (name, gen_fn) in crate::presets::builtin_waveforms() {
-                        if ui.button(name).clicked() {
-                            let smpl = gen_fn();
-                            ui_state.status = format!(
-                                "Loaded built-in '{}' ({:.1} KB)",
-                                smpl.name,
-                                smpl.pcm.len() as f32 / 1024.0
-                            );
-                            patch.sample = Some(smpl);
-                            patch.use_noise = false;
-                            *need_repack = true;
-                            ui.close_menu();
-                        }
-                    }
-                });
-            });
-        });
-    });
-
-    ui.add_space(8.0);
-
-    let Some(sample) = patch.sample.as_mut() else {
-        if ui.button("Create Built-in Sine 1024").clicked() {
-            patch.sample = Some(StandaloneSample::builtin_sine_1024());
-            *need_repack = true;
-        }
-        return;
-    };
-
-    // Waveform display canvas
-    module_frame().show(ui, |ui| {
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 190.0), Sense::hover());
-        let p = ui.painter();
-        p.rect(
-            rect,
-            CornerRadius::same(4),
-            CARD_BG,
-            Stroke::new(1.0_f32, BORDER_COL),
-            StrokeKind::Outside,
-        );
-
-        let data = wav::decode_f32(sample);
-        let len = data.len().max(1) as f32;
-        let x_of = |idx: u32| rect.left() + (idx as f32 / len).clamp(0.0, 1.0) * rect.width();
-
-        // Loop shade
-        if sample.loop_enabled && sample.loop_end > sample.loop_start {
-            let lr = Rect::from_min_max(
-                Pos2::new(x_of(sample.loop_start), rect.top()),
-                Pos2::new(x_of(sample.loop_end), rect.bottom()),
-            );
-            p.rect_filled(lr, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(79, 143, 247, 36));
-        }
-
-        // Waveform polyline
-        let cols = (rect.width() as usize).max(1);
-        let mid = rect.center().y;
-        let amp = rect.height() * 0.44;
-        let mut pts = Vec::with_capacity(cols);
-        for c in 0..cols {
-            let idx = (c * data.len()) / cols;
-            let v = data.get(idx).copied().unwrap_or(0.0);
-            pts.push(Pos2::new(rect.left() + c as f32, mid - v * amp));
-        }
-        p.add(Shape::line(pts, Stroke::new(1.2_f32, Color32::from_rgb(220, 226, 238))));
-
-        // Markers (staggered Y and right-aligned near right edge to prevent overlap/clipping)
-        for (row, (pos, col, lbl)) in [
-            (sample.start, SERIES_COLORS[1], "START"),
-            (sample.loop_start, SERIES_COLORS[0], "LOOP_S"),
-            (sample.loop_end, SERIES_COLORS[3], "LOOP_E"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = x_of(pos);
-            p.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(1.8_f32, col),
-            );
-            let near_right = x > rect.right() - 56.0;
-            let (tx, align) = if near_right {
-                (x - 3.0, Align2::RIGHT_TOP)
-            } else {
-                (x + 3.0, Align2::LEFT_TOP)
-            };
-            p.text(
-                Pos2::new(tx, rect.top() + 4.0 + row as f32 * 13.0),
-                align,
-                lbl,
-                FontId::monospace(10.0),
-                col,
-            );
-        }
-    });
-
-    ui.add_space(8.0);
-
-    // Bottom controls: Loop & Tuning (Left) | Process & Format (Right)
-    let max_smpl = sample.sample_count().max(1) as i32;
-    ui.columns(2, |cols| {
-        module_frame().show(&mut cols[0], |ui| {
-            ui.set_min_height(152.0);
-            ui.horizontal(|ui| {
-                section_title(ui, "LOOP & TUNING");
-                ui.add_space(8.0);
-                if ui.checkbox(&mut sample.loop_enabled, "Loop").changed()
-                    | ui.checkbox(&mut sample.ping_pong, "Ping-Pong").changed()
-                {
-                    *need_repack = true;
-                }
-            });
-            ui.separator();
-            let gap = ((ui.available_width() - 5.0 * 50.0) / 4.0).clamp(10.0, 56.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                let mut s = sample.start as i32;
-                if rotary_knob(ui, "START", &mut s, 0, max_smpl - 1, 0, 40.0, false, |v| {
-                    v.to_string()
-                }) {
-                    sample.start = s as u32;
-                    *need_repack = true;
-                }
-                let mut ls = sample.loop_start as i32;
-                if rotary_knob(ui, "LOOP S", &mut ls, 0, max_smpl - 1, 0, 40.0, false, |v| {
-                    v.to_string()
-                }) {
-                    sample.loop_start = ls as u32;
-                    *need_repack = true;
-                }
-                let mut le = sample.loop_end as i32;
-                if rotary_knob(
-                    ui,
-                    "LOOP E",
-                    &mut le,
-                    1,
-                    max_smpl,
-                    max_smpl,
-                    40.0,
-                    false,
-                    |v| v.to_string(),
-                ) {
-                    sample.loop_end = le as u32;
-                    *need_repack = true;
-                }
-                let mut root = sample.root_note as i32;
-                if rotary_knob(ui, "ROOT", &mut root, 0, 127, 69, 40.0, false, |v| {
-                    format!("N{v}")
-                }) {
-                    sample.root_note = root as u8;
-                    *need_repack = true;
-                }
-                let mut fine = sample.fine_cents as i32;
-                if rotary_knob(ui, "FINE", &mut fine, -100, 100, 0, 40.0, true, |v| {
-                    format!("{v:+}c")
-                }) {
-                    sample.fine_cents = fine as i16;
-                    *need_repack = true;
-                }
-            });
-            ui.label(
-                egui::RichText::new(format!("RATE (A4): {} Hz", sample.computed_rate()))
-                    .monospace()
-                    .color(ACCENT),
-            );
-        });
-
-        module_frame().show(&mut cols[1], |ui| {
-            ui.set_min_height(152.0);
-            section_title(ui, "PROCESS / FORMAT");
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Resample");
-                for sr in [48_000u32, 32_000, 24_000, 16_000, 12_000] {
-                    if pill_btn(ui, sample.source_rate == sr, &format!("{}k", sr / 1000)).clicked() {
-                        wav::resample(sample, sr);
-                        ui_state.status = format!("Resampled to {sr} Hz");
-                        *need_repack = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Depth");
-                if pill_btn(ui, sample.is_16bit, "16-bit").clicked() && !sample.is_16bit {
-                    wav::convert_bit_depth(sample, true);
-                    *need_repack = true;
-                }
-                if pill_btn(ui, !sample.is_16bit, "8-bit").clicked() && sample.is_16bit {
-                    wav::convert_bit_depth(sample, false);
-                    *need_repack = true;
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Trim").clicked() {
-                    wav::trim_to_markers(sample);
-                    ui_state.status = "Trimmed waveform to START..LOOP_END".to_string();
-                    *need_repack = true;
-                }
-                if ui.button("Normalize").clicked() {
-                    wav::normalize(sample);
-                    ui_state.status = "Normalized peak amplitude".to_string();
-                    *need_repack = true;
-                }
-                if ui.button("DC Remove").clicked() {
-                    wav::remove_dc(sample);
-                    ui_state.status = "Removed DC offset".to_string();
-                    *need_repack = true;
-                }
-                if ui.button("0-Cross Snap").clicked() {
-                    wav::snap_loops_to_zero_crossing(sample);
-                    ui_state.status = "Snapped loop points to zero-crossings".to_string();
-                    *need_repack = true;
-                }
-            });
-        });
-    });
 }
 
 fn draw_patch_set_view(
@@ -1386,48 +1733,84 @@ fn draw_patch_set_view(
     ui.add_space(8.0);
 
     ui.columns(2, |cols| {
-        // Left: 64 Patch Slots
+        // Left: 64 Patch Slots (each slot has its own Assign / Edit / Clear controls)
         module_frame().show(&mut cols[0], |ui| {
-            ui.horizontal(|ui| {
-                section_title(ui, "PATCH SLOTS (00–63)");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Clear").clicked() {
-                        st.bank.patches[ui_state.bank_selected_slot] = None;
-                        *need_repack = true;
-                    }
-                    if ui.button("Edit").clicked() {
-                        ui_state.active_patch = ui_state.bank_selected_slot;
-                        ui_state.tab = ViewTab::Patch;
-                    }
-                });
-            });
+            section_title(ui, "PATCH SLOTS (00–63)");
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt("patch_slots_scroll")
-                .max_height(355.0)
+                .max_height(380.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                for i in 0..PATCH_COUNT {
-                    let selected = ui_state.bank_selected_slot == i;
-                    let text = match &st.bank.patches[i] {
-                        Some(p) => {
-                            let s_tag = match st.packed.patch_to_sample[i] {
-                                Some(255) => "NOISE".to_string(),
-                                Some(id) => format!("S{id:03}"),
-                                None => "—".to_string(),
-                            };
-                            format!("{i:02}: {:<18} [{s_tag}]", p.name)
-                        }
-                        None => format!("{i:02}: —"),
-                    };
-                    if ui
-                        .selectable_label(selected, egui::RichText::new(text).monospace())
-                        .clicked()
-                    {
-                        ui_state.bank_selected_slot = i;
+                    for i in 0..PATCH_COUNT {
+                        let selected = ui_state.bank_selected_slot == i;
+                        let s_tag = match st.packed.patch_to_sample[i] {
+                            Some(255) => "NOISE".to_string(),
+                            Some(id) => format!("S{id:03}"),
+                            None => "—".to_string(),
+                        };
+                        let lbl = {
+                            let pname = st.bank.patches[i]
+                                .as_ref()
+                                .map(|p| p.name.as_str())
+                                .unwrap_or("(Empty)");
+                            format!("{i:02}: {pname:<17} [{s_tag}]")
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(lbl).monospace())
+                                .clicked()
+                            {
+                                ui_state.bank_selected_slot = i;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui.small_button("Edit").clicked() {
+                                        ui_state.bank_selected_slot = i;
+                                        ui_state.active_patch = i;
+                                        ui_state.tab = ViewTab::Patch;
+                                    }
+                                    ui.push_id(i, |ui| {
+                                        ui.menu_button("Assign", |ui| {
+                                            if ui.button("Load .tscpatch...").clicked() {
+                                                ui_state.pending_file_req =
+                                                    Some(FileRequest::LoadPatch { slot: i });
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Clear slot").clicked() {
+                                                st.bank.patches[i] = None;
+                                                *need_repack = true;
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            egui::ScrollArea::vertical().max_height(260.0).show(
+                                                ui,
+                                                |ui| {
+                                                    for (pi, fp) in crate::presets::factory_patches()
+                                                        .into_iter()
+                                                        .enumerate()
+                                                    {
+                                                        if ui
+                                                            .button(format!("{pi:02}: {}", fp.name))
+                                                            .clicked()
+                                                        {
+                                                            st.bank.patches[i] = Some(fp);
+                                                            *need_repack = true;
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                },
+                            );
+                        });
                     }
-                }
-            });
+                });
         });
 
         // Right: Auto-Packed Sample Table (000..=254)
@@ -1436,7 +1819,7 @@ fn draw_patch_set_view(
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt("sample_table_scroll")
-                .max_height(355.0)
+                .max_height(380.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                 for s in &st.packed.samples {
@@ -1538,6 +1921,14 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
 
     ui.add_space(8.0);
 
+    // Snapshot patch names from PATCH SET for named PROG selection in ROUTING
+    let patch_labels: Vec<String> = (0..PATCH_COUNT)
+        .map(|i| match &st.bank.patches[i] {
+            Some(p) => format!("{i:02}: {}", p.name),
+            None => format!("{i:02}: —"),
+        })
+        .collect();
+
     // 16 MIDI channels in 2 side-by-side columns (Ch 1-8 | Ch 9-16)
     ui.columns(2, |cols| {
         for (half, col) in cols.iter_mut().enumerate() {
@@ -1545,14 +1936,14 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
                 ui.set_min_width(ui.available_width());
                 egui::Grid::new(format!("midi_grid_{half}"))
                     .striped(true)
-                    .spacing([18.0, 6.0])
+                    .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         bold_label(ui, "CH", 10.5, MUTED_COL);
                         bold_label(ui, "ON", 10.5, MUTED_COL);
                         bold_label(ui, "MODE", 10.5, MUTED_COL);
                         bold_label(ui, "POLY", 10.5, MUTED_COL);
                         bold_label(ui, "VOICES", 10.5, MUTED_COL);
-                        bold_label(ui, "PROG", 10.5, MUTED_COL);
+                        bold_label(ui, "PATCH SET PROG", 10.5, MUTED_COL);
                         ui.end_row();
 
                         for (ch, range) in ranges
@@ -1587,14 +1978,18 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
                             };
                             ui.label(egui::RichText::new(range_str).monospace());
 
-                            let mut prog = cfg.program;
-                            if ui
-                                .add(egui::DragValue::new(&mut prog).range(0..=63))
-                                .changed()
-                            {
-                                cfg.program = prog;
-                                *need_routing = true;
-                            }
+                            let mut prog = (cfg.program as usize).min(PATCH_COUNT - 1);
+                            egui::ComboBox::from_id_salt(format!("routing_prog_{ch}"))
+                                .selected_text(&patch_labels[prog])
+                                .width(155.0)
+                                .show_ui(ui, |ui| {
+                                    for (pi, plbl) in patch_labels.iter().enumerate() {
+                                        if ui.selectable_value(&mut prog, pi, plbl).changed() {
+                                            cfg.program = prog as u8;
+                                            *need_routing = true;
+                                        }
+                                    }
+                                });
                             ui.end_row();
                         }
                     });

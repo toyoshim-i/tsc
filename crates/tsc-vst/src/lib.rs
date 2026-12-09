@@ -41,7 +41,7 @@ impl Default for TscParams {
         let default_bank = bank::PatchSet::default_bank();
         let json = serde_json::to_string(&default_bank).unwrap_or_default();
         Self {
-            editor_state: EguiState::from_size(1120, 620),
+            editor_state: EguiState::from_size(1180, 644),
             bank_json: Mutex::new(json),
         }
     }
