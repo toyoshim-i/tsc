@@ -47,14 +47,17 @@ pub fn main() {
     rp2350b_hw::init_clocks_150mhz();
     rp2350b_hw::init_peripherals_msx();
 
-    // 2. Load initial 32 KiB PRG ROM (banks 0..=3) into SRAM & start PIO0 + Core 1
-    rp2350b_msx_bus::init_msx_rom_and_pio();
+    // 2. Start PIO0 + Core 1 immediately (asserts /WAIT if MSX accesses slot early)
+    rp2350b_msx_bus::init_msx_pio();
     rp2350b_msx_bus::launch_core1();
 
-    // 3. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM (Mono -> SOUNDIN)
+    // 3. Load initial 32 KiB PRG ROM (banks 0..=3) into SRAM & assert READY
+    rp2350b_msx_bus::load_initial_msx_rom();
+
+    // 4. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM (Mono -> SOUNDIN)
     core::chip_reset();
     rp2350b_sdm::init_pwm_sdm();
 
-    // 4. Enter zero-XIP Core 0 real-time audio loop (never returns)
+    // 5. Enter zero-XIP Core 0 real-time audio loop (never returns)
     core0_audio_loop();
 }

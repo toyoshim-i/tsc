@@ -98,7 +98,7 @@ Maps `+$000..=+$1FF` of [chip-spec.md](chip-spec.md) directly.
 - **High-Speed Hosts (MSX turboR R800 / 7 MHz Z80)**: `/WAIT` also serves as an optional 1-wait safety margin if needed during M1/read cycles.
 
 ### Boot Sequence
-Unlike Famicom, MSX boots from its internal BIOS ROM and initializes VDP/RAM before scanning cartridge slots (~hundreds of ms). A 2-stage boot stub is therefore unnecessary: RP2350B loads the initial PRG pages from QSPI Flash into SRAM on power-on and asserts `STATUS.READY = 1` before BIOS scans `$4000`.
+Core 0 initializes PIO0 and launches Core 1 **before** loading the initial 32 KiB PRG ROM (banks `0..=3`) from QSPI Flash into SRAM. While `STATUS.READY == 0`, Core 1 monitors `/SLTSL` without pulling `/WAIT` (so MSX BIOS runs unimpeded in other slots). If the host accesses this slot before the initial DMA completes, Core 1 asserts `/WAIT` until Core 0 finishes and sets `STATUS.READY = 1`, serves the paused cycle with valid ROM data, releases `/WAIT`, and enters the 0-wait main bus loop (zero overhead on steady-state cycles).
 
 ---
 

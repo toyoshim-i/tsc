@@ -103,13 +103,13 @@ const PIO_MSX_SM1_PROG: [u32; 7] = [
 ];
 
 // ---------------------------------------------------------------------------
-// MSX Boot: Load Initial 4 PRG Pages (32 KiB: Banks 0..=3) Before BIOS Scan
+// MSX Boot Stage 1: Reset Bus State & Start PIO0 (Before Launching Core 1)
 // ---------------------------------------------------------------------------
 #[cold]
-pub fn init_msx_rom_and_pio() {
+pub fn init_msx_pio() {
     EXT_IO_UNLOCKED = false;
     UNLOCK_ARMED = false;
-    SYS_STATUS = 0u8;
+    SYS_STATUS = 0u8; // READY=0 until Core 0 finishes load_initial_msx_rom()
     SYS_ERRCODE = 0u8;
     SND_STATUS_BUS = 0u8;
     BANK_DMA_ACTIVE = false;
@@ -122,21 +122,6 @@ pub fn init_msx_rom_and_pio() {
     for s in 0u8..9u8 {
         PRG_SLOT_BANK[s] = 0xFFFFu16;
     }
-
-    // Load initial banks 0..=3 (Page 2..=5 = $4000..$BFFF) via DMA Ch2
-    let dst_base: u32 = addr_of(PRG_CACHE);
-    for page in 0u32..4u32 {
-        let src: u32 = FLASH_PRG_ROM_BASE +% (page << 13u32);
-        let dst: u32 = dst_base +% (page << 13u32);
-        DMA_CH2_READ = src;
-        DMA_CH2_WRITE = dst;
-        DMA_CH2_COUNT = 8192u32;
-        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
-        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
-        PRG_PAGE_SLOT[page] = page as u8;
-        PRG_SLOT_BANK[page] = page as u16;
-    }
-    SYS_STATUS = 1u8; // READY immediately (MSX BIOS scans slots after its own init)
 
     // Configure PIO0 SM0 & SM1
     PIO0_CTRL = 0u32;
@@ -160,6 +145,29 @@ pub fn init_msx_rom_and_pio() {
     PIO0_SM1_INSTR = 0x0004u32;
 
     PIO0_CTRL = 0x0000_0003u32;
+}
+
+// ---------------------------------------------------------------------------
+// MSX Boot Stage 2: Load Initial 4 PRG Pages (32 KiB: Banks 0..=3) on Core 0
+// ---------------------------------------------------------------------------
+// Runs concurrently while Core 1 is already watching /SLTSL and will assert
+// /WAIT if the MSX accesses this slot before the initial DMA completes.
+#[cold]
+pub fn load_initial_msx_rom() {
+    let dst_base: u32 = addr_of(PRG_CACHE);
+    for page in 0u32..4u32 {
+        let src: u32 = FLASH_PRG_ROM_BASE +% (page << 13u32);
+        let dst: u32 = dst_base +% (page << 13u32);
+        DMA_CH2_READ = src;
+        DMA_CH2_WRITE = dst;
+        DMA_CH2_COUNT = 8192u32;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+        PRG_PAGE_SLOT[page] = page as u8;
+        PRG_SLOT_BANK[page] = page as u16;
+    }
+    unsafe { asm!("dmb"); }
+    SYS_STATUS = 1u8; // Assert READY so Core 1 enters normal 0-wait bus service
 }
 
 // ---------------------------------------------------------------------------
@@ -393,10 +401,45 @@ fn handle_msx_slow_cycle(bus: u32) {
 }
 
 // ---------------------------------------------------------------------------
+// Core 1 Boot Guard: Assert /WAIT Only If MSX Accesses Slot Before READY
+// ---------------------------------------------------------------------------
+#[inline(never)]
+#[space(SramCode)]
+fn wait_for_initial_rom_ready() {
+    while (SYS_STATUS & 1u8) == 0u8 {
+        if (PIO0_FSTAT & (1u32 << 8u32)) == 0u32 {
+            // Hold /WAIT low while Core 0 finishes loading banks 0..=3 into SRAM
+            SIO_GPIO_OE_SET = WAIT_PIN_MASK;
+            while (SYS_STATUS & 1u8) == 0u8 {}
+            unsafe { asm!("dmb"); }
+
+            // Service the paused bus cycle before releasing /WAIT so D0..D7 is valid immediately
+            let bus: u32 = PIO0_RXF0;
+            if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
+                let addr: u16 = (bus & 0xFFFFu32) as u16;
+                let rel: u16 = addr -% 0x4000u16;
+                if rel < 0x8000u16 {
+                    let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
+                    let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
+                    let ofs: u32 = (addr & 0x1FFFu16) as u32;
+                    PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+                }
+            } else {
+                handle_msx_slow_cycle(bus);
+            }
+            SIO_GPIO_OE_CLR = WAIT_PIN_MASK; // Release /WAIT -> Hi-Z
+            return;
+        }
+    }
+    unsafe { asm!("dmb"); }
+}
+
+// ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP MSX Slot Bus Service
 // ---------------------------------------------------------------------------
 #[space(SramCode, recursive)]
 pub fn core1_msx_bus_loop() {
+    wait_for_initial_rom_ready();
     loop {
         if likely(!DMA_ANY_ACTIVE) {
             while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
