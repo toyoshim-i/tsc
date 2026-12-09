@@ -24,23 +24,6 @@ pub fn sat16(x: i32) -> i16 {
     x as| i16
 }
 
-// Single-instruction signed 16-bit little-endian load on ARM32 (Cortex-M33).
-#[cfg(arch = "arm")]
-#[hot]
-pub fn read_i16_le_addr(base: u32, byte_off: u32) -> i32 {
-    let mut res: i32 = 0i32;
-    unsafe {
-        asm!(
-            "ldrsh r0, [r0, r1]",
-            in("r0") base,
-            in("r1") byte_off,
-            out("r0") res,
-            clobbers(r0)
-        );
-    }
-    res
-}
-
 pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
     if x < lo {
         lo
