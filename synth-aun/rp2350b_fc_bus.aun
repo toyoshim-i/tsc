@@ -47,6 +47,7 @@ static mut XFER_LEN: u32 = 0u32;
 static mut XFER_DST: u32 = 0u32;
 static mut REG_XFER_CTRL: u8 = 0u8;            // bit7=BUSY mirror
 static mut XFER_DMA_ACTIVE: bool = false;
+static mut DMA_ANY_ACTIVE: bool = false;
 volatile static mut SND_STATUS_BUS: u8 = 0u8;  // bit0=XFER_BUSY, bit1=SEQ_PLAYING
 
 // ---------------------------------------------------------------------------
@@ -60,6 +61,8 @@ volatile static mut SPSC_TAIL: u32 = 0u32;     // Written by Core 0
 // DMA Ch2: 8-bit Flash->SRAM copy (EN | SIZE=BYTE | INCR_READ | INCR_WRITE | TREQ=0x3F unpaced)
 const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 5u32) | (0x3Fu32 << 15u32);
 const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
+const FC_PRG_READ_MASK: u32 = (1u32 << 24u32) | (1u32 << 15u32);
+const FC_PRG_READ_VAL: u32 = 1u32 << 24u32; // R/W=1 (read), /ROMSEL=0 ($8000..$FFFF)
 
 // ---------------------------------------------------------------------------
 // PIO0 Programs (RP2350 16-bit PIO instructions)
@@ -107,6 +110,7 @@ pub fn init_stage1_boot_stub() {
     SND_STATUS_BUS = 0u8;
     BANK_DMA_ACTIVE = false;
     XFER_DMA_ACTIVE = false;
+    DMA_ANY_ACTIVE = false;
     SPSC_HEAD = 0u32;
     SPSC_TAIL = 0u32;
 
@@ -219,6 +223,7 @@ fn spsc_push_reg(offset: u16, val: u8) {
     }
 }
 
+#[cold]
 #[space(SramCode)]
 fn poll_dma_completions() {
     if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
@@ -235,6 +240,7 @@ fn poll_dma_completions() {
         REG_XFER_CTRL = REG_XFER_CTRL & 0x7Fu8;
         SND_STATUS_BUS = SND_STATUS_BUS & 0xFEu8; // Clear XFER_BUSY (bit 0)
     }
+    DMA_ANY_ACTIVE = BANK_DMA_ACTIVE || XFER_DMA_ACTIVE;
 }
 
 #[space(SramCode)]
@@ -254,6 +260,7 @@ fn start_bank_switch(bank_num: u16, page: u8) {
     let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
 
     BANK_DMA_ACTIVE = true;
+    DMA_ANY_ACTIVE = true;
     BANK_DMA_TARGET_PAGE = page;
     BANK_DMA_SLOT = slot;
     SYS_STATUS = SYS_STATUS | 0x02u8; // BANK_BUSY
@@ -315,6 +322,7 @@ fn handle_snd_write(off: u16, val: u8) {
                     // Mark XFER busy; DMA destination region is resolved via target bits 0..2
                     SND_STATUS_BUS = SND_STATUS_BUS | 0x01u8;
                     XFER_DMA_ACTIVE = true;
+                    DMA_ANY_ACTIVE = true;
                 }
             },
             0x024u16 => { XFER_LEN = (XFER_LEN & 0xFFFF_FF00u32) | (val as u32); },
@@ -330,57 +338,67 @@ fn handle_snd_write(off: u16, val: u8) {
     }
 }
 
+#[cold]
+#[space(SramCode)]
+fn handle_fc_slow_cycle(bus: u32) {
+    // Handles writes to $8000..$FFFF (ignored), $6000..$7FFF (PRG page 3), and $5000..$52FF (I/O)
+    if (bus & (1u32 << 15u32)) == 0u32 {
+        return; // /ROMSEL=0 write: ignored per spec
+    }
+    let a14_0: u16 = (bus & 0x7FFFu32) as u16;
+    let is_read: bool = (bus & (1u32 << 24u32)) != 0u32;
+    let hi3: u16 = a14_0 & 0xE000u16;
+    if hi3 == 0x6000u16 {
+        if is_read {
+            let slot: u32 = PRG_PAGE_SLOT[0u8] as u32;
+            let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
+            PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        }
+    } else if (a14_0 & 0xF000u16) == 0x5000u16 {
+        let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+        let io_off: u16 = a14_0 & 0x0FFFu16;
+        if io_off < 0x100u16 {
+            if is_read {
+                PIO0_TXF1 = handle_sys_read(io_off as u8) as u32;
+            } else {
+                handle_sys_write(io_off as u8, data);
+            }
+        } else if io_off < 0x300u16 {
+            let snd_off: u16 = io_off -% 0x100u16;
+            if is_read {
+                PIO0_TXF1 = handle_snd_read(snd_off) as u32;
+            } else {
+                handle_snd_write(snd_off, data);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP Famicom Bus Service + DMA Polling
 // ---------------------------------------------------------------------------
 #[space(SramCode, recursive)]
 pub fn core1_bus_loop() {
     loop {
-        poll_dma_completions();
-
-        // Poll PIO0 SM0 RX FIFO (bit 8 of FSTAT = RXEMPTY0)
-        if (PIO0_FSTAT & (1u32 << 8u32)) == 0u32 {
-            let bus: u32 = PIO0_RXF0;
-            let a14_0: u16 = (bus & 0x7FFFu32) as u16;
-            let romsel_n: bool = (bus & (1u32 << 15u32)) == 0u32; // Active low: $8000..$FFFF
-            let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
-            let is_read: bool = (bus & (1u32 << 24u32)) != 0u32;
-
-            if romsel_n {
-                // $8000..$FFFF: PRG ROM pages 4..=7 (writes ignored per spec)
-                if is_read {
-                    let page_idx: u8 = (1u8 +% ((a14_0 >> 13u16) as u8)) as| u8 in 0..=4;
-                    let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
-                    let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
-                    PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
-                }
-            } else {
-                // $0000..$7FFF: check $6000..$7FFF (PRG page 3) vs $5000..$5FFF (I/O)
-                let hi3: u16 = a14_0 & 0xE000u16;
-                if hi3 == 0x6000u16 {
-                    if is_read {
-                        let slot: u32 = PRG_PAGE_SLOT[0u8] as u32;
-                        let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
-                        PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
-                    }
-                } else if (a14_0 & 0xF000u16) == 0x5000u16 {
-                    let io_off: u16 = a14_0 & 0x0FFFu16;
-                    if io_off < 0x100u16 {
-                        if is_read {
-                            PIO0_TXF1 = handle_sys_read(io_off as u8) as u32;
-                        } else {
-                            handle_sys_write(io_off as u8, data);
-                        }
-                    } else if io_off < 0x300u16 {
-                        let snd_off: u16 = io_off -% 0x100u16;
-                        if is_read {
-                            PIO0_TXF1 = handle_snd_read(snd_off) as u32;
-                        } else {
-                            handle_snd_write(snd_off, data);
-                        }
-                    }
-                }
+        if !DMA_ANY_ACTIVE {
+            while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
+        } else {
+            poll_dma_completions();
+            if (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {
+                continue;
             }
+        }
+
+        let bus: u32 = PIO0_RXF0;
+        if (bus & FC_PRG_READ_MASK) == FC_PRG_READ_VAL {
+            // Fast path: $8000..$FFFF PRG ROM read (/ROMSEL=0, R/W=1)
+            let a14_0: u32 = bus & 0x7FFFu32;
+            let page_idx: u32 = 1u32 +% (a14_0 >> 13u32);
+            let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
+            let ofs: u32 = a14_0 & 0x1FFFu32;
+            PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        } else {
+            handle_fc_slow_cycle(bus);
         }
     }
 }

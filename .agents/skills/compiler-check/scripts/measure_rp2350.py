@@ -26,6 +26,9 @@ def parse_asm(path: Path):
             funcs[cur_fn].setdefault(cur_bb, [])
             continue
         s = line.strip()
+        if s == ".end_sram_code" or s.startswith("__aun_"):
+            cur_fn = None
+            continue
         if s and not s.startswith((";", ".", "//")):
             funcs[cur_fn][cur_bb].append(s)
     return text, funcs
@@ -107,23 +110,29 @@ def main():
             print(f"  {name:34s}: {ti:4d} insns | [r9]: {tr9:3d} ({100*tr9/max(1,ti):4.1f}%)")
 
     print("\n=== 4. Core 1 0-Wait ROM Read Latency (150 MHz) ===")
-    if "rp2350b_fc_bus__core1_bus_loop" in fc:
-        fc_bus = fc["rp2350b_fc_bus__core1_bus_loop"]
+    fc_c1 = fc.get("rp2350b_fc_bus__core1_trampoline") or fc.get("rp2350b_fc_bus__core1_bus_loop")
+    if fc_c1:
         tot = 0
         parts = []
-        for bb in ["bb3", "bb6", "bb9"]:
-            if bb in fc_bus:
-                ni, nc, nr9 = bb_cost(fc_bus[bb])
+        for bb in ["bb4", "bb6"]:
+            if bb in fc_c1:
+                ni, nc, nr9 = bb_cost(fc_c1[bb])
                 tot += nc
                 parts.append(f"{bb}:{nc}c({nr9}r9)")
         print(f"  Famicom (<=52c / 350ns): ~{tot:2d} cyc ({tot*1000/150:3.0f} ns) | {' '.join(parts)}")
 
     if msx_path.exists():
         _, msx = parse_asm(msx_path)
-        if "rp2350b_msx_bus__core1_msx_bus_loop" in msx:
-            mbus = msx["rp2350b_msx_bus__core1_msx_bus_loop"]
-            ni, nc, nr9 = bb_cost(mbus.get("bb3", []))
-            print(f"  MSX decode bb3         :  {ni:2d} insns, ~{nc:2d} cyc ({nr9}r9)")
+        msx_c1 = msx.get("rp2350b_msx_bus__core1_trampoline") or msx.get("rp2350b_msx_bus__core1_msx_bus_loop")
+        if msx_c1:
+            tot = 0
+            parts = []
+            for bb in ["bb4", "bb6", "bb8", "bb10"]:
+                if bb in msx_c1:
+                    ni, nc, nr9 = bb_cost(msx_c1[bb])
+                    tot += nc
+                    parts.append(f"{bb}:{nc}c({nr9}r9)")
+            print(f"  MSX     (<=42c / 280ns): ~{tot:2d} cyc ({tot*1000/150:3.0f} ns) | {' '.join(parts)}")
 
     print("\n=== 5. Core 0 Hot Loops (per-iteration cycles) ===")
     for fn, bbs in [

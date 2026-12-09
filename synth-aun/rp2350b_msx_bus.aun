@@ -54,6 +54,7 @@ static mut XFER_LEN: u32 = 0u32;
 static mut XFER_DST: u32 = 0u32;
 static mut REG_XFER_CTRL: u8 = 0u8;            // bit7=BUSY mirror
 static mut XFER_DMA_ACTIVE: bool = false;
+static mut DMA_ANY_ACTIVE: bool = false;
 volatile static mut SND_STATUS_BUS: u8 = 0u8;  // bit0=XFER_BUSY, bit1=SEQ_PLAYING
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,8 @@ volatile static mut SPSC_TAIL: u32 = 0u32;
 const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 5u32) | (0x3Fu32 << 15u32);
 const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
 const WAIT_PIN_MASK: u32 = 1u32 << 29u32;
+const MSX_ROM_READ_MASK: u32 = (1u32 << 28u32) | (1u32 << 26u32) | (1u32 << 25u32);
+const MSX_ROM_READ_VAL: u32 = 1u32 << 28u32; // /RESET=1, /RD=0, /MREQ=0
 
 // ---------------------------------------------------------------------------
 // PIO0 Programs for MSX Slot Bus (150 MHz)
@@ -111,6 +114,7 @@ pub fn init_msx_rom_and_pio() {
     SND_STATUS_BUS = 0u8;
     BANK_DMA_ACTIVE = false;
     XFER_DMA_ACTIVE = false;
+    DMA_ANY_ACTIVE = false;
     SPSC_HEAD = 0u32;
     SPSC_TAIL = 0u32;
     PRG_SPARE_SLOT = 4u8;
@@ -188,6 +192,7 @@ fn spsc_push_reg(offset: u16, val: u8) {
     }
 }
 
+#[cold]
 #[space(SramCode)]
 fn poll_dma_completions() {
     if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
@@ -205,6 +210,7 @@ fn poll_dma_completions() {
         REG_XFER_CTRL = REG_XFER_CTRL & 0x7Fu8;
         SND_STATUS_BUS = SND_STATUS_BUS & 0xFEu8; // Clear XFER_BUSY
     }
+    DMA_ANY_ACTIVE = BANK_DMA_ACTIVE || XFER_DMA_ACTIVE;
 }
 
 // Synchronous ASCII8 bank switch (0-wait on cache hit; asserts /WAIT on miss).
@@ -255,6 +261,7 @@ fn start_async_bank_switch(bnum: u16, page: u8) {
     let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
 
     BANK_DMA_ACTIVE = true;
+    DMA_ANY_ACTIVE = true;
     BANK_DMA_TARGET_PAGE = page;
     BANK_DMA_SLOT = slot;
     BANK_DMA_BNUM = bnum;
@@ -315,6 +322,7 @@ fn handle_snd_write(off: u16, val: u8) {
                 if (val & 0x80u8) != 0u8 {
                     SND_STATUS_BUS = SND_STATUS_BUS | 0x01u8;
                     XFER_DMA_ACTIVE = true;
+                    DMA_ANY_ACTIVE = true;
                 }
             },
             0x024u16 => { XFER_LEN = (XFER_LEN & 0xFFFF_FF00u32) | (val as u32); },
@@ -330,73 +338,92 @@ fn handle_snd_write(off: u16, val: u8) {
     }
 }
 
+#[cold]
+#[space(SramCode)]
+fn handle_ext_io_read(addr: u16) {
+    if addr < 0x5100u16 {
+        PIO0_TXF1 = handle_sys_read((addr & 0xFFu16) as u8) as u32;
+    } else {
+        PIO0_TXF1 = handle_snd_read(addr -% 0x5100u16) as u32;
+    }
+}
+
+#[cold]
+#[space(SramCode)]
+fn handle_msx_slow_cycle(bus: u32) {
+    if (bus & (1u32 << 28u32)) == 0u32 {
+        // /RESET asserted
+        EXT_IO_UNLOCKED = false;
+        UNLOCK_ARMED = false;
+        return;
+    }
+    if (bus & (1u32 << 25u32)) != 0u32 || (bus & (1u32 << 27u32)) != 0u32 {
+        // Not a memory write (/MREQ=1 or /WR=1)
+        return;
+    }
+    let addr: u16 = (bus & 0xFFFFu32) as u16;
+    if (addr -% 0x4000u16) >= 0x8000u16 {
+        return;
+    }
+    let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+    if addr == 0x5FFFu16 {
+        // Extended I/O Unlock sequence ($55 -> $AA unlocks; $00 relocks)
+        if data == 0x55u8 {
+            UNLOCK_ARMED = true;
+        } else if data == 0xAAu8 && UNLOCK_ARMED {
+            EXT_IO_UNLOCKED = true;
+            UNLOCK_ARMED = false;
+        } else {
+            UNLOCK_ARMED = false;
+            if data == 0x00u8 {
+                EXT_IO_UNLOCKED = false;
+            }
+        }
+    } else if (addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
+        if addr < 0x5100u16 {
+            handle_sys_write((addr & 0xFFu16) as u8, data);
+        } else {
+            handle_snd_write(addr -% 0x5100u16, data);
+        }
+    } else if (addr -% 0x6000u16) < 0x2000u16 {
+        // Standard ASCII8 mapper writes ($6000/$6800/$7000/$7800)
+        let p_idx: u8 = (((addr -% 0x6000u16) >> 11u16) as u8) as| u8 in 0..=3;
+        ascii8_switch_page(p_idx as! u8 in 0..=3, data as u16);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP MSX Slot Bus Service
 // ---------------------------------------------------------------------------
 #[space(SramCode, recursive)]
 pub fn core1_msx_bus_loop() {
     loop {
-        poll_dma_completions();
+        if !DMA_ANY_ACTIVE {
+            while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
+        } else {
+            poll_dma_completions();
+            if (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {
+                continue;
+            }
+        }
 
-        if (PIO0_FSTAT & (1u32 << 8u32)) == 0u32 {
-            let bus: u32 = PIO0_RXF0;
+        let bus: u32 = PIO0_RXF0;
+        if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
+            // Fast path: Memory Read (/RESET=1, /MREQ=0, /RD=0)
             let addr: u16 = (bus & 0xFFFFu32) as u16;
-            let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
-            let mreq_n: bool = (bus & (1u32 << 25u32)) == 0u32;
-            let rd_n: bool = (bus & (1u32 << 26u32)) == 0u32;
-            let wr_n: bool = (bus & (1u32 << 27u32)) == 0u32;
-            let reset_n: bool = (bus & (1u32 << 28u32)) == 0u32;
-
-            if reset_n {
-                EXT_IO_UNLOCKED = false;
-                UNLOCK_ARMED = false;
-                continue;
-            }
-            if !mreq_n || addr < 0x4000u16 || addr >= 0xC000u16 {
-                continue;
-            }
-
-            if rd_n {
-                // Memory Read in $4000..$BFFF
-                if EXT_IO_UNLOCKED && addr >= 0x5000u16 && addr < 0x5300u16 {
-                    if addr < 0x5100u16 {
-                        PIO0_TXF1 = handle_sys_read((addr & 0xFFu16) as u8) as u32;
-                    } else {
-                        PIO0_TXF1 = handle_snd_read(addr -% 0x5100u16) as u32;
-                    }
+            let rel: u16 = addr -% 0x4000u16;
+            if rel < 0x8000u16 {
+                if (addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
+                    handle_ext_io_read(addr);
                 } else {
-                    let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
+                    let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
                     let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
                     let ofs: u32 = (addr & 0x1FFFu16) as u32;
                     PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
                 }
-            } else if wr_n {
-                // Memory Write in $4000..$BFFF
-                if addr == 0x5FFFu16 {
-                    // Extended I/O Unlock sequence ($55 -> $AA unlocks; $00 relocks)
-                    if data == 0x55u8 {
-                        UNLOCK_ARMED = true;
-                    } else if data == 0xAAu8 && UNLOCK_ARMED {
-                        EXT_IO_UNLOCKED = true;
-                        UNLOCK_ARMED = false;
-                    } else {
-                        UNLOCK_ARMED = false;
-                        if data == 0x00u8 {
-                            EXT_IO_UNLOCKED = false;
-                        }
-                    }
-                } else if EXT_IO_UNLOCKED && addr >= 0x5000u16 && addr < 0x5300u16 {
-                    if addr < 0x5100u16 {
-                        handle_sys_write((addr & 0xFFu16) as u8, data);
-                    } else {
-                        handle_snd_write(addr -% 0x5100u16, data);
-                    }
-                } else if addr >= 0x6000u16 && addr < 0x8000u16 {
-                    // Standard ASCII8 mapper writes ($6000/$6800/$7000/$7800)
-                    let p_idx: u8 = (((addr -% 0x6000u16) >> 11u16) as u8) as| u8 in 0..=3;
-                    ascii8_switch_page(p_idx as! u8 in 0..=3, data as u16);
-                }
             }
+        } else {
+            handle_msx_slow_cycle(bus);
         }
     }
 }
