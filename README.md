@@ -4,9 +4,11 @@
 
 # TSC-16 — Virtual Cartridge Expansion Sound Chip
 
-**TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, and a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`).
+**TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`), and a **Web Synth** running in the browser via WebAssembly + AudioWorklet.
 
-The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`synth-aun/`) targeting RP2350 (ARM Cortex-M33) and macOS Apple Silicon (AArch64).
+- **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
+
+The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`synth-aun/`) targeting RP2350 (ARM Cortex-M33), macOS Apple Silicon (AArch64), and WebAssembly (`wasm32`).
 
 ---
 
@@ -21,6 +23,18 @@ The entire synthesis pipeline runs bit-identically across the Rust reference eng
 - **Shared Effects & Memory**: Mono-in / stereo-out 24 kHz FDN reverb, 256 KiB PCM SRAM, 256-entry Sample Table, and 64-entry Patch Table.
 - **3-Channel Audio Output**: Left (`L`), Right (`R`), and Mono (`M`) — rendered via 1.2 MHz 2nd-order noise-shaping ΣΔ PWM on RP2350 hardware.
 - **VST3 / CLAP Plugin**: Single-instance 16-channel multi-timbral synth (`nih-plug` + `egui`) with rotary-knob UI, standalone `.tscpatch` / `.tscbank` authoring, WAV import/processing, automatic 256 KiB SRAM packing, and Chip ROM export.
+
+---
+
+## Web Synth (Browser / GitHub Pages)
+
+The browser edition (`crates/tsc-web`) runs the Aun-compiled `wasm32` synth core inside a 48 kHz `AudioWorkletProcessor` paired with the shared `egui` interface (`crates/tsc-ui`), and is automatically deployed to GitHub Pages via [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
+
+```bash
+# Prerequisites: rustup target add wasm32-unknown-unknown && cargo install trunk
+cargo build --release --manifest-path third_party/aun/Cargo.toml
+cd crates/tsc-web && trunk serve
+```
 
 ---
 

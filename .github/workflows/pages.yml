@@ -1,0 +1,80 @@
+name: Deploy TSC-16 Web to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/tsc-synth/**"
+      - "crates/tsc-ui/**"
+      - "crates/tsc-web/**"
+      - "synth-aun/**"
+      - "assets/**"
+      - "third_party/aun"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (with Aun submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            third_party/aun -> third_party/aun/target
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+
+      - name: Build Aun compiler
+        run: cargo build --release --manifest-path third_party/aun/Cargo.toml
+
+      - name: Build TSC-16 Web (AudioWorklet Wasm + egui Wasm)
+        working-directory: crates/tsc-web
+        run: trunk build --release --public-url ./
+
+      - name: Disable Jekyll processing
+        run: touch target/tsc-web-dist/.nojekyll
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/tsc-web-dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
