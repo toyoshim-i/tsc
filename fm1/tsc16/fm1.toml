@@ -10,5 +10,5 @@ msc = true
 headphones = true
 fontset = "barlow"
 words = "words.tsv"
-asm = ["../../target/aun-fm1-ctx/fm1_pi32v2_fixed.s"]
+asm = ["../../target/aun-fm1-ctx/fm1_pi32v2.s"]
 include = ["../../target/aun-fm1-ctx", "."]

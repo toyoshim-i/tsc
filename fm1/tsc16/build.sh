@@ -33,9 +33,6 @@ if [ "$DO_FWSC" -eq 1 ]; then
 
     echo "==> Compiling TSC-16 Aun core for pi32v2 (44.1 kHz native)..."
     "$AUN_BIN" build --release --context "$ROOT/synth-aun/fm1_pi32v2.aun" -o "$AUN_OUT"
-    # Temporary workaround until aun-pi32v2 fixes `>> (u)` in __aun_div_fixed_u32 and supports .app_ram section
-    sed -e 's/ >> \([^ ]*\) (u)/ >> \1/g' -e 's/\.ram_text/.app_ram/g' \
-        "$AUN_OUT/fm1_pi32v2.s" > "$AUN_OUT/fm1_pi32v2_fixed.s"
 
     echo "==> Building FM-1 .fwsc package via third_party/fm1-base..."
     (cd "$FM1_BASE" && uv run python3 tools/build.py "$APP_DIR")

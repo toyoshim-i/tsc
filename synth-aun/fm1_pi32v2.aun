@@ -4,7 +4,7 @@
 
 target tsc_fm1 : pi32v2(r3) {
     space XipFlash : code @ 0x0200_0000..0x0210_0000;
-    space SramCode : sram_code @ 0x01C0_0000..0x01C0_8000;
+    space AppRam : sram_code @ 0x01C0_0000..0x01C0_8000;
 }
 
 mod tables;
@@ -19,7 +19,7 @@ pub fn tsc_reset() {
     core::chip_reset();
 }
 
-#[space(SramCode)]
+#[space(AppRam)]
 pub fn tsc_write_reg(offset: u16, value: u8) {
     core::chip_write_reg(offset, value);
 }
@@ -42,8 +42,8 @@ pub fn tsc_voice_active_mask() -> u16 {
     mask
 }
 
-// Hot 32-sample block renderer placed in .ram_text (0-wait SRAM, no XIP cache misses).
-#[space(SramCode, recursive)]
+// Hot 32-sample block renderer placed in .app_ram (0-wait SRAM, no XIP cache misses).
+#[space(AppRam, recursive)]
 pub fn tsc_render_block(
     out_l: &mut [i16; 32],
     out_r: &mut [i16; 32],
