@@ -2,7 +2,7 @@
 // Build standalone .wasm + .wat + .d.ts:
 //   third_party/aun/target/release/aun build --release --format wasm synth-aun/wasm32.aun -o target/aun-wasm
 
-target tsc_wasm32 : wasm32 {}
+target tsc_wasm32 : wasm32(simd128) {}
 
 mod tables;
 mod math;
