@@ -8,6 +8,17 @@ use super::math::{
 };
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
 
+// Target native sample rate: 44.1 kHz on M-VAVE FM-1 (pi32v2), 48 kHz on all other targets.
+#[cfg(arch = "pi32v2")]
+const SYNTH_FS: u32 = 44100u32;
+#[cfg(not(arch = "pi32v2"))]
+const SYNTH_FS: u32 = 48000u32;
+
+#[cfg(arch = "pi32v2")]
+const REV_PD_PER_MS: u16 = 22u16;
+#[cfg(not(arch = "pi32v2"))]
+const REV_PD_PER_MS: u16 = 24u16;
+
 // ---------------------------------------------------------------------------
 // Chip SRAM Buffers (256 KB user PCM + 15,008 B hidden built-in ROM waveforms 240..=254)
 // ---------------------------------------------------------------------------
@@ -600,7 +611,7 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     V_S_LSTART[v] = ls;
     V_S_LEND[v] = le;
     V_S_FLAGS[v] = flags;
-    V_BASE_INC[v] = div_q20_u32(rate, 48000u32);
+    V_BASE_INC[v] = div_q20_u32(rate, SYNTH_FS);
     true
 }
 
@@ -1599,7 +1610,7 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
     if pw >= 2401u16 { pw = 0u16; }
     REV_PD_W = pw;
     REV_PD[pw] = x as i16;
-    let dp: u16 = (REV_PREDLY as u16) *% 24u16;
+    let dp: u16 = (REV_PREDLY as u16) *% REV_PD_PER_MS;
     x = REV_PD[dl_idx(pw, 2401u16, dp)] as i32;
 
     // 4 series allpass filters
