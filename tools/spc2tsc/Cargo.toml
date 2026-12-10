@@ -1,0 +1,9 @@
+[package]
+name = "spc2tsc"
+version = "0.1.0"
+edition = "2024"
+description = "Convert SNES SPC700 (.spc) BRR samples and S-DSP envelopes into TSC-16 .tscbank / .tscpatch files"
+
+[dependencies]
+serde_json = "1"
+tsc-ui = { path = "../../crates/tsc-ui" }

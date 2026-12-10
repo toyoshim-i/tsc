@@ -6,6 +6,7 @@ members = [
     "crates/tsc-ui",
     "crates/tsc-vst",
     "crates/tsc-web",
+    "tools/spc2tsc",
     "xtask",
 ]
 
