@@ -1,0 +1,14 @@
+# TSC-16 Virtual Cartridge Expansion Sound Chip on M-VAVE FM-1
+name = "TSC-16"
+id_prefix = "FM-1_97"
+usb_manufacturer = "toyoshim"
+usb_product = "TSC-16 FM-1"
+ram_layout = "packed"
+ble = false
+companion = false
+msc = true
+headphones = true
+fontset = "barlow"
+words = "words.tsv"
+asm = ["../../target/aun-fm1-ctx/fm1_pi32v2_fixed.s"]
+include = ["../../target/aun-fm1-ctx", "."]

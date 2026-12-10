@@ -1,0 +1,7 @@
+# Verify Pure-C Safe Mode when holding [SAVE] at boot (zero Aun calls)
+press SAVE
+reboot
+wait 200
+expect safe 1
+shot sim_10_safe_mode.png
+release SAVE

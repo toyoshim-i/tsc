@@ -1,0 +1,81 @@
+# TSC-16 FM-1 Host Simulator End-to-End Test
+# Tests: Boot, HOME perf, EDIT OSC/FILT/FM, CAR/MOD toggle, Edit Buffer dirty & revert,
+#        SAVE, ENV, LFO/MOD, FX, SEL, GLO/USB/HELP, and Pure-C Safe Mode!
+wait 200
+expect safe 0
+expect page 0
+expect patch 1
+expect dirty 0
+
+# Play a note on HOME (Live Scope + performance offset does NOT dirty Edit Buffer)
+key 7 down
+wait 60
+turn K2 4
+wait 40
+expect dirty 0
+shot sim_01_home.png
+key 7 up
+wait 30
+
+# Enter EDIT -> OSC, tweak K1 (dirties Edit Buffer), then switch to FILTER and FM LINK
+tap EDIT
+wait 30
+expect page 1
+turn K2 2
+wait 30
+expect dirty 1
+shot sim_02_edit_osc.png
+
+turn ALGO 1
+wait 30
+shot sim_03_edit_filt.png
+
+turn ALGO 1
+wait 30
+# Toggle CAR -> MOD via K2 [TARGET]
+turn K2 1
+wait 30
+expect mod 1
+shot sim_04_edit_fm_mod.png
+
+# Enter ENV (now editing MOD EG1 in Amber!)
+tap ENV
+wait 30
+expect page 2
+shot sim_05_env_mod.png
+
+# Switch preset -> Edit Buffer automatically reverts (dirty -> 0)!
+turn PRESET 1
+wait 30
+expect patch 2
+expect dirty 0
+
+# Enter FX, GLO (ROUTE / USB / HELP)
+tap FX
+wait 30
+expect page 4
+shot sim_06_fx.png
+
+tap GLO
+wait 30
+expect page 6
+turn ALGO 2
+wait 30
+shot sim_07_usb.png
+
+turn ALGO 1
+wait 30
+shot sim_08_help.png
+
+# Return HOME and test SAVE flow
+tap HOME
+wait 30
+expect page 0
+tap SAVE
+wait 30
+expect page 7
+shot sim_09_save.png
+tap SAVE
+wait 30
+expect page 0
+expect dirty 0

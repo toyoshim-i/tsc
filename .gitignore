@@ -1,4 +1,6 @@
 /target
 crates/tsc-web/assets/tsc-synth.wasm
+fm1/tsc16/build/
+fm1/tsc16/web/
 Cargo.lock
 .DS_Store
