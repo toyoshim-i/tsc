@@ -234,7 +234,9 @@ fn estimate_loop_pitch(samples: &[i16], loop_start: usize) -> Option<(u8, i16)> 
 
     let midi_f = 69.0 + 12.0 * (freq / 440.0).log2();
     let root = midi_f.round().clamp(0.0, 127.0) as u8;
-    let fine = ((midi_f - root as f64) * 100.0).round().clamp(-100.0, 100.0) as i16;
+    let fine = ((midi_f - root as f64) * 100.0)
+        .round()
+        .clamp(-100.0, 100.0) as i16;
     Some((root, fine))
 }
 
@@ -293,7 +295,11 @@ fn build_patch_params(loop_enabled: bool, hint: Option<VoiceHint>) -> PatchParam
             } else {
                 ((31 - sr) as u8 * 3 + 24).min(120)
             };
-            let sus_end_lvl = if sr == 0 { sus_lvl } else { (sus_lvl / 4).max(8) };
+            let sus_end_lvl = if sr == 0 {
+                sus_lvl
+            } else {
+                (sus_lvl / 4).max(8)
+            };
 
             params.eg_time[0] = [0, atk, dec, sus_decay_t, 36];
             params.eg_level[0] = [0, 127, sus_lvl, sus_end_lvl, 0];
@@ -318,11 +324,51 @@ fn read_ascii_trimmed(bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn convert_spc_bytes(
+/// Return the ARAM address immediately after the BRR sample starting at `start_addr`
+/// (i.e. one past its END-flagged block), or `None` if no END block is reached.
+fn brr_end_addr(aram: &[u8; SPC_ARAM_SIZE], start_addr: u16) -> Option<u16> {
+    let mut addr = start_addr as usize;
+    for _ in 0..4096 {
+        let hdr = aram[addr];
+        addr = (addr + 9) & 0xFFFF;
+        if (hdr & 0x01) != 0 {
+            return Some(addr as u16);
+        }
+    }
+    None
+}
+
+/// One instrument extracted from a single `.spc` dump.
+#[derive(Debug, Clone)]
+struct ExtractedPatch {
+    srcn: u8,
+    patch: StandalonePatch,
+    /// Whether `patch.params` were derived from a live S-DSP voice (ADSR / pan / echo).
+    has_hint: bool,
+}
+
+/// All instruments extracted from a single `.spc` dump.
+#[derive(Debug, Clone)]
+struct ExtractedSpc {
+    title: String,
+    dir_page: u8,
+    reverb: PatchReverb,
+    patches: Vec<ExtractedPatch>,
+    log_lines: Vec<String>,
+}
+
+/// Extract every valid BRR instrument referenced by the S-DSP sample directory.
+///
+/// With `contiguous_dir`, the directory is walked from SRCN 0 and stops at the first entry
+/// whose start address does not immediately follow the previous sample's END block. Many
+/// sound drivers load the instrument set as one contiguous blob, so this cleanly rejects
+/// stale pointers left over from previously played songs and random data past the table.
+fn extract_spc(
     data: &[u8],
     base_name: &str,
     autopitch: bool,
-) -> Result<(PatchSet, Vec<String>), String> {
+    contiguous_dir: bool,
+) -> Result<ExtractedSpc, String> {
     if data.len() < SPC_MIN_SIZE {
         return Err(format!(
             "File too small for SPC700 dump ({} bytes, need >= {})",
@@ -335,7 +381,7 @@ fn convert_spc_bytes(
     }
 
     let song_title = read_ascii_trimmed(&data[0x2E..0x4E]);
-    let prefix = if !song_title.is_empty() {
+    let title = if !song_title.is_empty() {
         song_title
     } else {
         base_name.to_string()
@@ -372,21 +418,34 @@ fn convert_spc_bytes(
         });
     }
 
-    let dir_page = dsp[0x5D] as usize;
-    let dir_base = dir_page << 8;
+    let dir_page = dsp[0x5D];
+    let dir_base = (dir_page as usize) << 8;
 
     let mut seen_addrs: HashSet<(u16, u16)> = HashSet::new();
-    let mut pool: Vec<StandalonePatch> = Vec::new();
+    let mut patches: Vec<ExtractedPatch> = Vec::new();
     let mut log_lines: Vec<String> = Vec::new();
+    let mut expected_start: Option<u16> = None;
 
     for srcn in 0..=255u8 {
         let entry_off = (dir_base + (srcn as usize) * 4) & 0xFFFF;
-        let start_addr =
-            u16::from_le_bytes([aram[entry_off], aram[(entry_off + 1) & 0xFFFF]]);
+        let start_addr = u16::from_le_bytes([aram[entry_off], aram[(entry_off + 1) & 0xFFFF]]);
         let loop_addr = u16::from_le_bytes([
             aram[(entry_off + 2) & 0xFFFF],
             aram[(entry_off + 3) & 0xFFFF],
         ]);
+
+        if contiguous_dir {
+            if start_addr == 0 || start_addr == 0xFFFF {
+                break;
+            }
+            if expected_start.is_some_and(|e| e != start_addr) {
+                break;
+            }
+            let Some(end) = brr_end_addr(&aram, start_addr) else {
+                break;
+            };
+            expected_start = Some(end);
+        }
 
         // Skip empty/uninitialized entries or pointers inside the directory itself
         if start_addr == 0 || start_addr == 0xFFFF || !seen_addrs.insert((start_addr, loop_addr)) {
@@ -430,9 +489,9 @@ fn convert_spc_bytes(
         };
 
         let params = build_patch_params(brr.loop_enabled, hint);
-        let idx = pool.len();
         log_lines.push(format!(
-            "  #{idx:03} SRCN={srcn:02X} @${:04X}/${:04X}  {:>5} smpl ({:>4.1} KB)  {:<5}  loop={}  root=N{root_note}({fine_cents:+}c){}",
+            "  #{:03} SRCN={srcn:02X} @${:04X}/${:04X}  {:>5} smpl ({:>4.1} KB)  {:<5}  loop={}  root=N{root_note}({fine_cents:+}c){}",
+            patches.len(),
             brr.start_addr,
             brr.loop_addr,
             brr.samples.len(),
@@ -442,22 +501,49 @@ fn convert_spc_bytes(
             if hint.is_some() { "  [DSP voice]" } else { "" }
         ));
 
-        pool.push(StandalonePatch {
-            name: patch_name,
-            builtin_sample: None,
-            use_noise: false,
-            params,
-            sample: Some(sample),
-            fm_mod: None,
-            reverb,
+        patches.push(ExtractedPatch {
+            srcn,
+            patch: StandalonePatch {
+                name: patch_name,
+                builtin_sample: None,
+                use_noise: false,
+                params,
+                sample: Some(sample),
+                fm_mod: None,
+                reverb,
+            },
+            has_hint: hint.is_some(),
         });
     }
 
-    if pool.is_empty() {
-        return Err(format!("No valid BRR samples found in DIR page 0x{dir_page:02X}"));
+    if patches.is_empty() {
+        return Err(format!(
+            "No valid BRR samples found in DIR page 0x{dir_page:02X}"
+        ));
     }
 
-    // Build PatchSet with all extracted samples in `pool`, first 64 assigned to `PATCH SET` slots
+    log_lines.insert(
+        0,
+        format!(
+            "SPC '{title}' (DIR=0x{dir_page:02X}, Echo lvl={} time={} pre={}ms): extracted {} BRR samples",
+            reverb.level,
+            reverb.time,
+            reverb.predly,
+            patches.len()
+        ),
+    );
+
+    Ok(ExtractedSpc {
+        title,
+        dir_page,
+        reverb,
+        patches,
+        log_lines,
+    })
+}
+
+/// Build a `PatchSet` whose pool holds every patch and whose first 64 go into `PATCH SET` slots.
+fn build_patch_set(pool: Vec<StandalonePatch>, reverb: PatchReverb) -> PatchSet {
     let mut patches: Vec<Option<StandalonePatch>> = vec![None; 64];
     let mut slot_refs: Vec<Option<usize>> = vec![None; 64];
     for (i, p) in pool.iter().take(64).enumerate() {
@@ -473,7 +559,7 @@ fn convert_spc_bytes(
         program: 0,
     };
 
-    let set = PatchSet {
+    PatchSet {
         pool,
         slot_refs,
         patches,
@@ -483,25 +569,127 @@ fn convert_spc_bytes(
         rev_damp: reverb.damp,
         rev_predly: reverb.predly,
         midi_channels,
-    };
+    }
+}
 
-    log_lines.insert(
-        0,
-        format!(
-            "SPC '{prefix}' (DIR=0x{dir_page:02X}, Echo lvl={} time={} pre={}ms): extracted {} BRR samples",
-            reverb.level,
-            reverb.time,
-            reverb.predly,
-            set.pool.len()
-        ),
-    );
+#[cfg(test)]
+fn convert_spc_bytes(
+    data: &[u8],
+    base_name: &str,
+    autopitch: bool,
+) -> Result<(PatchSet, Vec<String>), String> {
+    let spc = extract_spc(data, base_name, autopitch, false)?;
+    let pool = spc.patches.into_iter().map(|p| p.patch).collect();
+    Ok((build_patch_set(pool, spc.reverb), spc.log_lines))
+}
 
-    Ok((set, log_lines))
+/// Identity of a waveform for cross-song de-duplication.
+fn sample_key(p: &StandalonePatch) -> Option<(Vec<u8>, bool, u32)> {
+    p.sample
+        .as_ref()
+        .map(|s| (s.pcm.clone(), s.loop_enabled, s.loop_start))
+}
+
+/// Merge instruments from several `.spc` dumps into one de-duplicated bank.
+///
+/// Identical waveforms (same PCM and loop point) are kept once, named after the first song
+/// that uses them. If the first occurrence had no live S-DSP voice to read ADSR / pan / echo
+/// from, the parameters are taken from the first later song that does.
+fn merge_spcs(spcs: Vec<ExtractedSpc>) -> (PatchSet, Vec<String>) {
+    let mut pool: Vec<StandalonePatch> = Vec::new();
+    let mut hinted: Vec<bool> = Vec::new();
+    let mut users: Vec<Vec<String>> = Vec::new();
+    let mut songs: Vec<HashSet<usize>> = Vec::new();
+    let mut srcns: Vec<u8> = Vec::new();
+    let mut index: HashMap<(Vec<u8>, bool, u32), usize> = HashMap::new();
+    let mut log_lines = Vec::new();
+
+    let bank_reverb = spcs
+        .iter()
+        .map(|s| s.reverb)
+        .find(|r| r.level > 0)
+        .unwrap_or_else(|| spcs[0].reverb);
+    let song_count = spcs.len();
+
+    for (song_idx, spc) in spcs.into_iter().enumerate() {
+        let mut new_count = 0;
+        for ep in spc.patches {
+            let Some(key) = sample_key(&ep.patch) else {
+                continue;
+            };
+            let user = format!("{:02}:{:02X}", song_idx + 1, ep.srcn);
+            if let Some(&idx) = index.get(&key) {
+                if !hinted[idx] && ep.has_hint {
+                    pool[idx].params = ep.patch.params;
+                    pool[idx].reverb = ep.patch.reverb;
+                    hinted[idx] = true;
+                }
+                users[idx].push(user);
+                songs[idx].insert(song_idx);
+                continue;
+            }
+            let mut patch = ep.patch;
+            patch.name = format!("{} {:02X}", spc.title, ep.srcn);
+            if let Some(s) = patch.sample.as_mut() {
+                s.name = format!("{}_{:02X}", spc.title.replace(' ', "_"), ep.srcn);
+            }
+            index.insert(key, pool.len());
+            pool.push(patch);
+            hinted.push(ep.has_hint);
+            users.push(vec![user]);
+            songs.push(HashSet::from([song_idx]));
+            srcns.push(ep.srcn);
+            new_count += 1;
+        }
+        log_lines.push(format!(
+            "[{:02}] '{}' (DIR=0x{:02X}): +{new_count} new",
+            song_idx + 1,
+            spc.title,
+            spc.dir_page
+        ));
+    }
+
+    // Instruments shared by every input are the driver's resident set: name them as such.
+    for (i, p) in pool.iter_mut().enumerate() {
+        if song_count > 1 && songs[i].len() == song_count {
+            p.name = format!("Common {:02X}", srcns[i]);
+            if let Some(s) = p.sample.as_mut() {
+                s.name = format!("Common_{:02X}", srcns[i]);
+            }
+        }
+    }
+
+    log_lines.push(format!("Merged pool: {} unique instruments", pool.len()));
+    for (i, p) in pool.iter().enumerate() {
+        let s = p.sample.as_ref().expect("merged patches have samples");
+        log_lines.push(format!(
+            "  #{i:03} {:<28} {:>5} smpl  {:<5}  root=N{}({:+}c){}  used by {}",
+            p.name,
+            s.sample_count(),
+            if s.loop_enabled { "Loop" } else { "1Shot" },
+            s.root_note,
+            s.fine_cents,
+            if hinted[i] { "  [DSP voice]" } else { "" },
+            users[i].join(" ")
+        ));
+    }
+    if pool.len() > 64 {
+        log_lines.push(format!(
+            "Warning: {} instruments exceed the 64 PATCH SET slots; extra ones stay in the pool only",
+            pool.len()
+        ));
+    }
+
+    (build_patch_set(pool, bank_reverb), log_lines)
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: spc2tsc <input.spc> [-o output.tscbank] [--patches-dir dir] [--no-autopitch]"
+        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
+         \n\
+         Multiple inputs are merged into one bank with identical waveforms de-duplicated.\n\
+         --contiguous-dir  only accept directory entries laid out back-to-back from SRCN 0\n\
+         \x20                 (rejects stale pointers left by previously loaded songs)"
     );
 }
 
@@ -512,10 +700,11 @@ fn main() {
         std::process::exit(if args.is_empty() { 1 } else { 0 });
     }
 
-    let mut input: Option<PathBuf> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut patches_dir: Option<PathBuf> = None;
     let mut autopitch = true;
+    let mut contiguous_dir = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -535,8 +724,11 @@ fn main() {
             "--no-autopitch" => {
                 autopitch = false;
             }
-            s if !s.starts_with('-') && input.is_none() => {
-                input = Some(PathBuf::from(s));
+            "--contiguous-dir" => {
+                contiguous_dir = true;
+            }
+            s if !s.starts_with('-') => {
+                inputs.push(PathBuf::from(s));
             }
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -547,31 +739,41 @@ fn main() {
         i += 1;
     }
 
-    let Some(in_path) = input else {
+    if inputs.is_empty() {
         print_usage();
         std::process::exit(1);
-    };
+    }
 
-    let out_path = output.unwrap_or_else(|| in_path.with_extension("tscbank"));
-    let stem = in_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("spc");
+    let out_path = output.unwrap_or_else(|| inputs[0].with_extension("tscbank"));
 
-    let bytes = match fs::read(&in_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read {}: {e}", in_path.display());
-            std::process::exit(1);
+    let mut spcs = Vec::with_capacity(inputs.len());
+    for in_path in &inputs {
+        let stem = in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("spc");
+        let bytes = match fs::read(in_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Failed to read {}: {e}", in_path.display());
+                std::process::exit(1);
+            }
+        };
+        match extract_spc(&bytes, stem, autopitch, contiguous_dir) {
+            Ok(spc) => spcs.push(spc),
+            Err(e) => {
+                eprintln!("Error in {}: {e}", in_path.display());
+                std::process::exit(1);
+            }
         }
-    };
+    }
 
-    let (set, logs) = match convert_spc_bytes(&bytes, stem, autopitch) {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
+    let (set, logs) = if spcs.len() == 1 {
+        let spc = spcs.pop().expect("one input");
+        let pool = spc.patches.into_iter().map(|p| p.patch).collect();
+        (build_patch_set(pool, spc.reverb), spc.log_lines)
+    } else {
+        merge_spcs(spcs)
     };
 
     for line in &logs {
@@ -584,8 +786,16 @@ fn main() {
         packed.used_pcm_bytes as f32 / 1024.0,
         packed.used_samples,
         packed.used_patches,
-        if packed.overflow_pcm { " [PCM OVERFLOW]" } else { "" },
-        if packed.overflow_samples { " [SAMPLE OVERFLOW]" } else { "" },
+        if packed.overflow_pcm {
+            " [PCM OVERFLOW]"
+        } else {
+            ""
+        },
+        if packed.overflow_samples {
+            " [SAMPLE OVERFLOW]"
+        } else {
+            ""
+        },
     );
 
     let json = serde_json::to_string_pretty(&set).expect("serialize PatchSet");
@@ -601,7 +811,10 @@ fn main() {
             std::process::exit(1);
         }
         for (idx, p) in set.pool.iter().enumerate() {
-            let fname = format!("{idx:03}_{}.tscpatch", p.name.replace(' ', "_"));
+            let fname = format!(
+                "{idx:03}_{}.tscpatch",
+                p.name.replace([' ', '/', '\\'], "_")
+            );
             let ppath = Path::new(&dir).join(fname);
             let pjson = serde_json::to_string_pretty(p).expect("serialize StandalonePatch");
             if let Err(e) = fs::write(&ppath, pjson) {
@@ -609,7 +822,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        println!("Wrote {} .tscpatch files to {}", set.pool.len(), dir.display());
+        println!(
+            "Wrote {} .tscpatch files to {}",
+            set.pool.len(),
+            dir.display()
+        );
     }
 }
 
@@ -674,7 +891,11 @@ mod tests {
         assert_eq!(s0.sample_count(), 32);
         assert_eq!(s0.loop_start, 0);
         // 32-sample cycle @ 32 kHz = 1000 Hz (~MIDI 83 = B5)
-        assert!((82..=84).contains(&s0.root_note), "got root_note {}", s0.root_note);
+        assert!(
+            (82..=84).contains(&s0.root_note),
+            "got root_note {}",
+            s0.root_note
+        );
 
         let s1 = set.pool[1].sample.as_ref().unwrap();
         assert!(!s1.loop_enabled);
@@ -683,5 +904,65 @@ mod tests {
         let packed = set.pack();
         assert!(!packed.overflow_pcm);
         assert_eq!(packed.used_samples, 2);
+    }
+
+    /// Build a minimal SPC whose DIR page 0x02 lists `entries` of `(start, loop)` and whose
+    /// ARAM holds a one-block looped BRR square at every distinct start address.
+    fn synth_spc(title: &[u8], entries: &[(u16, u16)], wave: u8) -> Vec<u8> {
+        let mut spc = vec![0u8; SPC_MIN_SIZE];
+        spc[..SPC_HEADER_MAGIC.len()].copy_from_slice(SPC_HEADER_MAGIC);
+        spc[0x2E..0x2E + title.len()].copy_from_slice(title);
+        spc[SPC_DSP_OFFSET + 0x5D] = 0x02;
+        // Silence all DSP voices on an SRCN no entry uses so no ADSR hints apply.
+        for v in 0..8 {
+            spc[SPC_DSP_OFFSET + v * 0x10 + 4] = 0xEE;
+        }
+        for (n, &(start, lp)) in entries.iter().enumerate() {
+            let d = SPC_ARAM_OFFSET + 0x0200 + n * 4;
+            spc[d..d + 2].copy_from_slice(&start.to_le_bytes());
+            spc[d + 2..d + 4].copy_from_slice(&lp.to_le_bytes());
+            let b = SPC_ARAM_OFFSET + start as usize;
+            spc[b] = 0xA0;
+            spc[b + 1..b + 9].fill(wave);
+            spc[b + 9] = 0xA3;
+            spc[b + 10..b + 18].fill(0x99);
+        }
+        spc
+    }
+
+    #[test]
+    fn contiguous_dir_stops_at_stale_entry() {
+        // 0x1000 and 0x1012 are back-to-back (2 blocks = 18 bytes); 0x3000 is a stale pointer.
+        let spc = synth_spc(
+            b"Song\0",
+            &[(0x1000, 0x1000), (0x1012, 0x1012), (0x3000, 0x3000)],
+            0x77,
+        );
+        let all = extract_spc(&spc, "s", false, false).unwrap();
+        assert_eq!(all.patches.len(), 3);
+        let chained = extract_spc(&spc, "s", false, true).unwrap();
+        assert_eq!(
+            chained.patches.iter().map(|p| p.srcn).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn merge_dedups_shared_waveforms_and_names_common_set() {
+        let mut a = synth_spc(b"Song A\0", &[(0x1000, 0x1000), (0x1012, 0x1012)], 0x77);
+        a[SPC_ARAM_OFFSET + 0x1012 + 1..SPC_ARAM_OFFSET + 0x1012 + 9].fill(0x33);
+        // Same resident SRCN 0, different SRCN 1 waveform.
+        let mut b = synth_spc(b"Song B\0", &[(0x1000, 0x1000), (0x1012, 0x1012)], 0x77);
+        b[SPC_ARAM_OFFSET + 0x1012 + 1..SPC_ARAM_OFFSET + 0x1012 + 9].fill(0x55);
+
+        let spcs = vec![
+            extract_spc(&a, "a", false, true).unwrap(),
+            extract_spc(&b, "b", false, true).unwrap(),
+        ];
+        let (set, _logs) = merge_spcs(spcs);
+        let names: Vec<&str> = set.pool.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Common 00", "Song A 01", "Song B 01"]);
+        assert_eq!(set.patches.iter().filter(|p| p.is_some()).count(), 3);
+        assert!(!set.pack().overflow_pcm);
     }
 }
