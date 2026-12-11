@@ -1,6 +1,5 @@
 // tsc MSX cartridge leaf parts. JLCPCB/LCSC numbers verified 2026-12-11.
 // Generated layout: one module per part; see docs/msx-cartridge-spec.md section 1.6.
-
 // Raspberry Pi RP2350B, QFN-80. EP (pad 81) is the only GND connection.
 (* footprint = "tsc_msx:RP2350B_QFN-80_10x10mm_P0.4mm_EP3.4mm", mpn = "RP2350B", prefix = "U", property = "LCSC PN=C42415655" *)
 module RP2350B (
@@ -228,7 +227,7 @@ endmodule
 (* footprint = "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12", mpn = "TYPE-C-31-M-12", prefix = "J", property = "LCSC PN=C165948" *)
 module USB_C_HRO_31M12 (
     (* pad = "A1", etype = "passive" *) inout GND_A1,
-    (* pad = "A4", etype = "passive" *) inout VBUS_A4,
+    (* pad = "A4", etype = "power_out" *) inout VBUS_A4,
     (* pad = "A5", etype = "bidirectional" *) inout CC1,
     (* pad = "A6", etype = "bidirectional" *) inout DP1,
     (* pad = "A7", etype = "bidirectional" *) inout DN1,
@@ -250,9 +249,9 @@ endmodule
 // JST SH 3-pin side entry; Raspberry Pi Debug Probe order 1=SWCLK 2=GND 3=SWDIO
 (* footprint = "Connector_JST:JST_SH_SM03B-SRSS-TB_1x03-1MP_P1.00mm_Horizontal", mpn = "SM03B-SRSS-TB(LF)(SN)", prefix = "J", property = "LCSC PN=C160403" *)
 module JST_SH3_SWD (
-    (* pad = "1", etype = "passive" *) inout P1,
+    (* pad = "1", etype = "output" *) inout P1,
     (* pad = "2", etype = "passive" *) inout P2,
-    (* pad = "3", etype = "passive" *) inout P3,
+    (* pad = "3", etype = "bidirectional" *) inout P3,
     (* pad = "MP", etype = "passive" *) inout MP
 );
 endmodule
@@ -275,58 +274,60 @@ module PJ320D (
 );
 endmodule
 
-// MSX 50-pin cartridge edge (PCB fingers, not a purchased part). Pin names per MSX Wiki cartridge slot table
+// MSX 50-pin cartridge edge (PCB fingers, not a purchased part). Pin names per MSX Wiki cartridge slot table.
+// etype is seen from the cartridge: MSX-driven signals are outputs, /WAIT /INT /BUSDIR SOUNDIN are inputs.
+// Only one pin per paralleled supply is power_out/power_in to keep the power-conflict lint meaningful
 (* footprint = "tsc_msx:MSX_Cartridge_Edge_2x25_P2.54mm", prefix = "J" *)
 module MSX_EDGE (
-    (* pad = "1", etype = "passive" *) inout CS1_N,
-    (* pad = "2", etype = "passive" *) inout CS2_N,
-    (* pad = "3", etype = "passive" *) inout CS12_N,
-    (* pad = "4", etype = "passive" *) inout SLTSL_N,
+    (* pad = "1", etype = "output" *) inout CS1_N,
+    (* pad = "2", etype = "output" *) inout CS2_N,
+    (* pad = "3", etype = "output" *) inout CS12_N,
+    (* pad = "4", etype = "output" *) inout SLTSL_N,
     (* pad = "5", etype = "passive" *) inout RSV5,
-    (* pad = "6", etype = "passive" *) inout RFSH_N,
-    (* pad = "7", etype = "passive" *) inout WAIT_N,
-    (* pad = "8", etype = "passive" *) inout INT_N,
-    (* pad = "9", etype = "passive" *) inout M1_N,
-    (* pad = "10", etype = "passive" *) inout BUSDIR_N,
-    (* pad = "11", etype = "passive" *) inout IORQ_N,
-    (* pad = "12", etype = "passive" *) inout MREQ_N,
-    (* pad = "13", etype = "passive" *) inout WR_N,
-    (* pad = "14", etype = "passive" *) inout RD_N,
-    (* pad = "15", etype = "passive" *) inout RESET_N,
+    (* pad = "6", etype = "output" *) inout RFSH_N,
+    (* pad = "7", etype = "input" *) inout WAIT_N,
+    (* pad = "8", etype = "input" *) inout INT_N,
+    (* pad = "9", etype = "output" *) inout M1_N,
+    (* pad = "10", etype = "input" *) inout BUSDIR_N,
+    (* pad = "11", etype = "output" *) inout IORQ_N,
+    (* pad = "12", etype = "output" *) inout MREQ_N,
+    (* pad = "13", etype = "output" *) inout WR_N,
+    (* pad = "14", etype = "output" *) inout RD_N,
+    (* pad = "15", etype = "output" *) inout RESET_N,
     (* pad = "16", etype = "passive" *) inout RSV16,
-    (* pad = "17", etype = "passive" *) inout A9,
-    (* pad = "18", etype = "passive" *) inout A15,
-    (* pad = "19", etype = "passive" *) inout A11,
-    (* pad = "20", etype = "passive" *) inout A10,
-    (* pad = "21", etype = "passive" *) inout A7,
-    (* pad = "22", etype = "passive" *) inout A6,
-    (* pad = "23", etype = "passive" *) inout A12,
-    (* pad = "24", etype = "passive" *) inout A8,
-    (* pad = "25", etype = "passive" *) inout A14,
-    (* pad = "26", etype = "passive" *) inout A13,
-    (* pad = "27", etype = "passive" *) inout A1,
-    (* pad = "28", etype = "passive" *) inout A0,
-    (* pad = "29", etype = "passive" *) inout A3,
-    (* pad = "30", etype = "passive" *) inout A2,
-    (* pad = "31", etype = "passive" *) inout A5,
-    (* pad = "32", etype = "passive" *) inout A4,
-    (* pad = "33", etype = "passive" *) inout D1,
-    (* pad = "34", etype = "passive" *) inout D0,
-    (* pad = "35", etype = "passive" *) inout D3,
-    (* pad = "36", etype = "passive" *) inout D2,
-    (* pad = "37", etype = "passive" *) inout D5,
-    (* pad = "38", etype = "passive" *) inout D4,
-    (* pad = "39", etype = "passive" *) inout D7,
-    (* pad = "40", etype = "passive" *) inout D6,
+    (* pad = "17", etype = "output" *) inout A9,
+    (* pad = "18", etype = "output" *) inout A15,
+    (* pad = "19", etype = "output" *) inout A11,
+    (* pad = "20", etype = "output" *) inout A10,
+    (* pad = "21", etype = "output" *) inout A7,
+    (* pad = "22", etype = "output" *) inout A6,
+    (* pad = "23", etype = "output" *) inout A12,
+    (* pad = "24", etype = "output" *) inout A8,
+    (* pad = "25", etype = "output" *) inout A14,
+    (* pad = "26", etype = "output" *) inout A13,
+    (* pad = "27", etype = "output" *) inout A1,
+    (* pad = "28", etype = "output" *) inout A0,
+    (* pad = "29", etype = "output" *) inout A3,
+    (* pad = "30", etype = "output" *) inout A2,
+    (* pad = "31", etype = "output" *) inout A5,
+    (* pad = "32", etype = "output" *) inout A4,
+    (* pad = "33", etype = "bidirectional" *) inout D1,
+    (* pad = "34", etype = "bidirectional" *) inout D0,
+    (* pad = "35", etype = "bidirectional" *) inout D3,
+    (* pad = "36", etype = "bidirectional" *) inout D2,
+    (* pad = "37", etype = "bidirectional" *) inout D5,
+    (* pad = "38", etype = "bidirectional" *) inout D4,
+    (* pad = "39", etype = "bidirectional" *) inout D7,
+    (* pad = "40", etype = "bidirectional" *) inout D6,
     (* pad = "41", etype = "power_in" *) inout GND_41,
-    (* pad = "42", etype = "passive" *) inout CLOCK,
-    (* pad = "43", etype = "power_in" *) inout GND_43,
+    (* pad = "42", etype = "output" *) inout CLOCK,
+    (* pad = "43", etype = "passive" *) inout GND_43,
     (* pad = "44", etype = "passive" *) inout SW1,
     (* pad = "45", etype = "power_out" *) inout VCC5_45,
     (* pad = "46", etype = "passive" *) inout SW2,
-    (* pad = "47", etype = "power_out" *) inout VCC5_47,
+    (* pad = "47", etype = "passive" *) inout VCC5_47,
     (* pad = "48", etype = "passive" *) inout P12V,
-    (* pad = "49", etype = "passive" *) inout SOUNDIN,
+    (* pad = "49", etype = "input" *) inout SOUNDIN,
     (* pad = "50", etype = "passive" *) inout M12V
 );
 endmodule
@@ -451,3 +452,17 @@ module C0805_10U (
 );
 endmodule
 
+// Bare copper test pad (no assembled part)
+(* footprint = "TestPoint:TestPoint_Pad_D1.0mm", prefix = "TP" *)
+module TESTPAD (
+    (* pad = "1", etype = "passive" *) inout P
+);
+endmodule
+
+// Net tie joining the analog ground pour to digital ground at one point (no assembled part)
+(* footprint = "NetTie:NetTie-2_SMD_Pad2.0mm", prefix = "NT" *)
+module NETTIE2 (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
