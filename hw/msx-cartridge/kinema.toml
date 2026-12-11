@@ -1,0 +1,4 @@
+[project]
+name = "tsc_msx_cartridge"
+sources = ["src/*.v"]
+libraries = ["lib/*.v", "../../third_party/kinema/lib/std.v"]

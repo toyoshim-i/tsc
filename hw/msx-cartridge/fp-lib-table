@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "tsc_msx")(type "KiCad")(uri "${KIPRJMOD}/footprints/tsc_msx.pretty")(options "")(descr "tsc MSX cartridge footprints generated from datasheets"))
+)
