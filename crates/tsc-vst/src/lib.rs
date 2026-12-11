@@ -234,7 +234,8 @@ impl Plugin for TscSynthPlugin {
                         self.router.control_change(channel, cc, v, &mut self.chip);
                     }
                     NoteEvent::MidiPitchBend { channel, value, .. } => {
-                        let norm = value * 2.0 - 1.0;
+                        let raw = (value.clamp(0.0, 1.0) * 16383.0).round();
+                        let norm = raw / 8192.0 - 1.0;
                         self.router.pitch_bend(channel, norm, &mut self.chip);
                     }
                     NoteEvent::MidiProgramChange {

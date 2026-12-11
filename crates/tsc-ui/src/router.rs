@@ -25,7 +25,11 @@ struct MidiChannelRuntime {
     cc_cutoff_ofs: i8,
     cc_lfo_amp: i8,
     cc_lfo_rate: i8,
-    pitch_bend: i16,
+    pitch_bend: f32,
+    bend_semitones: u8,
+    bend_cents: u8,
+    rpn_msb: u8,
+    rpn_lsb: u8,
 }
 
 impl Default for MidiChannelRuntime {
@@ -39,8 +43,20 @@ impl Default for MidiChannelRuntime {
             cc_cutoff_ofs: 0,
             cc_lfo_amp: 0,
             cc_lfo_rate: 0,
-            pitch_bend: 0,
+            pitch_bend: 0.0,
+            bend_semitones: 2,
+            bend_cents: 0,
+            rpn_msb: 127,
+            rpn_lsb: 127,
         }
+    }
+}
+
+impl MidiChannelRuntime {
+    fn bend_q8(self) -> i16 {
+        let range_q8 = u16::from(self.bend_semitones) * 256
+            + (u16::from(self.bend_cents) * 256 + 50) / 100;
+        (self.pitch_bend * f32::from(range_q8)).round() as i16
     }
 }
 
@@ -166,7 +182,7 @@ impl MidiRouter {
 
         for s in 0..slots {
             let car_v = start + s * step + if fm { 1 } else { 0 };
-            if !chip.is_voice_active(car_v) && self.voice_state[car_v].note.is_none() {
+            if self.voice_state[car_v].note.is_none() {
                 chosen_slot = s;
                 found_free = true;
                 break;
@@ -220,7 +236,7 @@ impl MidiRouter {
                     0,
                     0,
                     0,
-                    st.pitch_bend,
+                    st.bend_q8(),
                     0,
                     0,
                     chip,
@@ -242,7 +258,7 @@ impl MidiRouter {
             st.cc_pan,
             st.cc_cutoff_ofs,
             st.cc_send,
-            st.pitch_bend,
+            st.bend_q8(),
             st.cc_lfo_amp,
             st.cc_lfo_rate,
             chip,
@@ -276,15 +292,18 @@ impl MidiRouter {
         self.ch_state[ch].program = program.min(AUDITION_PROGRAM);
     }
 
-    /// Pitch bend in normalized `-1.0..=1.0` (±2 semitones = ±512 units).
+    /// Pitch bend in normalized `-1.0..=1.0`, scaled by the channel sensitivity.
     pub fn pitch_bend<C: ChipSink>(&mut self, channel: u8, normalized: f32, chip: &mut C) {
         let ch = (channel & 0x0F) as usize;
-        let bend = (normalized.clamp(-1.0, 1.0) * 512.0).round() as i16;
-        self.ch_state[ch].pitch_bend = bend;
+        self.ch_state[ch].pitch_bend = normalized.clamp(-1.0, 1.0);
+        self.apply_channel_bend(ch, chip);
+    }
+
+    fn apply_channel_bend<C: ChipSink>(&self, ch: usize, chip: &mut C) {
         let Some((start, count)) = self.ranges[ch] else {
             return;
         };
-        let le = bend.to_le_bytes();
+        let le = self.ch_state[ch].bend_q8().to_le_bytes();
         for v in start..start + count {
             chip.write_reg(reg::voice_reg(v, reg::voice::BEND_LO), le[0]);
             chip.write_reg(reg::voice_reg(v, reg::voice::BEND_HI), le[1]);
@@ -326,6 +345,20 @@ impl MidiRouter {
                 let rate = (val as i16 - 64).clamp(-64, 63) as i8;
                 self.ch_state[ch].cc_lfo_rate = rate;
                 self.apply_carrier_reg(ch, reg::voice::LFO_RATE, rate as u8, chip);
+            }
+            101 => self.ch_state[ch].rpn_msb = val,
+            100 => self.ch_state[ch].rpn_lsb = val,
+            98 | 99 => {
+                self.ch_state[ch].rpn_msb = 127;
+                self.ch_state[ch].rpn_lsb = 127;
+            }
+            6 | 38 if self.ch_state[ch].rpn_msb == 0 && self.ch_state[ch].rpn_lsb == 0 => {
+                if cc == 6 {
+                    self.ch_state[ch].bend_semitones = val;
+                } else {
+                    self.ch_state[ch].bend_cents = val.min(99);
+                }
+                self.apply_channel_bend(ch, chip);
             }
             120 | 123 => {
                 // All Sound Off / All Notes Off
@@ -425,5 +458,50 @@ impl MidiRouter {
         chip.write_reg(reg::voice_reg(v, reg::voice::BEND_HI), b_le[1]);
         chip.write_reg(reg::voice_reg(v, reg::voice::LFO_AMP), lfo_amp as u8);
         chip.write_reg(reg::voice_reg(v, reg::voice::LFO_RATE), lfo_rate as u8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tsc_synth::SoundChip;
+
+    #[test]
+    fn rpn_pitch_bend_sensitivity_is_channel_local() {
+        let mut router = MidiRouter::new();
+        let mut chip = SoundChip::new();
+        router.ranges[0] = Some((0, 2));
+        router.ranges[1] = Some((2, 1));
+        router.configs[0].fm_2op = false;
+        router.configs[1].fm_2op = false;
+        let bend = |chip: &SoundChip, voice| {
+            i16::from_le_bytes([
+                chip.read_reg(reg::voice_reg(voice, reg::voice::BEND_LO)),
+                chip.read_reg(reg::voice_reg(voice, reg::voice::BEND_HI)),
+            ])
+        };
+
+        router.note_on(0, 60, 127, &mut chip);
+        router.note_on(1, 60, 127, &mut chip);
+        router.pitch_bend(0, 0.5, &mut chip);
+        router.pitch_bend(1, 0.5, &mut chip);
+        router.control_change(0, 6, 12, &mut chip);
+        assert_eq!(bend(&chip, 0), 256);
+
+        for (cc, value) in [(101, 0), (100, 0), (6, 12), (38, 50)] {
+            router.control_change(0, cc, value, &mut chip);
+        }
+        assert_eq!(bend(&chip, 0), 1600);
+        assert_eq!(bend(&chip, 2), 256);
+        router.note_on(0, 62, 127, &mut chip);
+        assert_eq!(bend(&chip, 1), 1600);
+
+        for (cc, value) in [
+            (101, 127), (100, 127), (6, 24), (101, 0), (100, 0), (99, 1), (6, 24),
+        ] {
+            router.control_change(0, cc, value, &mut chip);
+        }
+        router.pitch_bend(0, -1.0, &mut chip);
+        assert_eq!(bend(&chip, 0), -3200);
     }
 }

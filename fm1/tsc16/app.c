@@ -153,9 +153,16 @@ static uint8_t ch_bank_sel[NMIDI];            /* CC0 Bank Select: 0 = U (default
 static uint8_t ch_fm_link[NMIDI];             /* non-keyboard channels (keyboard: g_bank.cur_meta) */
 static int8_t ch_fm_ratio[NMIDI];
 static uint8_t ch_vol[NMIDI];                 /* CC7 */
+static uint8_t ch_expr[NMIDI];                /* CC11 */
 static uint8_t ch_pan[NMIDI];                 /* CC10 */
+static int8_t ch_cut_ofs[NMIDI];              /* CC74 */
+static int8_t ch_lfo_spd[NMIDI];              /* CC76 */
+static uint8_t ch_rev_snd[NMIDI];             /* CC91 and HOME REV SND */
 static uint8_t ch_modw[NMIDI];                /* CC1 (keyboard channel: g_ui.perf_mod_whl) */
-static int16_t ch_bend_q8[NMIDI];             /* Pitch Bend */
+static int16_t ch_bend[NMIDI];                /* Signed 14-bit MIDI wheel */
+static uint8_t ch_bend_semitones[NMIDI];
+static uint8_t ch_bend_cents[NMIDI];
+static uint8_t ch_rpn_msb[NMIDI], ch_rpn_lsb[NMIDI];
 
 static uint8_t voice_ch[MAX_VOICES];          /* owning MIDI channel */
 static int8_t voice_pair[MAX_VOICES];         /* FM LINK partner voice, -1 = none */
@@ -182,16 +189,21 @@ static void voice_apply_ch(uint32_t v)
     uint8_t c = voice_ch[v];
     int k = (c == kbd_ch);
     int32_t pan = (int32_t)ch_pan[c] - 64 + (k ? (int32_t)g_ui.perf_pan_ofs : 0);
-    int32_t b = (int32_t)ch_bend_q8[c] + (k ? (int32_t)g_ui.perf_bend_st * 256 : 0);
+    int32_t range_q8 = (int32_t)ch_bend_semitones[c] * 256
+                     + ((int32_t)ch_bend_cents[c] * 256 + 50) / 100;
+    int32_t scaled = (int32_t)ch_bend[c] * range_q8;
+    int32_t b = (scaled + (scaled < 0 ? -4096 : 4096)) / 8192
+              + (k ? (int32_t)g_ui.perf_bend_st * 256 : 0);
     int16_t bend = (int16_t)clamp(b, -32768, 32767);
     uint16_t base = (uint16_t)(0x100u + v * 16u);
-    TSC_WRITE_REG(base + 5u, (uint8_t)(int8_t)clamp(pan, -64, 63));
-    TSC_WRITE_REG(base + 6u, (uint8_t)(k ? g_ui.perf_cut_ofs : 0));
-    TSC_WRITE_REG(base + 7u, k ? g_ui.perf_rev_snd : 36u);
+    int carrier = !voice_is_mod[v];
+    TSC_WRITE_REG(base + 5u, carrier ? (uint8_t)(int8_t)clamp(pan, -64, 63) : 0u);
+    TSC_WRITE_REG(base + 6u, carrier ? (uint8_t)ch_cut_ofs[c] : 0u);
+    TSC_WRITE_REG(base + 7u, carrier ? ch_rev_snd[c] : 0u);
     TSC_WRITE_REG(base + 8u, (uint8_t)(bend & 0xFF));
     TSC_WRITE_REG(base + 9u, (uint8_t)((bend >> 8) & 0xFF));
-    TSC_WRITE_REG(base + 10u, k ? g_ui.perf_mod_whl : ch_modw[c]);
-    TSC_WRITE_REG(base + 11u, (uint8_t)(k ? g_ui.perf_lfo_spd : 0));
+    TSC_WRITE_REG(base + 10u, carrier ? ch_modw[c] : 0u);
+    TSC_WRITE_REG(base + 11u, carrier ? (uint8_t)ch_lfo_spd[c] : 0u);
 }
 
 static void tsc_apply_perf_offsets(void)
@@ -207,13 +219,13 @@ static void ch_apply_perf(uint8_t c)
 
 static uint8_t ch_scaled_vel(uint8_t c, uint8_t vel)
 {
-    return (uint8_t)(((uint32_t)vel * ch_vol[c]) / 127u);
+    return (uint8_t)(((uint32_t)vel * ch_vol[c] * ch_expr[c]) / (127u * 127u));
 }
 
 static void ch_apply_volume(uint8_t c)
 {
     for (uint32_t v = 0; v < MAX_VOICES; v++)
-        if (voice_ch[v] == c && voice_note[v] >= 0 && !voice_is_mod[v])
+        if (voice_ch[v] == c && !voice_is_mod[v])
             TSC_WRITE_REG((uint16_t)(0x100u + v * 16u + 4u), ch_scaled_vel(c, voice_vel[v]));
 }
 
@@ -270,9 +282,11 @@ static void mt_set_kbd_ch(uint8_t c)
     ch_prog_slot[old] = g_bank.cur_slot;
     ch_fm_link[old] = g_bank.cur_meta.fm_link;
     ch_fm_ratio[old] = g_bank.cur_meta.fm_ratio;
-    ch_modw[old] = g_ui.perf_mod_whl;
     kbd_ch = c;
     g_ui.perf_mod_whl = ch_modw[c];
+    g_ui.perf_cut_ofs = ch_cut_ofs[c];
+    g_ui.perf_lfo_spd = ch_lfo_spd[c];
+    g_ui.perf_rev_snd = ch_rev_snd[c];
     tsc_load_preset(ch_prog_bank[c], ch_prog_slot[c]);
     tsc_apply_perf_offsets();
 }
@@ -338,9 +352,16 @@ static void mt_init(void)
     static const uint8_t DEF[NMIDI] = {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 8};
     for (uint32_t c = 0; c < NMIDI; c++) {
         ch_vol[c] = 127u;
+        ch_expr[c] = 127u;
         ch_pan[c] = 64u;
+        ch_cut_ofs[c] = 0;
+        ch_lfo_spd[c] = 0;
+        ch_rev_snd[c] = g_ui.perf_rev_snd;
         ch_modw[c] = 0u;
-        ch_bend_q8[c] = 0;
+        ch_bend[c] = 0;
+        ch_bend_semitones[c] = 2u;
+        ch_bend_cents[c] = 0u;
+        ch_rpn_msb[c] = ch_rpn_lsb[c] = 127u;
         ch_bank_sel[c] = 0u;
     }
     for (uint32_t c = 0; c < NMIDI; c++) mt_pending_res[c] = DEF[c];
@@ -369,7 +390,6 @@ static void synth_note_on_ch(uint8_t c, uint8_t note, uint8_t vel)
 {
     uint32_t r = ch_reserve[c], b0 = ch_base[c];
     uint8_t car_slot = (uint8_t)(c * 2u), mod_slot = (uint8_t)(c * 2u + 1u);
-    vel = apply_velo_curve(vel);
     if (c == kbd_ch) {
         g_ui.last_note = note;
         g_ui.last_vel = vel;
@@ -469,7 +489,10 @@ static void synth_ch_notes_off(uint8_t c)
 }
 
 /* Panel keyboard: plays the keyboard channel */
-static void synth_note_on(uint8_t note, uint8_t vel) { synth_note_on_ch(kbd_ch, note, vel); }
+static void synth_note_on(uint8_t note, uint8_t vel)
+{
+    synth_note_on_ch(kbd_ch, note, apply_velo_curve(vel));
+}
 static void synth_note_off(uint8_t note) { synth_note_off_ch(kbd_ch, note); }
 
 /* =========================================================================
@@ -496,14 +519,42 @@ static void poll_midi_in(void)
             if (d1 == 0u) {
                 if (d2 <= 1u) ch_bank_sel[c] = d2; /* 0 = U (default), 1 = B */
             } else if (d1 == 1u) {
+                ch_modw[c] = d2;
                 if (c == kbd_ch) { g_ui.perf_mod_whl = d2; g_ui.dirty_screen = 1u; }
-                else ch_modw[c] = d2;
                 ch_apply_perf(c);
             } else if (d1 == 7u) {
                 ch_vol[c] = d2;
                 ch_apply_volume(c);
             } else if (d1 == 10u) {
                 ch_pan[c] = d2;
+                ch_apply_perf(c);
+            } else if (d1 == 11u) {
+                ch_expr[c] = d2;
+                ch_apply_volume(c);
+            } else if (d1 == 74u) {
+                ch_cut_ofs[c] = (int8_t)((int32_t)d2 - 64);
+                if (c == kbd_ch) { g_ui.perf_cut_ofs = ch_cut_ofs[c]; g_ui.dirty_screen = 1u; }
+                ch_apply_perf(c);
+            } else if (d1 == 76u) {
+                ch_lfo_spd[c] = (int8_t)((int32_t)d2 - 64);
+                if (c == kbd_ch) { g_ui.perf_lfo_spd = ch_lfo_spd[c]; g_ui.dirty_screen = 1u; }
+                ch_apply_perf(c);
+            } else if (d1 == 91u) {
+                ch_rev_snd[c] = d2;
+                if (c == kbd_ch) {
+                    g_ui.perf_rev_snd = d2;
+                    g_ui.dirty_screen = 1u;
+                }
+                ch_apply_perf(c);
+            } else if (d1 == 101u) {
+                ch_rpn_msb[c] = d2;
+            } else if (d1 == 100u) {
+                ch_rpn_lsb[c] = d2;
+            } else if (d1 == 98u || d1 == 99u) {
+                ch_rpn_msb[c] = ch_rpn_lsb[c] = 127u;
+            } else if ((d1 == 6u || d1 == 38u) && ch_rpn_msb[c] == 0u && ch_rpn_lsb[c] == 0u) {
+                if (d1 == 6u) ch_bend_semitones[c] = d2;
+                else ch_bend_cents[c] = (uint8_t)clamp(d2, 0, 99);
                 ch_apply_perf(c);
             } else if (d1 == 120u || d1 == 123u) {
                 synth_ch_notes_off(c);
@@ -512,8 +563,7 @@ static void poll_midi_in(void)
         } else if (kind == 0xC0u) {
             ch_load_program(c, ch_bank_sel[c] ? 0u : 1u, d1);
         } else if (kind == 0xE0u) {
-            int32_t pb = ((int32_t)d1 | ((int32_t)d2 << 7)) - 8192;
-            ch_bend_q8[c] = (int16_t)((pb * 512) / 8192); /* +/- 2 semitones */
+            ch_bend[c] = (int16_t)(((int32_t)d1 | ((int32_t)d2 << 7)) - 8192);
             ch_apply_perf(c);
         }
     }
@@ -584,7 +634,7 @@ void app_init(void)
 {
     for (uint32_t v = 0; v < MAX_VOICES; v++) voice_note[v] = -1;
     tsc_zero(&g_ui, sizeof g_ui);
-    g_ui.perf_rev_snd = 36u;
+    g_ui.perf_rev_snd = 127u;
 
     /* Pure-C Safe Mode: hold [SAVE] at boot -> NEVER call Aun */
     if (plat_buttons() & (1u << B_SAVE)) {
@@ -711,10 +761,22 @@ static void handle_knob(int ki, int32_t d)
     switch (g_ui.page) {
     case PG_HOME:
         if (g_ui.bank_home == 0u) {
-            if (ki == 0) g_ui.perf_cut_ofs = (int8_t)clamp(g_ui.perf_cut_ofs + d * 2, -64, 63);
-            if (ki == 1) g_ui.perf_mod_whl = (uint8_t)clamp((int32_t)g_ui.perf_mod_whl + d * 4, 0, 127);
-            if (ki == 2) g_ui.perf_lfo_spd = (int8_t)clamp(g_ui.perf_lfo_spd + d * 2, -64, 63);
-            if (ki == 3) g_ui.perf_rev_snd = (uint8_t)clamp((int32_t)g_ui.perf_rev_snd + d * 4, 0, 127);
+            if (ki == 0) {
+                g_ui.perf_cut_ofs = (int8_t)clamp(g_ui.perf_cut_ofs + d * 2, -64, 63);
+                ch_cut_ofs[kbd_ch] = g_ui.perf_cut_ofs;
+            }
+            if (ki == 1) {
+                g_ui.perf_mod_whl = (uint8_t)clamp((int32_t)g_ui.perf_mod_whl + d * 4, 0, 127);
+                ch_modw[kbd_ch] = g_ui.perf_mod_whl;
+            }
+            if (ki == 2) {
+                g_ui.perf_lfo_spd = (int8_t)clamp(g_ui.perf_lfo_spd + d * 2, -64, 63);
+                ch_lfo_spd[kbd_ch] = g_ui.perf_lfo_spd;
+            }
+            if (ki == 3) {
+                g_ui.perf_rev_snd = (uint8_t)clamp((int32_t)g_ui.perf_rev_snd + d * 4, 0, 127);
+                ch_rev_snd[kbd_ch] = g_ui.perf_rev_snd;
+            }
         } else {
             if (ki == 0) g_ui.perf_pan_ofs = (int8_t)clamp(g_ui.perf_pan_ofs + d * 2, -64, 63);
             if (ki == 1) g_ui.perf_bend_st = (int8_t)clamp(g_ui.perf_bend_st + d, -12, 12);
@@ -1027,6 +1089,7 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "mod")) *got = g_bank.edit_mod;
     else if (!strcmp(what, "octave")) *got = octave_shift;
     else if (!strcmp(what, "kbdch")) *got = (int)kbd_ch + 1;
+    else if (!strcmp(what, "revsnd")) *got = g_ui.perf_rev_snd;
     else if (!strcmp(what, "keyleds")) *got = (int)key_leds();
     else if (!strncmp(what, "res", 3) && what[3]) {
         int c = atoi(what + 3);
@@ -1037,6 +1100,23 @@ int app_expect(const char *what, int *got)
         int v = atoi(what + 3);
         if (v < 0 || v >= (int)MAX_VOICES) return 0;
         *got = voice_note[v] >= 0 ? (int)voice_ch[v] + 1 : 0;
+    } else if (!strncmp(what, "vbend", 5) && what[5]) {
+        int v = atoi(what + 5);
+        if (v < 0 || v >= (int)MAX_VOICES) return 0;
+        uint32_t off = 0x108u + (uint32_t)v * 16u;
+        *got = (int16_t)(tsc_host.regs[off] | ((uint16_t)tsc_host.regs[off + 1u] << 8));
+    } else if (!strncmp(what, "vvol", 4) && what[4]) {
+        int v = atoi(what + 4);
+        if (v < 0 || v >= (int)MAX_VOICES) return 0;
+        *got = tsc_host.voice_vol[v];
+    } else if (what[0] == 'v' && (!strncmp(what + 1, "cut", 3) ||
+               !strncmp(what + 1, "rate", 4) || !strncmp(what + 1, "send", 4))) {
+        int cutoff = what[1] == 'c';
+        int send = what[1] == 's';
+        int v = atoi(what + (cutoff ? 4 : 5));
+        if (v < 0 || v >= (int)MAX_VOICES) return 0;
+        uint32_t off = (cutoff ? 0x106u : send ? 0x107u : 0x10Bu) + (uint32_t)v * 16u;
+        *got = (int8_t)tsc_host.regs[off];
     } else if (!strncmp(what, "vpitch", 6) && what[6]) {
         int v = atoi(what + 6);
         if (v < 0 || v >= (int)MAX_VOICES) return 0;

@@ -10,19 +10,86 @@ expect res16 8
 expect prog16 1
 
 # CH1 / CH2 notes land in their own reserved voices (0, 1); CH9 has none
-midi 90 3C 64
-midi 91 40 64
+midi B0 5B 00
+midi B1 0B 20
+midi 90 3C 7F
+midi 91 40 7F
 midi 98 43 64
 wait 30
 expect vch0 1
 expect vch1 2
 expect sounding 2
 
+# CC91 applies to new and already sounding voices on the selected channel.
+expect vsend0 0
+expect vsend1 127
+midi B0 5B 7F
+midi BF 5B 40
+wait 30
+expect vsend0 127
+expect vsend1 127
+expect revsnd 64
+
+# CC11 combines with CC7, updates held notes and stays channel-local.
+expect vvol0 127
+expect vvol1 32
+midi B0 07 40
+midi B0 0B 40
+wait 30
+expect vvol0 32
+expect vvol1 32
+midi B0 0B 00
+wait 30
+expect vvol0 0
+midi B0 0B 7F
+wait 30
+expect vvol0 64
+
+# CC74 and CC76 use centered offsets, including changes on held notes.
+midi B0 4A 7F
+midi B0 4C 00
+wait 30
+expect vcut0 63
+expect vrate0 -64
+expect vcut1 0
+expect vrate1 0
+
+# RPN 0 changes the range of held notes and stays channel-local.
+midi E0 00 60
+midi E1 00 60
+wait 30
+expect vbend0 256
+expect vbend1 256
+midi B0 06 0C
+wait 30
+expect vbend0 256
+midi B0 65 00
+midi B0 64 00
+midi B0 06 0C
+midi B0 26 32
+wait 30
+expect vbend0 1600
+expect vbend1 256
+midi B0 65 7F
+midi B0 64 7F
+midi B0 06 18
+midi B0 65 00
+midi B0 64 00
+midi B0 63 01
+midi B0 06 18
+midi E0 00 00
+wait 30
+expect vbend0 -3200
+midi E0 00 40
+midi E1 00 40
+
 # Panel keyboard plays CH16 (B01 FM BASS): one FM note = 2 voices at CH16's base (8, 9)
 key 7 down
 wait 30
 expect vch8 16
 expect vch9 16
+expect vsend8 0
+expect vsend9 64
 expect sounding 4
 key 7 up
 midi 80 3C 00
@@ -78,6 +145,7 @@ shot sim_11_route.png
 turn K1 -1
 wait 30
 expect kbdch 15
+expect revsnd 127
 expect patch 0
 turn K2 1
 wait 30
@@ -85,6 +153,7 @@ expect res15 0
 turn K1 1
 wait 30
 expect kbdch 16
+expect revsnd 64
 expect patch 1
 turn K2 -2
 wait 30
