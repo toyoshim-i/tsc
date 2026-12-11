@@ -4,3 +4,6 @@
 [submodule "third_party/fm1-base"]
 	path = third_party/fm1-base
 	url = https://github.com/charlesvestal/fm1-base.git
+[submodule "third_party/kinema"]
+	path = third_party/kinema
+	url = https://github.com/toyoshim-i/kinema
