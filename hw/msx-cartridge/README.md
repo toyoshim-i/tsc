@@ -23,40 +23,19 @@ Regenerate the custom footprints after editing the script:
 python3 footprints/gen_footprints.py
 ```
 
-Run kinema from this directory and pass the table as an **absolute** path.
-kinema v0.6.4 expands `${KIPRJMOD}` to an empty string when it finds the
-table through a relative path, which turns the library into `/footprints/...`:
-
-```bash
-../../third_party/kinema/target/release/kinema check --fp-lib-table "$PWD/fp-lib-table"
-```
-
-Lint and netlist export:
+Lint, netlist export, and schematic preview (run from this directory):
 
 ```bash
 K=../../third_party/kinema/target/release/kinema
 $K fmt
-$K check --stage lint --fp-lib-table "$PWD/fp-lib-table"
+$K check --stage lint
 $K netlist -o target/board.net
-```
-
-Lint reports `undriven-net` warnings for nets made only of passive parts
-(RC filter nodes, crystal, pull-up/switch, audio outputs). They are expected:
-kinema v0.6.4 treats a passive-only net as undriven.
-
-`kinema graph` v0.6.4 writes kinema `etype` values into `port_directions`,
-which netlistsvg rejects. Map them to `input`/`output` before rendering:
-
-```bash
 $K graph > target/graph.json
-python3 -c "import json;g=json.load(open('target/graph.json'))
-for m in g['modules'].values():
-  for c in m['cells'].values():
-    d=c.get('port_directions',{})
-    for k,v in d.items(): d[k]='input' if v in ('input','power_in','passive','no_connect') else 'output'
-json.dump(g,open('target/graph_yosys.json','w'))"
-npx netlistsvg target/graph_yosys.json -o target/schematic.svg
+npx netlistsvg target/graph.json -o target/schematic.svg
 ```
+
+Run `kinema graph` without a file argument: `kinema graph src/top.v` does not
+load the sibling modules in `src/` (toyoshim-i/kinema#3).
 
 Avoid `(` in footprint `descr` strings: kinema v0.6.4 counts any `(pad`
 substring as a pad when checking pad counts.
