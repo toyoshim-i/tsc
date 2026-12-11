@@ -1332,28 +1332,29 @@ fn render_voice_mix(
 
     if (d_gm | d_gl | d_gr | d_gs) == 0i32 {
         // Steady-state gain fast path (most blocks): zero per-sample ramp math
+        // Note: filt in [-32768, 32767] and gain in [0, 65536] => product fits in i32 (100% bit-exact)
         if is_mod_voice {
             for n in 0u32..len {
-                PREV_Y[n] = sat16(mul_shr16_i32(VOICE_OSC[n] as i32, p_gm));
+                PREV_Y[n] = sat16(((VOICE_OSC[n] as i32) *% p_gm) >> 16i32);
             }
         } else if p_gs == 0i32 {
             // Steady-state non-modulator without reverb send (no dead PREV_Y write)
             for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
-                let y: i16 = sat16(mul_shr16_i32(filt, p_gm));
-                BUS_L[n] = BUS_L[n] +% mul_shr16_i32(filt, p_gl);
-                BUS_R[n] = BUS_R[n] +% mul_shr16_i32(filt, p_gr);
+                let y: i16 = sat16((filt *% p_gm) >> 16i32);
+                BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
+                BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
                 BUS_M[n] = BUS_M[n] +% (y as i32);
             }
         } else {
             // Steady-state non-modulator with reverb send (no dead PREV_Y write)
             for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
-                let y: i16 = sat16(mul_shr16_i32(filt, p_gm));
-                BUS_L[n] = BUS_L[n] +% mul_shr16_i32(filt, p_gl);
-                BUS_R[n] = BUS_R[n] +% mul_shr16_i32(filt, p_gr);
+                let y: i16 = sat16((filt *% p_gm) >> 16i32);
+                BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
+                BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
                 BUS_M[n] = BUS_M[n] +% (y as i32);
-                BUS_S[n] = BUS_S[n] +% mul_shr16_i32(filt, p_gs);
+                BUS_S[n] = BUS_S[n] +% ((filt *% p_gs) >> 16i32);
             }
         }
     } else {
@@ -1361,17 +1362,17 @@ fn render_voice_mix(
             let filt: i32 = VOICE_OSC[n] as i32;
             let n1: i32 = (n +% 1u32) as i32;
             let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
-            let y: i16 = sat16(mul_shr16_i32(filt, gm_n));
+            let y: i16 = sat16((filt *% gm_n) >> 16i32);
             if is_mod_voice {
                 PREV_Y[n] = y;
             } else {
                 let gl_n: i32 = p_gl +% ((d_gl *% n1) >> 5i32);
                 let gr_n: i32 = p_gr +% ((d_gr *% n1) >> 5i32);
                 let gs_n: i32 = p_gs +% ((d_gs *% n1) >> 5i32);
-                BUS_L[n] = BUS_L[n] +% mul_shr16_i32(filt, gl_n);
-                BUS_R[n] = BUS_R[n] +% mul_shr16_i32(filt, gr_n);
+                BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+                BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
                 BUS_M[n] = BUS_M[n] +% (y as i32);
-                BUS_S[n] = BUS_S[n] +% mul_shr16_i32(filt, gs_n);
+                BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
             }
         }
     }
@@ -1602,7 +1603,7 @@ fn line_write(j: u8, v: i16) {
 }
 
 #[hot]
-fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
+fn reverb_process_24k(bus_s0: i32, bus_s1: i32, rev_w: i32) {
     let mut x: i32 = sat16((bus_s0 +% bus_s1) >> 1i32) as i32;
 
     // Predelay
@@ -1613,19 +1614,20 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
     let dp: u16 = (REV_PREDLY as u16) *% REV_PD_PER_MS;
     x = REV_PD[dl_idx(pw, 2401u16, dp)] as i32;
 
-    // 4 series allpass filters
+    // 4 series allpass filters (g <= 22938, x/y in i16 => 32-bit mul is 100% bit-exact)
     for i in 0u8..4u8 {
         let z: i32 = ap_read(i, REV_AP_M[i]);
         let g: i32 = REV_AP_G[i];
-        let y: i32 = z -% mul_shr15_i32(g, x);
-        ap_write(i, sat16(x +% mul_shr15_i32(g, y)));
+        let y: i32 = z -% ((g *% x) >> 15i32);
+        ap_write(i, sat16(x +% ((g *% y) >> 15i32)));
         x = y;
     }
 
     // FDN 8 lines
     let damp_c: i32 = DAMPT[REV_DAMP];
     let tbase: u16 = (REV_TIME as u16) << 3u16;
-    let mut o: [i32; 8] = [0i32; 8];
+    let mut sum_l: i32 = 0i32;
+    let mut sum_r: i32 = 0i32;
     let mut h: [i32; 8] = [0i32; 8];
 
     for j in 0u8..8u8 {
@@ -1641,15 +1643,25 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
             let pos: i32 = ((REV_FDN_N[j] as i32) << 8i32) +% mod_q8;
             let pint: u16 = (pos >> 8i32) as u16;
             let frac: i32 = pos & 255i32;
-            let a: i32 = line_read(j, pint);
-            let b: i32 = line_read(j, pint +% 1u16);
+            let off: u16 = REV_L_OFF[j];
+            let cap: u16 = REV_L_CAP[j];
+            let idx0: u16 = dl_idx(REV_L_W[j], cap, pint -% 1u16);
+            let idx1: u16 = if idx0 == 0u16 { cap -% 1u16 } else { idx0 -% 1u16 };
+            let a: i32 = REV_L[off +% idx0] as i32;
+            let b: i32 = REV_L[off +% idx1] as i32;
             ((a *% (256i32 -% frac)) +% (b *% frac)) >> 8i32
         } else {
             line_read(j, REV_FDN_N[j])
         };
-        o[j] = oj;
-        REV_LP[j] = REV_LP[j] +% mul_shr15_i32(oj -% REV_LP[j], damp_c);
-        h[j] = mul_shr15_i32(REV_LP[j], DECAYT[tbase +% (j as u16)]);
+        if (j & 1u8) == 0u8 {
+            sum_l = sum_l +% oj;
+        } else {
+            sum_r = sum_r +% oj;
+        }
+        // damp_c <= 32767, (oj - lp) in [-65535, 65535], DECAYT <= 32767 => 32-bit mul is 100% bit-exact
+        let lp: i32 = REV_LP[j] +% (((oj -% REV_LP[j]) *% damp_c) >> 15i32);
+        REV_LP[j] = lp;
+        h[j] = (lp *% DECAYT[tbase +% (j as u16)]) >> 15i32;
     }
 
     // Fast Hadamard 8 (fully unrolled 3 stages x 4 butterflies = 24 add/sub, zero loop overhead)
@@ -1673,14 +1685,8 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32) {
         line_write(j, sat16(mul_shr15_i32(h[j], 11585i32) +% inj));
     }
 
-    let watt: u16 = ((127u8 -% REV_LEVEL) as u16) << 4u16;
-    let w: i32 = if REV_LEVEL == 0u8 {
-        0i32
-    } else {
-        (EXPG[(watt & 255u16) as u8] >> ((watt >> 8u16) as u32)) as i32
-    };
-    let new_rl: i32 = mul_shr16_i32(o[0u8] +% o[2u8] +% o[4u8] +% o[6u8], w);
-    let new_rr: i32 = mul_shr16_i32(o[1u8] +% o[3u8] +% o[5u8] +% o[7u8], w);
+    let new_rl: i32 = mul_shr16_i32(sum_l, rev_w);
+    let new_rr: i32 = mul_shr16_i32(sum_r, rev_w);
     REV_RL2 = REV_RL1;
     REV_RL1 = new_rl;
     REV_RR2 = REV_RR1;
@@ -1748,6 +1754,12 @@ pub fn chip_render_block(
     }
 
     // 24 kHz FDN reverb (every 2 samples) + master mix
+    let watt: u16 = ((127u8 -% REV_LEVEL) as u16) << 4u16;
+    let rev_w: i32 = if REV_LEVEL == 0u8 {
+        0i32
+    } else {
+        (EXPG[(watt & 255u16) as u8] >> ((watt >> 8u16) as u32)) as i32
+    };
     let mut bus_s_even: i32 = 0i32;
     for n in 0u8..32u8 {
         let mut rev_l: i32 = 0i32;
@@ -1759,7 +1771,7 @@ pub fn chip_render_block(
         } else {
             rev_l = REV_RL1;
             rev_r = REV_RR1;
-            reverb_process_24k(bus_s_even, BUS_S[n]);
+            reverb_process_24k(bus_s_even, BUS_S[n], rev_w);
         }
 
         out_l[n] = sat16(mul_shr16_i32(BUS_L[n] +% rev_l, mg));
