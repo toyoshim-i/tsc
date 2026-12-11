@@ -16,7 +16,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
   - **Data Bus (`D0–D7`)**: 1× bidirectional `74LVC245A` (or `74CB3T3245` bus switch) powered at 3.3 V; `DIR` driven by `GPIO 26` and `/OE` driven by `GPIO 27` (Hi-Z whenever FC reads outside `$5000–$FFFF` or during writes).
 - **Audio Output (3-Channel ΣΔ PWM + Analog LPF)**:
   - 48 kHz internal synthesis from [chip-spec.md](chip-spec.md), converted via **PWM Sigma-Delta modulation** (`L = 125`, `TOP = 124`, active duty `1..=123`, ×25 oversampling = **1.2 MHz**, 2nd-order noise shaping) on 3 channels: **Left (`L`)**, **Right (`R`)**, and **Mono (`M`)**.
-  - Each channel passes through a 2nd-order RC low-pass filter (`fc ≈ 22–28 kHz`, e.g., `1 kΩ + 4.7 nF` × 2) + AC coupling capacitor (`10 µF`).
+  - Each channel passes through a 2nd-order RC low-pass filter (`150 Ω / 12 nF` → `220 Ω / 6.8 nF`, −3 dB ≈ 39 kHz, ≤ 1 dB droop at 20 kHz, ≈ −45 dB at 1.2 MHz, ≈ 400 Ω output impedance; see [msx-cartridge-spec.md §1.3](msx-cartridge-spec.md)) + AC coupling capacitor (`10 µF` X7R).
   - **Mono (`GPIO 34`)** mixes with Famicom APU audio via cartridge **Pin 45 (`AUDIO IN` from FC)** + mixing resistor → **Pin 46 (`AUDIO OUT` to FC)**.
   - **Left (`GPIO 32`) & Right (`GPIO 33`)** feed a cartridge-mounted 3.5 mm stereo TRS jack.
 - **Core Assignment**:

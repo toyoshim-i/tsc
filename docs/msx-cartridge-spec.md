@@ -8,43 +8,120 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 ## 1. Hardware Platform & Circuit Architecture
 
-- **MCU**: RP2350B (A4 stepping, QFN-80, 48 GPIOs), 12 MHz crystal (`XOSC`), **150 MHz** `CLK_SYS` (`12 MHz × 125 ÷ 5 ÷ 2`).
+- **MCU**: RP2350B (A4 stepping, QFN-80, 48 GPIOs), 12 MHz crystal (`XOSC`), **150 MHz** `CLK_SYS` (`12 MHz × 125 ÷ 5 ÷ 2`). Core SMPS, crystal load capacitors, and decoupling follow the *RP2350 Hardware Design Guide* reference circuit.
 - **Flash**: External QSPI NOR Flash (4–16 MiB, 3.3 V, 133 MHz capable) connected to RP2350B dedicated QSPI pins.
-- **Power**: MSX slot `+5V` (Pins 45, 47) → 3.3 V LDO (≥ 500 mA, e.g. AP2112K-3.3 / TLV1117-3.3) with bulk + decoupling capacitors (`10 µF` + `0.1 µF` per supply pin).
-- **5 V ↔ 3.3 V Level Shifting**:
-  - **Address & Control Inputs** (`A0–A15`, `/SLTSL`, `/RD`, `/WR`, `/MREQ`, `/RESET`): 5 V-tolerant 3.3 V buffers (e.g., 3× `74LVC245A` or `74LVC541A` powered at 3.3 V, direction fixed MSX → RP2350B).
-  - **Data Bus (`D0–D7`)**: 1× bidirectional `74LVC245A` (or `74CB3T3245` bus switch) powered at 3.3 V; `DIR` driven by `GPIO 30` (High = RP2350B → MSX during slot reads) and `/OE` gated by `/SLTSL` (or `GPIO 31`) to guarantee Hi-Z when the slot is deselected.
-  - **`/WAIT` Output (`GPIO 29`)**: Open-drain driver (single N-MOSFET such as BSS138 or open-drain buffer `74LVC1G07`) pulling MSX Pin 7 `/WAIT` to GND only when asserted; Hi-Z otherwise.
-- **Audio Output (3-Channel ΣΔ PWM + Analog LPF)**:
-  - 48 kHz internal synthesis oversampled ×25 to **1.2 MHz** (`L = 125`, `TOP = 124`, active `1..=123`, 2nd-order noise shaping).
-  - Each channel (`L`, `R`, `Mono`) passes through a 2nd-order RC low-pass filter (`fc ≈ 22–28 kHz`, e.g., `1 kΩ + 4.7 nF` × 2) + AC coupling capacitor (`10 µF`).
-  - **Mono (`GPIO 34`)** feeds MSX cartridge slot **Pin 49 (`SOUNDIN`)** through a mixing resistor (tunable against PSG level, ~`10 kΩ–22 kΩ`).
-  - **Left (`GPIO 32`) & Right (`GPIO 33`)** feed a cartridge-mounted 3.5 mm stereo TRS jack.
+
+### 1.1 Power
+
+| Rail | Source | Part | Load |
+| --- | --- | --- | --- |
+| `+5V_IN` | MSX slot `+5V` (Pins 45, 47) **OR** USB-C `VBUS`, each through a Schottky diode (e.g. `PMEG3010` / `SS14`) | — | Diode-OR prevents USB from back-feeding the MSX and vice versa |
+| `3V3_D` | `+5V_IN` | `AP2112K-3.3` (600 mA) | RP2350B, Flash, `74LVC245A` ×3, `74CB3T3245`, `74LVC1G07` |
+| `3V3_A` | `+5V_IN` | `TPS7A20` 3.3 V (low-noise, 300 mA) | `74LVC1G125` ×3 (ΣΔ PWM re-clock buffers) only |
+
+- **Current budget**: ≤ 150 mA from `+5V` (RP2350B @ 150 MHz dual-core + Flash + logic ≈ 80–100 mA, ΣΔ output stage ≈ 25 mA peak).
+- **Decoupling**: `10 µF` bulk per rail + `0.1 µF` per supply pin.
+- **Ground**: Analog ground (LPF, jack sleeve) is a separate pour joined to digital ground at a single point next to slot GND Pins 41/43. Digital return currents must not flow through the analog pour.
+- Unused slot pins `+12V` (48), `-12V` (50), `CLOCK` (42), `SW1`/`SW2` (44/46) are left unconnected.
+
+### 1.2 5 V ↔ 3.3 V Bus Interface
+
+- **Address & Control Inputs** (`A0–A15`, `/SLTSL`, `/MREQ`, `/RD`, `/WR`, `/RESET`): 3× `74LVC245A` @ `3V3_D`, A side = MSX, B side = RP2350B, `DIR` tied High (A→B), `/OE` tied Low. Unused channels (U3 ×3) have their A inputs tied to GND.
+- **Data Bus (`D0–D7`)**: 1× `74CB3T3245` bus switch @ `3V3_D` (5 V-tolerant, passive bidirectional, no `DIR` pin). `/OE` is driven by the **buffered `/SLTSL`** (U3 output, i.e. `GPIO 24` net), so the RP2350B is connected to the MSX data bus only while this slot is selected. Direction is decided purely by `PIO0` SM1 `pindirs`, so no on-board direction control exists.
+  - Before firmware starts (GPIOs isolated / inputs) the switch can only connect MSX → RP2350B inputs, so the bus is never driven at power-up.
+  - With the MSX powered off but USB connected, `/RESET` reads Low, and the firmware's read fast path (`MSX_ROM_READ_VAL` requires `/RESET = 1`) never drives the bus.
+- **`/WAIT` (`GPIO 29`)**: `74LVC1G07` open-drain buffer @ `3V3_D`, input = `GPIO 29` with a `10 kΩ` pull-up to `3V3_D`, output → MSX Pin 7. The firmware emulates open drain (`OE_SET` = drive Low, `OE_CLR` = Hi-Z), so GPIO Low ⇒ `/WAIT` asserted, Hi-Z ⇒ pull-up ⇒ released. The pull-up keeps `/WAIT` released before firmware starts.
+- `/CS1`, `/CS2`, `/CS12`, `/IORQ`, `/BUSDIR`, `/M1`, `/RFSH`, `/INT` are not used (all I/O is memory-mapped inside the slot).
+
+### 1.3 Audio Output (3-Channel ΣΔ PWM + Analog LPF)
+
+- 48 kHz internal synthesis oversampled ×25 to **1.2 MHz** (`L = 125`, `TOP = 124`, active `1..=123`, 2nd-order noise shaping).
+- **Re-clock buffer**: each PWM GPIO drives a `74LVC1G125` (`/OE` tied Low) powered from the quiet `3V3_A` rail, so `3V3_D` switching noise does not modulate the output amplitude.
+- **LPF (per channel, optimized for low output impedance)**:
+
+```text
+1G125 ──[150 Ω]──┬──[220 Ω]──┬──|| 10 µF (X7R) ──> output stage
+                 │           │
+               12 nF       6.8 nF   (C0G/NP0)
+                 │           │
+                AGND        AGND
+```
+
+  | Metric (10 kΩ load) | Value |
+  | --- | --- |
+  | −3 dB | ≈ 39 kHz |
+  | 20 kHz droop | ≤ 1.0 dB |
+  | 1.2 MHz carrier | ≈ −45 dB |
+  | Output impedance @ 1 kHz | ≈ 400 Ω |
+
+  Peak charging current ≈ 1.65 V / 150 Ω ≈ 11 mA per channel, which the 1G125 (±24 mA) handles with margin.
+- **Line out (`GPIO 32` L / `GPIO 33` R)**: LPF → `10 µF` → 3.5 mm stereo TRS jack, with a `47 kΩ` bleeder to AGND on each channel after the capacitor (prevents plug-in pops). **Line level only**: headphones are not supported (≈ 400 Ω source).
+- **`SOUNDIN` (`GPIO 34` Mono)**: LPF → `10 µF` (X7R) → Pin 49 directly, with no divider or mixing resistor on the cartridge. This follows Konami's SCC cartridges, which make it the de-facto reference.
+  - **Konami SCC**: the `051650` R-2R ladder + CR LPF (R = 500 Ω, 2R = 1 kΩ, 220 pF) drives Pin 49 directly from 5 V CMOS. That is a low source impedance (≈ 500 Ω) at up to ≈ 5 Vpp, DC-coupled, with no coupling capacitor on the cartridge.
+  - **MSX side**: the MSX mixes through its own coupling capacitor and series resistor (e.g. Philips: 10 µF + 2.4 kΩ; Goldstar FC-200: 10 kΩ). The PSG/cartridge balance is therefore set by each machine, and those values were chosen with SCC-class sources in mind.
+  - **This design**: ≈ 400 Ω source and ≤ 3.3 Vpp full scale. That matches the SCC's impedance class and is ≈ −3.6 dB below the SCC's theoretical full scale, so each machine's balance stays close to what it gives SCC games. A cartridge-side divider is deliberately avoided because a ≈ 2.4 kΩ source would interact with low-value MSX mixing resistors (e.g. 2.4 kΩ) and make the level machine-dependent.
+  - The `10 µF` coupling capacitor is kept because our bias is 1.65 V, unlike the SCC's mid-rail, and a series capacitor is harmless against the MSX-side one.
+  - Some machines do not connect `SOUNDIN` at all (e.g. Casio PV-7, Hitachi MB-H1, Yamaha SX-100). The line-out jack covers those.
+
+### 1.4 Programming & Debug
+
+- **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used for UF2 flashing through the BOOTSEL ROM bootloader. The MSX firmware itself does not use USB.
+- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, reachable through a pin hole in the shell next to the USB-C cutout.
+- **RUN**: `10 kΩ` pull-up + test pad. **Not** connected to MSX `/RESET`, so an MSX reset does not reboot the RP2350B; firmware observes `/RESET` via `GPIO 28`.
+- **SWD**: 3-pin JST-SH (Raspberry Pi Debug Probe compatible: `SWCLK`, `GND`, `SWDIO`).
+
+### 1.5 Mechanical
+
+- **Shell**: standard MSX ROM cartridge shell (Konami-style form factor). The PCB outline, mounting holes/bosses, shell rib keep-outs, and component height limits are taken from the chosen shell's PCB template.
+- **Edge connector**: 50 contacts (25 per side), 2.54 mm pitch, hard-gold fingers, bevelled insertion edge. Board thickness is 1.6 mm (confirm against a real MSX cartridge before ordering).
+- **Top edge**: 3.5 mm jack and USB-C, with matching cutouts in the shell, plus the BOOTSEL pin hole.
 
 ---
 
 ## 2. MSX 50-Pin Cartridge Slot ↔ RP2350B Pinout
 
-All MSX bus signals fit contiguously within `GPIO 0..=31`, while 3-channel Sigma-Delta PWM audio uses RP2350B's extended `GPIO 32..=34`.
+All MSX bus signals fit contiguously within `GPIO 0..=29`, while 3-channel ΣΔ PWM audio uses RP2350B's extended `GPIO 32..=34`. The slot's pin order is scrambled, so the level shifters absorb the reordering: GPIO ↔ signal is fixed, while buffer channel assignment may be permuted within a device for routing.
 
-| RP2350B GPIO | Signal | MSX 50-Pin Slot | Direction (at RP2350B) | Level Shift / Notes |
+| RP2350B GPIO | Signal | MSX Slot Pin | Buffer | Direction (at RP2350B) |
 | --- | --- | --- | --- | --- |
-| `GPIO 0..=15` | `A0..A15` | Pins 17–32 (see MSX slot map) | In (`PIO0`) | 5V-tolerant `74LVC245A` (3.3V) |
-| `GPIO 16..=23` | `D0..D7` | Pins 33–40 (`D0–D7`) | In / Out (`PIO0`) | Bidirectional `74LVC245A` (`DIR`/`/OE`) |
-| `GPIO 24` | `/SLTSL` | Pin 4 | In (`PIO0`) | Active low (slot select) |
-| `GPIO 25` | `/MREQ` | Pin 12 | In (`PIO0`) | Active low (memory request) |
-| `GPIO 26` | `/RD` | Pin 14 | In (`PIO0`) | Active low (read strobe) |
-| `GPIO 27` | `/WR` | Pin 13 | In (`PIO0`) | Active low (write strobe) |
-| `GPIO 28` | `/RESET` | Pin 15 | In (`PIO0`/SIO) | Active low (resets extended I/O lock) |
-| `GPIO 29` | `/WAIT` | Pin 7 | Out OD (`PIO0`) | Open-drain via N-MOSFET / `74LVC1G07` |
-| `GPIO 30` | `BUS_DIR` | — (on-board) | Out (`PIO0`) | Data `74LVC245A` DIR (1 = drive MSX) |
-| `GPIO 31` | `BUS_OE_N` | — (on-board) | Out (`PIO0`) | Data `74LVC245A` `/OE` (0 = enable) |
-| `GPIO 32` | `PWM_L` | 3.5 mm Jack (L) | Out (`PWM8 A`) | 2nd-order RC LPF → stereo jack L |
-| `GPIO 33` | `PWM_R` | 3.5 mm Jack (R) | Out (`PWM8 B`) | 2nd-order RC LPF → stereo jack R |
-| `GPIO 34` | `PWM_M` | Pin 49 (`SOUNDIN`) | Out (`PWM9 A`) | 2nd-order RC LPF + mix R → `SOUNDIN` |
-| — | `+5V` / `GND` | Pins 45, 47 / 41, 43 | Power | `+5V` → 3.3V LDO; common GND |
+| `GPIO 0` | `A0` | 28 | U1 `74LVC245A` | In |
+| `GPIO 1` | `A1` | 27 | U1 | In |
+| `GPIO 2` | `A2` | 30 | U1 | In |
+| `GPIO 3` | `A3` | 29 | U1 | In |
+| `GPIO 4` | `A4` | 32 | U1 | In |
+| `GPIO 5` | `A5` | 31 | U1 | In |
+| `GPIO 6` | `A6` | 22 | U1 | In |
+| `GPIO 7` | `A7` | 21 | U1 | In |
+| `GPIO 8` | `A8` | 24 | U2 `74LVC245A` | In |
+| `GPIO 9` | `A9` | 17 | U2 | In |
+| `GPIO 10` | `A10` | 20 | U2 | In |
+| `GPIO 11` | `A11` | 19 | U2 | In |
+| `GPIO 12` | `A12` | 23 | U2 | In |
+| `GPIO 13` | `A13` | 26 | U2 | In |
+| `GPIO 14` | `A14` | 25 | U2 | In |
+| `GPIO 15` | `A15` | 18 | U2 | In |
+| `GPIO 16` | `D0` | 34 | U4 `74CB3T3245` | In / Out (`PIO0` SM1) |
+| `GPIO 17` | `D1` | 33 | U4 | In / Out |
+| `GPIO 18` | `D2` | 36 | U4 | In / Out |
+| `GPIO 19` | `D3` | 35 | U4 | In / Out |
+| `GPIO 20` | `D4` | 38 | U4 | In / Out |
+| `GPIO 21` | `D5` | 37 | U4 | In / Out |
+| `GPIO 22` | `D6` | 40 | U4 | In / Out |
+| `GPIO 23` | `D7` | 39 | U4 | In / Out |
+| `GPIO 24` | `/SLTSL` | 4 | U3 `74LVC245A` | In (also drives U4 `/OE`) |
+| `GPIO 25` | `/MREQ` | 12 | U3 | In |
+| `GPIO 26` | `/RD` | 14 | U3 | In |
+| `GPIO 27` | `/WR` | 13 | U3 | In |
+| `GPIO 28` | `/RESET` | 15 | U3 | In |
+| `GPIO 29` | `/WAIT` | 7 | U5 `74LVC1G07` | Out (open drain, 10 kΩ pull-up at GPIO side) |
+| `GPIO 30`, `GPIO 31` | — | — | — | Unused (test pads) |
+| `GPIO 32` | `PWM_L` | 3.5 mm jack L | `74LVC1G125` → LPF | Out (`PWM8 A`) |
+| `GPIO 33` | `PWM_R` | 3.5 mm jack R | `74LVC1G125` → LPF | Out (`PWM8 B`) |
+| `GPIO 34` | `PWM_M` | 49 (`SOUNDIN`) | `74LVC1G125` → LPF → 10 µF | Out (`PWM9 A`) |
+| — | `GND` | 41, 43 | — | Single-point AGND tie here |
+| — | `+5V` | 45, 47 | Schottky → diode-OR | Power |
 
-> Note: `/CS1` (Pin 1), `/CS2` (Pin 2), and `/CS12` (Pin 3) are redundant because `A14`/`A15` + `/SLTSL` + `/MREQ` fully decode `$4000–$BFFF`. `/IORQ` (Pin 11) and `/BUSDIR` (Pin 10) are not required because all I/O is memory-mapped inside the slot.
+> Note: slot pin numbers follow the MSX standard cartridge slot assignment. Cross-check against the MSX Technical Data Book before layout.
 
 ---
 

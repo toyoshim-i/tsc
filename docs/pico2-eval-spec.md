@@ -25,13 +25,14 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 ### Minimal 2nd-Order RC Low-Pass Filter (Per Channel)
 
 ```text
-GPIO (1.2 MHz ΣΔ PWM) ──[ 1 kΩ ]──┬──[ 1 kΩ ]──┬──|| 10 µF ──> Line / Headphone Out
-                                  │            │
-                                 ═╧═ 4.7 nF   ═╧═ 4.7 nF
-                                  │            │
-                                 GND          GND
+GPIO (1.2 MHz ΣΔ PWM) ──[150 Ω]──┬──[220 Ω]──┬──|| 10 µF ──> Line Out
+                                 │           │
+                               ═╧═ 12 nF   ═╧═ 6.8 nF
+                                 │           │
+                                GND         GND
 ```
-- Cutoff $f_c \approx 22\text{–}28\text{ kHz}$ removes the 1.2 MHz PWM carrier while passing the full 20 Hz–20 kHz audio band cleanly.
+- −3 dB ≈ 39 kHz, ≤ 1 dB droop at 20 kHz, ≈ −45 dB at the 1.2 MHz carrier, ≈ 400 Ω output impedance (same constants as [msx-cartridge-spec.md §1.3](msx-cartridge-spec.md)). The two stages are deliberately impedance-mismatched: equal `1 kΩ + 4.7 nF` × 2 stages would load each other down to a ≈ 12.7 kHz −3 dB point.
+- Line level only. 32 Ω headphones are not supported.
 
 ---
 
