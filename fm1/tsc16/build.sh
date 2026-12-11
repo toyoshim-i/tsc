@@ -45,4 +45,5 @@ if [ "$DO_HOST" -eq 1 ]; then
     (cd "$FM1_BASE" && uv run python3 tools/build.py "$APP_DIR" --host)
     "$APP_DIR/build/host/tsc-16_host" "$APP_DIR/tests/ui_flow.txt" "$APP_DIR/build/host"
     "$APP_DIR/build/host/tsc-16_host" "$APP_DIR/tests/safe_mode.txt" "$APP_DIR/build/host"
+    "$APP_DIR/build/host/tsc-16_host" "$APP_DIR/tests/multitimbral.txt" "$APP_DIR/build/host"
 fi

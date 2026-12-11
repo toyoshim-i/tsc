@@ -48,8 +48,6 @@ typedef struct {
     uint8_t bank_patches[TSC_NPATCH][TSC_PATCH_BYTES];
     /* Global FDN reverb & routing */
     uint8_t rev_level, rev_time, rev_damp, rev_predly;
-    uint8_t midi_ch;                   /* 0 = OMNI, 1..16 */
-    uint8_t poly_limit;                /* 1..16 */
     uint8_t velo_curve;                /* 0=SOFT, 1=NORM, 2=HARD */
     uint8_t theme;                     /* 0..4 (PALETTES index) */
     uint32_t pcm_used_bytes;
@@ -130,8 +128,6 @@ static void tsc_bank_init_defaults(void)
     g_bank.rev_time = 72u;
     g_bank.rev_damp = 40u;
     g_bank.rev_predly = 18u;
-    g_bank.midi_ch = 1u;
-    g_bank.poly_limit = 8u;
     g_bank.velo_curve = 1u;
     g_bank.theme = 2u; /* CYAN */
 
@@ -192,10 +188,14 @@ static void tsc_bank_init_defaults(void)
 /* Push a 65-byte patch into hardware Patch Table slot via DATA_PORT target 2 */
 static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[65]);
 
+/* The Edit Buffer lives in the keyboard channel's HW Patch Table slots (2 * kbd_ch, 2 * kbd_ch + 1) */
+#define TSC_KBD_CAR_SLOT ((uint8_t)(kbd_ch * 2u))
+#define TSC_KBD_MOD_SLOT ((uint8_t)(kbd_ch * 2u + 1u))
+
 static void tsc_upload_all_patches(void)
 {
-    tsc_upload_hw_patch(0u, g_bank.car);
-    tsc_upload_hw_patch(1u, g_bank.mod);
+    tsc_upload_hw_patch(TSC_KBD_CAR_SLOT, g_bank.car);
+    tsc_upload_hw_patch(TSC_KBD_MOD_SLOT, g_bank.mod);
 }
 
 /* Load Built-in (bank=0, slot 0..15) or USB (bank=1, slot 0..63) into Edit Buffer */
@@ -222,14 +222,7 @@ static void tsc_load_preset(uint8_t bank, uint8_t slot)
     g_bank.dirty = 0u;
     if (!g_bank.cur_meta.fm_link)
         g_bank.edit_mod = 0u;
-    tsc_upload_hw_patch(0u, g_bank.car);
-    tsc_upload_hw_patch(1u, g_bank.mod);
-}
-
-static void tsc_load_slot_to_edit(uint8_t slot)
-{
-    if (g_bank.has_usb_bank) tsc_load_preset(1u, slot);
-    else tsc_load_preset(0u, (uint8_t)(slot % TSC_NBUILTIN));
+    tsc_upload_all_patches();
 }
 
 /* Unified rotation: B00..B15 (16) + U00..U63 (all 64 when USB bank present) */
@@ -300,8 +293,7 @@ static void tsc_commit_edit_live(void)
 {
     g_bank.dirty = (uint8_t)(!tsc_memeq(g_bank.car, g_bank.saved_car, TSC_PATCH_BYTES) ||
                              !tsc_memeq(g_bank.mod, g_bank.saved_mod, TSC_PATCH_BYTES));
-    tsc_upload_hw_patch(0u, g_bank.car);
-    tsc_upload_hw_patch(1u, g_bank.mod);
+    tsc_upload_all_patches();
 }
 
 /* Save Edit Buffer to writable target (B06..B15 or U00..U63; B00..B05 are strictly read-only) */
@@ -334,8 +326,7 @@ static void tsc_save_edit_to_slot(uint8_t target_idx)
     tsc_copy(g_bank.saved_car, g_bank.car, TSC_PATCH_BYTES);
     tsc_copy(g_bank.saved_mod, g_bank.mod, TSC_PATCH_BYTES);
     g_bank.dirty = 0u;
-    tsc_upload_hw_patch(0u, g_bank.car);
-    tsc_upload_hw_patch(1u, g_bank.mod);
+    tsc_upload_all_patches();
 }
 
 static void tsc_revert_edit(void)

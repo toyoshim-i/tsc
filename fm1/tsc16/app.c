@@ -7,6 +7,7 @@
  *     cannot lock out firmware updates.
  */
 #ifdef PLAT_HOST
+#include <stdlib.h>
 #include <string.h>
 #endif
 #include "fastmath.h"
@@ -103,8 +104,17 @@ static void *const tsc_ctx_ptr = &tsc_host;
 static volatile uint8_t fw_safe_mode;
 
 #define MAX_VOICES 16u
+#define NMIDI 16u
 static int8_t voice_note[MAX_VOICES];
 static uint32_t voice_age[MAX_VOICES];
+
+/* Multi-timbral state (volatile: reset to defaults at every boot).
+ * Each MIDI channel c owns a contiguous run of ch_reserve[c] physical voices starting at ch_base[c]
+ * (GS Voice Reserve / GLOBAL POLY) and the HW Patch Table slots 2c (carrier) and 2c + 1 (modulator).
+ * The panel keyboard plays MIDI channel kbd_ch, whose patch is the Edit Buffer. */
+static uint8_t kbd_ch = 15u;                  /* 0-based (default CH16) */
+static uint8_t ch_reserve[NMIDI];
+static uint8_t ch_base[NMIDI];
 static uint32_t age_counter;
 static int8_t octave_shift;
 static uint8_t active_voice_count;
@@ -134,26 +144,211 @@ static void tsc_apply_reverb_regs(void)
     TSC_WRITE_REG(0x044u, g_bank.rev_predly);
 }
 
-static int16_t midi_bend_q8;
+/* =========================================================================
+ * Multi-timbral MIDI channels (GS-style Voice Reserve)
+ * ========================================================================= */
+static uint8_t ch_prog_bank[NMIDI];           /* 0 = Built-in (B), 1 = USB (U) */
+static uint8_t ch_prog_slot[NMIDI];
+static uint8_t ch_bank_sel[NMIDI];            /* CC0 Bank Select: 0 = U (default), 1 = B */
+static uint8_t ch_fm_link[NMIDI];             /* non-keyboard channels (keyboard: g_bank.cur_meta) */
+static int8_t ch_fm_ratio[NMIDI];
+static uint8_t ch_vol[NMIDI];                 /* CC7 */
+static uint8_t ch_pan[NMIDI];                 /* CC10 */
+static uint8_t ch_modw[NMIDI];                /* CC1 (keyboard channel: g_ui.perf_mod_whl) */
+static int16_t ch_bend_q8[NMIDI];             /* Pitch Bend */
+
+static uint8_t voice_ch[MAX_VOICES];          /* owning MIDI channel */
+static int8_t voice_pair[MAX_VOICES];         /* FM LINK partner voice, -1 = none */
+static uint8_t voice_is_mod[MAX_VOICES];
+static uint8_t voice_vel[MAX_VOICES];
+
+/* Pending reserve change from SysEx (main loop) or GLOBAL POLY, applied in the audio context */
+static volatile uint8_t mt_pending;
+static volatile uint8_t mt_pending_res[NMIDI];
+
+static int ch_is_fm(uint8_t c)
+{
+    return (c == kbd_ch) ? (int)g_bank.cur_meta.fm_link : (int)ch_fm_link[c];
+}
+
+static int8_t ch_ratio(uint8_t c)
+{
+    return (c == kbd_ch) ? g_bank.cur_meta.fm_ratio : ch_fm_ratio[c];
+}
+
+/* Performance registers of voice v from its channel; the HOME performance knobs belong to the keyboard channel */
+static void voice_apply_ch(uint32_t v)
+{
+    uint8_t c = voice_ch[v];
+    int k = (c == kbd_ch);
+    int32_t pan = (int32_t)ch_pan[c] - 64 + (k ? (int32_t)g_ui.perf_pan_ofs : 0);
+    int32_t b = (int32_t)ch_bend_q8[c] + (k ? (int32_t)g_ui.perf_bend_st * 256 : 0);
+    int16_t bend = (int16_t)clamp(b, -32768, 32767);
+    uint16_t base = (uint16_t)(0x100u + v * 16u);
+    TSC_WRITE_REG(base + 5u, (uint8_t)(int8_t)clamp(pan, -64, 63));
+    TSC_WRITE_REG(base + 6u, (uint8_t)(k ? g_ui.perf_cut_ofs : 0));
+    TSC_WRITE_REG(base + 7u, k ? g_ui.perf_rev_snd : 36u);
+    TSC_WRITE_REG(base + 8u, (uint8_t)(bend & 0xFF));
+    TSC_WRITE_REG(base + 9u, (uint8_t)((bend >> 8) & 0xFF));
+    TSC_WRITE_REG(base + 10u, k ? g_ui.perf_mod_whl : ch_modw[c]);
+    TSC_WRITE_REG(base + 11u, (uint8_t)(k ? g_ui.perf_lfo_spd : 0));
+}
 
 static void tsc_apply_perf_offsets(void)
 {
-    int32_t b = (int32_t)g_ui.perf_bend_st * 256 + (int32_t)midi_bend_q8;
-    int16_t bend = (int16_t)clamp(b, -32768, 32767);
-    for (uint32_t v = 0; v < MAX_VOICES; v++) {
-        uint16_t base = (uint16_t)(0x100u + v * 16u);
-        TSC_WRITE_REG(base + 5u, (uint8_t)g_ui.perf_pan_ofs);
-        TSC_WRITE_REG(base + 6u, (uint8_t)g_ui.perf_cut_ofs);
-        TSC_WRITE_REG(base + 7u, g_ui.perf_rev_snd);
-        TSC_WRITE_REG(base + 8u, (uint8_t)(bend & 0xFF));
-        TSC_WRITE_REG(base + 9u, (uint8_t)((bend >> 8) & 0xFF));
-        TSC_WRITE_REG(base + 10u, (uint8_t)g_ui.perf_mod_whl);
-        TSC_WRITE_REG(base + 11u, (uint8_t)g_ui.perf_lfo_spd);
+    for (uint32_t v = 0; v < MAX_VOICES; v++) voice_apply_ch(v);
+}
+
+static void ch_apply_perf(uint8_t c)
+{
+    for (uint32_t v = 0; v < MAX_VOICES; v++)
+        if (voice_ch[v] == c) voice_apply_ch(v);
+}
+
+static uint8_t ch_scaled_vel(uint8_t c, uint8_t vel)
+{
+    return (uint8_t)(((uint32_t)vel * ch_vol[c]) / 127u);
+}
+
+static void ch_apply_volume(uint8_t c)
+{
+    for (uint32_t v = 0; v < MAX_VOICES; v++)
+        if (voice_ch[v] == c && voice_note[v] >= 0 && !voice_is_mod[v])
+            TSC_WRITE_REG((uint16_t)(0x100u + v * 16u + 4u), ch_scaled_vel(c, voice_vel[v]));
+}
+
+/* Load a program into MIDI channel c (bank 0 = B00..B15, 1 = U00..U63); the keyboard channel loads the Edit Buffer */
+static void ch_load_program(uint8_t c, uint8_t bank, uint8_t slot)
+{
+    const tsc_patch_meta_t *m;
+    const uint8_t *car, *mod;
+    if (bank == 0u) {
+        if (slot >= TSC_NBUILTIN) return;
+        m = &g_builtin_meta[slot];
+        car = g_builtin_car[slot];
+        mod = g_builtin_mod[slot];
+    } else {
+        if (!g_bank.has_usb_bank) return; /* no USB bank: U programs are ignored */
+        slot &= 63u;
+        m = &g_bank.meta[slot];
+        car = g_bank.bank_patches[slot];
+        mod = g_bank.bank_patches[m->mod_slot & 63u];
+    }
+    ch_prog_bank[c] = bank;
+    ch_prog_slot[c] = slot;
+    if (c == kbd_ch) {
+        tsc_load_preset(bank, slot);
+        g_ui.dirty_screen = 1u;
+        return;
+    }
+    ch_fm_link[c] = m->fm_link;
+    ch_fm_ratio[c] = m->fm_ratio;
+    tsc_upload_hw_patch((uint8_t)(c * 2u), car);
+    tsc_upload_hw_patch((uint8_t)(c * 2u + 1u), mod);
+}
+
+/* Every channel back to program 0 of its default bank (U00 with a USB bank, else B00); the keyboard keeps its preset */
+static void mt_reset_programs(void)
+{
+    for (uint8_t c = 0; c < NMIDI; c++) {
+        ch_bank_sel[c] = 0u;
+        if (c == kbd_ch) {
+            ch_prog_bank[c] = g_bank.cur_bank;
+            ch_prog_slot[c] = g_bank.cur_slot;
+            continue;
+        }
+        ch_load_program(c, g_bank.has_usb_bank ? 1u : 0u, 0u);
     }
 }
 
+/* Switch the panel keyboard to MIDI channel c: the Edit Buffer follows that channel's program */
+static void mt_set_kbd_ch(uint8_t c)
+{
+    if (c >= NMIDI || c == kbd_ch) return;
+    uint8_t old = kbd_ch;
+    ch_prog_bank[old] = g_bank.cur_bank;
+    ch_prog_slot[old] = g_bank.cur_slot;
+    ch_fm_link[old] = g_bank.cur_meta.fm_link;
+    ch_fm_ratio[old] = g_bank.cur_meta.fm_ratio;
+    ch_modw[old] = g_ui.perf_mod_whl;
+    kbd_ch = c;
+    g_ui.perf_mod_whl = ch_modw[c];
+    tsc_load_preset(ch_prog_bank[c], ch_prog_slot[c]);
+    tsc_apply_perf_offsets();
+}
+
+static void voice_key_off(uint32_t v)
+{
+    voice_note[v] = -1;
+    TSC_WRITE_REG((uint16_t)(0x100u + v * 16u), 0x00u);
+}
+
+/* Free voice v for reuse: break a (possibly releasing) FM LINK pair it belongs to */
+static void voice_unlink(uint32_t v)
+{
+    int8_t p = voice_pair[v];
+    if (p >= 0) {
+        voice_key_off((uint32_t)p);
+        if (!voice_is_mod[p]) TSC_WRITE_REG((uint16_t)(0x100u + (uint32_t)p * 16u + 12u), 0u);
+        voice_pair[p] = -1;
+        voice_is_mod[p] = 0u;
+    }
+    voice_pair[v] = -1;
+    voice_is_mod[v] = 0u;
+}
+
+static void mt_all_voices_off(void)
+{
+    for (uint32_t v = 0; v < MAX_VOICES; v++) {
+        voice_key_off(v);
+        voice_pair[v] = -1;
+        voice_is_mod[v] = 0u;
+        TSC_WRITE_REG((uint16_t)(0x100u + v * 16u + 12u), 0u);
+    }
+}
+
+/* Apply a reserve table: 0..16 voices per channel, packed in channel order; whatever overflows 16 in total
+ * is cut from the later channels */
+static void mt_apply_reserve(const volatile uint8_t *r)
+{
+    uint32_t used = 0u;
+    mt_all_voices_off();
+    for (uint32_t c = 0; c < NMIDI; c++) {
+        uint32_t n = r[c] > MAX_VOICES ? MAX_VOICES : r[c];
+        if (used + n > MAX_VOICES) n = MAX_VOICES - used;
+        ch_reserve[c] = (uint8_t)n;
+        ch_base[c] = (uint8_t)used;
+        used += n;
+    }
+    for (uint32_t v = 0; v < MAX_VOICES; v++) voice_ch[v] = kbd_ch;
+    for (uint32_t c = 0; c < NMIDI; c++)
+        for (uint32_t i = 0; i < ch_reserve[c]; i++) voice_ch[ch_base[c] + i] = (uint8_t)c;
+    g_ui.dirty_screen = 1u;
+}
+
+static void mt_request_reserve(const uint8_t *r)
+{
+    for (uint32_t c = 0; c < NMIDI; c++) mt_pending_res[c] = r[c];
+    mt_pending = 1u;
+}
+
+/* Default reserve: CH1..8 one voice each, CH9..15 none, CH16 eight */
+static void mt_init(void)
+{
+    static const uint8_t DEF[NMIDI] = {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 8};
+    for (uint32_t c = 0; c < NMIDI; c++) {
+        ch_vol[c] = 127u;
+        ch_pan[c] = 64u;
+        ch_modw[c] = 0u;
+        ch_bend_q8[c] = 0;
+        ch_bank_sel[c] = 0u;
+    }
+    for (uint32_t c = 0; c < NMIDI; c++) mt_pending_res[c] = DEF[c];
+    mt_apply_reserve(mt_pending_res);
+}
+
 /* =========================================================================
- * Voice Allocator (Supports 1-OP and FM LINK adjacent pairs n-1 -> n)
+ * Voice Allocator (per-channel voice pools; FM LINK takes adjacent pairs n-1 -> n)
  * ========================================================================= */
 static uint8_t apply_velo_curve(uint8_t vel)
 {
@@ -170,108 +365,175 @@ static uint8_t apply_velo_curve(uint8_t vel)
     return vel;
 }
 
-static void synth_note_on(uint8_t note, uint8_t vel)
+static void synth_note_on_ch(uint8_t c, uint8_t note, uint8_t vel)
 {
-    tsc_patch_meta_t *m = tsc_cur_meta();
+    uint32_t r = ch_reserve[c], b0 = ch_base[c];
+    uint8_t car_slot = (uint8_t)(c * 2u), mod_slot = (uint8_t)(c * 2u + 1u);
     vel = apply_velo_curve(vel);
-    g_ui.last_note = note;
-    g_ui.last_vel = vel;
+    if (c == kbd_ch) {
+        g_ui.last_note = note;
+        g_ui.last_vel = vel;
+    }
 
-    if (m->fm_link) {
-        /* Allocate even/odd pair (mod = 2p, car = 2p+1) */
-        uint32_t max_pairs = clamp((int32_t)g_bank.poly_limit, 1, 8);
+    if (ch_is_fm(c)) {
+        /* FM LINK: one note takes two voices, so a channel plays reserve / 2 notes (none below 2) */
+        uint32_t pairs = r / 2u;
+        if (pairs == 0u) return;
         uint32_t best = 0u, best_age = 0xFFFFFFFFu;
-        for (uint32_t p = 0; p < max_pairs; p++) {
-            uint32_t car = p * 2u + 1u;
-            if (voice_note[car] < 0) { best = p; break; }
-            if (voice_age[car] < best_age) { best_age = voice_age[car]; best = p; }
+        for (uint32_t p = 0; p < pairs; p++) {
+            uint32_t mv = b0 + p * 2u, cv = mv + 1u;
+            if (voice_note[mv] < 0 && voice_note[cv] < 0) { best = p; break; }
+            if (voice_age[cv] < best_age) { best_age = voice_age[cv]; best = p; }
         }
-        uint32_t mod_v = best * 2u, car_v = mod_v + 1u;
-        voice_note[mod_v] = (int8_t)note;
-        voice_note[car_v] = (int8_t)note;
+        uint32_t mod_v = b0 + best * 2u, car_v = mod_v + 1u;
+        voice_unlink(mod_v);
+        voice_unlink(car_v);
+        voice_note[mod_v] = voice_note[car_v] = (int8_t)note;
         voice_age[mod_v] = voice_age[car_v] = ++age_counter;
+        voice_ch[mod_v] = voice_ch[car_v] = c;
+        voice_pair[mod_v] = (int8_t)car_v;
+        voice_pair[car_v] = (int8_t)mod_v;
+        voice_is_mod[mod_v] = 1u;
+        voice_vel[car_v] = vel;
+        voice_apply_ch(mod_v);
+        voice_apply_ch(car_v);
 
-        int32_t mod_note = clamp((int32_t)note + (int32_t)m->fm_ratio, 0, 127);
+        int32_t mod_note = clamp((int32_t)note + (int32_t)ch_ratio(c), 0, 127);
         uint16_t mp = (uint16_t)((uint32_t)mod_note << 8);
         uint16_t cp = (uint16_t)((uint32_t)note << 8);
         uint16_t mb = (uint16_t)(0x100u + mod_v * 16u);
         uint16_t cb = (uint16_t)(0x100u + car_v * 16u);
 
-        TSC_WRITE_REG(mb + 1u, 1u); /* Active modulator always lives in HW patch slot 1 */
+        TSC_WRITE_REG(mb + 1u, mod_slot);
         TSC_WRITE_REG(mb + 2u, (uint8_t)(mp & 0xFFu));
         TSC_WRITE_REG(mb + 3u, (uint8_t)(mp >> 8));
         TSC_WRITE_REG(mb + 4u, 127u);
         TSC_WRITE_REG(mb + 12u, 0u);
 
-        TSC_WRITE_REG(cb + 1u, 0u); /* Active carrier always lives in HW patch slot 0 */
+        TSC_WRITE_REG(cb + 1u, car_slot);
         TSC_WRITE_REG(cb + 2u, (uint8_t)(cp & 0xFFu));
         TSC_WRITE_REG(cb + 3u, (uint8_t)(cp >> 8));
-        TSC_WRITE_REG(cb + 4u, vel);
-        TSC_WRITE_REG(cb + 12u, 1u); /* LINK: voice n-1 modulates voice n */
-        TSC_WRITE_REG(cb + 0u, 0x80u); /* Carrier KEY ON recursively triggers modulator */
+        TSC_WRITE_REG(cb + 4u, ch_scaled_vel(c, vel));
+        TSC_WRITE_REG(cb + 12u, 1u);    /* LINK: voice n-1 modulates voice n */
+        TSC_WRITE_REG(cb + 0u, 0x80u);  /* Carrier KEY ON recursively triggers modulator */
     } else {
-        uint32_t lim = clamp((int32_t)g_bank.poly_limit, 1, 16);
-        uint32_t best = 0u, best_age = 0xFFFFFFFFu;
-        for (uint32_t v = 0; v < lim; v++) {
+        if (r == 0u) return;
+        uint32_t best = b0, best_age = 0xFFFFFFFFu;
+        for (uint32_t v = b0; v < b0 + r; v++) {
             if (voice_note[v] < 0) { best = v; break; }
             if (voice_age[v] < best_age) { best_age = voice_age[v]; best = v; }
         }
+        voice_unlink(best);
         voice_note[best] = (int8_t)note;
         voice_age[best] = ++age_counter;
+        voice_ch[best] = c;
+        voice_vel[best] = vel;
+        voice_apply_ch(best);
         uint16_t pitch = (uint16_t)((uint32_t)note << 8);
         uint16_t base = (uint16_t)(0x100u + best * 16u);
-        TSC_WRITE_REG(base + 1u, 0u); /* Active carrier always lives in HW patch slot 0 */
+        TSC_WRITE_REG(base + 1u, car_slot);
         TSC_WRITE_REG(base + 2u, (uint8_t)(pitch & 0xFFu));
         TSC_WRITE_REG(base + 3u, (uint8_t)(pitch >> 8));
-        TSC_WRITE_REG(base + 4u, vel);
+        TSC_WRITE_REG(base + 4u, ch_scaled_vel(c, vel));
         TSC_WRITE_REG(base + 12u, 0u);
         TSC_WRITE_REG(base + 0u, 0x80u);
     }
 }
 
-static void synth_note_off(uint8_t note)
+/* Key LEDs for MIDI IN: which channels hold each note (bit c = MIDI channel c), written by poll_midi_in in the
+ * audio context and read by the UI; midi_led_gen bumps on every change so the UI relights only when needed */
+static volatile uint16_t midi_held[128];
+static volatile uint32_t midi_led_gen;
+
+static void midi_led_set(uint8_t c, uint8_t note, int on)
 {
-    for (uint32_t v = 0; v < MAX_VOICES; v++) {
-        if (voice_note[v] == (int8_t)note) {
-            voice_note[v] = -1;
-            TSC_WRITE_REG((uint16_t)(0x100u + v * 16u), 0x00u);
-        }
-    }
+    uint16_t m = midi_held[note], n = on ? (uint16_t)(m | (1u << c)) : (uint16_t)(m & ~(1u << c));
+    if (n != m) { midi_held[note] = n; midi_led_gen++; }
 }
 
+static void midi_led_ch_clear(uint8_t c)
+{
+    for (uint32_t n = 0; n < 128u; n++) midi_led_set(c, (uint8_t)n, 0);
+}
+
+static void synth_note_off_ch(uint8_t c, uint8_t note)
+{
+    for (uint32_t v = 0; v < MAX_VOICES; v++)
+        if (voice_note[v] == (int8_t)note && voice_ch[v] == c) voice_key_off(v);
+}
+
+static void synth_ch_notes_off(uint8_t c)
+{
+    for (uint32_t v = 0; v < MAX_VOICES; v++)
+        if (voice_note[v] >= 0 && voice_ch[v] == c) voice_key_off(v);
+}
+
+/* Panel keyboard: plays the keyboard channel */
+static void synth_note_on(uint8_t note, uint8_t vel) { synth_note_on_ch(kbd_ch, note, vel); }
+static void synth_note_off(uint8_t note) { synth_note_off_ch(kbd_ch, note); }
+
 /* =========================================================================
- * Audio Render Callback (44.1 kHz, APP_BLOCK = 256 frames)
+ * MIDI IN (all 16 channels) + GS Voice Reserve SysEx
  * ========================================================================= */
 static void poll_midi_in(void)
 {
     uint32_t pkt;
     int port;
+    if (mt_pending && !fw_safe_mode) {
+        mt_pending = 0u;
+        mt_apply_reserve(mt_pending_res);
+    }
     while (plat_midi_in(&pkt, &port)) {
         uint8_t st = (uint8_t)((pkt >> 8) & 0xFFu);
         uint8_t d1 = (uint8_t)((pkt >> 16) & 0x7Fu);
         uint8_t d2 = (uint8_t)((pkt >> 24) & 0x7Fu);
         if (fw_safe_mode) continue;
-        uint8_t ch = (uint8_t)((st & 0x0Fu) + 1u);
-        if (g_bank.midi_ch != 0u && ch != g_bank.midi_ch) continue;
-        if ((st & 0xF0u) == 0x90u && d2 > 0u) synth_note_on(d1, d2);
-        else if ((st & 0xF0u) == 0x80u || (st & 0xF0u) == 0x90u) synth_note_off(d1);
-        else if ((st & 0xF0u) == 0xB0u) {
-            if (d1 == 1u) {
-                g_ui.perf_mod_whl = d2;
-                tsc_apply_perf_offsets();
-                g_ui.dirty_screen = 1u;
+        uint8_t c = (uint8_t)(st & 0x0Fu);
+        uint8_t kind = (uint8_t)(st & 0xF0u);
+        if (kind == 0x90u && d2 > 0u) { synth_note_on_ch(c, d1, d2); midi_led_set(c, d1, 1); }
+        else if (kind == 0x80u || kind == 0x90u) { synth_note_off_ch(c, d1); midi_led_set(c, d1, 0); }
+        else if (kind == 0xB0u) {
+            if (d1 == 0u) {
+                if (d2 <= 1u) ch_bank_sel[c] = d2; /* 0 = U (default), 1 = B */
+            } else if (d1 == 1u) {
+                if (c == kbd_ch) { g_ui.perf_mod_whl = d2; g_ui.dirty_screen = 1u; }
+                else ch_modw[c] = d2;
+                ch_apply_perf(c);
+            } else if (d1 == 7u) {
+                ch_vol[c] = d2;
+                ch_apply_volume(c);
+            } else if (d1 == 10u) {
+                ch_pan[c] = d2;
+                ch_apply_perf(c);
             } else if (d1 == 120u || d1 == 123u) {
-                app_panic();
+                synth_ch_notes_off(c);
+                midi_led_ch_clear(c);
             }
-        } else if ((st & 0xF0u) == 0xC0u) {
-            tsc_load_slot_to_edit(d1 & 63u);
-            g_ui.dirty_screen = 1u;
-        } else if ((st & 0xF0u) == 0xE0u) {
+        } else if (kind == 0xC0u) {
+            ch_load_program(c, ch_bank_sel[c] ? 0u : 1u, d1);
+        } else if (kind == 0xE0u) {
             int32_t pb = ((int32_t)d1 | ((int32_t)d2 << 7)) - 8192;
-            midi_bend_q8 = (int16_t)((pb * 512) / 8192); /* +/- 2 semitones */
-            tsc_apply_perf_offsets();
+            ch_bend_q8[c] = (int16_t)((pb * 512) / 8192); /* +/- 2 semitones */
+            ch_apply_perf(c);
         }
     }
+}
+
+/* GS Voice Reserve: F0 41 <dev> 42 12 40 01 10 <16 bytes: parts 10,1..9,11..16> <sum> F7 */
+int app_sysex(const uint8_t *p, uint32_t n)
+{
+    static const uint8_t GS_PART_CH[NMIDI] = {9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15};
+    if (fw_safe_mode) return 0;
+    if (n != 24u || p[0] != 0x41u || p[2] != 0x42u || p[3] != 0x12u) return 0;
+    if (!((p[1] >= 0x10u && p[1] <= 0x1Fu) || p[1] == 0x7Fu)) return 0;
+    if (p[4] != 0x40u || p[5] != 0x01u || p[6] != 0x10u) return 0;
+    uint32_t sum = 0u;
+    for (uint32_t i = 4u; i < 24u; i++) sum += p[i];
+    if ((sum & 0x7Fu) != 0u) return 1; /* bad checksum: ours, ignored */
+    uint8_t r[NMIDI];
+    for (uint32_t i = 0; i < NMIDI; i++) r[GS_PART_CH[i]] = p[7u + i];
+    mt_request_reserve(r);
+    return 1;
 }
 
 static PLAT_RAM_CODE void render_audio_ram(int32_t *lr, uint32_t n, int32_t gain)
@@ -308,6 +570,7 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 void app_panic(void)
 {
     if (fw_safe_mode) return;
+    for (uint32_t c = 0; c < NMIDI; c++) midi_led_ch_clear((uint8_t)c);
     for (uint32_t v = 0; v < MAX_VOICES; v++) {
         voice_note[v] = -1;
         TSC_WRITE_REG((uint16_t)(0x100u + v * 16u), 0x00u);
@@ -338,6 +601,8 @@ void app_init(void)
     if (!tsc_try_load_bank_from_flash()) {
         tsc_load_preset(0u, 1u); /* Boot on Built-in B01 FM BASS */
     }
+    mt_init();
+    mt_reset_programs();
     tsc_apply_reverb_regs();
     tsc_apply_perf_offsets();
 }
@@ -346,6 +611,21 @@ void app_init(void)
  * Safe Mode Screen & Main Input / UI Controller
  * ========================================================================= */
 static uint32_t prev_keys, prev_btns;
+static uint32_t lit_midi_gen;
+static int8_t lit_octave;
+
+/* The keys to light: the panel's pressed keys plus every note held over MIDI IN (any channel) that falls on the
+ * keyboard at the current octave */
+static uint32_t key_leds(void)
+{
+    uint32_t k = prev_keys;
+    int32_t lo = 53 + (int32_t)octave_shift * 12;
+    for (uint32_t i = 0; i < NKEYS; i++) {
+        int32_t note = lo + (int32_t)i;
+        if (note >= 0 && note <= 127 && midi_held[note]) k |= 1u << i;
+    }
+    return k;
+}
 
 void app_say(const char *a, const char *b) { (void)a; (void)b; }
 
@@ -411,7 +691,12 @@ void app_input_only(void)
             else synth_note_off((uint8_t)note);
         }
         prev_keys = keys;
-        plat_leds(ui_active_btn_led(), keys);
+    }
+    uint32_t gen = midi_led_gen;
+    if (diff || gen != lit_midi_gen || octave_shift != lit_octave) {
+        lit_midi_gen = gen;
+        lit_octave = octave_shift;
+        plat_leds(ui_active_btn_led(), key_leds());
     }
 }
 
@@ -540,8 +825,18 @@ static void handle_knob(int ki, int32_t d)
 
     case PG_GLO:
         if (g_ui.sub_glo == 0u) {
-            if (ki == 0) g_bank.midi_ch = (uint8_t)clamp((int32_t)g_bank.midi_ch + d, 0, 16);
-            if (ki == 1) g_bank.poly_limit = (uint8_t)clamp((int32_t)g_bank.poly_limit + d, 1, 16);
+            if (ki == 0) mt_set_kbd_ch((uint8_t)clamp((int32_t)kbd_ch + d, 0, (int32_t)NMIDI - 1));
+            if (ki == 1) {
+                /* POLY = the keyboard channel's reserve, capped by what the other channels leave */
+                uint8_t r[NMIDI];
+                uint32_t others = 0u;
+                for (uint32_t c = 0; c < NMIDI; c++) {
+                    r[c] = ch_reserve[c];
+                    if (c != kbd_ch) others += ch_reserve[c];
+                }
+                r[kbd_ch] = (uint8_t)clamp((int32_t)ch_reserve[kbd_ch] + d, 0, (int32_t)(MAX_VOICES - others));
+                if (r[kbd_ch] != ch_reserve[kbd_ch]) mt_request_reserve(r);
+            }
             if (ki == 2) g_bank.velo_curve = (uint8_t)clamp((int32_t)g_bank.velo_curve + d, 0, 2);
             if (ki == 3) { g_bank.theme = (uint8_t)clamp((int32_t)g_bank.theme + d, 0, (int32_t)NPALETTES - 1); palette_set(g_bank.theme); }
         } else if (g_ui.sub_glo == 1u) {
@@ -704,7 +999,7 @@ void app_frame(void)
         if (want_scope) { scope_ready = 0u; last_scope_ms = now; }
         else if (want_glo_refresh) { last_scope_ms = now; }
         ui_draw_current_page();
-        plat_leds(ui_active_btn_led(), prev_keys);
+        plat_leds(ui_active_btn_led(), key_leds());
     }
 }
 
@@ -729,6 +1024,32 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "dirty")) *got = g_bank.dirty;
     else if (!strcmp(what, "mod")) *got = g_bank.edit_mod;
     else if (!strcmp(what, "octave")) *got = octave_shift;
+    else if (!strcmp(what, "kbdch")) *got = (int)kbd_ch + 1;
+    else if (!strcmp(what, "keyleds")) *got = (int)key_leds();
+    else if (!strncmp(what, "res", 3) && what[3]) {
+        int c = atoi(what + 3);
+        if (c < 1 || c > (int)NMIDI) return 0;
+        *got = ch_reserve[c - 1];
+    } else if (!strncmp(what, "vch", 3) && what[3]) {
+        /* owning MIDI channel (1..16) of a sounding voice, 0 = idle */
+        int v = atoi(what + 3);
+        if (v < 0 || v >= (int)MAX_VOICES) return 0;
+        *got = voice_note[v] >= 0 ? (int)voice_ch[v] + 1 : 0;
+    } else if (!strncmp(what, "vpitch", 6) && what[6]) {
+        int v = atoi(what + 6);
+        if (v < 0 || v >= (int)MAX_VOICES) return 0;
+        *got = tsc_host.voice_pitch[v] >> 8;
+    } else if (!strcmp(what, "sounding")) {
+        int n = 0;
+        for (uint32_t v = 0; v < MAX_VOICES; v++) if (voice_note[v] >= 0) n++;
+        *got = n;
+    } else if (!strncmp(what, "prog", 4) && what[4]) {
+        /* current program of a MIDI channel: bank * 100 + slot (B = 0, U = 1) */
+        int c = atoi(what + 4);
+        if (c < 1 || c > (int)NMIDI) return 0;
+        *got = (c - 1 == (int)kbd_ch) ? (int)g_bank.cur_bank * 100 + g_bank.cur_slot
+                                      : (int)ch_prog_bank[c - 1] * 100 + ch_prog_slot[c - 1];
+    }
     else return 0;
     return 1;
 }

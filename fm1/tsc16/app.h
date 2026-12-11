@@ -8,6 +8,7 @@
 #define APP_BLOCK 256u                     /* 256 frames = 8 x 32-sample TSC-16 blocks (~5.8 ms @ 44.1 kHz) */
 #define APP_CANVAS_PX (240u * 76u)         /* ~36.5 KiB strip buffer (fits comfortably alongside 343 KiB AunState) */
 #define APP_LOOP                           /* app_loop() polled every main-loop pass (USB Disk Mode) */
+#define APP_SYSEX                          /* app_sysex(): GS Voice Reserve (per-MIDI-channel voice pools) */
 
 /* Flash store objects */
 enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_NOBJ };
@@ -22,6 +23,7 @@ void app_frame(void);
 void app_input_only(void);
 void app_loop(void);
 void app_say(const char *a, const char *b);
+int app_sysex(const uint8_t *p, uint32_t n);
 
 #define APP_HOST_EXPECT
 int app_expect(const char *what, int *got);

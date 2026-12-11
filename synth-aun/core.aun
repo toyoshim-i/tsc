@@ -1321,6 +1321,9 @@ fn render_voice_mix(
     len: u32,
     is_mod_voice: bool,
 ) {
+    // Gains are EXPG (<= 65536) scaled by PANL/PANR/EXPG (<= 65536) in Q16, so they stay in
+    // 0..=65536. Stating the range lets VRP prove i16 * gain cannot wrap, so ARM lowers
+    // (filt *% g) >> 16 to smulwb/smlawb.
     let p_gl: i32 in 0..=65536 = V_PREV_GL[v] as! _;
     let p_gr: i32 in 0..=65536 = V_PREV_GR[v] as! _;
     let p_gm: i32 in 0..=65536 = V_PREV_GM[v] as! _;
@@ -1361,14 +1364,14 @@ fn render_voice_mix(
         for n in 0u32..len {
             let filt: i32 = VOICE_OSC[n] as i32;
             let n1: i32 = (n +% 1u32) as i32;
-            let gm_n: i32 = p_gm +% ((d_gm *% n1) >> 5i32);
+            let gm_n: i32 in 0..=65536 = (p_gm +% ((d_gm *% n1) >> 5i32)) as! _;
             let y: i16 = sat16((filt *% gm_n) >> 16i32);
             if is_mod_voice {
                 PREV_Y[n] = y;
             } else {
-                let gl_n: i32 = p_gl +% ((d_gl *% n1) >> 5i32);
-                let gr_n: i32 = p_gr +% ((d_gr *% n1) >> 5i32);
-                let gs_n: i32 = p_gs +% ((d_gs *% n1) >> 5i32);
+                let gl_n: i32 in 0..=65536 = (p_gl +% ((d_gl *% n1) >> 5i32)) as! _;
+                let gr_n: i32 in 0..=65536 = (p_gr +% ((d_gr *% n1) >> 5i32)) as! _;
+                let gs_n: i32 in 0..=65536 = (p_gs +% ((d_gs *% n1) >> 5i32)) as! _;
                 BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
                 BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
                 BUS_M[n] = BUS_M[n] +% (y as i32);

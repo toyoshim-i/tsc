@@ -269,7 +269,8 @@ static void ui_render_home(void)
         cv_pill(60, 36, 48, 14, &FONT_T, "FM LINK", C_AMBER, C_BLACK);
     else
         cv_pill(60, 36, 42, 14, &FONT_T, "1-OP", C_PANEL, C_GRAY);
-    fmt_u(b, g_bank.poly_limit); fmt_cat(b, " POLY");
+    b[0] = 0; fmt_cat(b, "CH"); { char nb2[8]; fmt_u(nb2, (uint32_t)kbd_ch + 1u); fmt_cat(b, nb2);
+    fmt_cat(b, " "); fmt_u(nb2, ch_reserve[kbd_ch]); fmt_cat(b, nb2); } fmt_cat(b, "V");
     cv_text(114, 37, &FONT_T, b, C_GRAY);
     if (g_bank.dirty) cv_text(168, 37, &FONT_T, "UNSAVED", C_AMBER);
 
@@ -677,7 +678,13 @@ static void ui_render_edit(void)
         cv_text(140, 6, &FONT_T, b, C_HI);
 
         cv_rect(10, 34, 220, 32, C_PANEL);
-        cv_text(16, 38, &FONT_XS, m->fm_link ? "FM LINK ACTIVE (8 POLY)" : "FM LINK OFF (16 POLY)", C_WHITE);
+        {
+            char fl[32], nb3[8];
+            uint32_t notes = m->fm_link ? (uint32_t)ch_reserve[kbd_ch] / 2u : (uint32_t)ch_reserve[kbd_ch];
+            fl[0] = 0; fmt_cat(fl, m->fm_link ? "FM LINK ACTIVE (" : "FM LINK OFF (");
+            fmt_u(nb3, notes); fmt_cat(fl, nb3); fmt_cat(fl, " POLY)");
+            cv_text(16, 38, &FONT_XS, fl, C_WHITE);
+        }
         cv_text(16, 52, &FONT_T, "SEL CYCLES CAR/MOD | K2 TARGET", C_HI);
         cv_blit(0, 102);
 
@@ -1120,10 +1127,17 @@ static void ui_render_glo(void)
         ui_draw_header("GLOBAL", "GLO", "44.1kHz", C_GREEN, 0);
         cv_begin(240, 74, C_BG_DARK);
         ui_draw_subtabs("SEL:", STABS, 4, 0, C_GREEN);
-        cv_text(8, 28, &FONT_T, "16-VOICE ALLOCATION", C_GRAY);
-        for (int i = 0; i < 16; i++) {
-            uint16_t c = (i < (int)g_bank.poly_limit) ? (tsc_cur_meta()->fm_link ? C_AMBER : C_HI) : C_PANEL;
-            cv_rect(8 + i * 14, 42, 12, 16, c);
+        cv_text(8, 28, &FONT_T, "VOICE RESERVE (GS SYSEX)", C_GRAY);
+        /* 16 physical voices, packed per MIDI channel; the keyboard channel's run highlighted */
+        for (int i = 0; i < 16; i++) cv_rect(8 + i * 14, 42, 12, 16, C_PANEL);
+        for (uint32_t ch = 0; ch < NMIDI; ch++) {
+            if (ch_reserve[ch] == 0u) continue;
+            uint16_t col = (ch == kbd_ch) ? (tsc_cur_meta()->fm_link ? C_AMBER : C_HI) : ((ch & 1u) ? C_DIM : C_GRAY);
+            for (uint32_t i = 0; i < ch_reserve[ch]; i++)
+                cv_rect(8 + (int)(ch_base[ch] + i) * 14, 42, 12, 16, col);
+            char cb[4];
+            fmt_u(cb, ch + 1u);
+            cv_text(9 + (int)ch_base[ch] * 14, 44, &FONT_T, cb, C_BLACK);
         }
         cv_blit(0, 28);
 
@@ -1150,8 +1164,8 @@ static void ui_render_glo(void)
         cv_blit(0, 102);
 
         static const char *const VC[3] = {"SOFT", "NORM", "HARD"};
-        k[0].label = "MIDI CH"; if (g_bank.midi_ch == 0u) fmt_cat(k[0].val, "OMNI"); else fmt_u(k[0].val, g_bank.midi_ch); k[0].pct = (g_bank.midi_ch * 100) / 16;
-        k[1].label = "POLY"; fmt_u(k[1].val, g_bank.poly_limit); fmt_cat(k[1].val, "v"); k[1].pct = (g_bank.poly_limit * 100) / 16;
+        k[0].label = "KBD CH"; fmt_u(k[0].val, (uint32_t)kbd_ch + 1u); k[0].pct = ((int32_t)kbd_ch * 100) / 15;
+        k[1].label = "POLY"; fmt_u(k[1].val, ch_reserve[kbd_ch]); fmt_cat(k[1].val, "v"); k[1].pct = (ch_reserve[kbd_ch] * 100) / 16;
         k[2].label = "VELO"; fmt_cat(k[2].val, VC[g_bank.velo_curve % 3u]); k[2].pct = (g_bank.velo_curve * 100) / 2;
         k[3].label = "THEME"; fmt_cat(k[3].val, PALETTES[g_bank.theme % NPALETTES].name); k[3].pct = (g_bank.theme * 100) / 4;
         k[g_ui.last_knob & 3u].active = 1;

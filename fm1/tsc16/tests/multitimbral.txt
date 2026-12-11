@@ -1,0 +1,122 @@
+# Multi-timbral MIDI IN + GS Voice Reserve + GLOBAL KBD CH / POLY
+wait 200
+expect safe 0
+expect kbdch 16
+expect res1 1
+expect res8 1
+expect res9 0
+expect res15 0
+expect res16 8
+expect prog16 1
+
+# CH1 / CH2 notes land in their own reserved voices (0, 1); CH9 has none
+midi 90 3C 64
+midi 91 40 64
+midi 98 43 64
+wait 30
+expect vch0 1
+expect vch1 2
+expect sounding 2
+
+# Panel keyboard plays CH16 (B01 FM BASS): one FM note = 2 voices at CH16's base (8, 9)
+key 7 down
+wait 30
+expect vch8 16
+expect vch9 16
+expect sounding 4
+key 7 up
+midi 80 3C 00
+midi 81 40 00
+wait 30
+expect sounding 0
+
+# Bank Select 1 (B) + Program Change 1 on CH1 -> FM BASS; CH1 has 1 voice, so FM is silent
+midi B0 00 01
+midi C0 01
+wait 30
+expect prog1 1
+midi 90 3C 64
+wait 30
+expect sounding 0
+midi 80 3C 00
+
+# No USB bank: Program Change to the default U bank is ignored
+midi C1 05
+wait 30
+expect prog2 0
+
+# GS Voice Reserve: CH1 = 2, CH16 = 14 (data order: parts 10, 1..9, 11..16)
+sysex F0 41 10 42 12 40 01 10 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 0E 1F F7
+wait 30
+expect res1 2
+expect res2 0
+expect res16 14
+midi 90 3C 64
+wait 30
+expect vch0 1
+expect vch1 1
+expect sounding 2
+midi 80 3C 00
+wait 30
+
+# Over 16 in total: the later channels lose the overflow (CH1 = 10 -> CH16 14 cut to 6)
+sysex F0 41 10 42 12 40 01 10 00 0A 00 00 00 00 00 00 00 00 00 00 00 00 00 0E 17 F7
+wait 30
+expect res1 10
+expect res16 6
+
+# Bad checksum: ignored
+sysex F0 41 10 42 12 40 01 10 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 0E 00 F7
+wait 30
+expect res1 10
+
+# GLOBAL > ROUTE: KBD CH follows the channel's program and POLY is that channel's reserve
+tap GLO
+wait 30
+expect page 6
+shot sim_11_route.png
+turn K1 -1
+wait 30
+expect kbdch 15
+expect patch 0
+turn K2 1
+wait 30
+expect res15 0
+turn K1 1
+wait 30
+expect kbdch 16
+expect patch 1
+turn K2 -2
+wait 30
+expect res16 4
+turn K2 5
+wait 30
+expect res16 6
+
+# Bank Select B + Program Change on the keyboard channel updates the Edit Buffer
+midi BF 00 01
+midi CF 02
+wait 30
+expect prog16 2
+expect patch 2
+
+# Key LEDs follow MIDI IN notes on every channel (octave 0: key 0 = F3 = 53)
+# CH9's G4 from the start is still held over MIDI (no Note Off yet): it lights key 14 until released
+expect keyleds 16384
+midi 88 43 00
+wait 30
+expect keyleds 0
+midi 90 3C 64
+midi 99 40 64
+wait 30
+expect keyleds 2176
+midi 80 3C 00
+wait 30
+expect keyleds 2048
+midi B9 7B 00
+wait 30
+expect keyleds 0
+midi 92 1E 64
+wait 30
+expect keyleds 0
+midi 82 1E 00
