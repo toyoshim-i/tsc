@@ -274,6 +274,22 @@ static void poll_midi_in(void)
     }
 }
 
+static PLAT_RAM_CODE void render_audio_ram(int32_t *lr, uint32_t n, int32_t gain)
+{
+    int16_t ol[32], or_[32], om[32];
+    uint32_t done = 0u, sc_i = 0u;
+    while (done < n) {
+        uint32_t chunk = (n - done >= 32u) ? 32u : (n - done);
+        tsc_render_block(TSC_CTX, ol, or_, om);
+        for (uint32_t i = 0; i < chunk; i++) {
+            lr[(done + i) * 2u] = ((int32_t)ol[i] * gain) >> 4;
+            lr[(done + i) * 2u + 1u] = ((int32_t)or_[i] * gain) >> 4;
+            if (sc_i < 256u) scope_buf[sc_i++] = om[i];
+        }
+        done += chunk;
+    }
+}
+
 void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 {
     poll_midi_in();
@@ -282,19 +298,7 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
         return;
     }
 
-    int16_t ol[32], or_[32], om[32];
-    int32_t gain = (int32_t)master_q12;
-    uint32_t done = 0u, sc_i = 0u;
-    while (done < n) {
-        uint32_t chunk = (n - done >= 32u) ? 32u : (n - done);
-        PLAT_FAR(tsc_render_block)(TSC_CTX, ol, or_, om);
-        for (uint32_t i = 0; i < chunk; i++) {
-            lr[(done + i) * 2u] = ((int32_t)ol[i] * gain) >> 4;
-            lr[(done + i) * 2u + 1u] = ((int32_t)or_[i] * gain) >> 4;
-            if (sc_i < 256u) scope_buf[sc_i++] = om[i];
-        }
-        done += chunk;
-    }
+    PLAT_FAR(render_audio_ram)(lr, n, (int32_t)master_q12);
     uint8_t cnt = 0u;
     for (uint32_t v = 0; v < MAX_VOICES; v++) if (voice_note[v] >= 0) cnt++;
     active_voice_count = cnt;
