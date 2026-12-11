@@ -529,3 +529,14 @@ impl Patch {
 pub fn sat16(x: i64) -> i16 {
     x.clamp(-32768, 32767) as i16
 }
+
+/// Matches the fixed-point quadratic knee in synth-aun/math.aun.
+#[inline]
+pub(crate) fn soft_clip16(x: i64) -> i16 {
+    let sign = x >> 63;
+    let magnitude = x ^ sign;
+    let limited = magnitude.min(40_960);
+    let excess = (limited - 24_576).max(0);
+    let curved = limited - ((excess * excess + 32_767) >> 15);
+    sat16(curved ^ sign)
+}

@@ -3,7 +3,7 @@
 use crate::registers::{
     BLOCK_SIZE, DataTarget, NOISE_SAMPLE, NUM_VOICES, PATCH_COUNT, PATCH_SIZE, PATCH_TABLE_SIZE,
     PCM_SIZE, PCM_TOTAL_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_ENTRIES, SAMPLE_TABLE_SIZE,
-    SEQ_SIZE, SampleEntry, builtin_sample_entry, fill_builtin_pcm, reg, sat16,
+    SEQ_SIZE, SampleEntry, builtin_sample_entry, fill_builtin_pcm, reg, soft_clip16,
 };
 use crate::reverb::Reverb;
 use crate::tables::EXPG;
@@ -560,9 +560,9 @@ impl SoundChip {
                 pair
             };
 
-            out_l[n] = sat16(((bus_l + rev_l) * mg) >> 16);
-            out_r[n] = sat16(((bus_r + rev_r) * mg) >> 16);
-            out_m[n] = sat16(((bus_m + ((rev_l + rev_r) >> 1)) * mg) >> 16);
+            out_l[n] = soft_clip16(((bus_l + rev_l) * mg) >> 16);
+            out_r[n] = soft_clip16(((bus_r + rev_r) * mg) >> 16);
+            out_m[n] = soft_clip16(((bus_m + ((rev_l + rev_r) >> 1)) * mg) >> 16);
         }
 
         for v in &mut self.voices {

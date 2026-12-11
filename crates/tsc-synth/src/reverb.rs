@@ -1,6 +1,6 @@
 //! Bit-exact 24kHz 8-line Hadamard FDN reverb (mono in, stereo out).
 
-use crate::registers::sat16;
+use crate::registers::{sat16, soft_clip16};
 use crate::tables::{DAMPT, DECAYT, EXPG, SINT};
 
 const AP_LEN: [usize; 4] = [114, 86, 306, 223];
@@ -164,7 +164,7 @@ impl Reverb {
         rev_damp: u8,
         rev_predly: u8,
     ) {
-        let mut x = sat16((bus_s0 + bus_s1) >> 1) as i64;
+        let mut x = soft_clip16((bus_s0 + bus_s1) >> 1) as i64;
 
         // Predelay: Dp = min(REV_PREDLY, 100) * 24
         let dp = (rev_predly.min(100) as usize) * 24;

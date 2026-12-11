@@ -4,6 +4,7 @@
 use super::math::{
     div_q20_u32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
     mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
+    soft_clip16,
     svf_a1_q28,
 };
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
@@ -1607,7 +1608,7 @@ fn line_write(j: u8, v: i16) {
 
 #[hot]
 fn reverb_process_24k(bus_s0: i32, bus_s1: i32, rev_w: i32) {
-    let mut x: i32 = sat16((bus_s0 +% bus_s1) >> 1i32) as i32;
+    let mut x: i32 = soft_clip16((bus_s0 +% bus_s1) >> 1i32) as i32;
 
     // Predelay
     let mut pw: u16 = REV_PD_W +% 1u16;
@@ -1777,9 +1778,9 @@ pub fn chip_render_block(
             reverb_process_24k(bus_s_even, BUS_S[n], rev_w);
         }
 
-        out_l[n] = sat16(mul_shr16_i32(BUS_L[n] +% rev_l, mg));
-        out_r[n] = sat16(mul_shr16_i32(BUS_R[n] +% rev_r, mg));
-        out_m[n] = sat16(mul_shr16_i32(BUS_M[n] +% ((rev_l +% rev_r) >> 1i32), mg));
+        out_l[n] = soft_clip16(mul_shr16_i32(BUS_L[n] +% rev_l, mg));
+        out_r[n] = soft_clip16(mul_shr16_i32(BUS_R[n] +% rev_r, mg));
+        out_m[n] = soft_clip16(mul_shr16_i32(BUS_M[n] +% ((rev_l +% rev_r) >> 1i32), mg));
     }
 
     // Commit gain targets

@@ -24,6 +24,21 @@ pub fn sat16(x: i32) -> i16 {
     x as| i16
 }
 
+// Unity gain up to +/-0.75 full scale, then a quadratic knee whose
+// slope falls from one to zero over the next 16384 input steps.
+#[hot]
+pub fn soft_clip16(x: i32) -> i16 {
+    // Fold negative samples with one's complement, preserving the full i16 range.
+    let sign: i32 = x >> 31i32;
+    let magnitude: i32 = x ^ sign;
+    let limited: i32 = if magnitude > 40960i32 { 40960i32 } else { magnitude };
+    let delta: i32 = limited -% 24576i32;
+    let excess: i32 = if delta < 0i32 { 0i32 } else { delta };
+    // Round the reduction up so integer steps stay monotonic through the knee.
+    let curved: i32 = limited -% ((excess *% excess +% 32767i32) >> 15i32);
+    sat16(curved ^ sign)
+}
+
 pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
     if x < lo {
         lo

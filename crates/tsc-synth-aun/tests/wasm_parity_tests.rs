@@ -492,3 +492,36 @@ fn wasm_parity_all_16_builtin_rom_waveforms() {
         }
     }
 }
+
+#[test]
+fn wasm_parity_soft_clip_with_overlapping_voices() {
+    let mut dual = DualWasmChip::new();
+    dual.load_sine(0, 0);
+
+    let mut patch = basic_patch(0);
+    patch.level = 0;
+    patch.send = 127;
+    dual.write_data(DataTarget::Patch, 0, &patch.to_bytes());
+    dual.write_reg(reg::REV_LEVEL, 127);
+
+    for voice in 0..16 {
+        dual.write_reg(reg::voice_reg(voice, reg::voice::PATCH), 0);
+        dual.write_pitch(voice, 69 * 256);
+        dual.write_reg(reg::voice_reg(voice, reg::voice::KEY), 0x80);
+    }
+
+    let mut reached_knee = false;
+    let mut reached_full_scale = false;
+    for block in 0..200 {
+        let rust = dual.rust.render_block();
+        let wasm = dual.wasm.render_block();
+        assert_eq!(wasm.l, rust.l, "left channel, block {block}");
+        assert_eq!(wasm.r, rust.r, "right channel, block {block}");
+        assert_eq!(wasm.m, rust.m, "mono channel, block {block}");
+        for sample in rust.m {
+            reached_knee |= (24_577..32_767).contains(&sample.unsigned_abs());
+            reached_full_scale |= sample == i16::MAX || sample == i16::MIN;
+        }
+    }
+    assert!(reached_knee && reached_full_scale);
+}
