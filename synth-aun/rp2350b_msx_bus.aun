@@ -17,9 +17,11 @@ use super::core;
 use super::rp2350b_hw::{
     DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
     FLASH_PRG_ROM_BASE,
-    PIO0_CTRL, PIO0_FSTAT, PIO0_INSTR_MEM, PIO0_RXF0, PIO0_TXF1,
+    PIO0_CTRL, PIO0_FSTAT, PIO0_INSTR_MEM, PIO0_RXF0, PIO0_RXF2, PIO0_RXF3, PIO0_TXF1,
     PIO0_SM0_CLKDIV, PIO0_SM0_EXECCTRL, PIO0_SM0_INSTR, PIO0_SM0_PINCTRL, PIO0_SM0_SHIFTCTRL,
     PIO0_SM1_CLKDIV, PIO0_SM1_EXECCTRL, PIO0_SM1_INSTR, PIO0_SM1_PINCTRL, PIO0_SM1_SHIFTCTRL,
+    PIO0_SM2_CLKDIV, PIO0_SM2_EXECCTRL, PIO0_SM2_INSTR, PIO0_SM2_PINCTRL, PIO0_SM2_SHIFTCTRL,
+    PIO0_SM3_CLKDIV, PIO0_SM3_EXECCTRL, PIO0_SM3_INSTR, PIO0_SM3_PINCTRL, PIO0_SM3_SHIFTCTRL,
     SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET,
 };
 
@@ -74,57 +76,68 @@ const MSX_ROM_READ_VAL: u32 = 1u32 << 28u32; // /RESET=1, /RD=0, /MREQ=0
 // ---------------------------------------------------------------------------
 // PIO0 Programs for MSX Slot Bus (150 MHz)
 // ---------------------------------------------------------------------------
-// SM0 (addr 0..=12): Capture one MSX memory cycle per /RD or /WR strobe.
-// /SLTSL falls together with /MREQ, but Z80 /WR falls about one clock later,
-// so the capture point is the read/write strobe, not /SLTSL. OSR is used as a
-// scratch shifter (OUT_SHIFTDIR=right) to test GPIO 24..27; Y holds 0b11
-// ("both strobes idle") for the whole run.
-//   0: set y, 3            -> 0xE043  (runs once; wrap bottom is 1)
-//   1: mov osr, pins       -> 0xA0E0  (poll:)
-//   2: out null, 24        -> 0x6078
-//   3: out x, 2            -> 0x6022  (x = /SLTSL | /MREQ << 1)
-//   4: jmp x--, 1          -> 0x0041  (not selected memory cycle -> poll)
-//   5: out x, 2            -> 0x6022  (x = /RD | /WR << 1)
-//   6: jmp x!=y, 8         -> 0x00A8  (a strobe is low -> capture)
-//   7: jmp 1               -> 0x0001
-//   8: in pins, 29         -> 0x401D  (autopush A0..15, D0..7, /SLTSL, /MREQ, /RD, /WR, /RESET)
-//   9: mov osr, pins       -> 0xA0E0  (release:)
-//  10: out null, 26        -> 0x607A
-//  11: out x, 2            -> 0x6022
-//  12: jmp x!=y, 9         -> 0x00A9  (wait until /RD and /WR are both high)
-const PIO_MSX_SM0_PROG: [u32; 13] = [
-    0xE043u32,
-    0xA0E0u32,
-    0x6078u32,
-    0x6022u32,
-    0x0041u32,
-    0x6022u32,
-    0x00A8u32,
-    0x0001u32,
+// Bus capture is split per strobe so the read path keeps the shortest
+// latency. Each capture SM waits for its strobe, skips the cycle when /SLTSL
+// (JMP_PIN = GPIO 24) is high, and autopushes A0..15, D0..7, /SLTSL, /MREQ,
+// /RD, /WR, /RESET (29 bits). Core 1 filters /MREQ (I/O cycles).
+//
+// SM0 (addr 0..=3): memory/I/O reads, captured on /RD falling.
+//   0: wait 0 gpio 26      -> 0x201A
+//   1: jmp pin, 3          -> 0x00C3  (/SLTSL high: not this slot)
+//   2: in pins, 29         -> 0x401D
+//   3: wait 1 gpio 26      -> 0x209A
+const PIO_MSX_SM0_PROG: [u32; 4] = [
+    0x201Au32,
+    0x00C3u32,
     0x401Du32,
-    0xA0E0u32,
-    0x607Au32,
-    0x6022u32,
-    0x00A9u32,
+    0x209Au32,
 ];
 
-// SM1 (addr 16..=22): Drive D0..D7 (GPIO 16..=23) while /RD (GPIO 26) is low, then Hi-Z
-//  16: pull block          -> 0x80A0
-//  17: mov x, osr          -> 0xA027
-//  18: mov osr, !null      -> 0xA0EB
-//  19: out pindirs, 8      -> 0x6088
-//  20: mov pins, x         -> 0xA001
-//  21: wait 1 gpio 26      -> 0x209A  (hold until /RD rises)
-//  22: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z; RP2350 MOV dest 3)
-const PIO_MSX_SM1_PROG: [u32; 7] = [
+// SM2 (addr 4..=7): writes, captured on /WR falling. Z80 drives D0..D7
+// before /WR falls, so the data is already valid at this point.
+//   4: wait 0 gpio 27      -> 0x201B
+//   5: jmp pin, 7          -> 0x00C7
+//   6: in pins, 29         -> 0x401D
+//   7: wait 1 gpio 27      -> 0x209B
+const PIO_MSX_SM2_PROG: [u32; 4] = [
+    0x201Bu32,
+    0x00C7u32,
+    0x401Du32,
+    0x209Bu32,
+];
+
+// SM3 (addr 8..=10): one event per MSX /RESET assertion, so Core 1 can relock
+// the extended I/O window even though no slot cycle happens during reset.
+//   8: wait 0 gpio 28      -> 0x201C
+//   9: push noblock        -> 0x8000
+//  10: wait 1 gpio 28      -> 0x209C
+const PIO_MSX_SM3_PROG: [u32; 3] = [
+    0x201Cu32,
+    0x8000u32,
+    0x209Cu32,
+];
+
+// SM1 (addr 12..=16): Drive D0..D7 (GPIO 16..=23) while /RD (GPIO 26) is low.
+// The byte is written to the output latch before the pins are enabled, so no
+// stale data is driven. Y is preset to all ones at init (mov y, !null).
+//  12: pull block          -> 0x80A0
+//  13: out pins, 8         -> 0x6008  (OUT_SHIFTDIR=right: low byte)
+//  14: mov pindirs, y      -> 0xA062  (enable D0..D7)
+//  15: wait 1 gpio 26      -> 0x209A  (hold until /RD rises)
+//  16: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z; RP2350 MOV dest 3)
+const PIO_MSX_SM1_PROG: [u32; 5] = [
     0x80A0u32,
-    0xA027u32,
-    0xA0EBu32,
-    0x6088u32,
-    0xA001u32,
+    0x6008u32,
+    0xA062u32,
     0x209Au32,
     0xA063u32,
 ];
+
+// PIO0_FSTAT RXEMPTY bits for SM0 (reads), SM2 (writes), SM3 (reset).
+const FSTAT_RX0_EMPTY: u32 = 1u32 << 8u32;
+const FSTAT_RX2_EMPTY: u32 = 1u32 << 10u32;
+const FSTAT_RX3_EMPTY: u32 = 1u32 << 11u32;
+const FSTAT_BUS_EMPTY: u32 = FSTAT_RX0_EMPTY | FSTAT_RX2_EMPTY | FSTAT_RX3_EMPTY;
 
 // ---------------------------------------------------------------------------
 // MSX Boot Stage 1: Reset Bus State & Start PIO0 (Before Launching Core 1)
@@ -149,27 +162,44 @@ pub fn init_msx_pio() {
 
     // Configure PIO0 SM0 & SM1
     PIO0_CTRL = 0u32;
-    for i in 0u32..13u32 {
+    for i in 0u32..4u32 {
         PIO0_INSTR_MEM[i] = PIO_MSX_SM0_PROG[i];
+        PIO0_INSTR_MEM[4u32 +% i] = PIO_MSX_SM2_PROG[i];
     }
-    for i in 0u32..7u32 {
-        PIO0_INSTR_MEM[16u32 +% i] = PIO_MSX_SM1_PROG[i];
+    for i in 0u32..3u32 {
+        PIO0_INSTR_MEM[8u32 +% i] = PIO_MSX_SM3_PROG[i];
+    }
+    for i in 0u32..5u32 {
+        PIO0_INSTR_MEM[12u32 +% i] = PIO_MSX_SM1_PROG[i];
     }
 
+    // Capture SMs: JMP_PIN = GPIO 24 (/SLTSL), AUTOPUSH=1, PUSH_THRESH=29, IN_BASE = GPIO 0
     PIO0_SM0_CLKDIV = 0x0001_0000u32;
-    PIO0_SM0_EXECCTRL = (12u32 << 12u32) | (1u32 << 7u32); // WRAP 1..=12
-    // AUTOPUSH=1, OUT_SHIFTDIR=right (OSR bit scan), PUSH_THRESH=29, IN_COUNT=32
-    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (1u32 << 19u32) | (29u32 << 20u32);
-    PIO0_SM0_PINCTRL = 0u32; // IN_BASE = GPIO 0
-    PIO0_SM0_INSTR = 0x0000u32; // jmp 0 (set y, 3)
+    PIO0_SM0_EXECCTRL = (24u32 << 24u32) | (3u32 << 12u32) | (0u32 << 7u32); // WRAP 0..=3
+    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (29u32 << 20u32);
+    PIO0_SM0_PINCTRL = 0u32;
+    PIO0_SM0_INSTR = 0x0000u32; // jmp 0
+
+    PIO0_SM2_CLKDIV = 0x0001_0000u32;
+    PIO0_SM2_EXECCTRL = (24u32 << 24u32) | (7u32 << 12u32) | (4u32 << 7u32); // WRAP 4..=7
+    PIO0_SM2_SHIFTCTRL = (1u32 << 16u32) | (29u32 << 20u32);
+    PIO0_SM2_PINCTRL = 0u32;
+    PIO0_SM2_INSTR = 0x0004u32; // jmp 4
+
+    PIO0_SM3_CLKDIV = 0x0001_0000u32;
+    PIO0_SM3_EXECCTRL = (10u32 << 12u32) | (8u32 << 7u32); // WRAP 8..=10
+    PIO0_SM3_SHIFTCTRL = 0u32;
+    PIO0_SM3_PINCTRL = 0u32;
+    PIO0_SM3_INSTR = 0x0008u32; // jmp 8
 
     PIO0_SM1_CLKDIV = 0x0001_0000u32;
-    PIO0_SM1_EXECCTRL = (22u32 << 12u32) | (16u32 << 7u32); // WRAP 16..=22
-    PIO0_SM1_SHIFTCTRL = 0u32;
+    PIO0_SM1_EXECCTRL = (16u32 << 12u32) | (12u32 << 7u32); // WRAP 12..=16
+    PIO0_SM1_SHIFTCTRL = 1u32 << 19u32; // OUT_SHIFTDIR=right
     PIO0_SM1_PINCTRL = (8u32 << 20u32) | (16u32 << 0u32); // OUT_COUNT=8, OUT_BASE=16
-    PIO0_SM1_INSTR = 0x0010u32; // jmp 16
+    PIO0_SM1_INSTR = 0xA04Bu32; // mov y, !null (D0..D7 output-enable mask)
+    PIO0_SM1_INSTR = 0x000Cu32; // jmp 12
 
-    PIO0_CTRL = 0x0000_0003u32;
+    PIO0_CTRL = 0x0000_000Fu32; // enable SM0..SM3
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +413,7 @@ fn handle_ext_io_read(addr: u16) {
 
 #[inline(never)]
 #[space(SramCode)]
-fn handle_msx_slow_cycle(bus: u32) {
+fn handle_msx_write(bus: u32) {
     if (bus & (1u32 << 28u32)) == 0u32 {
         // /RESET asserted
         EXT_IO_UNLOCKED = false;
@@ -426,18 +456,22 @@ fn handle_msx_slow_cycle(bus: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Core 1 Boot Guard: Assert /WAIT Only If MSX Accesses Slot Before READY
+// Core 1 Boot Guard: Assert /WAIT Only If MSX Reads This Slot Before READY
 // ---------------------------------------------------------------------------
 #[inline(never)]
 #[space(SramCode)]
 fn wait_for_initial_rom_ready() {
     while (SYS_STATUS & 1u8) == 0u8 {
-        if (PIO0_FSTAT & (1u32 << 8u32)) == 0u32 {
+        if (PIO0_FSTAT & FSTAT_RX0_EMPTY) == 0u32 {
             // Hold /WAIT low while Core 0 finishes loading banks 0..=3 into SRAM
             SIO_GPIO_OE_SET = WAIT_PIN_MASK;
             while (SYS_STATUS & 1u8) == 0u8 {}
             unsafe { asm!("dmb"); }
 
+            // Apply writes that preceded the paused read (e.g. bank selects)
+            while (PIO0_FSTAT & FSTAT_RX2_EMPTY) == 0u32 {
+                handle_msx_write(PIO0_RXF2);
+            }
             // Service the paused bus cycle before releasing /WAIT so D0..D7 is valid immediately
             let bus: u32 = PIO0_RXF0;
             if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
@@ -449,8 +483,6 @@ fn wait_for_initial_rom_ready() {
                     let ofs: u32 = (addr & 0x1FFFu16) as u32;
                     PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
                 }
-            } else {
-                handle_msx_slow_cycle(bus);
             }
             SIO_GPIO_OE_CLR = WAIT_PIN_MASK; // Release /WAIT -> Hi-Z
             return;
@@ -462,36 +494,51 @@ fn wait_for_initial_rom_ready() {
 // ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP MSX Slot Bus Service
 // ---------------------------------------------------------------------------
+// One FSTAT read covers the read (RX0), write (RX2) and reset (RX3) FIFOs.
+// Pending writes are applied before reads: a write is captured at least two
+// Z80 T-states before the next read strobe, so this keeps program order (a
+// bank select always lands before the fetch that depends on it).
 #[space(SramCode, recursive)]
 pub fn core1_msx_bus_loop() {
     wait_for_initial_rom_ready();
     loop {
+        let mut st: u32 = PIO0_FSTAT;
         if likely(!DMA_ANY_ACTIVE) {
-            while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
+            while (st & FSTAT_BUS_EMPTY) == FSTAT_BUS_EMPTY {
+                st = PIO0_FSTAT;
+            }
         } else {
             poll_dma_completions();
-            if (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {
+            st = PIO0_FSTAT;
+            if (st & FSTAT_BUS_EMPTY) == FSTAT_BUS_EMPTY {
                 continue;
             }
         }
 
-        let bus: u32 = PIO0_RXF0;
-        if likely((bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL) {
-            // Fast path: Memory Read (/RESET=1, /MREQ=0, /RD=0)
-            let addr: u16 = (bus & 0xFFFFu32) as u16;
-            let rel: u16 = addr -% 0x4000u16;
-            if likely(rel < 0x8000u16) {
-                if unlikely((addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED) {
-                    handle_ext_io_read(addr);
-                } else {
-                    let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
-                    let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
-                    let ofs: u32 = (addr & 0x1FFFu16) as u32;
-                    PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        if unlikely((st & FSTAT_RX2_EMPTY) == 0u32) {
+            handle_msx_write(PIO0_RXF2);
+        } else if likely((st & FSTAT_RX0_EMPTY) == 0u32) {
+            let bus: u32 = PIO0_RXF0;
+            if likely((bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL) {
+                // Fast path: Memory Read (/RESET=1, /MREQ=0, /RD=0)
+                let addr: u16 = (bus & 0xFFFFu32) as u16;
+                let rel: u16 = addr -% 0x4000u16;
+                if likely(rel < 0x8000u16) {
+                    if unlikely((addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED) {
+                        handle_ext_io_read(addr);
+                    } else {
+                        let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
+                        let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
+                        let ofs: u32 = (addr & 0x1FFFu16) as u32;
+                        PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+                    }
                 }
             }
         } else {
-            handle_msx_slow_cycle(bus);
+            // MSX /RESET asserted: relock the extended I/O window
+            let _ev: u32 = PIO0_RXF3; // pop the event (payload unused)
+            EXT_IO_UNLOCKED = false;
+            UNLOCK_ARMED = false;
         }
     }
 }

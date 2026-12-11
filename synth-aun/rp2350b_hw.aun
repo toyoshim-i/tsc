@@ -137,6 +137,8 @@ pub volatile static mut PIO0_FSTAT: u32        @ 0x50200004;
 pub volatile static mut PIO0_TXF0: u32         @ 0x50200010;
 pub volatile static mut PIO0_TXF1: u32         @ 0x50200014;
 pub volatile static mut PIO0_RXF0: u32         @ 0x50200020;
+pub volatile static mut PIO0_RXF2: u32         @ 0x50200028;
+pub volatile static mut PIO0_RXF3: u32         @ 0x5020002C;
 pub volatile static mut PIO0_INSTR_MEM: [u32; 32] @ 0x50200048;
 
 pub volatile static mut PIO0_SM0_CLKDIV: u32   @ 0x502000C8;
@@ -150,6 +152,18 @@ pub volatile static mut PIO0_SM1_EXECCTRL: u32 @ 0x502000E4;
 pub volatile static mut PIO0_SM1_SHIFTCTRL: u32 @ 0x502000E8;
 pub volatile static mut PIO0_SM1_INSTR: u32    @ 0x502000F0;
 pub volatile static mut PIO0_SM1_PINCTRL: u32  @ 0x502000F4;
+
+pub volatile static mut PIO0_SM2_CLKDIV: u32   @ 0x502000F8;
+pub volatile static mut PIO0_SM2_EXECCTRL: u32 @ 0x502000FC;
+pub volatile static mut PIO0_SM2_SHIFTCTRL: u32 @ 0x50200100;
+pub volatile static mut PIO0_SM2_INSTR: u32    @ 0x50200108;
+pub volatile static mut PIO0_SM2_PINCTRL: u32  @ 0x5020010C;
+
+pub volatile static mut PIO0_SM3_CLKDIV: u32   @ 0x50200110;
+pub volatile static mut PIO0_SM3_EXECCTRL: u32 @ 0x50200114;
+pub volatile static mut PIO0_SM3_SHIFTCTRL: u32 @ 0x50200118;
+pub volatile static mut PIO0_SM3_INSTR: u32    @ 0x50200120;
+pub volatile static mut PIO0_SM3_PINCTRL: u32  @ 0x50200124;
 
 // RP2350 RESETS bit masks
 const RESET_DMA_BIT: u32        = 1u32 << 2u32;

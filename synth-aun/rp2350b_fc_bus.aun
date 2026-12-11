@@ -67,30 +67,38 @@ const FC_PRG_READ_VAL: u32 = 1u32 << 24u32; // R/W=1 (read), /ROMSEL=0 ($8000..$
 // ---------------------------------------------------------------------------
 // PIO0 Programs (RP2350 16-bit PIO instructions)
 // ---------------------------------------------------------------------------
-// SM0 (addr 0..=2): Capture Famicom bus on M2 rising edge (GPIO 25)
-//   0: wait 1 gpio 25      -> 0x2099
-//   1: in pins, 26         -> 0x401A  (auto-push 26 bits: A0..14, /ROMSEL, D0..7, R/W, M2)
-//   2: wait 0 gpio 25      -> 0x2019
-const PIO_SM0_PROG: [u32; 3] = [
+// SM0 (addr 0..=5): Capture one Famicom bus cycle per M2 high phase (GPIO 25).
+// Reads (R/W = GPIO 24 high, JMP_PIN) are captured right after M2 rises so
+// the data can be returned within the same M2 phase. On writes the 2A03 puts
+// D0..D7 on the bus well after M2 rises, so the sample is delayed by 40 PIO
+// cycles (~267 ns at 150 MHz), still inside the ~350 ns M2 high time.
+//   0: wait 1 gpio 25      -> 0x2099  (M2 rising)
+//   1: jmp pin, 4          -> 0x00C4  (R/W=1: read, capture now)
+//   2: nop [31]            -> 0xBF42  (write: 32 cycles)
+//   3: nop [7]             -> 0xA742  (+8 cycles)
+//   4: in pins, 26         -> 0x401A  (auto-push 26 bits: A0..14, /ROMSEL, D0..7, R/W, M2)
+//   5: wait 0 gpio 25      -> 0x2019
+const PIO_SM0_PROG: [u32; 6] = [
     0x2099u32,
+    0x00C4u32,
+    0xBF42u32,
+    0xA742u32,
     0x401Au32,
     0x2019u32,
 ];
 
-// SM1 (addr 4..=10): Drive D0..D7 (GPIO 16..23) while M2 is high, then Hi-Z
-//   4: pull block          -> 0x80A0
-//   5: mov x, osr          -> 0xA027  (save data byte in X)
-//   6: mov osr, !null      -> 0xA0EB  (0xFFFFFFFF -> all output)
-//   7: out pindirs, 8      -> 0x6088  (enable D0..D7 outputs)
-//   8: mov pins, x         -> 0xA001  (drive data byte on D0..D7)
-//   9: wait 0 gpio 25      -> 0x2019  (hold until M2 falls)
-//  10: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z input; RP2350 MOV dest 3)
-const PIO_SM1_PROG: [u32; 7] = [
+// SM1 (addr 8..=12): Drive D0..D7 (GPIO 16..23) while M2 is high, then Hi-Z.
+// The byte is written to the output latch before the pins are enabled, so no
+// stale data is driven. Y is preset to all ones at init (mov y, !null).
+//   8: pull block          -> 0x80A0
+//   9: out pins, 8         -> 0x6008  (OUT_SHIFTDIR=right: low byte)
+//  10: mov pindirs, y      -> 0xA062  (enable D0..D7 outputs)
+//  11: wait 0 gpio 25      -> 0x2019  (hold until M2 falls)
+//  12: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z input; RP2350 MOV dest 3)
+const PIO_SM1_PROG: [u32; 5] = [
     0x80A0u32,
-    0xA027u32,
-    0xA0EBu32,
-    0x6088u32,
-    0xA001u32,
+    0x6008u32,
+    0xA062u32,
     0x2019u32,
     0xA063u32,
 ];
@@ -146,27 +154,28 @@ pub fn init_pio_fc_bus() {
     // Disable SM0 and SM1 while configuring
     PIO0_CTRL = 0u32;
 
-    // Load SM0 program at 0..=2 and SM1 program at 4..=10
-    for i in 0u32..3u32 {
+    // Load SM0 program at 0..=5 and SM1 program at 8..=12
+    for i in 0u32..6u32 {
         PIO0_INSTR_MEM[i] = PIO_SM0_PROG[i];
     }
-    for i in 0u32..7u32 {
-        PIO0_INSTR_MEM[4u32 +% i] = PIO_SM1_PROG[i];
+    for i in 0u32..5u32 {
+        PIO0_INSTR_MEM[8u32 +% i] = PIO_SM1_PROG[i];
     }
 
-    // SM0: full 150 MHz, wrap 0..2, IN base = GPIO 0, autopush threshold = 26
+    // SM0: full 150 MHz, wrap 0..5, JMP_PIN = GPIO 24 (R/W), IN base = GPIO 0, autopush threshold = 26
     PIO0_SM0_CLKDIV = 0x0001_0000u32;
-    PIO0_SM0_EXECCTRL = (2u32 << 12u32) | (0u32 << 7u32);
+    PIO0_SM0_EXECCTRL = (24u32 << 24u32) | (5u32 << 12u32) | (0u32 << 7u32);
     PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (26u32 << 20u32); // AUTOPUSH=1, PUSH_THRESH=26
     PIO0_SM0_PINCTRL = 0u32; // IN_BASE = GPIO 0
     PIO0_SM0_INSTR = 0x0000u32; // jmp 0
 
-    // SM1: full 150 MHz, wrap 4..10, OUT/SET base = GPIO 16 (D0..D7), count = 8
+    // SM1: full 150 MHz, wrap 8..12, OUT base = GPIO 16 (D0..D7), count = 8
     PIO0_SM1_CLKDIV = 0x0001_0000u32;
-    PIO0_SM1_EXECCTRL = (10u32 << 12u32) | (4u32 << 7u32);
-    PIO0_SM1_SHIFTCTRL = 0u32;
+    PIO0_SM1_EXECCTRL = (12u32 << 12u32) | (8u32 << 7u32);
+    PIO0_SM1_SHIFTCTRL = 1u32 << 19u32; // OUT_SHIFTDIR=right
     PIO0_SM1_PINCTRL = (8u32 << 20u32) | (16u32 << 0u32); // OUT_COUNT=8, OUT_BASE=16
-    PIO0_SM1_INSTR = 0x0004u32; // jmp 4
+    PIO0_SM1_INSTR = 0xA04Bu32; // mov y, !null (D0..D7 output-enable mask)
+    PIO0_SM1_INSTR = 0x0008u32; // jmp 8
 
     // Enable SM0 (bit 0) and SM1 (bit 1)
     PIO0_CTRL = 0x0000_0003u32;
