@@ -223,7 +223,7 @@ static void ui_draw_knobs(const ui_knob_t k[4], const char *bank_hint,
 
 static void ui_patch_scope(char out[8])
 {
-    out[0] = 'P';
+    out[0] = g_bank.cur_bank ? 'U' : 'B';
     out[1] = (char)('0' + (g_bank.cur_slot / 10u));
     out[2] = (char)('0' + (g_bank.cur_slot % 10u));
     if (g_bank.dirty) { out[3] = '*'; out[4] = 0; }
@@ -232,7 +232,7 @@ static void ui_patch_scope(char out[8])
 
 static int ui_op_mode(void)
 {
-    if (!g_bank.meta[g_bank.cur_slot].fm_link) return 0;
+    if (!tsc_cur_meta()->fm_link) return 0;
     return g_bank.edit_mod ? 2 : 1;
 }
 
@@ -264,8 +264,8 @@ static void ui_render_home(void)
     fmt_u2(b, g_bank.cur_slot);
     cv_text(10, 6, &FONT_L, b, C_HI);
     if (g_bank.dirty) cv_text(44, 4, &FONT_M, "*", C_AMBER);
-    cv_text(60, 8, &FONT_M, g_bank.meta[g_bank.cur_slot].name, C_WHITE);
-    if (g_bank.meta[g_bank.cur_slot].fm_link)
+    cv_text(60, 8, &FONT_M, tsc_cur_meta()->name, C_WHITE);
+    if (tsc_cur_meta()->fm_link)
         cv_pill(60, 36, 48, 14, &FONT_T, "FM LINK", C_AMBER, C_BLACK);
     else
         cv_pill(60, 36, 42, 14, &FONT_T, "1-OP", C_PANEL, C_GRAY);
@@ -355,10 +355,10 @@ static void ui_render_edit(void)
     char sc[8], b[24];
     uint16_t acc = ui_edit_accent();
     int op = ui_op_mode();
-    int fm = g_bank.meta[g_bank.cur_slot].fm_link ? 1 : 0;
+    int fm = tsc_cur_meta()->fm_link ? 1 : 0;
     uint8_t *p = tsc_active_patch_buf();
     ui_patch_scope(sc);
-    ui_draw_header(sc, "EDIT", op ? NULL : g_bank.meta[g_bank.cur_slot].name, acc, op);
+    ui_draw_header(sc, "EDIT", op ? NULL : tsc_cur_meta()->name, acc, op);
 
     static const char *const STABS[3] = {"OSC", "FILTER", "FM"};
     static const char *const STABS_FM[4] = {"CAR", "MOD", "FILT", "FM"};
@@ -632,7 +632,7 @@ static void ui_render_edit(void)
             "NES TRI", "PLS 6%", "METAL", "NOISE"
         };
         static const char *const FMODES[5] = {"OFF", "LP", "BP", "HP", "NT"};
-        tsc_patch_meta_t *m = &g_bank.meta[g_bank.cur_slot];
+        tsc_patch_meta_t *m = tsc_cur_meta();
         const char *m_wn = (g_bank.mod[0] >= 240u) ? ROM_N[g_bank.mod[0] - 240u] : "USER PCM";
         const char *c_wn = (g_bank.car[0] >= 240u) ? ROM_N[g_bank.car[0] - 240u] : "USER PCM";
 
@@ -698,11 +698,11 @@ static void ui_render_env(void)
     uint8_t *p = tsc_active_patch_buf();
     uint8_t *eg = p + 16u + (uint32_t)g_ui.sub_env * 11u;
     ui_patch_scope(sc);
-    ui_draw_header(sc, "ENV", op ? NULL : g_bank.meta[g_bank.cur_slot].name, acc, op);
+    ui_draw_header(sc, "ENV", op ? NULL : tsc_cur_meta()->name, acc, op);
 
     static const char *const ETABS[3] = {"EG1", "EG2", "EG3"};
     static const char *const ETABS_FM[6] = {"C1", "C2", "C3", "M1", "M2", "M3"};
-    int fm = g_bank.meta[g_bank.cur_slot].fm_link ? 1 : 0;
+    int fm = tsc_cur_meta()->fm_link ? 1 : 0;
     const char *const *env_tabs = fm ? ETABS_FM : ETABS;
     int n_env_tabs = fm ? 6 : 3;
     int cur_env_tab = fm ? ((g_bank.edit_mod ? 3 : 0) + (int)g_ui.sub_env) : (int)g_ui.sub_env;
@@ -798,7 +798,7 @@ static void ui_render_lfo(void)
     int op = ui_op_mode();
     uint8_t *p = tsc_active_patch_buf();
     ui_patch_scope(sc);
-    ui_draw_header(sc, "LFO", op ? NULL : g_bank.meta[g_bank.cur_slot].name, acc, op);
+    ui_draw_header(sc, "LFO", op ? NULL : tsc_cur_meta()->name, acc, op);
 
     static const char *const STABS[2] = {"LFO", "MOD SLOTS (8)"};
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
@@ -1002,65 +1002,86 @@ static void ui_render_fx(void)
 
 static void ui_render_patch_list(void)
 {
-    char rt[16]; fmt_u2(rt, g_bank.cur_slot); fmt_cat(rt, " / 64");
-    ui_draw_header("SEL", "PATCHES", rt, C_HI, 0);
+    uint32_t tot = tsc_rot_total();
+    uint32_t pos = tsc_rot_pos();
+    char rt[16], nb_tot[8];
+    rt[0] = g_bank.cur_bank ? 'U' : 'B';
+    fmt_u2(rt + 1, g_bank.cur_slot);
+    fmt_cat(rt, " / "); fmt_u(nb_tot, tot); fmt_cat(rt, nb_tot);
+    ui_draw_header("SEL", "PATCHES", rt, g_bank.cur_bank ? C_GREEN : C_HI, 0);
 
-    uint8_t top = (g_bank.cur_slot >= 2u) ? (uint8_t)(g_bank.cur_slot - 2u) : 0u;
-    if (top > 58u) top = 58u;
+    uint32_t top = (pos >= 2u) ? (pos - 2u) : 0u;
+    if (tot > 6u && top > tot - 6u) top = tot - 6u;
+    if (tot <= 6u) top = 0u;
 
     for (int half = 0; half < 2; half++) {
         cv_begin(240, 74, C_BG_DARK);
         for (int r = 0; r < 3; r++) {
-            uint8_t idx = top + (uint8_t)(half * 3 + r);
-            int sel = (idx == g_bank.cur_slot);
+            uint32_t row = top + (uint32_t)(half * 3 + r);
+            if (row >= tot) break;
+            int is_usr = (row >= TSC_NBUILTIN);
+            uint8_t sl = is_usr ? (uint8_t)(row - TSC_NBUILTIN) : (uint8_t)row;
+            const tsc_patch_meta_t *pm = is_usr ? &g_bank.meta[sl] : &g_builtin_meta[sl];
+            int sel = (row == pos);
             int32_t ry = 4 + r * 23;
+            uint16_t bcol = is_usr ? C_GREEN : C_HI;
             cv_rect(6, ry, 222, 21, sel ? C_CARD : C_BG_DARK);
-            if (sel) cv_rect(6, ry, 3, 21, C_HI);
-            char nb[4]; fmt_u2(nb, idx);
-            cv_text(14, ry + 3, &FONT_B, nb, sel ? C_HI : C_DIM);
+            if (sel) cv_rect(6, ry, 3, 21, bcol);
+            char nb[6]; nb[0] = is_usr ? 'U' : 'B'; fmt_u2(nb + 1, sl);
+            cv_text(13, ry + 3, &FONT_B, nb, sel ? bcol : C_DIM);
             char nm[16]; nm[0] = 0;
-            fmt_cat(nm, g_bank.meta[idx].name);
+            fmt_cat(nm, pm->name);
             if (sel && g_bank.dirty) fmt_cat(nm, "*");
-            cv_text(40, ry + 3, &FONT_B, nm, sel ? C_WHITE : C_GRAY);
-            const char *tag = g_bank.meta[idx].fm_link ? "LINK" :
-                              (g_bank.meta[idx].flags & 8u) ? "NOIS" :
-                              (g_bank.meta[idx].flags & 4u) ? "PSG" : "ROM";
-            uint16_t tc = g_bank.meta[idx].fm_link ? C_AMBER : C_HI;
+            cv_text(46, ry + 3, &FONT_B, nm, sel ? C_WHITE : C_GRAY);
+            const char *tag = pm->fm_link ? "LINK" :
+                              (pm->flags & 0x10u) ? "INIT" :
+                              (pm->flags & 8u) ? "NOIS" :
+                              (pm->flags & 4u) ? "PSG" :
+                              (pm->flags & 2u) ? "PCM" : "ROM";
+            uint16_t tc = pm->fm_link ? C_AMBER : (pm->flags & 0x10u) ? C_GRAY : bcol;
             cv_pill(188, ry + 4, 34, 13, &FONT_T, tag, sel ? tc : C_PANEL, sel ? C_BLACK : tc);
         }
         cv_blit(0, (uint32_t)(28 + half * 74));
     }
 
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
-    k[0].label = "PATCH"; fmt_u2(k[0].val, g_bank.cur_slot); k[0].pct = (g_bank.cur_slot * 100) / 63;
-    k[1].label = "BANK";  fmt_cat(k[1].val, "INT");
+    k[0].label = "PATCH"; k[0].val[0] = g_bank.cur_bank ? 'U' : 'B'; fmt_u2(k[0].val + 1, g_bank.cur_slot);
+    k[0].pct = (tot > 1u) ? (int32_t)((pos * 100u) / (tot - 1u)) : 0;
+    k[1].label = "BANK";  fmt_cat(k[1].val, g_bank.cur_bank ? "USER" : "ROM");
     k[2].label = ""; k[3].label = "";
     k[0].active = 1;
-    ui_draw_knobs(k, NULL, NULL, 0, 0, C_HI);
+    ui_draw_knobs(k, NULL, NULL, 0, 0, g_bank.cur_bank ? C_GREEN : C_HI);
 }
 
 static void ui_render_save(void)
 {
     char sc[8], b[24];
+    uint8_t dbank = 0u, dslot = TSC_NBUILTIN_RO;
+    const tsc_patch_meta_t *dm = tsc_save_target_meta(g_ui.save_slot, &dbank, &dslot);
+    uint32_t max_t = tsc_save_target_count();
     ui_patch_scope(sc);
-    ui_draw_header(sc, "SAVE", "FLASH", C_RED, 0);
+    ui_draw_header(sc, "SAVE", dbank ? "USB" : "INT", C_RED, 0);
 
     cv_begin(240, 74, C_BG_DARK);
     cv_rect(10, 8, 220, 66, C_CARD);
     cv_rect(10, 8, 220, 1, C_RED);
-    cv_text(20, 14, &FONT_T, "DESTINATION SLOT", C_GRAY);
-    fmt_u2(b, g_ui.save_slot);
-    cv_text(20, 32, &FONT_M, b, C_HI);
-    const char *snm = g_bank.meta[g_ui.save_slot].name;
-    cv_text(58, 32, &FONT_M, snm, C_WHITE);
+    cv_text(20, 14, &FONT_T,
+            (g_bank.cur_bank == 0u && g_bank.cur_slot < TSC_NBUILTIN_RO)
+                ? "B00-B05 LOCKED -> SAVE TO:"
+                : (dbank ? "DESTINATION USB SLOT" : "DESTINATION BUILT-IN SLOT"),
+            C_GRAY);
+    b[0] = dbank ? 'U' : 'B'; fmt_u2(b + 1, dslot);
+    cv_text(18, 32, &FONT_M, b, dbank ? C_GREEN : C_HI);
+    const char *snm = dm->name;
+    cv_text(64, 32, &FONT_M, snm, C_WHITE);
     /* Character edit cursor underline under g_ui.save_pos */
     {
         char pre[14];
-        uint8_t pos = g_ui.save_pos < 12u ? g_ui.save_pos : 11u;
+        uint8_t pos = g_ui.save_pos < 11u ? g_ui.save_pos : 10u;
         for (uint8_t j = 0; j < pos; j++) pre[j] = snm[j] ? snm[j] : ' ';
         pre[pos] = 0;
         char cur_s[2] = { snm[pos] ? snm[pos] : ' ', 0 };
-        int32_t cx = 58 + text_w(&FONT_M, pre);
+        int32_t cx = 64 + text_w(&FONT_M, pre);
         int32_t cw = text_w(&FONT_M, cur_s);
         if (cw < 8) cw = 10;
         cv_rect(cx, 58, cw, 2, C_AMBER);
@@ -1076,8 +1097,9 @@ static void ui_render_save(void)
     cv_blit(0, 102);
 
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
-    k[0].label = "SLOT"; k[0].val[0] = 'P'; fmt_u2(k[0].val + 1, g_ui.save_slot); k[0].pct = (g_ui.save_slot * 100) / 63;
-    k[1].label = "POS"; fmt_u(k[1].val, (uint32_t)g_ui.save_pos + 1u); fmt_cat(k[1].val, "/12"); k[1].pct = ((g_ui.save_pos + 1) * 100) / 12;
+    k[0].label = "SLOT"; k[0].val[0] = dbank ? 'U' : 'B'; fmt_u2(k[0].val + 1, dslot);
+    k[0].pct = (max_t > 1u) ? (int32_t)(((uint32_t)g_ui.save_slot * 100u) / (max_t - 1u)) : 0;
+    k[1].label = "POS"; fmt_u(k[1].val, (uint32_t)g_ui.save_pos + 1u); fmt_cat(k[1].val, "/11"); k[1].pct = ((g_ui.save_pos + 1) * 100) / 11;
     k[2].label = "CHAR";
     {
         char ch = snm[g_ui.save_pos] ? snm[g_ui.save_pos] : ' ';
@@ -1100,7 +1122,7 @@ static void ui_render_glo(void)
         ui_draw_subtabs("SEL:", STABS, 4, 0, C_GREEN);
         cv_text(8, 28, &FONT_T, "16-VOICE ALLOCATION", C_GRAY);
         for (int i = 0; i < 16; i++) {
-            uint16_t c = (i < (int)g_bank.poly_limit) ? (g_bank.meta[g_bank.cur_slot].fm_link ? C_AMBER : C_HI) : C_PANEL;
+            uint16_t c = (i < (int)g_bank.poly_limit) ? (tsc_cur_meta()->fm_link ? C_AMBER : C_HI) : C_PANEL;
             cv_rect(8 + i * 14, 42, 12, 16, c);
         }
         cv_blit(0, 28);
@@ -1185,6 +1207,8 @@ static void ui_render_glo(void)
             cv_text(18, 56, &FONT_XS, "FLASH: BAD HEADER", C_RED);
         } else if (msc_load_status == 3u) {
             cv_text(18, 56, &FONT_XS, "FLASH: BAD SIZE", C_RED);
+        } else if (msc_load_status == 4u) {
+            cv_text(18, 56, &FONT_XS, "FLASH: CRC ERR", C_RED);
         } else {
             cv_text(18, 56, &FONT_XS, "FILE: TSC16.BNK (DEFAULT)", C_HI);
         }

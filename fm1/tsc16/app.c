@@ -172,7 +172,7 @@ static uint8_t apply_velo_curve(uint8_t vel)
 
 static void synth_note_on(uint8_t note, uint8_t vel)
 {
-    tsc_patch_meta_t *m = &g_bank.meta[g_bank.cur_slot];
+    tsc_patch_meta_t *m = tsc_cur_meta();
     vel = apply_velo_curve(vel);
     g_ui.last_note = note;
     g_ui.last_vel = vel;
@@ -197,13 +197,13 @@ static void synth_note_on(uint8_t note, uint8_t vel)
         uint16_t mb = (uint16_t)(0x100u + mod_v * 16u);
         uint16_t cb = (uint16_t)(0x100u + car_v * 16u);
 
-        TSC_WRITE_REG(mb + 1u, m->mod_slot & 63u);
+        TSC_WRITE_REG(mb + 1u, 1u); /* Active modulator always lives in HW patch slot 1 */
         TSC_WRITE_REG(mb + 2u, (uint8_t)(mp & 0xFFu));
         TSC_WRITE_REG(mb + 3u, (uint8_t)(mp >> 8));
         TSC_WRITE_REG(mb + 4u, 127u);
         TSC_WRITE_REG(mb + 12u, 0u);
 
-        TSC_WRITE_REG(cb + 1u, g_bank.cur_slot);
+        TSC_WRITE_REG(cb + 1u, 0u); /* Active carrier always lives in HW patch slot 0 */
         TSC_WRITE_REG(cb + 2u, (uint8_t)(cp & 0xFFu));
         TSC_WRITE_REG(cb + 3u, (uint8_t)(cp >> 8));
         TSC_WRITE_REG(cb + 4u, vel);
@@ -220,7 +220,7 @@ static void synth_note_on(uint8_t note, uint8_t vel)
         voice_age[best] = ++age_counter;
         uint16_t pitch = (uint16_t)((uint32_t)note << 8);
         uint16_t base = (uint16_t)(0x100u + best * 16u);
-        TSC_WRITE_REG(base + 1u, g_bank.cur_slot);
+        TSC_WRITE_REG(base + 1u, 0u); /* Active carrier always lives in HW patch slot 0 */
         TSC_WRITE_REG(base + 2u, (uint8_t)(pitch & 0xFFu));
         TSC_WRITE_REG(base + 3u, (uint8_t)(pitch >> 8));
         TSC_WRITE_REG(base + 4u, vel);
@@ -332,8 +332,7 @@ void app_init(void)
 
     tsc_bank_init_defaults();
     if (!tsc_try_load_bank_from_flash()) {
-        tsc_upload_all_patches();
-        tsc_load_slot_to_edit(1u); /* Boot on P01 FM BASS */
+        tsc_load_preset(0u, 1u); /* Boot on Built-in B01 FM BASS */
     }
     tsc_apply_reverb_regs();
     tsc_apply_perf_offsets();
@@ -455,7 +454,7 @@ static void handle_knob(int ki, int32_t d)
             if (ki == 3) p[5] = (uint8_t)(int8_t)clamp((int8_t)p[5] + d * 4, -128, 127);
             tsc_commit_edit_live();
         } else {
-            tsc_patch_meta_t *m = &g_bank.meta[g_bank.cur_slot];
+            tsc_patch_meta_t *m = tsc_cur_meta();
             if (ki == 0) { m->fm_link = (uint8_t)(d > 0 ? 1u : 0u); if (!m->fm_link) g_bank.edit_mod = 0u; }
             if (ki == 1 && m->fm_link) g_bank.edit_mod = (uint8_t)(d > 0 ? 1u : 0u);
             if (ki == 2) m->fm_ratio = (int8_t)clamp(m->fm_ratio + d, -24, 24);
@@ -509,16 +508,17 @@ static void handle_knob(int ki, int32_t d)
         break;
 
     case PG_PATCH_LIST:
-        if (ki == 0) tsc_load_slot_to_edit((uint8_t)clamp((int32_t)g_bank.cur_slot + d, 0, 63));
+        if (ki == 0) tsc_step_preset(d);
         break;
 
-    case PG_SAVE:
-        if (ki == 0) g_ui.save_slot = (uint8_t)clamp((int32_t)g_ui.save_slot + d, 0, 63);
+    case PG_SAVE: {
+        int32_t max_t = (int32_t)tsc_save_target_count() - 1;
+        if (ki == 0) g_ui.save_slot = (uint8_t)clamp((int32_t)g_ui.save_slot + d, 0, max_t);
         if (ki == 1) g_ui.save_pos = (uint8_t)clamp((int32_t)g_ui.save_pos + d, 0, 10);
         if (ki == 2) {
             static const char ALPHA[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_+#*";
             const int n_alpha = (int)(sizeof(ALPHA) - 1u);
-            char *nm = g_bank.meta[g_ui.save_slot].name;
+            char *nm = tsc_save_target_meta(g_ui.save_slot, NULL, NULL)->name;
             uint8_t pos = g_ui.save_pos;
             if (pos > 10u) pos = 10u;
             for (uint8_t j = 0; j < pos; j++) if (nm[j] == 0) nm[j] = ' ';
@@ -532,6 +532,7 @@ static void handle_knob(int ki, int32_t d)
         }
         if (ki == 3 && d > 0) { tsc_revert_edit(); g_ui.page = PG_HOME; }
         break;
+    }
 
     case PG_GLO:
         if (g_ui.sub_glo == 0u) {
@@ -558,7 +559,7 @@ static int32_t wrap_idx(int32_t v, int32_t n)
 
 static void step_edit_sub(int32_t delta)
 {
-    if (g_bank.meta[g_bank.cur_slot].fm_link) {
+    if (tsc_cur_meta()->fm_link) {
         /* 4-step cycle: 0=OSC(CAR), 1=OSC(MOD), 2=FILTER, 3=FM LINK */
         int32_t cur = (g_ui.sub_edit == 0u) ? (g_bank.edit_mod ? 1 : 0) : ((int32_t)g_ui.sub_edit + 1);
         int32_t nxt = wrap_idx(cur + delta, 4);
@@ -579,7 +580,7 @@ static void step_edit_sub(int32_t delta)
 
 static void step_env_sub(int32_t delta)
 {
-    if (g_bank.meta[g_bank.cur_slot].fm_link) {
+    if (tsc_cur_meta()->fm_link) {
         /* 6-step cycle: 0..2 = CAR EG1..3, 3..5 = MOD EG1..3 */
         int32_t cur = (g_bank.edit_mod ? 3 : 0) + (int32_t)g_ui.sub_env;
         int32_t nxt = wrap_idx(cur + delta, 6);
@@ -643,7 +644,12 @@ void app_frame(void)
             tsc_save_edit_to_slot(g_ui.save_slot);
             g_ui.page = PG_HOME;
         } else {
-            g_ui.save_slot = g_bank.cur_slot;
+            /* B00..B05 are read-only -> default to B06..B15 or current writable slot */
+            g_ui.save_slot = tsc_default_save_target();
+            tsc_patch_meta_t *dm = tsc_save_target_meta(g_ui.save_slot, NULL, NULL);
+            if (dm->flags & 0x10u)
+                tsc_set_name(dm->name, tsc_cur_meta()->name);
+            g_ui.save_pos = 0u;
             g_ui.page = PG_SAVE;
         }
         g_ui.dirty_screen = 1u;
@@ -651,10 +657,10 @@ void app_frame(void)
     if (rise & (1u << B_OCTDN)) { octave_shift = (int8_t)clamp(octave_shift - 1, -2, 2); g_ui.dirty_screen = 1u; }
     if (rise & (1u << B_OCTUP)) { octave_shift = (int8_t)clamp(octave_shift + 1, -2, 2); g_ui.dirty_screen = 1u; }
 
-    /* PRESET encoder: switch patch anywhere (discards unsaved Edit Buffer) */
+    /* PRESET encoder: seamlessly rotate Built-in (B00..B05) <-> User/USB (U00..U_N) */
     int32_t dp = plat_enc(EN_PRESET);
     if (dp != 0) {
-        tsc_load_slot_to_edit((uint8_t)clamp((int32_t)g_bank.cur_slot + dp, 0, 63));
+        tsc_step_preset(dp);
         g_ui.dirty_screen = 1u;
     }
 
@@ -665,7 +671,7 @@ void app_frame(void)
         else if (g_ui.page == PG_ENV) step_env_sub(ds);
         else if (g_ui.page == PG_LFO) g_ui.sub_lfo = (uint8_t)wrap_idx((int32_t)g_ui.sub_lfo + ds, 2);
         else if (g_ui.page == PG_GLO) g_ui.sub_glo = (uint8_t)wrap_idx((int32_t)g_ui.sub_glo + ds, 4);
-        else if (g_ui.page == PG_PATCH_LIST) tsc_load_slot_to_edit((uint8_t)clamp((int32_t)g_bank.cur_slot + ds, 0, 63));
+        else if (g_ui.page == PG_PATCH_LIST) tsc_step_preset(ds);
         g_ui.dirty_screen = 1u;
     }
 

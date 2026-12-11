@@ -11,14 +11,18 @@
 #include <stdint.h>
 
 #define TSC_BANK_MAGIC   0x42435354u /* "TSCB" */
+#define TSC_BUILTIN_MAGIC 0x49425354u /* "TSBI" (B06..B15 user slots in PLAT_XDATA0) */
 #define TSC_BANK_VER     1u
 #define TSC_NPATCH       64u
+#define TSC_NBUILTIN     16u
+#define TSC_NBUILTIN_RO  6u
 #define TSC_PATCH_BYTES  65u
 #define TSC_META_OFF     0x0040u
 #define TSC_PTBL_OFF     0x0440u
 #define TSC_STBL_OFF     0x1480u
 #define TSC_PCM_OFF      0x2480u
-#define TSC_BANK_FLASH   PLAT_DATA_LO /* 0x97000 .. 0xDBFFF (276 KiB) */
+#define TSC_BUILTIN_FLASH PLAT_XDATA0_LO /* 0x93000 (4 KiB sector for B06..B15) */
+#define TSC_BANK_FLASH   PLAT_DATA_LO    /* 0x97000 .. 0xDBFFF (276 KiB for USB TSC16.BNK) */
 #define TSC_BANK_MAX_SZ  (0xDC000u - PLAT_DATA_LO)
 
 typedef struct {
@@ -26,18 +30,21 @@ typedef struct {
     uint8_t fm_link;      /* 0 = 1-op, 1 = FM LINK enabled */
     int8_t fm_ratio;      /* pitch offset in semitones for modulator (0, +12, +19, +24, -12...) */
     uint8_t mod_slot;     /* hardware patch table index for modulator (0..63) */
-    uint8_t flags;        /* bit0=ROM, bit1=PCM, bit2=PSG, bit3=NOISE */
+    uint8_t flags;        /* bit0=ROM, bit1=PCM, bit2=PSG, bit3=NOISE, bit4=EMPTY_INIT */
 } tsc_patch_meta_t;
 
 typedef struct {
-    uint8_t cur_slot;                  /* 0..63 */
+    uint8_t cur_bank;                  /* 0 = Built-in (B00..B15), 1 = USB Bank (U00..U63) */
+    uint8_t cur_slot;                  /* 0..15 (Built-in) or 0..63 (USB) */
+    uint8_t has_usb_bank;              /* 1 = valid USB TSC16.BNK loaded -> U00..U63 active */
     uint8_t dirty;                     /* 1 = Edit Buffer differs from saved patch */
     uint8_t edit_mod;                  /* 0 = editing CAR, 1 = editing MOD */
+    tsc_patch_meta_t cur_meta;         /* Live editable copy of current preset metadata */
     uint8_t car[TSC_PATCH_BYTES];      /* Active Edit Buffer: Carrier (65 B) */
     uint8_t mod[TSC_PATCH_BYTES];      /* Active Edit Buffer: Modulator (65 B) */
     uint8_t saved_car[TSC_PATCH_BYTES];
     uint8_t saved_mod[TSC_PATCH_BYTES];
-    tsc_patch_meta_t meta[TSC_NPATCH];
+    tsc_patch_meta_t meta[TSC_NPATCH]; /* USB bank metadata (64 slots, unmodified) */
     uint8_t bank_patches[TSC_NPATCH][TSC_PATCH_BYTES];
     /* Global FDN reverb & routing */
     uint8_t rev_level, rev_time, rev_damp, rev_predly;
@@ -49,6 +56,11 @@ typedef struct {
 } tsc_bank_state_t;
 
 PLAT_SPARE static tsc_bank_state_t g_bank;
+PLAT_SPARE static tsc_patch_meta_t g_builtin_meta[TSC_NBUILTIN];
+PLAT_SPARE static uint8_t g_builtin_car[TSC_NBUILTIN][TSC_PATCH_BYTES];
+PLAT_SPARE static uint8_t g_builtin_mod[TSC_NBUILTIN][TSC_PATCH_BYTES];
+
+static inline tsc_patch_meta_t *tsc_cur_meta(void) { return &g_bank.cur_meta; }
 
 static void tsc_copy(void *dst, const void *src, uint32_t n)
 {
@@ -103,9 +115,17 @@ static void tsc_make_patch(uint8_t p[65], uint8_t smp, uint8_t lvl, uint8_t fmod
     }
 }
 
+static void tsc_load_builtin_user_from_flash(void);
+static void tsc_persist_builtin_user_to_flash(void);
+static void tsc_persist_bank_to_flash(void);
+
 static void tsc_bank_init_defaults(void)
 {
     tsc_zero(&g_bank, sizeof g_bank);
+    tsc_zero(g_builtin_meta, sizeof g_builtin_meta);
+    tsc_zero(g_builtin_car, sizeof g_builtin_car);
+    tsc_zero(g_builtin_mod, sizeof g_builtin_mod);
+
     g_bank.rev_level = 46u;
     g_bank.rev_time = 72u;
     g_bank.rev_damp = 40u;
@@ -115,47 +135,58 @@ static void tsc_bank_init_defaults(void)
     g_bank.velo_curve = 1u;
     g_bank.theme = 2u; /* CYAN */
 
-    for (uint32_t i = 0; i < TSC_NPATCH; i++) {
-        tsc_set_name(g_bank.meta[i].name, "INIT SINE");
-        g_bank.meta[i].mod_slot = (uint8_t)((i + 32u) & 63u);
-        g_bank.meta[i].flags = 1u; /* ROM */
-        tsc_make_patch(g_bank.bank_patches[i], 240u, 0u, 0u, 26000u, 0u, 4u, 32u, 58u, 38u, 64u);
+    /* Built-in bank: B00..B05 read-only factory presets, B06..B15 free user slots */
+    for (uint32_t i = 0; i < TSC_NBUILTIN; i++) {
+        g_builtin_meta[i].flags = (i < TSC_NBUILTIN_RO) ? 1u : 0x11u;
+        if (i >= TSC_NBUILTIN_RO) {
+            char nm[12];
+            nm[0] = 'I'; nm[1] = 'N'; nm[2] = 'I'; nm[3] = 'T'; nm[4] = ' ';
+            nm[5] = (char)('0' + (i / 10u));
+            nm[6] = (char)('0' + (i % 10u));
+            nm[7] = 0;
+            tsc_set_name(g_builtin_meta[i].name, nm);
+            tsc_make_patch(g_builtin_car[i], 240u, 0u, 0u, 28000u, 0u, 4u, 24u, 48u, 36u, 96u);
+        }
+        tsc_make_patch(g_builtin_mod[i], 240u, 48u, 0u, 28000u, 0u, 2u, 24u, 46u, 28u, 20u);
     }
 
-    /* Curated built-in patches using ROM waveforms 240..255 */
-    tsc_set_name(g_bank.meta[0].name, "INIT SINE");
-    tsc_make_patch(g_bank.bank_patches[0], 240u, 0u, 0u, 28000u, 0u, 4u, 24u, 48u, 36u, 96u);
+    tsc_set_name(g_builtin_meta[0].name, "INIT SINE");
+    tsc_make_patch(g_builtin_car[0], 240u, 0u, 0u, 28000u, 0u, 4u, 24u, 48u, 36u, 96u);
 
-    /* 01: FM BASS (FM LINK) */
-    tsc_set_name(g_bank.meta[1].name, "FM BASS");
-    g_bank.meta[1].fm_link = 1u;
-    g_bank.meta[1].fm_ratio = 12; /* +1 oct (x2.0) */
-    g_bank.meta[1].mod_slot = 33u;
-    tsc_make_patch(g_bank.bank_patches[1], 240u, 0u, 1u, 21200u, 42u, 4u, 32u, 58u, 38u, 64u);
-    tsc_make_patch(g_bank.bank_patches[33], 241u, 64u, 0u, 28000u, 0u, 2u, 24u, 46u, 28u, 20u);
+    tsc_set_name(g_builtin_meta[1].name, "FM BASS");
+    g_builtin_meta[1].fm_link = 1u;
+    g_builtin_meta[1].fm_ratio = 12; /* +1 oct (x2.0) */
+    tsc_make_patch(g_builtin_car[1], 240u, 0u, 1u, 21200u, 42u, 4u, 32u, 58u, 38u, 64u);
+    tsc_make_patch(g_builtin_mod[1], 241u, 64u, 0u, 28000u, 0u, 2u, 24u, 46u, 28u, 20u);
 
-    /* 02: BRASS SAW */
-    tsc_set_name(g_bank.meta[2].name, "BRASS SAW");
-    g_bank.meta[2].flags = 4u; /* PSG */
-    tsc_make_patch(g_bank.bank_patches[2], 251u, 0u, 1u, 19800u, 36u, 18u, 42u, 60u, 44u, 88u);
+    tsc_set_name(g_builtin_meta[2].name, "BRASS SAW");
+    g_builtin_meta[2].flags = 4u; /* PSG */
+    tsc_make_patch(g_builtin_car[2], 251u, 0u, 1u, 19800u, 36u, 18u, 42u, 60u, 44u, 88u);
 
-    /* 03: CHIP LEAD */
-    tsc_set_name(g_bank.meta[3].name, "CHIP LEAD");
-    g_bank.meta[3].flags = 4u;
-    tsc_make_patch(g_bank.bank_patches[3], 248u, 0u, 1u, 24000u, 20u, 2u, 20u, 40u, 24u, 90u);
+    tsc_set_name(g_builtin_meta[3].name, "CHIP LEAD");
+    g_builtin_meta[3].flags = 4u;
+    tsc_make_patch(g_builtin_car[3], 248u, 0u, 1u, 24000u, 20u, 2u, 20u, 40u, 24u, 90u);
 
-    /* 04: CRYSTAL BELL (FM LINK) */
-    tsc_set_name(g_bank.meta[4].name, "CRYSTAL BELL");
-    g_bank.meta[4].fm_link = 1u;
-    g_bank.meta[4].fm_ratio = 19; /* +19 st (~x3.0) */
-    g_bank.meta[4].mod_slot = 36u;
-    tsc_make_patch(g_bank.bank_patches[4], 240u, 0u, 0u, 28000u, 0u, 1u, 48u, 72u, 68u, 12u);
-    tsc_make_patch(g_bank.bank_patches[36], 240u, 48u, 0u, 28000u, 0u, 1u, 36u, 60u, 52u, 8u);
+    tsc_set_name(g_builtin_meta[4].name, "CRYSTAL BELL");
+    g_builtin_meta[4].fm_link = 1u;
+    g_builtin_meta[4].fm_ratio = 19; /* +19 st (~x3.0) */
+    tsc_make_patch(g_builtin_car[4], 240u, 0u, 0u, 28000u, 0u, 1u, 48u, 72u, 68u, 12u);
+    tsc_make_patch(g_builtin_mod[4], 240u, 48u, 0u, 28000u, 0u, 1u, 36u, 60u, 52u, 8u);
 
-    /* 05: NOISE SNARE */
-    tsc_set_name(g_bank.meta[5].name, "NOISE SNARE");
-    g_bank.meta[5].flags = 8u; /* NOISE */
-    tsc_make_patch(g_bank.bank_patches[5], 255u, 0u, 2u, 18500u, 32u, 1u, 18u, 28u, 22u, 0u);
+    tsc_set_name(g_builtin_meta[5].name, "NOISE SNARE");
+    g_builtin_meta[5].flags = 8u; /* NOISE */
+    tsc_make_patch(g_builtin_car[5], 255u, 0u, 2u, 18500u, 32u, 1u, 18u, 28u, 22u, 0u);
+
+    /* Restore persisted B06..B15 user slots from PLAT_XDATA0 if present */
+    tsc_load_builtin_user_from_flash();
+
+    /* USB bank starts unpopulated until a valid TSC16.BNK is loaded from Flash */
+    for (uint32_t i = 0; i < TSC_NPATCH; i++) {
+        tsc_set_name(g_bank.meta[i].name, "---");
+        g_bank.meta[i].mod_slot = (uint8_t)((i + 32u) & 63u);
+        g_bank.meta[i].flags = 1u;
+        tsc_make_patch(g_bank.bank_patches[i], 240u, 0u, 0u, 28000u, 0u, 4u, 24u, 48u, 36u, 96u);
+    }
 }
 
 /* Push a 65-byte patch into hardware Patch Table slot via DATA_PORT target 2 */
@@ -163,65 +194,153 @@ static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[65]);
 
 static void tsc_upload_all_patches(void)
 {
-    for (uint8_t s = 0; s < TSC_NPATCH; s++)
-        tsc_upload_hw_patch(s, g_bank.bank_patches[s]);
+    tsc_upload_hw_patch(0u, g_bank.car);
+    tsc_upload_hw_patch(1u, g_bank.mod);
 }
 
-/* Load slot into Edit Buffer (discards any unsaved changes!) */
-static void tsc_load_slot_to_edit(uint8_t slot)
+/* Load Built-in (bank=0, slot 0..15) or USB (bank=1, slot 0..63) into Edit Buffer */
+static void tsc_load_preset(uint8_t bank, uint8_t slot)
 {
-    slot &= 63u;
-    g_bank.cur_slot = slot;
-    uint8_t ms = g_bank.meta[slot].mod_slot & 63u;
-    tsc_copy(g_bank.car, g_bank.bank_patches[slot], TSC_PATCH_BYTES);
-    tsc_copy(g_bank.mod, g_bank.bank_patches[ms], TSC_PATCH_BYTES);
+    if (bank == 0u) {
+        if (slot >= TSC_NBUILTIN) slot = 0u;
+        g_bank.cur_bank = 0u;
+        g_bank.cur_slot = slot;
+        g_bank.cur_meta = g_builtin_meta[slot];
+        tsc_copy(g_bank.car, g_builtin_car[slot], TSC_PATCH_BYTES);
+        tsc_copy(g_bank.mod, g_builtin_mod[slot], TSC_PATCH_BYTES);
+    } else {
+        slot &= 63u;
+        g_bank.cur_bank = 1u;
+        g_bank.cur_slot = slot;
+        g_bank.cur_meta = g_bank.meta[slot];
+        uint8_t ms = g_bank.meta[slot].mod_slot & 63u;
+        tsc_copy(g_bank.car, g_bank.bank_patches[slot], TSC_PATCH_BYTES);
+        tsc_copy(g_bank.mod, g_bank.bank_patches[ms], TSC_PATCH_BYTES);
+    }
     tsc_copy(g_bank.saved_car, g_bank.car, TSC_PATCH_BYTES);
     tsc_copy(g_bank.saved_mod, g_bank.mod, TSC_PATCH_BYTES);
     g_bank.dirty = 0u;
-    if (!g_bank.meta[slot].fm_link)
+    if (!g_bank.cur_meta.fm_link)
         g_bank.edit_mod = 0u;
-    tsc_upload_hw_patch(slot, g_bank.car);
-    if (g_bank.meta[slot].fm_link)
-        tsc_upload_hw_patch(ms, g_bank.mod);
+    tsc_upload_hw_patch(0u, g_bank.car);
+    tsc_upload_hw_patch(1u, g_bank.mod);
+}
+
+static void tsc_load_slot_to_edit(uint8_t slot)
+{
+    if (g_bank.has_usb_bank) tsc_load_preset(1u, slot);
+    else tsc_load_preset(0u, (uint8_t)(slot % TSC_NBUILTIN));
+}
+
+/* Unified rotation: B00..B15 (16) + U00..U63 (all 64 when USB bank present) */
+static uint32_t tsc_rot_total(void)
+{
+    return (uint32_t)TSC_NBUILTIN + (g_bank.has_usb_bank ? (uint32_t)TSC_NPATCH : 0u);
+}
+
+static uint32_t tsc_rot_pos(void)
+{
+    if (g_bank.cur_bank == 0u) return (uint32_t)g_bank.cur_slot;
+    return (uint32_t)TSC_NBUILTIN + (uint32_t)g_bank.cur_slot;
+}
+
+static void tsc_step_preset(int32_t delta)
+{
+    int32_t tot = (int32_t)tsc_rot_total();
+    int32_t cur = (int32_t)tsc_rot_pos();
+    if (cur >= tot) cur = tot - 1;
+    int32_t nxt = (cur + delta) % tot;
+    if (nxt < 0) nxt += tot;
+    if (nxt < (int32_t)TSC_NBUILTIN)
+        tsc_load_preset(0u, (uint8_t)nxt);
+    else
+        tsc_load_preset(1u, (uint8_t)(nxt - (int32_t)TSC_NBUILTIN));
+}
+
+/* Writable SAVE target index: 0..9 -> B06..B15, 10..73 -> U00..U63 (when USB bank present) */
+static uint32_t tsc_save_target_count(void)
+{
+    return (uint32_t)(TSC_NBUILTIN - TSC_NBUILTIN_RO) + (g_bank.has_usb_bank ? (uint32_t)TSC_NPATCH : 0u);
+}
+
+static tsc_patch_meta_t *tsc_save_target_meta(uint8_t target_idx, uint8_t *out_bank, uint8_t *out_slot)
+{
+    uint32_t n_bi = (uint32_t)(TSC_NBUILTIN - TSC_NBUILTIN_RO);
+    if ((uint32_t)target_idx < n_bi) {
+        uint8_t sl = (uint8_t)(TSC_NBUILTIN_RO + target_idx);
+        if (out_bank) *out_bank = 0u;
+        if (out_slot) *out_slot = sl;
+        return &g_builtin_meta[sl];
+    }
+    uint8_t sl = (uint8_t)(((uint32_t)target_idx - n_bi) & 63u);
+    if (out_bank) *out_bank = 1u;
+    if (out_slot) *out_slot = sl;
+    return &g_bank.meta[sl];
+}
+
+static uint8_t tsc_default_save_target(void)
+{
+    if (g_bank.cur_bank == 1u && g_bank.has_usb_bank)
+        return (uint8_t)((TSC_NBUILTIN - TSC_NBUILTIN_RO) + g_bank.cur_slot);
+    if (g_bank.cur_bank == 0u && g_bank.cur_slot >= TSC_NBUILTIN_RO)
+        return (uint8_t)(g_bank.cur_slot - TSC_NBUILTIN_RO);
+    /* Built-in RO (B00..B05): pick first empty B06..B15 slot */
+    for (uint8_t s = TSC_NBUILTIN_RO; s < TSC_NBUILTIN; s++) {
+        if (g_builtin_meta[s].flags & 0x10u) return (uint8_t)(s - TSC_NBUILTIN_RO);
+    }
+    return 0u; /* B06 */
 }
 
 static uint8_t *tsc_active_patch_buf(void)
 {
-    return (g_bank.edit_mod && g_bank.meta[g_bank.cur_slot].fm_link) ? g_bank.mod : g_bank.car;
+    return (g_bank.edit_mod && g_bank.cur_meta.fm_link) ? g_bank.mod : g_bank.car;
 }
 
 static void tsc_commit_edit_live(void)
 {
-    uint8_t s = g_bank.cur_slot;
-    uint8_t ms = g_bank.meta[s].mod_slot & 63u;
     g_bank.dirty = (uint8_t)(!tsc_memeq(g_bank.car, g_bank.saved_car, TSC_PATCH_BYTES) ||
                              !tsc_memeq(g_bank.mod, g_bank.saved_mod, TSC_PATCH_BYTES));
-    tsc_upload_hw_patch(s, g_bank.car);
-    if (g_bank.meta[s].fm_link)
-        tsc_upload_hw_patch(ms, g_bank.mod);
+    tsc_upload_hw_patch(0u, g_bank.car);
+    tsc_upload_hw_patch(1u, g_bank.mod);
 }
 
-static void tsc_persist_bank_to_flash(void);
-
-static void tsc_save_edit_to_slot(uint8_t dst_slot)
+/* Save Edit Buffer to writable target (B06..B15 or U00..U63; B00..B05 are strictly read-only) */
+static void tsc_save_edit_to_slot(uint8_t target_idx)
 {
-    dst_slot &= 63u;
-    uint8_t ms = g_bank.meta[dst_slot].mod_slot & 63u;
-    tsc_copy(g_bank.bank_patches[dst_slot], g_bank.car, TSC_PATCH_BYTES);
-    tsc_copy(g_bank.bank_patches[ms], g_bank.mod, TSC_PATCH_BYTES);
+    uint8_t bank = 0u, sl = TSC_NBUILTIN_RO;
+    tsc_patch_meta_t *dm = tsc_save_target_meta(target_idx, &bank, &sl);
+    dm->fm_link = g_bank.cur_meta.fm_link;
+    dm->fm_ratio = g_bank.cur_meta.fm_ratio;
+    dm->flags = (uint8_t)(g_bank.cur_meta.flags & (uint8_t)~0x10u);
+    if (dm->flags == 0u) dm->flags = 1u;
+
+    if (bank == 0u) {
+        if (sl < TSC_NBUILTIN_RO) sl = TSC_NBUILTIN_RO;
+        tsc_copy(g_builtin_car[sl], g_bank.car, TSC_PATCH_BYTES);
+        tsc_copy(g_builtin_mod[sl], g_bank.mod, TSC_PATCH_BYTES);
+        g_bank.cur_bank = 0u;
+        g_bank.cur_slot = sl;
+        g_bank.cur_meta = g_builtin_meta[sl];
+        tsc_persist_builtin_user_to_flash();
+    } else {
+        uint8_t ms = g_bank.meta[sl].mod_slot & 63u;
+        tsc_copy(g_bank.bank_patches[sl], g_bank.car, TSC_PATCH_BYTES);
+        tsc_copy(g_bank.bank_patches[ms], g_bank.mod, TSC_PATCH_BYTES);
+        g_bank.cur_bank = 1u;
+        g_bank.cur_slot = sl;
+        g_bank.cur_meta = g_bank.meta[sl];
+        tsc_persist_bank_to_flash();
+    }
     tsc_copy(g_bank.saved_car, g_bank.car, TSC_PATCH_BYTES);
     tsc_copy(g_bank.saved_mod, g_bank.mod, TSC_PATCH_BYTES);
-    g_bank.cur_slot = dst_slot;
     g_bank.dirty = 0u;
-    tsc_upload_hw_patch(dst_slot, g_bank.car);
-    if (g_bank.meta[dst_slot].fm_link)
-        tsc_upload_hw_patch(ms, g_bank.mod);
-    tsc_persist_bank_to_flash();
+    tsc_upload_hw_patch(0u, g_bank.car);
+    tsc_upload_hw_patch(1u, g_bank.mod);
 }
 
 static void tsc_revert_edit(void)
 {
-    tsc_load_slot_to_edit(g_bank.cur_slot);
+    tsc_load_preset(g_bank.cur_bank, g_bank.cur_slot);
 }
 
 /* =========================================================================
@@ -420,6 +539,48 @@ static const plat_disk_t tsc_msc_disk = {
     .product = "TSC-16 BANK     ",
 };
 
+/* Persist B06..B15 Built-in user slots in a dedicated 4 KiB sector (PLAT_XDATA0 = 0x93000) */
+static void tsc_load_builtin_user_from_flash(void)
+{
+    const uint8_t *base = plat_data(TSC_BUILTIN_FLASH);
+    if (!base) return;
+    uint32_t magic = (uint32_t)base[0] | ((uint32_t)base[1] << 8) |
+                     ((uint32_t)base[2] << 16) | ((uint32_t)base[3] << 24);
+    if (magic != TSC_BUILTIN_MAGIC) return;
+    const uint32_t n = TSC_NBUILTIN - TSC_NBUILTIN_RO;
+    const uint32_t payload_sz = n * (sizeof(tsc_patch_meta_t) + TSC_PATCH_BYTES * 2u);
+    uint32_t hdr_crc = (uint32_t)base[4] | ((uint32_t)base[5] << 8) |
+                       ((uint32_t)base[6] << 16) | ((uint32_t)base[7] << 24);
+    if (msc_crc32(base + 16u, payload_sz) != hdr_crc) return;
+    uint32_t off = 16u;
+    for (uint32_t i = TSC_NBUILTIN_RO; i < TSC_NBUILTIN; i++) {
+        tsc_copy(&g_builtin_meta[i], base + off, sizeof(tsc_patch_meta_t)); off += sizeof(tsc_patch_meta_t);
+        tsc_copy(g_builtin_car[i], base + off, TSC_PATCH_BYTES); off += TSC_PATCH_BYTES;
+        tsc_copy(g_builtin_mod[i], base + off, TSC_PATCH_BYTES); off += TSC_PATCH_BYTES;
+    }
+}
+
+static void tsc_persist_builtin_user_to_flash(void)
+{
+    const uint32_t n = TSC_NBUILTIN - TSC_NBUILTIN_RO;
+    const uint32_t payload_sz = n * (sizeof(tsc_patch_meta_t) + TSC_PATCH_BYTES * 2u);
+    tsc_zero(msc_rmw, 4096u);
+    msc_rmw[0] = 'T'; msc_rmw[1] = 'S'; msc_rmw[2] = 'B'; msc_rmw[3] = 'I';
+    uint32_t off = 16u;
+    for (uint32_t i = TSC_NBUILTIN_RO; i < TSC_NBUILTIN; i++) {
+        tsc_copy(msc_rmw + off, &g_builtin_meta[i], sizeof(tsc_patch_meta_t)); off += sizeof(tsc_patch_meta_t);
+        tsc_copy(msc_rmw + off, g_builtin_car[i], TSC_PATCH_BYTES); off += TSC_PATCH_BYTES;
+        tsc_copy(msc_rmw + off, g_builtin_mod[i], TSC_PATCH_BYTES); off += TSC_PATCH_BYTES;
+    }
+    uint32_t crc = msc_crc32(msc_rmw + 16u, payload_sz);
+    msc_rmw[4] = (uint8_t)(crc & 0xFFu);
+    msc_rmw[5] = (uint8_t)((crc >> 8) & 0xFFu);
+    msc_rmw[6] = (uint8_t)((crc >> 16) & 0xFFu);
+    msc_rmw[7] = (uint8_t)((crc >> 24) & 0xFFu);
+    plat_data_erase(TSC_BUILTIN_FLASH);
+    plat_data_write(TSC_BUILTIN_FLASH, msc_rmw, 4096u);
+}
+
 /* Persist header + 64 meta + 64 hardware patches (first 8 KiB) to Flash, preserving Sample Table & PCM */
 static void tsc_persist_bank_to_flash(void)
 {
@@ -450,6 +611,19 @@ static void tsc_persist_bank_to_flash(void)
     tsc_copy(msc_rmw, ptbl + (4096u - TSC_PTBL_OFF), rem);
     plat_data_erase(TSC_BANK_FLASH + 4096u);
     plat_data_write(TSC_BANK_FLASH + 4096u, msc_rmw, 4096u);
+
+    /* Recompute CRC32 across payload (meta + patches + stbl + pcm) and store in header[60..63] */
+    const uint8_t *fl = plat_data(TSC_BANK_FLASH);
+    if (fl) {
+        uint32_t crc = msc_crc32(fl + TSC_META_OFF, (TSC_PCM_OFF - TSC_META_OFF) + pcm_len);
+        tsc_copy(msc_rmw, fl, 4096u);
+        msc_rmw[60] = (uint8_t)(crc & 0xFFu);
+        msc_rmw[61] = (uint8_t)((crc >> 8) & 0xFFu);
+        msc_rmw[62] = (uint8_t)((crc >> 16) & 0xFFu);
+        msc_rmw[63] = (uint8_t)((crc >> 24) & 0xFFu);
+        plat_data_erase(TSC_BANK_FLASH);
+        plat_data_write(TSC_BANK_FLASH, msc_rmw, 4096u);
+    }
     msc_load_status = 1u;
 }
 
@@ -464,9 +638,15 @@ static int tsc_try_load_bank_from_flash(void)
     uint32_t pcm_len = (uint32_t)base[8] | ((uint32_t)base[9] << 8) |
                        ((uint32_t)base[10] << 16) | ((uint32_t)base[11] << 24);
     if (pcm_len > 262144u || TSC_PCM_OFF + pcm_len > TSC_BANK_MAX_SZ) { msc_load_status = 3u; return 0; }
+    uint32_t hdr_crc = (uint32_t)base[60] | ((uint32_t)base[61] << 8) |
+                       ((uint32_t)base[62] << 16) | ((uint32_t)base[63] << 24);
+    if (hdr_crc != 0u) {
+        uint32_t calc = msc_crc32(base + TSC_META_OFF, (TSC_PCM_OFF - TSC_META_OFF) + pcm_len);
+        if (calc != hdr_crc) { msc_load_status = 4u; return 0; }
+    }
     msc_load_status = 1u;
 
-    /* Copy metadata & 64 patches */
+    /* Copy metadata & 64 patches into User/USB bank (Built-in B00..B05 stay intact!) */
     tsc_copy(g_bank.meta, base + TSC_META_OFF, sizeof(g_bank.meta));
     tsc_copy(g_bank.bank_patches, base + TSC_PTBL_OFF, sizeof(g_bank.bank_patches));
     g_bank.rev_level = base[12];
@@ -489,7 +669,7 @@ static int tsc_try_load_bank_from_flash(void)
             TSC_WRITE_REG(0x054u, base[TSC_PCM_OFF + i]);
     }
 
-    tsc_upload_all_patches();
-    tsc_load_slot_to_edit(0u);
+    g_bank.has_usb_bank = 1u;
+    tsc_load_preset(1u, 0u);
     return 1;
 }
