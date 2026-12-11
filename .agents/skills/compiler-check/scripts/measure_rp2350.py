@@ -109,30 +109,15 @@ def main():
             ti, tc, tr9 = fn_totals(fc[name])
             print(f"  {name:34s}: {ti:4d} insns | [r9]: {tr9:3d} ({100*tr9/max(1,ti):4.1f}%)")
 
-    print("\n=== 4. Core 1 0-Wait ROM Read Latency (150 MHz) ===")
-    fc_c1 = fc.get("rp2350b_fc_bus__core1_trampoline") or fc.get("rp2350b_fc_bus__core1_bus_loop")
-    if fc_c1:
-        tot = 0
-        parts = []
-        for bb in ["bb4", "bb6"]:
-            if bb in fc_c1:
-                ni, nc, nr9 = bb_cost(fc_c1[bb])
-                tot += nc
-                parts.append(f"{bb}:{nc}c({nr9}r9)")
-        print(f"  Famicom (<=52c / 350ns): ~{tot:2d} cyc ({tot*1000/150:3.0f} ns) | {' '.join(parts)}")
-
+    print("\n=== 4. Core 1 0-Wait ROM Read Latency (150 MHz, CFG-tracked) ===")
+    import sys as _sys
+    _sys.path.insert(0, str(Path("tools").resolve()))
+    import test_cartridge_bus as _bus
+    fc_spin, fc_read = _bus.measure_core1_rom_read(str(fc_path), "core1_trampoline")
+    print(f"  Famicom (<=52c / 350ns): Core1={fc_read:2d}c (+0..{fc_spin-1}c jitter) -> ~{fc_read*1000/150:3.0f} ns (body)")
     if msx_path.exists():
-        _, msx = parse_asm(msx_path)
-        msx_c1 = msx.get("rp2350b_msx_bus__core1_trampoline") or msx.get("rp2350b_msx_bus__core1_msx_bus_loop")
-        if msx_c1:
-            tot = 0
-            parts = []
-            for bb in ["bb4", "bb6", "bb8", "bb10"]:
-                if bb in msx_c1:
-                    ni, nc, nr9 = bb_cost(msx_c1[bb])
-                    tot += nc
-                    parts.append(f"{bb}:{nc}c({nr9}r9)")
-            print(f"  MSX     (<=42c / 280ns): ~{tot:2d} cyc ({tot*1000/150:3.0f} ns) | {' '.join(parts)}")
+        msx_spin, msx_read = _bus.measure_core1_rom_read(str(msx_path), "core1_trampoline")
+        print(f"  MSX     (<=42c / 280ns): Core1={msx_read:2d}c (+0..{msx_spin-1}c jitter) -> ~{msx_read*1000/150:3.0f} ns (body)")
 
     print("\n=== 5. Core 0 Hot Loops (per-iteration cycles) ===")
     for fn, bbs in [

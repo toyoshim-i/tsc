@@ -77,20 +77,23 @@ const MSX_ROM_READ_VAL: u32 = 1u32 << 28u32; // /RESET=1, /RD=0, /MREQ=0
 // PIO0 Programs for MSX Slot Bus (150 MHz)
 // ---------------------------------------------------------------------------
 // Bus capture is split per strobe so the read path keeps the shortest
-// latency. Each capture SM waits for its strobe, skips the cycle when /SLTSL
-// (JMP_PIN = GPIO 24) is high, and autopushes A0..15, D0..7, /SLTSL, /MREQ,
-// /RD, /WR, /RESET (29 bits). Core 1 filters /MREQ (I/O cycles).
+// latency. SM0 waits for /SLTSL falling (by which time Z80 /RD is already
+// low on reads, avoiding /SLTSL decoder skew races) and skips writes via
+// JMP_PIN = /RD (GPIO 26). SM2 waits for /WR falling (1 T-state after /SLTSL,
+// so /SLTSL is already settled) and skips other slots via JMP_PIN = /SLTSL.
+// Both autopush A0..15, D0..7, /SLTSL, /MREQ, /RD, /WR, /RESET (29 bits).
+// Core 1 filters /MREQ (I/O cycles).
 //
-// SM0 (addr 0..=3): memory/I/O reads, captured on /RD falling.
-//   0: wait 0 gpio 26      -> 0x201A
-//   1: jmp pin, 3          -> 0x00C3  (/SLTSL high: not this slot)
+// SM0 (addr 0..=3): memory reads, captured on /SLTSL falling while /RD is low.
+//   0: wait 0 gpio 24      -> 0x2018  (/SLTSL low; /RD already settled)
+//   1: jmp pin, 3          -> 0x00C3  (/RD high: write or non-read cycle)
 //   2: in pins, 29         -> 0x401D
-//   3: wait 1 gpio 26      -> 0x209A
+//   3: wait 1 gpio 24      -> 0x2098  (/SLTSL high)
 const PIO_MSX_SM0_PROG: [u32; 4] = [
-    0x201Au32,
+    0x2018u32,
     0x00C3u32,
     0x401Du32,
-    0x209Au32,
+    0x2098u32,
 ];
 
 // SM2 (addr 4..=7): writes, captured on /WR falling. Z80 drives D0..D7
@@ -173,12 +176,14 @@ pub fn init_msx_pio() {
         PIO0_INSTR_MEM[12u32 +% i] = PIO_MSX_SM1_PROG[i];
     }
 
-    // Capture SMs: JMP_PIN = GPIO 24 (/SLTSL), AUTOPUSH=1, PUSH_THRESH=29, IN_BASE = GPIO 0
+    // SM0 (Reads): JMP_PIN = GPIO 26 (/RD), AUTOPUSH=1, PUSH_THRESH=29, IN_BASE = GPIO 0
     PIO0_SM0_CLKDIV = 0x0001_0000u32;
-    PIO0_SM0_EXECCTRL = (24u32 << 24u32) | (3u32 << 12u32) | (0u32 << 7u32); // WRAP 0..=3
+    PIO0_SM0_EXECCTRL = (26u32 << 24u32) | (3u32 << 12u32) | (0u32 << 7u32); // WRAP 0..=3
     PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (29u32 << 20u32);
     PIO0_SM0_PINCTRL = 0u32;
     PIO0_SM0_INSTR = 0x0000u32; // jmp 0
+
+    // SM2 (Writes): JMP_PIN = GPIO 24 (/SLTSL), AUTOPUSH=1, PUSH_THRESH=29, IN_BASE = GPIO 0
 
     PIO0_SM2_CLKDIV = 0x0001_0000u32;
     PIO0_SM2_EXECCTRL = (24u32 << 24u32) | (7u32 << 12u32) | (4u32 << 7u32); // WRAP 4..=7
@@ -502,18 +507,15 @@ fn wait_for_initial_rom_ready() {
 pub fn core1_msx_bus_loop() {
     wait_for_initial_rom_ready();
     loop {
-        let mut st: u32 = PIO0_FSTAT;
         if likely(!DMA_ANY_ACTIVE) {
-            while (st & FSTAT_BUS_EMPTY) == FSTAT_BUS_EMPTY {
-                st = PIO0_FSTAT;
-            }
+            while (PIO0_FSTAT & FSTAT_BUS_EMPTY) == FSTAT_BUS_EMPTY {}
         } else {
             poll_dma_completions();
-            st = PIO0_FSTAT;
-            if (st & FSTAT_BUS_EMPTY) == FSTAT_BUS_EMPTY {
+            if (PIO0_FSTAT & FSTAT_BUS_EMPTY) == FSTAT_BUS_EMPTY {
                 continue;
             }
         }
+        let st: u32 = PIO0_FSTAT;
 
         if unlikely((st & FSTAT_RX2_EMPTY) == 0u32) {
             handle_msx_write(PIO0_RXF2);
