@@ -227,7 +227,7 @@ impl SmpBus {
         };
         let dir_page = dsp[0x5D];
 
-        Self {
+        let mut bus = Self {
             ram,
             ipl_rom: DEFAULT_IPL_ROM,
             ipl_enabled,
@@ -244,7 +244,31 @@ impl SmpBus {
             events: Vec::new(),
             echo,
             dir_page,
+        };
+
+        // Trigger any voices already sounding at the SPC snapshot (t = 0):
+        // either KON is already asserted or ENVX > 0 with non-zero pitch & volume.
+        let mut init_kon = 0u8;
+        let kof0 = bus.dsp[0x5C];
+        for v in 0..8usize {
+            let bit = 1u8 << v;
+            let base = v * 0x10;
+            let pitch = bus.voice_pitch(v);
+            let vol_l = bus.dsp[base];
+            let vol_r = bus.dsp[base + 1];
+            let envx = bus.dsp[base + 8];
+            let kon0 = (bus.dsp[0x4C] & bit) != 0;
+            if (kon0 || (envx > 0 && (kof0 & bit) == 0)) && pitch > 0 && (vol_l != 0 || vol_r != 0)
+            {
+                init_kon |= bit;
+            }
         }
+        if init_kon != 0 {
+            bus.kon_pending = init_kon;
+            bus.poll_dsp();
+        }
+
+        bus
     }
 
     fn voice_pitch(&self, v: usize) -> u16 {
