@@ -84,7 +84,7 @@ const PIO_SM0_PROG: [u32; 3] = [
 //   7: out pindirs, 8      -> 0x6088  (enable D0..D7 outputs)
 //   8: mov pins, x         -> 0xA001  (drive data byte on D0..D7)
 //   9: wait 0 gpio 25      -> 0x2019  (hold until M2 falls)
-//  10: mov pindirs, null   -> 0xA083  (return D0..D7 to Hi-Z input)
+//  10: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z input; RP2350 MOV dest 3)
 const PIO_SM1_PROG: [u32; 7] = [
     0x80A0u32,
     0xA027u32,
@@ -92,7 +92,7 @@ const PIO_SM1_PROG: [u32; 7] = [
     0x6088u32,
     0xA001u32,
     0x2019u32,
-    0xA083u32,
+    0xA063u32,
 ];
 
 // ---------------------------------------------------------------------------

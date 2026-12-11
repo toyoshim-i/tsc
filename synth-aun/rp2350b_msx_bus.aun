@@ -74,24 +74,48 @@ const MSX_ROM_READ_VAL: u32 = 1u32 << 28u32; // /RESET=1, /RD=0, /MREQ=0
 // ---------------------------------------------------------------------------
 // PIO0 Programs for MSX Slot Bus (150 MHz)
 // ---------------------------------------------------------------------------
-// SM0 (addr 0..=2): Capture MSX bus on /SLTSL falling edge (GPIO 24)
-//   0: wait 0 gpio 24      -> 0x2018  (/SLTSL low)
-//   1: in pins, 29         -> 0x401D  (autopush A0..15, D0..7, /SLTSL, /MREQ, /RD, /WR, /RESET)
-//   2: wait 1 gpio 24      -> 0x2098  (/SLTSL high)
-const PIO_MSX_SM0_PROG: [u32; 3] = [
-    0x2018u32,
+// SM0 (addr 0..=12): Capture one MSX memory cycle per /RD or /WR strobe.
+// /SLTSL falls together with /MREQ, but Z80 /WR falls about one clock later,
+// so the capture point is the read/write strobe, not /SLTSL. OSR is used as a
+// scratch shifter (OUT_SHIFTDIR=right) to test GPIO 24..27; Y holds 0b11
+// ("both strobes idle") for the whole run.
+//   0: set y, 3            -> 0xE043  (runs once; wrap bottom is 1)
+//   1: mov osr, pins       -> 0xA0E0  (poll:)
+//   2: out null, 24        -> 0x6078
+//   3: out x, 2            -> 0x6022  (x = /SLTSL | /MREQ << 1)
+//   4: jmp x--, 1          -> 0x0041  (not selected memory cycle -> poll)
+//   5: out x, 2            -> 0x6022  (x = /RD | /WR << 1)
+//   6: jmp x!=y, 8         -> 0x00A8  (a strobe is low -> capture)
+//   7: jmp 1               -> 0x0001
+//   8: in pins, 29         -> 0x401D  (autopush A0..15, D0..7, /SLTSL, /MREQ, /RD, /WR, /RESET)
+//   9: mov osr, pins       -> 0xA0E0  (release:)
+//  10: out null, 26        -> 0x607A
+//  11: out x, 2            -> 0x6022
+//  12: jmp x!=y, 9         -> 0x00A9  (wait until /RD and /WR are both high)
+const PIO_MSX_SM0_PROG: [u32; 13] = [
+    0xE043u32,
+    0xA0E0u32,
+    0x6078u32,
+    0x6022u32,
+    0x0041u32,
+    0x6022u32,
+    0x00A8u32,
+    0x0001u32,
     0x401Du32,
-    0x2098u32,
+    0xA0E0u32,
+    0x607Au32,
+    0x6022u32,
+    0x00A9u32,
 ];
 
-// SM1 (addr 4..=10): Drive D0..D7 (GPIO 16..=23) while /RD (GPIO 26) is low, then Hi-Z
-//   4: pull block          -> 0x80A0
-//   5: mov x, osr          -> 0xA027
-//   6: mov osr, !null      -> 0xA0EB
-//   7: out pindirs, 8      -> 0x6088
-//   8: mov pins, x         -> 0xA001
-//   9: wait 1 gpio 26      -> 0x209A  (hold until /RD rises)
-//  10: mov pindirs, null   -> 0xA083  (return D0..D7 to Hi-Z)
+// SM1 (addr 16..=22): Drive D0..D7 (GPIO 16..=23) while /RD (GPIO 26) is low, then Hi-Z
+//  16: pull block          -> 0x80A0
+//  17: mov x, osr          -> 0xA027
+//  18: mov osr, !null      -> 0xA0EB
+//  19: out pindirs, 8      -> 0x6088
+//  20: mov pins, x         -> 0xA001
+//  21: wait 1 gpio 26      -> 0x209A  (hold until /RD rises)
+//  22: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z; RP2350 MOV dest 3)
 const PIO_MSX_SM1_PROG: [u32; 7] = [
     0x80A0u32,
     0xA027u32,
@@ -99,7 +123,7 @@ const PIO_MSX_SM1_PROG: [u32; 7] = [
     0x6088u32,
     0xA001u32,
     0x209Au32,
-    0xA083u32,
+    0xA063u32,
 ];
 
 // ---------------------------------------------------------------------------
@@ -125,24 +149,25 @@ pub fn init_msx_pio() {
 
     // Configure PIO0 SM0 & SM1
     PIO0_CTRL = 0u32;
-    for i in 0u32..3u32 {
+    for i in 0u32..13u32 {
         PIO0_INSTR_MEM[i] = PIO_MSX_SM0_PROG[i];
     }
     for i in 0u32..7u32 {
-        PIO0_INSTR_MEM[4u32 +% i] = PIO_MSX_SM1_PROG[i];
+        PIO0_INSTR_MEM[16u32 +% i] = PIO_MSX_SM1_PROG[i];
     }
 
     PIO0_SM0_CLKDIV = 0x0001_0000u32;
-    PIO0_SM0_EXECCTRL = (2u32 << 12u32) | (0u32 << 7u32);
-    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (29u32 << 20u32); // AUTOPUSH=1, PUSH_THRESH=29
+    PIO0_SM0_EXECCTRL = (12u32 << 12u32) | (1u32 << 7u32); // WRAP 1..=12
+    // AUTOPUSH=1, OUT_SHIFTDIR=right (OSR bit scan), PUSH_THRESH=29, IN_COUNT=32
+    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (1u32 << 19u32) | (29u32 << 20u32);
     PIO0_SM0_PINCTRL = 0u32; // IN_BASE = GPIO 0
-    PIO0_SM0_INSTR = 0x0000u32;
+    PIO0_SM0_INSTR = 0x0000u32; // jmp 0 (set y, 3)
 
     PIO0_SM1_CLKDIV = 0x0001_0000u32;
-    PIO0_SM1_EXECCTRL = (10u32 << 12u32) | (4u32 << 7u32);
+    PIO0_SM1_EXECCTRL = (22u32 << 12u32) | (16u32 << 7u32); // WRAP 16..=22
     PIO0_SM1_SHIFTCTRL = 0u32;
     PIO0_SM1_PINCTRL = (8u32 << 20u32) | (16u32 << 0u32); // OUT_COUNT=8, OUT_BASE=16
-    PIO0_SM1_INSTR = 0x0004u32;
+    PIO0_SM1_INSTR = 0x0010u32; // jmp 16
 
     PIO0_CTRL = 0x0000_0003u32;
 }
