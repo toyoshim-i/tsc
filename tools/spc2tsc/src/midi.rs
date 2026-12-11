@@ -438,6 +438,188 @@ pub fn build_merged_bank_and_midis(
     Ok((patch_set, smfs, log_lines))
 }
 
+/// Partition `songs` into the fewest shared banks such that every bank fits strictly within
+/// TSC-16 hardware limits (<= 64 patches, <= 240 samples, <= 256 KiB PCM) without dropping
+/// any waveforms or ADSR variants.
+///
+/// Uses greedy best-fit bin packing that assigns each song to the existing bank with the
+/// smallest marginal PCM byte increase (maximizing waveform sharing across songs).
+pub fn split_songs_into_banks(
+    songs: &[(&SpcTrace, &str)],
+    autopitch: bool,
+) -> Result<Vec<(Vec<usize>, PatchSet, Vec<Vec<u8>>, Vec<String>)>, String> {
+    const MAX_PCM_BYTES: usize = 262_144;
+    const MAX_SAMPLES: usize = 240;
+    const MAX_PATCHES: usize = 64;
+
+    if songs.is_empty() {
+        return Err("No traced SPC inputs provided".to_string());
+    }
+
+    type WaveKey = (Vec<u8>, bool, u32);
+    struct SongCost {
+        patches: Vec<MergedKey>,
+        waves: Vec<(WaveKey, usize)>, // (key, aligned byte len)
+    }
+
+    // 1. Decode each song's unique patches and waveforms once for fast bin-packing.
+    let mut costs: Vec<SongCost> = Vec::with_capacity(songs.len());
+    for (trace, _title) in songs {
+        let dir_base = (trace.dir_page as usize) << 8;
+        let mut seen_inst: std::collections::HashSet<InstKey> = std::collections::HashSet::new();
+        let mut seen_patch: std::collections::HashSet<MergedKey> = std::collections::HashSet::new();
+        let mut seen_wave: std::collections::HashSet<WaveKey> = std::collections::HashSet::new();
+        let mut patches = Vec::new();
+        let mut waves = Vec::new();
+
+        for ev in &trace.events {
+            let TraceEventKind::KeyOn { inst, .. } = ev.kind else {
+                continue;
+            };
+            let ikey = make_inst_key(inst, false);
+            if !seen_inst.insert(ikey) {
+                continue;
+            }
+            if inst.noise {
+                let (a1, a2) = if (inst.adsr1 & 0x80) != 0 {
+                    (inst.adsr1, inst.adsr2)
+                } else {
+                    (0, 0)
+                };
+                let mk = MergedKey::Full {
+                    pcm: Vec::new(),
+                    loop_enabled: true,
+                    loop_start: 0,
+                    adsr1: a1,
+                    adsr2: a2,
+                    noise: true,
+                };
+                if seen_patch.insert(mk.clone()) {
+                    patches.push(mk);
+                }
+                continue;
+            }
+
+            let entry_off = (dir_base + (inst.srcn as usize) * 4) & 0xFFFF;
+            let start_addr = u16::from_le_bytes([
+                trace.aram_final[entry_off],
+                trace.aram_final[(entry_off + 1) & 0xFFFF],
+            ]);
+            let loop_addr = u16::from_le_bytes([
+                trace.aram_final[(entry_off + 2) & 0xFFFF],
+                trace.aram_final[(entry_off + 3) & 0xFFFF],
+            ]);
+            let Some(brr) = decode_brr(&trace.aram_final, start_addr, loop_addr) else {
+                continue;
+            };
+            let mut pcm = Vec::with_capacity(brr.samples.len() * 2);
+            for &s in &brr.samples {
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+            // Align 16-bit PCM size to 2 bytes (matches PatchSet::pack()).
+            let aligned_len = (pcm.len() + 1) & !1;
+            let wk: WaveKey = (pcm.clone(), brr.loop_enabled, brr.loop_start);
+            if seen_wave.insert(wk.clone()) {
+                waves.push((wk, aligned_len));
+            }
+            let (a1, a2) = if (inst.adsr1 & 0x80) != 0 {
+                (inst.adsr1, inst.adsr2)
+            } else {
+                (0, 0)
+            };
+            let mk = MergedKey::Full {
+                pcm,
+                loop_enabled: brr.loop_enabled,
+                loop_start: brr.loop_start,
+                adsr1: a1,
+                adsr2: a2,
+                noise: false,
+            };
+            if seen_patch.insert(mk.clone()) {
+                patches.push(mk);
+            }
+        }
+        costs.push(SongCost { patches, waves });
+    }
+
+    // 2. Greedy best-fit bin packing (minimize marginal PCM growth per placement).
+    struct Bin {
+        song_indices: Vec<usize>,
+        patches: std::collections::HashSet<MergedKey>,
+        waves: std::collections::HashSet<WaveKey>,
+        pcm_bytes: usize,
+    }
+
+    let mut bins: Vec<Bin> = Vec::new();
+    for (idx, cost) in costs.iter().enumerate() {
+        let mut best_bin: Option<(usize, usize, usize)> = None; // (bin_idx, add_bytes, add_patches)
+        for (bi, bin) in bins.iter().enumerate() {
+            let add_patches = cost
+                .patches
+                .iter()
+                .filter(|p| !bin.patches.contains(*p))
+                .count();
+            if bin.patches.len() + add_patches > MAX_PATCHES {
+                continue;
+            }
+            let mut add_waves = 0usize;
+            let mut add_bytes = 0usize;
+            for (wk, sz) in &cost.waves {
+                if !bin.waves.contains(wk) {
+                    add_waves += 1;
+                    add_bytes += *sz;
+                }
+            }
+            if bin.waves.len() + add_waves > MAX_SAMPLES {
+                continue;
+            }
+            // Leave a tiny 64-byte alignment margin for PatchSet::pack().
+            if bin.pcm_bytes + add_bytes + 64 > MAX_PCM_BYTES {
+                continue;
+            }
+            let better = match best_bin {
+                None => true,
+                Some((_, best_b, best_p)) => (add_bytes, add_patches) < (best_b, best_p),
+            };
+            if better {
+                best_bin = Some((bi, add_bytes, add_patches));
+            }
+        }
+
+        let target_bi = if let Some((bi, _, _)) = best_bin {
+            bi
+        } else {
+            bins.push(Bin {
+                song_indices: Vec::new(),
+                patches: std::collections::HashSet::new(),
+                waves: std::collections::HashSet::new(),
+                pcm_bytes: 0,
+            });
+            bins.len() - 1
+        };
+
+        let bin = &mut bins[target_bi];
+        bin.song_indices.push(idx);
+        for p in &cost.patches {
+            bin.patches.insert(p.clone());
+        }
+        for (wk, sz) in &cost.waves {
+            if bin.waves.insert(wk.clone()) {
+                bin.pcm_bytes += *sz;
+            }
+        }
+    }
+
+    // 3. Build actual PatchSet + SMFs for each packed bin.
+    let mut results = Vec::with_capacity(bins.len());
+    for bin in bins {
+        let group: Vec<(&SpcTrace, &str)> = bin.song_indices.iter().map(|&i| songs[i]).collect();
+        let (set, smfs, logs) = build_merged_bank_and_midis(&group, autopitch)?;
+        results.push((bin.song_indices, set, smfs, logs));
+    }
+    Ok(results)
+}
+
 fn trace_to_smf(
     trace: &SpcTrace,
     title: &str,

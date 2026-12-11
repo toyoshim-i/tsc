@@ -322,12 +322,16 @@ pub(crate) fn build_patch_params(loop_enabled: bool, hint: Option<VoiceHint>) ->
             let sl = ((h.adsr2 >> 5) & 0x07) as usize; // 0..7 (7 = 8/8 full sustain)
             let sr = (h.adsr2 & 0x1F) as usize; // 0..31 (0 = infinite sustain)
 
-            // Attack: 64 linear steps of +32 out of 2047 (ar=15 is instant)
-            let atk = if ar == 15 {
-                0
+            // Attack: S-DSP ramps linearly in amplitude (64 steps of +32 / 2047), which
+            // reaches -14 dB by 20% and -6 dB by 50% of the attack duration. Because TSC-16's
+            // EG0 ramps linearly in dB (-96..0 dB), starting from level 0 wastes 75% of the
+            // attack time climbing out of silence. Start non-instant attacks at level 88
+            // (-30 dB, click-free) with 0.65x duration to match S-DSP's perceived swell.
+            let (atk, atk_start_lvl) = if ar == 15 {
+                (0u8, 0i8)
             } else {
                 let secs = 64.0 * (SDSP_RATE_PERIOD[ar * 2 + 1] as f64) / (SDSP_NATIVE_RATE as f64);
-                secs_to_egt(secs)
+                (secs_to_egt(secs * 0.65), 88i8)
             };
 
             // Sustain level: linear (sl+1)/8 mapped to TSC-16's 96 dB (16 halvings) EG0 scale
@@ -360,7 +364,7 @@ pub(crate) fn build_patch_params(loop_enabled: bool, hint: Option<VoiceHint>) ->
             let rel = 25u8;
 
             params.eg_time[0] = [0, atk, dec, sus_decay_t, rel];
-            params.eg_level[0] = [0, 127, sus_lvl, sus_end_lvl, 0];
+            params.eg_level[0] = [atk_start_lvl, 127, sus_lvl, sus_end_lvl, 0];
             return params;
         }
     }
@@ -751,12 +755,13 @@ fn merge_spcs(spcs: Vec<ExtractedSpc>) -> (PatchSet, Vec<String>) {
 
 fn print_usage() {
     eprintln!(
-        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--bnk output.bnk] [--midi output.mid | --midi-dir dir] [--duration secs] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
+        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--bnk output.bnk] [--midi output.mid | --midi-dir dir | --split-banks dir] [--duration secs] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
          \n\
          Multiple inputs are merged into one bank with identical waveforms de-duplicated.\n\
          --bnk, -b <out.bnk>   also export M-VAVE FM-1 TSC16.BNK binary image\n\
          --midi, -m <out.mid>  trace SPC700 playback and emit paired SMF (.mid) + .tscbank\n\
          --midi-dir <dir>      trace multiple SPCs into ONE shared bank + <dir>/<name>.mid per song\n\
+         --split-banks <dir>   auto-pack SPCs into minimal non-overflow banks (<dir>/bank01/TSC16.BNK + .mid)\n\
          --duration, -d <sec>  trace duration in seconds (default: ID666 tag or 120s)\n\
          --contiguous-dir      only accept directory entries laid out back-to-back from SRCN 0\n\
          \x20                     (rejects stale pointers left by previously loaded songs)"
@@ -775,6 +780,7 @@ fn main() {
     let mut bnk_output: Option<PathBuf> = None;
     let mut midi_output: Option<PathBuf> = None;
     let mut midi_dir: Option<PathBuf> = None;
+    let mut split_banks_dir: Option<PathBuf> = None;
     let mut duration_secs: Option<f64> = None;
     let mut patches_dir: Option<PathBuf> = None;
     let mut autopitch = true;
@@ -805,6 +811,12 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     midi_dir = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--split-banks" => {
+                i += 1;
+                if i < args.len() {
+                    split_banks_dir = Some(PathBuf::from(&args[i]));
                 }
             }
             "-d" | "--duration" => {
@@ -846,6 +858,106 @@ fn main() {
     if inputs.is_empty() {
         print_usage();
         std::process::exit(1);
+    }
+
+    if let Some(root_dir) = split_banks_dir {
+        let mut traced: Vec<(trace::SpcTrace, String, String)> = Vec::with_capacity(inputs.len());
+        for in_path in &inputs {
+            let stem = in_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("spc")
+                .to_string();
+            let bytes = match fs::read(in_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed to read {}: {e}", in_path.display());
+                    std::process::exit(1);
+                }
+            };
+            if bytes.len() < SPC_MIN_SIZE || !bytes.starts_with(SPC_HEADER_MAGIC) {
+                eprintln!("Invalid SPC file: {}", in_path.display());
+                std::process::exit(1);
+            }
+            let song_title = read_ascii_trimmed(&bytes[0x2E..0x4E]);
+            let title = if !song_title.is_empty() {
+                song_title
+            } else {
+                stem.clone()
+            };
+            let dur = duration_secs
+                .or_else(|| trace::parse_id666_duration_secs(&bytes).map(|s| s as f64))
+                .unwrap_or(120.0);
+            let spc_trace = match trace::trace_spc(&bytes, dur) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("Trace error in {}: {e}", in_path.display());
+                    std::process::exit(1);
+                }
+            };
+            traced.push((spc_trace, title, stem));
+        }
+
+        let song_refs: Vec<(&trace::SpcTrace, &str)> = traced
+            .iter()
+            .map(|(tr, title, _)| (tr, title.as_str()))
+            .collect();
+        let banks = match midi::split_songs_into_banks(&song_refs, autopitch) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Bank split error: {e}");
+                std::process::exit(1);
+            }
+        };
+
+        println!(
+            "Packed {} SPC songs into {} non-overflow banks under {}:",
+            traced.len(),
+            banks.len(),
+            root_dir.display()
+        );
+        for (bi, (indices, set, smfs, _logs)) in banks.into_iter().enumerate() {
+            let bank_name = format!("bank{:02}", bi + 1);
+            let bdir = root_dir.join(&bank_name);
+            if let Err(e) = fs::create_dir_all(&bdir) {
+                eprintln!("Failed to create {}: {e}", bdir.display());
+                std::process::exit(1);
+            }
+            let packed = set.pack();
+            let (bnk_bytes, _) = set.to_fm1_bnk_bytes();
+            let bnk_path = bdir.join("TSC16.BNK");
+            let tscbank_path = bdir.join(format!("{bank_name}.tscbank"));
+            if let Err(e) = fs::write(&bnk_path, &bnk_bytes) {
+                eprintln!("Failed to write {}: {e}", bnk_path.display());
+                std::process::exit(1);
+            }
+            let json = serde_json::to_string_pretty(&set).expect("serialize PatchSet");
+            if let Err(e) = fs::write(&tscbank_path, json) {
+                eprintln!("Failed to write {}: {e}", tscbank_path.display());
+                std::process::exit(1);
+            }
+            let mut stems = Vec::with_capacity(indices.len());
+            for (song_idx, smf) in indices.into_iter().zip(smfs) {
+                let stem = &traced[song_idx].2;
+                let mid_path = bdir.join(format!("{stem}.mid"));
+                if let Err(e) = fs::write(&mid_path, &smf) {
+                    eprintln!("Failed to write {}: {e}", mid_path.display());
+                    std::process::exit(1);
+                }
+                stems.push(stem.as_str());
+            }
+            println!(
+                "  {bank_name}: {:>2} songs | {:>5.1}/256.0 KB PCM | {:>2}/240 smpl | {:>2}/64 patches{}{} | {}",
+                stems.len(),
+                packed.used_pcm_bytes as f32 / 1024.0,
+                packed.used_samples,
+                packed.used_patches,
+                if packed.overflow_pcm { " [PCM OVF]" } else { "" },
+                if packed.overflow_samples { " [SMPL OVF]" } else { "" },
+                stems.join(", ")
+            );
+        }
+        return;
     }
 
     let out_path = output.unwrap_or_else(|| inputs[0].with_extension("tscbank"));
