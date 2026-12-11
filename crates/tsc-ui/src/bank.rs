@@ -915,6 +915,137 @@ impl PatchSet {
             overflow_patches,
         }
     }
+
+    /// Exports this `PatchSet` as a packed M-VAVE FM-1 `TSC16.BNK` binary image
+    /// matching `fm1/tsc16/tsc_bank.h` (`TSCB` v1 format, max 272,384 bytes).
+    pub fn to_fm1_bnk_bytes(&self) -> (Vec<u8>, PackedBank) {
+        const META_OFF: usize = 0x0040;
+        const PTBL_OFF: usize = 0x0440;
+        const STBL_OFF: usize = 0x1480;
+        const PCM_OFF: usize = 0x2480;
+        const MAX_PCM: usize = 262_144;
+
+        let packed = self.pack();
+        let pcm_len = packed.used_pcm_bytes.min(MAX_PCM);
+        let raw_len = PCM_OFF + pcm_len;
+        // Pad to 512-byte FAT12 sector boundary
+        let total_len = (raw_len + 511) & !511;
+        let mut out = vec![0u8; total_len];
+
+        // Track which hardware patch slots (0..64) are occupied by carriers or modulators
+        let mut used_slot = [false; PATCH_COUNT];
+        for (i, slot) in self.patches.iter().take(PATCH_COUNT).enumerate() {
+            if slot.is_some() {
+                used_slot[i] = true;
+            }
+        }
+
+        // Default init sine patch bytes for empty slots
+        let default_hw = PatchParams::default().to_chip_patch(240).to_bytes();
+
+        // Populate 64 x 16 B Patch Meta and 64 x 65 B Hardware Patch Table
+        for i in 0..PATCH_COUNT {
+            let meta_off = META_OFF + i * 16;
+            let p_off = PTBL_OFF + i * PATCH_SIZE;
+
+            if let Some(Some(patch)) = self.patches.get(i) {
+                // Name: up to 11 ASCII bytes + NUL
+                let name_bytes: Vec<u8> = patch
+                    .name
+                    .bytes()
+                    .map(|b| if (0x20..=0x7E).contains(&b) { b } else { b' ' })
+                    .take(11)
+                    .collect();
+                out[meta_off..meta_off + name_bytes.len()].copy_from_slice(&name_bytes);
+
+                // Carrier hardware patch at bank_patches[i]
+                if let Some(hw_c) = packed.slot_carrier_hw[i] {
+                    let src = (hw_c as usize) * PATCH_SIZE;
+                    out[p_off..p_off + PATCH_SIZE]
+                        .copy_from_slice(&packed.patch_table[src..src + PATCH_SIZE]);
+                } else {
+                    out[p_off..p_off + PATCH_SIZE].copy_from_slice(&default_hw);
+                }
+
+                let smp = out[p_off];
+                let flags: u8 = if smp == NOISE_SAMPLE {
+                    0x08
+                } else if smp >= BUILTIN_SAMPLE_START {
+                    0x01
+                } else {
+                    0x02
+                };
+
+                // Optional FM modulator
+                let mut fm_link = 0u8;
+                let mut fm_ratio = 0i8;
+                let mut mod_slot = ((i + 32) & 63) as u8;
+                if let (Some(fm_mod), Some(hw_m)) = (&patch.fm_mod, packed.slot_mod_hw[i]) {
+                    // Allocate a free slot for modulator (prefer (i + 32) & 63, else scan 63..=0)
+                    let pref = (i + 32) & 63;
+                    let chosen = if !used_slot[pref] {
+                        Some(pref)
+                    } else {
+                        (0..PATCH_COUNT).rev().find(|&s| !used_slot[s])
+                    };
+                    if let Some(ms) = chosen {
+                        used_slot[ms] = true;
+                        mod_slot = ms as u8;
+                        fm_link = 1;
+                        fm_ratio = ((fm_mod.pitch_offset as f32) / 256.0)
+                            .round()
+                            .clamp(-128.0, 127.0) as i8;
+                        let src = (hw_m as usize) * PATCH_SIZE;
+                        let dst = PTBL_OFF + ms * PATCH_SIZE;
+                        out[dst..dst + PATCH_SIZE]
+                            .copy_from_slice(&packed.patch_table[src..src + PATCH_SIZE]);
+                    }
+                }
+
+                out[meta_off + 12] = fm_link;
+                out[meta_off + 13] = fm_ratio as u8;
+                out[meta_off + 14] = mod_slot;
+                out[meta_off + 15] = flags;
+            } else {
+                // Empty slot: only fill default patch if not later claimed as a modulator
+                let name = b"---";
+                out[meta_off..meta_off + name.len()].copy_from_slice(name);
+                out[meta_off + 14] = ((i + 32) & 63) as u8;
+                out[meta_off + 15] = 0x01;
+                if !used_slot[i] {
+                    out[p_off..p_off + PATCH_SIZE].copy_from_slice(&default_hw);
+                }
+            }
+        }
+
+        // Sample Table (4096 B)
+        out[STBL_OFF..STBL_OFF + SAMPLE_TABLE_SIZE].copy_from_slice(&packed.sample_table);
+
+        // Packed User PCM Data
+        out[PCM_OFF..PCM_OFF + pcm_len].copy_from_slice(&packed.pcm[..pcm_len]);
+
+        // Header (64 B)
+        out[0..4].copy_from_slice(b"TSCB");
+        out[4..8].copy_from_slice(&1u32.to_le_bytes());
+        out[8..12].copy_from_slice(&(pcm_len as u32).to_le_bytes());
+        out[12] = self.rev_level;
+        out[13] = self.rev_time;
+        out[14] = self.rev_damp;
+        out[15] = self.rev_predly;
+
+        // CRC32 over payload (0x0040..raw_len)
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in &out[META_OFF..raw_len] {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+        crc = !crc;
+        out[60..64].copy_from_slice(&crc.to_le_bytes());
+
+        (out, packed)
+    }
 }
 
 /// Metadata for a packed sample inside the 256 KB chip SRAM.
