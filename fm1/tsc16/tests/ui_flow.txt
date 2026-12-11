@@ -17,32 +17,42 @@ shot sim_01_home.png
 key 7 up
 wait 30
 
-# Enter EDIT -> OSC, tweak K1 (dirties Edit Buffer), then switch to FILTER and FM LINK
+# Enter EDIT -> OSC(CAR), tweak K2 (dirties Edit Buffer), then cycle CAR -> MOD -> FILTER -> FM via SELECT (upper knob)
 tap EDIT
 wait 30
 expect page 1
+expect mod 0
 turn K2 2
 wait 30
 expect dirty 1
 shot sim_02_edit_osc.png
 
-turn ALGO 1
+turn SELECT 1
+wait 30
+expect mod 1
+
+turn SELECT 1
 wait 30
 shot sim_03_edit_filt.png
 
-turn ALGO 1
+turn SELECT 1
 wait 30
-# Toggle CAR -> MOD via K2 [TARGET]
-turn K2 1
-wait 30
+# Already on FM LINK with mod=1 (Cyan=CAR, Amber=MOD)
 expect mod 1
 shot sim_04_edit_fm_mod.png
 
-# Enter ENV (now editing MOD EG1 in Amber!)
+# Enter ENV (now editing MOD EG1 in Amber!), test reverse wrap across CAR/MOD boundary
 tap ENV
 wait 30
 expect page 2
+expect mod 1
 shot sim_05_env_mod.png
+turn SELECT -1
+wait 30
+expect mod 0
+turn SELECT 1
+wait 30
+expect mod 1
 
 # Switch preset -> Edit Buffer automatically reverts (dirty -> 0)!
 turn PRESET 1
@@ -59,11 +69,11 @@ shot sim_06_fx.png
 tap GLO
 wait 30
 expect page 6
-turn ALGO 2
+turn SELECT 2
 wait 30
 shot sim_07_usb.png
 
-turn ALGO 1
+turn SELECT 1
 wait 30
 shot sim_08_help.png
 

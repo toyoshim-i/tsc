@@ -273,32 +273,55 @@ static void ui_render_home(void)
     cv_text(114, 37, &FONT_T, b, C_GRAY);
     if (g_bank.dirty) cv_text(168, 37, &FONT_T, "UNSAVED", C_AMBER);
 
-    /* Top edge of scope box */
+    /* Precompute auto-gain & zero-cross trigger across 64px-tall scope (y = 58..121 virtual) */
+    int trig = 0;
+    int32_t peak = 0;
+    for (int i = 0; i < 256; i++) {
+        int32_t a = scope_buf[i] < 0 ? -(int32_t)scope_buf[i] : (int32_t)scope_buf[i];
+        if (a > peak) peak = a;
+    }
+    for (int i = 1; i < 64; i++) {
+        if (scope_buf[i - 1] <= 0 && scope_buf[i] > 0) { trig = i; break; }
+    }
+    int32_t scale = (peak > 256) ? peak : 256;
+
+    /* Top edge of scope box (virtual y = 58..73 -> top strip y = 58..73) */
     cv_rect(10, 58, 220, 16, C_PANEL);
     cv_rect(10, 58, 220, 1, C_LINE);
     cv_rect(10, 58, 1, 16, C_LINE);
     cv_rect(229, 58, 1, 16, C_LINE);
+    if (peak >= 32) {
+        int32_t px0 = 12, py0 = 90;
+        for (int i = 0; i < 216; i++) {
+            int idx = trig + i;
+            if (idx >= 256) idx = 255;
+            int32_t py = 90 - ((int32_t)scope_buf[idx] * 28) / scale;
+            py = clamp(py, 60, 119);
+            if (i > 0 && (py0 < 74 || py < 74)) cv_line(px0, py0, 12 + i, py, C_HI);
+            px0 = 12 + i; py0 = py;
+        }
+    }
     cv_blit(0, 28);
 
-    /* Bottom strip (y = 102..175, h = 74): Live Oscilloscope (zero-cross triggered, 6x gain) */
+    /* Bottom strip (y = 102..175, h = 74): Live Oscilloscope lower 48px (virtual y = 74..121) */
     cv_begin(240, 74, C_BG_DARK);
     cv_rect(10, 0, 220, 48, C_PANEL);
     cv_rect(10, 47, 220, 1, C_LINE);
     cv_rect(10, 0, 1, 48, C_LINE);
     cv_rect(229, 0, 1, 48, C_LINE);
-    cv_rect(11, 24, 218, 1, C_LINE);
-    int trig = 0;
-    for (int i = 1; i < 64; i++) {
-        if (scope_buf[i - 1] <= 0 && scope_buf[i] > 0) { trig = i; break; }
-    }
-    int32_t px0 = 12, py0 = 24;
-    for (int i = 0; i < 216; i++) {
-        int idx = trig + i;
-        if (idx >= 256) idx = 255;
-        int32_t py = 24 - ((int32_t)scope_buf[idx] * 22) / 5460; /* ~6x gain so 1-voice shows clearly */
-        py = clamp(py, 2, 45);
-        if (i > 0) cv_line(px0, py0, 12 + i, py, C_HI);
-        px0 = 12 + i; py0 = py;
+    cv_rect(11, 16, 218, 1, C_LINE); /* center line at virtual y = 90 -> 90 - 74 = 16 */
+    if (peak >= 32) {
+        int32_t px0 = 12, py0 = 16;
+        for (int i = 0; i < 216; i++) {
+            int idx = trig + i;
+            if (idx >= 256) idx = 255;
+            int32_t py = 16 - ((int32_t)scope_buf[idx] * 28) / scale;
+            py = clamp(py, -14, 45);
+            if (i > 0 && (py0 >= 0 || py >= 0)) cv_line(px0, py0, 12 + i, py, C_HI);
+            px0 = 12 + i; py0 = py;
+        }
+    } else {
+        cv_rect(12, 16, 216, 1, C_HI);
     }
     if (g_ui.last_note > 0u) {
         fmt_note(b, g_ui.last_note);
@@ -324,7 +347,7 @@ static void ui_render_home(void)
         k[2].label = ""; k[3].label = "";
     }
     k[g_ui.last_knob & 3u].active = 1;
-    ui_draw_knobs(k, "SEL:", TABS, 2, g_ui.bank_home, C_HI);
+    ui_draw_knobs(k, "ALGO:", TABS, 2, g_ui.bank_home, C_HI);
 }
 
 static void ui_render_edit(void)
@@ -332,44 +355,185 @@ static void ui_render_edit(void)
     char sc[8], b[24];
     uint16_t acc = ui_edit_accent();
     int op = ui_op_mode();
+    int fm = g_bank.meta[g_bank.cur_slot].fm_link ? 1 : 0;
     uint8_t *p = tsc_active_patch_buf();
     ui_patch_scope(sc);
     ui_draw_header(sc, "EDIT", op ? NULL : g_bank.meta[g_bank.cur_slot].name, acc, op);
 
     static const char *const STABS[3] = {"OSC", "FILTER", "FM"};
+    static const char *const STABS_FM[4] = {"CAR", "MOD", "FILT", "FM"};
+    const char *const *etabs = fm ? STABS_FM : STABS;
+    int n_etabs = fm ? 4 : 3;
+    int cur_etab = fm ? (g_ui.sub_edit == 0u ? (g_bank.edit_mod ? 1 : 0) : ((int)g_ui.sub_edit + 1)) : (int)g_ui.sub_edit;
     ui_knob_t k[4];
     tsc_zero(k, sizeof k);
 
     if (g_ui.sub_edit == 0u) {
-        /* 1/3 OSC & PORTA */
-        cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 3, 0, acc);
-        cv_rect(8, 28, 152, 46, C_PANEL);
-        cv_box(8, 28, 152, 46, op == 2 ? C_AMBER : C_LINE);
-        cv_rect(9, 51, 150, 1, C_LINE);
-        int32_t px0 = 12, py0 = 51;
-        for (int i = 0; i < 144; i++) {
-            float ph = (float)i / 144.0f * 12.56637f;
-            float v = (p[0] == 241u) ? (fm_sinf(ph) > 0.0f ? fm_sinf(ph) : 0.0f) :
-                      (p[0] == 251u) ? (1.0f - 2.0f * ((float)(i % 72) / 72.0f)) :
-                      (p[0] == 247u || p[0] == 248u) ? ((i % 72) < 36 ? 0.9f : -0.9f) : fm_sinf(ph);
-            int32_t py = 51 - (int32_t)(v * 18.0f);
-            if (i > 0) cv_line(px0, py0, 12 + i, py, acc);
-            px0 = 12 + i; py0 = py;
+        /* 1/3 OSC & PORTA — full 84px tall waveform across both strips (virtual y = 28..112) */
+        static const char *const ROM_NAMES[16] = {
+            "SINE", "HALF SIN", "ABS SIN", "QTR SIN",
+            "ALT SIN", "CAMEL", "LOG SAW", "SQR 50%",
+            "PLS 25%", "PLS 12%", "TRI", "SAW",
+            "NES TRI", "PLS 6%", "METAL NS", "NOISE"
+        };
+        const char *wname = (p[0] >= 240u) ? ROM_NAMES[p[0] - 240u] : "USER PCM";
+        const char *wfmt  = (p[0] >= 240u && p[0] <= 246u) ? "16B LOOP" :
+                            (p[0] >= 247u && p[0] <= 254u) ? "8B LOOP" :
+                            (p[0] == 255u) ? "LFSR" : "EMPTY";
+        char wlen_buf[16];
+        const char *wlen  = (p[0] >= 240u && p[0] <= 246u) ? "1024 SMP" :
+                            (p[0] == 252u) ? "32 SMP" :
+                            (p[0] == 254u) ? "256 SMP" :
+                            (p[0] >= 247u && p[0] <= 253u) ? "64 SMP" : "0 SMP";
+        /* Inspect Flash Sample Table for real user PCM metadata & waveform */
+        const uint8_t *fl_base = (p[0] < 240u && msc_load_status == 1u && g_bank.pcm_used_bytes > 0u)
+                                 ? plat_data(TSC_BANK_FLASH) : NULL;
+        uint32_t pcm_start = 0u, pcm_lstart = 0u, pcm_lend = 0u, pcm_nsmp = 0u;
+        uint8_t pcm_flags = 0u, pcm_valid = 0u;
+        if (fl_base) {
+            const uint8_t *se = fl_base + TSC_STBL_OFF + (uint32_t)p[0] * 16u;
+            pcm_start  = (uint32_t)se[0] | ((uint32_t)se[1] << 8) | ((uint32_t)se[2] << 16) | ((uint32_t)se[3] << 24);
+            pcm_lstart = (uint32_t)se[4] | ((uint32_t)se[5] << 8) | ((uint32_t)se[6] << 16) | ((uint32_t)se[7] << 24);
+            pcm_lend   = (uint32_t)se[8] | ((uint32_t)se[9] << 8) | ((uint32_t)se[10] << 16) | ((uint32_t)se[11] << 24);
+            pcm_flags  = se[15];
+            if (pcm_lend > pcm_start && pcm_lend <= g_bank.pcm_used_bytes) {
+                uint32_t is16 = (pcm_flags & 4u) ? 1u : 0u;
+                pcm_nsmp = (pcm_lend - pcm_start) >> is16;
+                if (pcm_nsmp > 0u) {
+                    pcm_valid = 1u;
+                    wfmt = is16 ? ((pcm_flags & 2u) ? "16B P-P" : (pcm_flags & 1u) ? "16B LOOP" : "16B 1SHT")
+                                : ((pcm_flags & 2u) ? "8B P-P"  : (pcm_flags & 1u) ? "8B LOOP"  : "8B 1SHT");
+                    fmt_u(wlen_buf, pcm_nsmp);
+                    fmt_cat(wlen_buf, " SMP");
+                    wlen = wlen_buf;
+                }
+            }
         }
-        cv_text(168, 28, &FONT_T, op == 2 ? "MOD WAVE" : "CAR WAVE", acc);
-        b[0] = '#'; fmt_u(b + 1, p[0]);
-        cv_text(168, 40, &FONT_B, b, C_WHITE);
-        cv_text(168, 58, &FONT_T, p[0] >= 240u ? (p[0] == 255u ? "NOISE" : "ROM WAVE") : "USER PCM", C_GREEN);
-        cv_blit(0, 28);
-
-        cv_begin(240, 74, C_BG_DARK);
-        cv_rect(8, 44, 224, 22, C_PANEL);
-        b[0] = 0; fmt_cat(b, "PORTA: ");
-        char pb[8]; fmt_u(pb, p[9]); fmt_cat(b, p[9] ? pb : "OFF");
-        cv_text(14, 48, &FONT_XS, b, C_GRAY);
-        cv_text(112, 48, &FONT_XS, (p[10] & 1u) ? "MODE: LEGATO" : "MODE: ALWAYS", C_GRAY);
-        cv_blit(0, 102);
+        for (int strip = 0; strip < 2; strip++) {
+            int32_t y_ofs = strip * 74;
+            cv_begin(240, 74, C_BG_DARK);
+            if (strip == 0) {
+                ui_draw_subtabs("SEL:", etabs, n_etabs, cur_etab, acc);
+                cv_rect(8, 28, 152, 46, C_PANEL);
+                cv_rect(8, 28, 152, 1, op == 2 ? C_AMBER : C_LINE);
+                cv_rect(8, 28, 1, 46, op == 2 ? C_AMBER : C_LINE);
+                cv_rect(159, 28, 1, 46, op == 2 ? C_AMBER : C_LINE);
+                cv_rect(9, 70, 150, 1, C_LINE); /* center line virtual y = 70 */
+                cv_text(166, 28, &FONT_T, op == 2 ? "MOD WAVE" : "CAR WAVE", acc);
+                b[0] = 0; fmt_cat(b, p[0] >= 240u ? "ROM #" : "PCM #");
+                char nb[6]; fmt_u(nb, p[0]); fmt_cat(b, nb);
+                cv_text(166, 40, &FONT_B, b, C_WHITE);
+                cv_text(166, 58, &FONT_T, "NAME", C_DIM);
+            } else {
+                cv_rect(8, 0, 152, 38, C_PANEL);
+                cv_rect(8, 37, 152, 1, op == 2 ? C_AMBER : C_LINE);
+                cv_rect(8, 0, 1, 38, op == 2 ? C_AMBER : C_LINE);
+                cv_rect(159, 0, 1, 38, op == 2 ? C_AMBER : C_LINE);
+                cv_text(166, 0, &FONT_XS, wname, acc);
+                cv_text(166, 16, &FONT_T, wfmt, C_GREEN);
+                cv_text(166, 27, &FONT_T, wlen, C_GRAY);
+                cv_rect(8, 44, 224, 22, C_PANEL);
+                if (op == 2) {
+                    cv_text(14, 48, &FONT_XS, "FM LINK: MOD -> CARRIER", C_AMBER);
+                } else {
+                    b[0] = 0; fmt_cat(b, "PORTA: ");
+                    char pb[8]; fmt_u(pb, p[9]); fmt_cat(b, p[9] ? pb : "OFF");
+                    cv_text(14, 48, &FONT_XS, b, C_GRAY);
+                    cv_text(112, 48, &FONT_XS, (p[10] & 1u) ? "MODE: LEGATO" : "MODE: ALWAYS", C_GRAY);
+                }
+            }
+            if (p[0] < 240u) {
+                if (pcm_valid) {
+                    const uint8_t *pcm_data = fl_base + TSC_PCM_OFF + pcm_start;
+                    uint32_t is16 = (pcm_flags & 4u) ? 1u : 0u;
+                    int32_t prev_my = 70;
+                    for (int i = 0; i < 144; i++) {
+                        uint32_t s0 = ((uint32_t)i * pcm_nsmp) / 144u;
+                        uint32_t s1 = ((uint32_t)(i + 1) * pcm_nsmp) / 144u;
+                        if (s1 <= s0) s1 = s0 + 1u;
+                        if (s1 > pcm_nsmp) s1 = pcm_nsmp;
+                        uint32_t span = s1 - s0;
+                        uint32_t step = (span > 48u) ? (span / 48u) : 1u;
+                        int32_t smin = 32767, smax = -32768;
+                        for (uint32_t s = s0; s < s1; s += step) {
+                            int32_t sv;
+                            if (is16) {
+                                uint32_t bo = s << 1;
+                                sv = (int16_t)((uint16_t)pcm_data[bo] | ((uint16_t)pcm_data[bo + 1u] << 8));
+                            } else {
+                                sv = ((int32_t)(int8_t)pcm_data[s]) << 8;
+                            }
+                            if (sv < smin) smin = sv;
+                            if (sv > smax) smax = sv;
+                        }
+                        int32_t y_hi = clamp(70 - (smax * 36) / 32768, 32, 108);
+                        int32_t y_lo = clamp(70 - (smin * 36) / 32768, 32, 108);
+                        int32_t mid_y = (y_hi + y_lo) >> 1;
+                        if (y_lo > y_hi) {
+                            cv_line(12 + i, y_hi - y_ofs, 12 + i, y_lo - y_ofs, acc);
+                        } else if (i > 0) {
+                            cv_line(11 + i, prev_my - y_ofs, 12 + i, mid_y - y_ofs, acc);
+                        }
+                        prev_my = mid_y;
+                    }
+                    /* Draw loop-start marker if loop is enabled */
+                    if ((pcm_flags & 1u) && pcm_lstart >= pcm_start && pcm_lstart < pcm_lend) {
+                        uint32_t ls_smp = (pcm_lstart - pcm_start) >> is16;
+                        int32_t lx = 12 + (int32_t)((ls_smp * 144u) / pcm_nsmp);
+                        for (int32_t dy = 31; dy < 108; dy += 5)
+                            cv_rect(lx, dy - y_ofs, 1, 3, C_AMBER);
+                    }
+                } else if (strip == 0) {
+                    cv_text(44, 56, &FONT_T, "NO PCM DATA", C_DIM);
+                }
+            } else {
+                uint32_t rng = 0xACE11234u;
+                int32_t px0 = 12, py0 = 70;
+                for (int i = 0; i < 144; i++) {
+                    int cyc_i = i % 72;
+                    float t = (float)cyc_i / 72.0f;
+                    float ph = t * 6.2831853f;
+                    float v = 0.0f;
+                    switch (p[0]) {
+                    case 240u: v = fm_sinf(ph); break;
+                    case 241u: v = (cyc_i < 36) ? fm_sinf(ph) : 0.0f; break;
+                    case 242u: v = (cyc_i < 36) ? fm_sinf(ph) : -fm_sinf(ph); break;
+                    case 243u: v = ((cyc_i % 36) < 18) ? fm_sinf((float)(cyc_i % 36) / 72.0f * 6.2831853f) : 0.0f; break;
+                    case 244u: v = (cyc_i < 36) ? fm_sinf(ph * 2.0f) : 0.0f; break;
+                    case 245u: v = (cyc_i < 36) ? (fm_sinf(ph * 2.0f) >= 0.0f ? fm_sinf(ph * 2.0f) : -fm_sinf(ph * 2.0f)) : 0.0f; break;
+                    case 246u: {
+                        float u = (cyc_i < 36) ? (1.0f - t * 2.0f) : (t * 2.0f - 1.0f);
+                        v = (cyc_i < 36) ? (u * u) : -(u * u);
+                        break;
+                    }
+                    case 247u: v = (cyc_i < 36) ? 0.9f : -0.9f; break;
+                    case 248u: v = (cyc_i < 18) ? 0.9f : -0.9f; break;
+                    case 249u: v = (cyc_i < 9)  ? 0.9f : -0.9f; break;
+                    case 250u: v = (cyc_i < 18) ? (t * 4.0f) : (cyc_i < 54) ? (2.0f - t * 4.0f) : (t * 4.0f - 4.0f); break;
+                    case 251u: v = t * 2.0f - 1.0f; break;
+                    case 252u: {
+                        int st = (cyc_i * 32) / 72;
+                        int lv = (st < 16) ? (15 - st) : (st - 16);
+                        v = ((float)lv - 7.5f) / 7.5f;
+                        break;
+                    }
+                    case 253u: v = (cyc_i < 5) ? 0.9f : -0.9f; break;
+                    case 254u:
+                    case 255u: {
+                        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                        if (p[0] == 254u && (i & 3) != 0) v = (float)(70 - py0) / 34.0f;
+                        else v = (float)((int32_t)(rng >> 24) - 128) / 128.0f;
+                        break;
+                    }
+                    default: break;
+                    }
+                    int32_t py = clamp(70 - (int32_t)(v * 34.0f), 32, 108);
+                    if (i > 0) cv_line(px0, py0 - y_ofs, 12 + i, py - y_ofs, acc);
+                    px0 = 12 + i; py0 = py;
+                }
+            }
+            cv_blit(0, strip == 0 ? 28 : 102);
+        }
 
         static const char *const BTABS[2] = {"MAIN", "PORTA"};
         if (g_ui.bank_osc == 0u) {
@@ -383,31 +547,75 @@ static void ui_render_edit(void)
             k[2].label = ""; k[3].label = "";
         }
         k[g_ui.last_knob & 3u].active = 1;
-        ui_draw_knobs(k, "SEL:", BTABS, 2, g_ui.bank_osc, acc);
+        ui_draw_knobs(k, "ALGO:", BTABS, 2, g_ui.bank_osc, acc);
     } else if (g_ui.sub_edit == 1u) {
         /* 2/3 FILTER */
         static const char *const MODES[5] = {"OFF", "LP", "BP", "HP", "NT"};
         uint16_t cut = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
-        cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 3, 1, acc);
-        for (int i = 0; i < 5; i++)
-            cv_pill(8 + i * 45, 26, 42, 15, &FONT_T, MODES[i], p[4] == (uint8_t)i ? C_AMBER : C_PANEL,
-                    p[4] == (uint8_t)i ? C_BLACK : C_GRAY);
-        cv_rect(8, 46, 224, 28, C_PANEL);
-        cv_rect(8, 46, 224, 1, C_LINE);
-        cv_blit(0, 28);
+        /* True 2nd-order SVF magnitude response curve across both strips (virtual y = 48..136)
+         * Passband = 86 (0 dB), Peak max = 50 (+15 dB), Floor = 134 (-24 dB). */
+        int32_t cx = 18 + ((int32_t)cut * 204) / 32767;
+        float q = 0.707f + ((float)p[6] / 127.0f) * 5.5f;
+        float inv_q = 1.0f / q;
+        uint8_t fm = p[4] % 5u;
 
-        cv_begin(240, 74, C_BG_DARK);
-        cv_rect(8, 0, 224, 66, C_PANEL);
-        cv_rect(8, 65, 224, 1, C_LINE);
-        int32_t cx = 12 + ((int32_t)cut * 212) / 32767;
-        cv_rect(cx, 1, 2, 64, acc);
-        cv_line(10, 24, cx, 24 - (int32_t)(p[6] / 7u), acc);
-        cv_line(cx, 24 - (int32_t)(p[6] / 7u), 228, p[4] == 1u ? 62 : 24, acc);
-        cv_text(14, 52, &FONT_T, "100", C_DIM);
-        cv_text(112, 52, &FONT_T, "1k", C_DIM);
-        cv_text(196, 52, &FONT_T, "10k", C_DIM);
-        cv_blit(0, 102);
+        for (int strip = 0; strip < 2; strip++) {
+            int32_t y_ofs = strip * 74;
+            cv_begin(240, 74, C_BG_DARK);
+            if (strip == 0) {
+                ui_draw_subtabs("SEL:", etabs, n_etabs, cur_etab, acc);
+                for (int i = 0; i < 5; i++)
+                    cv_pill(8 + i * 45, 26, 42, 15, &FONT_T, MODES[i], fm == (uint8_t)i ? C_AMBER : C_PANEL,
+                            fm == (uint8_t)i ? C_BLACK : C_GRAY);
+                cv_rect(8, 46, 224, 28, C_PANEL);
+                cv_rect(8, 46, 224, 1, C_LINE);
+                cv_rect(cx, 48, 1, 26, C_LINE);
+            } else {
+                cv_rect(8, 0, 224, 66, C_PANEL);
+                cv_rect(8, 65, 224, 1, C_LINE);
+                cv_rect(cx, 0, 1, 64, C_LINE);
+                cv_rect(10, 86 - 74, 220, 1, C_LINE); /* 0 dB reference line */
+            }
+            if (fm == 0u) {
+                if (strip == 1) cv_line(12, 86 - 74, 228, 86 - 74, C_GRAY);
+            } else {
+                int32_t px0 = 12, py0 = 86;
+                for (int32_t x = 12; x <= 228; x += 2) {
+                    float oct = (float)(x - cx) / 28.0f;
+                    float r = fm_exp2f(oct);
+                    float r2 = r * r;
+                    float a = 1.0f - r2;
+                    float b_q = inv_q * r;
+                    float den2 = a * a + b_q * b_q;
+                    float num2 = (fm == 1u) ? 1.0f :
+                                 (fm == 2u) ? (b_q * b_q) :
+                                 (fm == 3u) ? (r2 * r2) : (a * a);
+                    float mag2 = num2 / (den2 + 1e-6f);
+                    /* Approximate log2(mag) for dB-like vertical axis */
+                    float py_f;
+                    if (mag2 <= 0.004f) {
+                        py_f = 134.0f;
+                    } else {
+                        /* Fast bit-level log2(mag2) */
+                        union { float f; uint32_t u; } u;
+                        u.f = mag2;
+                        float lg2 = (float)((int32_t)(u.u >> 23) - 127) +
+                                    (float)(u.u & 0x7FFFFFu) / 8388608.0f;
+                        /* 0 dB (lg2=0) -> y=86; +6 dB (lg2=2) -> -12px; -24 dB (lg2=-8) -> +48px */
+                        py_f = 86.0f - lg2 * 6.0f;
+                    }
+                    int32_t py = clamp((int32_t)py_f, 49, 134);
+                    if (x > 12) cv_line(px0, py0 - y_ofs, x, py - y_ofs, acc);
+                    px0 = x; py0 = py;
+                }
+            }
+            if (strip == 1) {
+                cv_text(14, 52, &FONT_T, "100", C_DIM);
+                cv_text(112, 52, &FONT_T, "1k", C_DIM);
+                cv_text(196, 52, &FONT_T, "10k", C_DIM);
+            }
+            cv_blit(0, strip == 0 ? 28 : 102);
+        }
 
         k[0].label = "MODE"; fmt_cat(k[0].val, MODES[p[4] % 5u]); k[0].pct = (p[4] * 100) / 4;
         k[1].label = "CUTOFF"; fmt_u(k[1].val, cut >> 8); k[1].pct = ((int32_t)cut * 100) / 32767;
@@ -416,32 +624,61 @@ static void ui_render_edit(void)
         k[g_ui.last_knob & 3u].active = 1;
         ui_draw_knobs(k, NULL, NULL, 0, 0, acc);
     } else {
-        /* 3/3 FM LINK */
+        /* 3/3 FM LINK — full-height MOD -> CAR diagram matching mockup */
+        static const char *const ROM_N[16] = {
+            "SINE", "HALF-SIN", "ABS-SIN", "QTR-SIN",
+            "ALT-SIN", "CAMEL", "LOG-SAW", "SQR 50%",
+            "PLS 25%", "PLS 12%", "TRI", "SAW",
+            "NES TRI", "PLS 6%", "METAL", "NOISE"
+        };
+        static const char *const FMODES[5] = {"OFF", "LP", "BP", "HP", "NT"};
         tsc_patch_meta_t *m = &g_bank.meta[g_bank.cur_slot];
+        const char *m_wn = (g_bank.mod[0] >= 240u) ? ROM_N[g_bank.mod[0] - 240u] : "USER PCM";
+        const char *c_wn = (g_bank.car[0] >= 240u) ? ROM_N[g_bank.car[0] - 240u] : "USER PCM";
+
         cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 3, 2, acc);
-        cv_rect(10, 30, 92, 42, C_CARD);
-        cv_box(10, 30, 92, 42, m->fm_link ? C_AMBER : C_LINE);
-        cv_pill(14, 34, 34, 13, &FONT_T, "MOD", m->fm_link ? C_AMBER : C_PANEL, m->fm_link ? C_BLACK : C_DIM);
-        cv_text(52, 35, &FONT_T, g_bank.edit_mod ? "EDIT" : "V n-1", g_bank.edit_mod ? C_AMBER : C_GRAY);
-        b[0] = '#'; fmt_u(b + 1, g_bank.mod[0]);
-        cv_text(14, 52, &FONT_B, b, m->fm_link ? C_WHITE : C_DIM);
+        ui_draw_subtabs("SEL:", etabs, n_etabs, cur_etab, acc);
+        /* Top half of MOD & CAR boxes (virtual y = 30..98) */
+        cv_rect(10, 30, 92, 44, C_CARD);
+        cv_rect(10, 30, 92, 1, m->fm_link ? C_AMBER : C_LINE);
+        cv_rect(10, 30, 1, 44, m->fm_link ? C_AMBER : C_LINE);
+        cv_rect(101, 30, 1, 44, m->fm_link ? C_AMBER : C_LINE);
+        cv_pill(14, 35, 34, 13, &FONT_T, "MOD", m->fm_link ? C_AMBER : C_PANEL, m->fm_link ? C_BLACK : C_DIM);
+        cv_text(52, 36, &FONT_T, g_bank.edit_mod ? "EDIT" : "V n-1", g_bank.edit_mod ? C_AMBER : C_GRAY);
+        cv_text(14, 54, &FONT_XS, m_wn, m->fm_link ? C_WHITE : C_DIM);
 
-        cv_rect(104, 50, 28, 2, m->fm_link ? C_AMBER : C_LINE);
-        cv_text(106, 36, &FONT_T, "PM", m->fm_link ? C_AMBER : C_DIM);
+        cv_rect(104, 62, 28, 2, m->fm_link ? C_AMBER : C_LINE);
+        cv_text(109, 48, &FONT_T, "PM", m->fm_link ? C_AMBER : C_DIM);
 
-        cv_rect(136, 30, 94, 42, C_CARD);
-        cv_box(136, 30, 94, 42, !g_bank.edit_mod ? C_HI : C_LINE);
-        cv_pill(140, 34, 34, 13, &FONT_T, "CAR", C_HI, C_BLACK);
-        cv_text(178, 35, &FONT_T, !g_bank.edit_mod ? "EDIT" : "V n", !g_bank.edit_mod ? C_HI : C_GRAY);
-        b[0] = '#'; fmt_u(b + 1, g_bank.car[0]);
-        cv_text(140, 52, &FONT_B, b, C_WHITE);
+        cv_rect(136, 30, 94, 44, C_CARD);
+        cv_rect(136, 30, 94, 1, !g_bank.edit_mod ? C_HI : C_LINE);
+        cv_rect(136, 30, 1, 44, !g_bank.edit_mod ? C_HI : C_LINE);
+        cv_rect(229, 30, 1, 44, !g_bank.edit_mod ? C_HI : C_LINE);
+        cv_pill(140, 35, 34, 13, &FONT_T, "CAR", C_HI, C_BLACK);
+        cv_text(178, 36, &FONT_T, !g_bank.edit_mod ? "EDIT" : "V n", !g_bank.edit_mod ? C_HI : C_GRAY);
+        cv_text(140, 54, &FONT_XS, c_wn, C_WHITE);
         cv_blit(0, 28);
 
         cv_begin(240, 74, C_BG_DARK);
+        /* Bottom half of MOD & CAR boxes (y = 0..24) */
+        cv_rect(10, 0, 92, 24, C_CARD);
+        cv_rect(10, 23, 92, 1, m->fm_link ? C_AMBER : C_LINE);
+        cv_rect(10, 0, 1, 24, m->fm_link ? C_AMBER : C_LINE);
+        cv_rect(101, 0, 1, 24, m->fm_link ? C_AMBER : C_LINE);
+        b[0] = 0; fmt_s(b, m->fm_ratio); fmt_cat(b, "st LVL ");
+        { char lb[6]; fmt_u(lb, g_bank.mod[1]); fmt_cat(b, lb); }
+        cv_text(14, 6, &FONT_T, b, m->fm_link ? C_AMBER : C_DIM);
+
+        cv_rect(136, 0, 94, 24, C_CARD);
+        cv_rect(136, 23, 94, 1, !g_bank.edit_mod ? C_HI : C_LINE);
+        cv_rect(136, 0, 1, 24, !g_bank.edit_mod ? C_HI : C_LINE);
+        cv_rect(229, 0, 1, 24, !g_bank.edit_mod ? C_HI : C_LINE);
+        b[0] = 0; fmt_cat(b, FMODES[g_bank.car[4] % 5u]); fmt_cat(b, " OUT");
+        cv_text(140, 6, &FONT_T, b, C_HI);
+
         cv_rect(10, 34, 220, 32, C_PANEL);
         cv_text(16, 38, &FONT_XS, m->fm_link ? "FM LINK ACTIVE (8 POLY)" : "FM LINK OFF (16 POLY)", C_WHITE);
-        cv_text(16, 52, &FONT_T, "K2 [TARGET] SWITCHES CAR / MOD", C_HI);
+        cv_text(16, 52, &FONT_T, "SEL CYCLES CAR/MOD | K2 TARGET", C_HI);
         cv_blit(0, 102);
 
         k[0].label = "FM LINK"; fmt_cat(k[0].val, m->fm_link ? "ON" : "OFF"); k[0].pct = m->fm_link ? 100 : 0;
@@ -464,35 +701,73 @@ static void ui_render_env(void)
     ui_draw_header(sc, "ENV", op ? NULL : g_bank.meta[g_bank.cur_slot].name, acc, op);
 
     static const char *const ETABS[3] = {"EG1", "EG2", "EG3"};
-    cv_begin(240, 74, C_BG_DARK);
-    ui_draw_subtabs("ALGO:", ETABS, 3, g_ui.sub_env, acc);
-    cv_rect(8, 26, 224, 48, C_PANEL);
-    cv_rect(8, 26, 224, 1, op == 2 ? C_AMBER : C_LINE);
-    /* Top half of EG curve preview */
-    int32_t y0 = 70 - (int32_t)((eg[5] * 40u) / 127u);
-    int32_t y1 = 70 - (int32_t)((eg[6] * 40u) / 127u);
-    int32_t y2 = 70 - (int32_t)((eg[7] * 40u) / 127u);
-    int32_t y3 = 70 - (int32_t)((eg[8] * 40u) / 127u);
-    int32_t y4 = 70 - (int32_t)((eg[9] * 40u) / 127u);
-    cv_line(14, y0, 48, y1, C_WHITE);
-    cv_line(48, y1, 96, y2, acc);
-    cv_line(96, y2, 148, y3, acc);
-    cv_line(148, y3, 184, y3, C_AMBER);
-    cv_line(184, y3, 224, y4, C_GRAY);
-    cv_blit(0, 28);
+    static const char *const ETABS_FM[6] = {"C1", "C2", "C3", "M1", "M2", "M3"};
+    int fm = g_bank.meta[g_bank.cur_slot].fm_link ? 1 : 0;
+    const char *const *env_tabs = fm ? ETABS_FM : ETABS;
+    int n_env_tabs = fm ? 6 : 3;
+    int cur_env_tab = fm ? ((g_bank.edit_mod ? 3 : 0) + (int)g_ui.sub_env) : (int)g_ui.sub_env;
+    /* Compute 5-stage EG curve across full 86px panel (virtual y = 30..112, x = 14..224) */
+    int32_t w0 = 8 + (int32_t)eg[0];
+    int32_t w1 = 8 + (int32_t)eg[1];
+    int32_t w2 = 8 + (int32_t)eg[2];
+    int32_t w3 = 16 + (int32_t)eg[3]; /* sustain/slope segment */
+    int32_t w4 = 8 + (int32_t)eg[4];
+    int32_t wsum = w0 + w1 + w2 + w3 + w4;
+    int32_t x0 = 14;
+    int32_t x1 = x0 + (w0 * 210) / wsum;
+    int32_t x2 = x1 + (w1 * 210) / wsum;
+    int32_t x3 = x2 + (w2 * 210) / wsum;
+    int32_t x4 = x3 + (w3 * 210) / wsum;
+    int32_t x5 = 224;
+    int32_t y0 = 110 - (int32_t)((eg[5] * 78u) / 127u);
+    int32_t y1 = 110 - (int32_t)((eg[6] * 78u) / 127u);
+    int32_t y2 = 110 - (int32_t)((eg[7] * 78u) / 127u);
+    int32_t y3 = 110 - (int32_t)((eg[8] * 78u) / 127u);
+    int32_t y4 = 110 - (int32_t)((eg[9] * 78u) / 127u);
 
-    cv_begin(240, 74, C_BG_DARK);
-    cv_rect(8, 0, 224, 42, C_PANEL);
-    cv_rect(8, 41, 224, 1, op == 2 ? C_AMBER : C_LINE);
-    char b[40]; b[0] = 0;
-    fmt_cat(b, "T:");
-    for (int i = 0; i < 5; i++) { char t[6]; fmt_cat(b, " "); fmt_u(t, eg[i]); fmt_cat(b, t); }
-    cv_text(12, 50, &FONT_T, b, C_WHITE);
-    b[0] = 0; fmt_cat(b, "L:");
-    for (int i = 5; i < 10; i++) { char t[6]; fmt_cat(b, " "); fmt_u(t, eg[i]); fmt_cat(b, t); }
-    fmt_cat(b, "  KS:"); { char t[6]; fmt_u(t, eg[10]); fmt_cat(b, t); }
-    cv_text(12, 62, &FONT_T, b, C_GRAY);
-    cv_blit(0, 102);
+    for (int strip = 0; strip < 2; strip++) {
+        int32_t y_ofs = strip * 74;
+        cv_begin(240, 74, C_BG_DARK);
+        if (strip == 0) {
+            ui_draw_subtabs("SEL:", env_tabs, n_env_tabs, cur_env_tab, acc);
+            cv_rect(8, 26, 224, 48, C_PANEL);
+            cv_rect(8, 26, 224, 1, op == 2 ? C_AMBER : C_LINE);
+            cv_rect(8, 26, 1, 48, C_LINE);
+            cv_rect(231, 26, 1, 48, C_LINE);
+            for (int dy = 30; dy < 74; dy += 6) cv_rect(x4, dy, 1, 3, C_DIM);
+            cv_text(x4 - 22, 29, &FONT_T, "OFF", C_DIM);
+        } else {
+            cv_rect(8, 0, 224, 42, C_PANEL);
+            cv_rect(8, 41, 224, 1, op == 2 ? C_AMBER : C_LINE);
+            cv_rect(8, 0, 1, 42, C_LINE);
+            cv_rect(231, 0, 1, 42, C_LINE);
+            for (int dy = 2; dy < 38; dy += 6) cv_rect(x4, dy, 1, 3, C_DIM);
+        }
+        cv_line(x0, y0 - y_ofs, x1, y1 - y_ofs, C_WHITE);
+        cv_line(x1, y1 - y_ofs, x2, y2 - y_ofs, acc);
+        cv_line(x2, y2 - y_ofs, x3, y3 - y_ofs, acc);
+        cv_line(x3, y3 - y_ofs, x4, y3 - y_ofs, C_AMBER);
+        cv_line(x4, y3 - y_ofs, x5, y4 - y_ofs, C_GRAY);
+        /* Vertex markers + L1/L2/SUS labels */
+        cv_rect(x1 - 1, y1 - y_ofs - 1, 3, 3, C_WHITE);
+        cv_rect(x2 - 1, y2 - y_ofs - 1, 3, 3, acc);
+        cv_rect(x3 - 1, y3 - y_ofs - 1, 3, 3, C_AMBER);
+        cv_rect(x4 - 1, y3 - y_ofs - 1, 3, 3, C_AMBER);
+        if ((y1 - y_ofs) >= 28 && (y1 - y_ofs) <= 62) cv_text(x1 + 3, y1 - y_ofs - 2, &FONT_T, "L1", C_GRAY);
+        if ((y2 - y_ofs) >= 2 && (y2 - y_ofs) <= 62)  cv_text(x2 + 3, y2 - y_ofs - 9, &FONT_T, "L2", C_GRAY);
+        if ((y3 - y_ofs) >= 2 && (y3 - y_ofs) <= 62)  cv_text((x3 + x4) / 2 - 8, y3 - y_ofs - 12, &FONT_T, "SUS", C_AMBER);
+        if (strip == 1) {
+            char b[40]; b[0] = 0;
+            fmt_cat(b, "T:");
+            for (int i = 0; i < 5; i++) { char t[6]; fmt_cat(b, " "); fmt_u(t, eg[i]); fmt_cat(b, t); }
+            cv_text(12, 50, &FONT_T, b, C_WHITE);
+            b[0] = 0; fmt_cat(b, "L:");
+            for (int i = 5; i < 10; i++) { char t[6]; fmt_cat(b, " "); fmt_u(t, eg[i]); fmt_cat(b, t); }
+            fmt_cat(b, "  KS:"); { char t[6]; fmt_u(t, eg[10]); fmt_cat(b, t); }
+            cv_text(12, 62, &FONT_T, b, C_GRAY);
+        }
+        cv_blit(0, strip == 0 ? 28 : 102);
+    }
 
     static const char *const BTABS[3] = {"TIMES", "LEVELS", "REL+KS"};
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
@@ -513,7 +788,7 @@ static void ui_render_env(void)
         k[3].label = "";
     }
     k[g_ui.last_knob & 3u].active = 1;
-    ui_draw_knobs(k, "SEL:", BTABS, 3, g_ui.bank_env, acc);
+    ui_draw_knobs(k, "ALGO:", BTABS, 3, g_ui.bank_env, acc);
 }
 
 static void ui_render_lfo(void)
@@ -530,24 +805,64 @@ static void ui_render_lfo(void)
 
     if (g_ui.sub_lfo == 0u) {
         static const char *const WF[6] = {"SINE", "TRI", "SAW+", "SAW-", "SQR", "S&H"};
-        cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 2, 0, acc);
-        cv_rect(8, 28, 148, 44, C_PANEL);
-        cv_box(8, 28, 148, 44, C_LINE);
-        cv_line(14, 50, 48, 34, acc); cv_line(48, 34, 82, 66, acc); cv_line(82, 66, 116, 34, acc); cv_line(116, 34, 148, 50, acc);
-        for (int i = 0; i < 4; i++) {
-            int32_t ry = 28 + i * 11;
-            cv_text(166, ry, &FONT_T, WF[i], p[11] == (uint8_t)i ? acc : C_GRAY);
-        }
-        cv_blit(0, 28);
+        static const int8_t SIN16[17] = {0,10,18,24,26,24,18,10,0,-10,-18,-24,-26,-24,-18,-10,0};
+        static const int8_t SH8[8] = {20,-16,26,-6,-22,14,8,-18};
+        uint8_t wf = p[11] % 6u;
+        int32_t cyc = 1 + (int32_t)p[12] / 48; /* 1..3 cycles by RATE */
 
-        cv_begin(240, 74, C_BG_DARK);
-        cv_text(166, 0, &FONT_T, WF[4], p[11] == 4u ? acc : C_GRAY);
-        cv_text(166, 11, &FONT_T, WF[5], p[11] == 5u ? acc : C_GRAY);
-        cv_rect(8, 36, 224, 30, C_PANEL);
-        cv_text(14, 40, &FONT_XS, "PITCH / AMP DEPTH", C_WHITE);
-        cv_text(14, 54, &FONT_T, "USE SEL: FOR AMP DEPTH", C_GRAY);
-        cv_blit(0, 102);
+        for (int strip = 0; strip < 2; strip++) {
+            int32_t y_ofs = strip * 74;
+            cv_begin(240, 74, C_BG_DARK);
+            if (strip == 0) {
+                ui_draw_subtabs("SEL:", STABS, 2, 0, acc);
+                /* Top half of 74px-tall LFO waveform box (virtual y = 28..102, center = 65) */
+                cv_rect(8, 28, 148, 46, C_PANEL);
+                cv_rect(8, 28, 148, 1, C_LINE);
+                cv_rect(8, 28, 1, 46, C_LINE);
+                cv_rect(155, 28, 1, 46, C_LINE);
+                cv_rect(9, 65, 146, 1, C_LINE);
+                for (int i = 0; i < 4; i++) {
+                    int32_t ry = 27 + i * 12;
+                    if (wf == (uint8_t)i) cv_rect(162, ry, 70, 11, acc);
+                    cv_text(166, ry, &FONT_T, WF[i], wf == (uint8_t)i ? C_BLACK : C_GRAY);
+                }
+            } else {
+                cv_rect(8, 0, 148, 28, C_PANEL);
+                cv_rect(8, 27, 148, 1, C_LINE);
+                cv_rect(8, 0, 1, 28, C_LINE);
+                cv_rect(155, 0, 1, 28, C_LINE);
+                for (int i = 4; i < 6; i++) {
+                    int32_t ry = 1 + (i - 4) * 12;
+                    if (wf == (uint8_t)i) cv_rect(162, ry, 70, 11, acc);
+                    cv_text(166, ry, &FONT_T, WF[i], wf == (uint8_t)i ? C_BLACK : C_GRAY);
+                }
+                cv_rect(8, 36, 224, 30, C_PANEL);
+                char b[32], nb[8];
+                b[0] = 0; fmt_cat(b, "RATE: "); fmt_u(nb, p[12]); fmt_cat(b, nb);
+                cv_text(14, 40, &FONT_XS, b, C_WHITE);
+                b[0] = 0; fmt_cat(b, "AMP: "); fmt_u(nb, (uint32_t)((p[13] * 100u) / 127u)); fmt_cat(b, nb); fmt_cat(b, "%");
+                cv_text(122, 40, &FONT_XS, b, acc);
+                b[0] = 0; fmt_cat(b, "PITCH: "); fmt_u(nb, p[14]); fmt_cat(b, nb);
+                cv_text(14, 54, &FONT_T, b, C_GRAY);
+                b[0] = 0; fmt_cat(b, "AMP DEP: "); fmt_u(nb, p[15]); fmt_cat(b, nb);
+                cv_text(122, 54, &FONT_T, b, C_GRAY);
+            }
+            int32_t px0 = 14, py0 = 65;
+            for (int32_t i = 0; i <= 134; i += 2) {
+                int32_t ph = ((i * cyc * 64) / 134) & 63;
+                int32_t v = 0;
+                if (wf == 0u)      v = SIN16[ph >> 2];
+                else if (wf == 1u) v = (ph < 16) ? (ph * 26 / 16) : (ph < 48) ? ((32 - ph) * 26 / 16) : ((ph - 64) * 26 / 16);
+                else if (wf == 2u) v = (ph * 52 / 64) - 26;
+                else if (wf == 3u) v = 26 - (ph * 52 / 64);
+                else if (wf == 4u) v = (ph < 32) ? 24 : -24;
+                else               v = SH8[((i * cyc * 4) / 134) & 7];
+                int32_t py = clamp(65 - v, 32, 98);
+                if (i > 0) cv_line(px0, py0 - y_ofs, 14 + i, py - y_ofs, acc);
+                px0 = 14 + i; py0 = py;
+            }
+            cv_blit(0, strip == 0 ? 28 : 102);
+        }
 
         static const char *const BTABS[2] = {"WAVE / RATE", "AMP DEPTH"};
         if (g_ui.bank_lfo == 0u) {
@@ -560,14 +875,14 @@ static void ui_render_lfo(void)
             k[1].label = ""; k[2].label = ""; k[3].label = "";
         }
         k[g_ui.last_knob & 3u].active = 1;
-        ui_draw_knobs(k, "SEL:", BTABS, 2, g_ui.bank_lfo, acc);
+        ui_draw_knobs(k, "ALGO:", BTABS, 2, g_ui.bank_lfo, acc);
     } else {
         static const char *const DST[9] = {"NONE","VOL","PITCH","CUTOFF","RESO","PAN","SEND","LFO RT","LFO AM"};
         static const char *const SRC[3] = {"EG1", "EG2", "EG3"};
         uint8_t s0 = g_ui.mod_slot_sel < 4u ? 0u : 2u;
 
         cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 2, 1, acc);
+        ui_draw_subtabs("SEL:", STABS, 2, 1, acc);
         for (int i = 0; i < 2; i++) {
             uint8_t idx = s0 + (uint8_t)i;
             uint8_t b0 = p[49u + idx * 2u]; int8_t dep = (int8_t)p[50u + idx * 2u];
@@ -587,22 +902,22 @@ static void ui_render_lfo(void)
         cv_blit(0, 28);
 
         cv_begin(240, 74, C_BG_DARK);
-        for (int i = 2; i < 5; i++) {
+        for (int i = 2; i < 6; i++) {
             uint8_t idx = s0 + (uint8_t)i;
             if (idx >= 8u) break;
             uint8_t b0 = p[49u + idx * 2u]; int8_t dep = (int8_t)p[50u + idx * 2u];
             uint8_t eg = (b0 >> 6) & 3u, dst = b0 & 0x3Fu;
-            int32_t ry = 2 + (i - 2) * 22;
+            int32_t ry = 1 + (i - 2) * 18;
             int sel = (idx == g_ui.mod_slot_sel);
-            cv_rect(8, ry, 224, 19, sel ? C_CARD : C_BG_DARK);
-            if (sel) cv_rect(8, ry, 3, 19, acc);
+            cv_rect(8, ry, 224, 17, sel ? C_CARD : C_BG_DARK);
+            if (sel) cv_rect(8, ry, 3, 17, acc);
             char nb[8]; fmt_u(nb, idx + 1u);
-            cv_text(16, ry + 2, &FONT_XS, nb, sel ? C_WHITE : C_DIM);
-            cv_text(32, ry + 2, &FONT_XS, dst ? SRC[eg % 3u] : "---", sel ? C_AMBER : C_GRAY);
-            cv_text(68, ry + 2, &FONT_XS, "->", C_DIM);
-            cv_text(86, ry + 2, &FONT_XS, DST[dst < 9u ? dst : 0u], sel ? C_WHITE : C_GRAY);
+            cv_text(16, ry + 1, &FONT_XS, nb, sel ? C_WHITE : C_DIM);
+            cv_text(32, ry + 1, &FONT_XS, dst ? SRC[eg % 3u] : "---", sel ? C_AMBER : C_GRAY);
+            cv_text(68, ry + 1, &FONT_XS, "->", C_DIM);
+            cv_text(86, ry + 1, &FONT_XS, DST[dst < 9u ? dst : 0u], sel ? C_WHITE : C_GRAY);
             fmt_s(nb, dep);
-            cv_text(226 - text_w(&FONT_XS, nb), ry + 2, &FONT_XS, nb, sel ? acc : C_GRAY);
+            cv_text(226 - text_w(&FONT_XS, nb), ry + 1, &FONT_XS, nb, sel ? acc : C_GRAY);
         }
         cv_blit(0, 102);
 
@@ -621,23 +936,56 @@ static void ui_render_lfo(void)
 static void ui_render_fx(void)
 {
     ui_draw_header("GLOBAL", "FX: REVERB", "22kHz", C_PURPLE, 0);
+    /* Full-height FDN impulse plot across both strips (virtual y = 26..110, max bar h = 84px) */
+    int32_t pd_x = 28 + (int32_t)((g_bank.rev_predly * 48u) / 100u);
+    int32_t peak_h = (int32_t)((g_bank.rev_level * 84u) / 127u);
+    int32_t tail_bars = 6 + (int32_t)((g_bank.rev_time * 30u) / 127u); /* 6..36 bars */
+
     cv_begin(240, 74, C_BG_DARK);
     cv_rect(8, 8, 224, 66, C_PANEL);
     cv_rect(8, 8, 224, 1, C_LINE);
-    cv_rect(22, 22, 3, 52, C_WHITE);
+    cv_rect(22, 26, 3, 48, C_WHITE);
     cv_text(16, 10, &FONT_T, "DRY", C_WHITE);
-    cv_text(146, 14, &FONT_T, "8-LINE FDN", C_HI);
+    {
+        char fb[20], nb[8];
+        fb[0] = 0; fmt_cat(fb, "DAMP "); fmt_u(nb, (uint32_t)((g_bank.rev_damp * 100u) / 127u)); fmt_cat(fb, nb); fmt_cat(fb, "%");
+        cv_text(156, 12, &FONT_T, "8-LINE FDN", C_HI);
+        cv_text(156, 24, &FONT_T, fb, C_GRAY);
+    }
+    for (int i = 0; i < tail_bars; i++) {
+        int32_t decay = ((tail_bars - i) * (tail_bars - i) * 256) / (tail_bars * tail_bars);
+        int32_t damp_att = 256 - (int32_t)((g_bank.rev_damp * (uint32_t)i * 140u) / (127u * (uint32_t)tail_bars));
+        int32_t bh = (peak_h * decay) / 256;
+        bh = (bh * clamp(damp_att, 64, 256)) / 256;
+        int32_t top_y = 110 - clamp(bh, 0, 84);
+        int32_t bx = pd_x + i * 4;
+        if (bx < 224 && top_y < 74) {
+            uint16_t col = (i < tail_bars / 3) ? C_HI : (g_bank.rev_damp > 80u ? C_DIM : C_PURPLE);
+            cv_rect(bx, top_y, 2, 74 - top_y, col);
+        }
+    }
     cv_blit(0, 28);
 
     cv_begin(240, 74, C_BG_DARK);
     cv_rect(8, 0, 224, 40, C_PANEL);
     cv_rect(8, 39, 224, 1, C_LINE);
-    int32_t pd_x = 28 + (g_bank.rev_predly * 40) / 100;
-    for (int i = 0; i < 36; i++) {
-        int32_t bh = (int32_t)((36 - i) * (int32_t)(g_bank.rev_time + 20u)) / 147;
-        bh = clamp(bh, 2, 34);
+    cv_rect(22, 0, 3, 36, C_WHITE);
+    {
+        char pb[12]; fmt_u(pb, g_bank.rev_predly); fmt_cat(pb, "ms");
+        cv_text(28, 26, &FONT_T, pb, C_AMBER);
+    }
+    for (int i = 0; i < tail_bars; i++) {
+        int32_t decay = ((tail_bars - i) * (tail_bars - i) * 256) / (tail_bars * tail_bars);
+        int32_t damp_att = 256 - (int32_t)((g_bank.rev_damp * (uint32_t)i * 140u) / (127u * (uint32_t)tail_bars));
+        int32_t bh = (peak_h * decay) / 256;
+        bh = (bh * clamp(damp_att, 64, 256)) / 256;
+        int32_t top_y = 110 - clamp(bh, 0, 84);
         int32_t bx = pd_x + i * 4;
-        if (bx < 224) cv_rect(bx, 36 - bh, 2, bh, i < 12 ? C_HI : C_DIM);
+        if (bx < 224 && bh > 0) {
+            int32_t lo_y = (top_y > 74) ? (top_y - 74) : 0;
+            uint16_t col = (i < tail_bars / 3) ? C_HI : (g_bank.rev_damp > 80u ? C_DIM : C_PURPLE);
+            cv_rect(bx, lo_y, 2, 36 - lo_y, col);
+        }
     }
     cv_rect(8, 48, 224, 20, C_PANEL);
     cv_text(14, 51, &FONT_XS, "SHARED FDN REVERB  STEREO OUT", C_GRAY);
@@ -670,7 +1018,10 @@ static void ui_render_patch_list(void)
             if (sel) cv_rect(6, ry, 3, 21, C_HI);
             char nb[4]; fmt_u2(nb, idx);
             cv_text(14, ry + 3, &FONT_B, nb, sel ? C_HI : C_DIM);
-            cv_text(40, ry + 3, &FONT_B, g_bank.meta[idx].name, sel ? C_WHITE : C_GRAY);
+            char nm[16]; nm[0] = 0;
+            fmt_cat(nm, g_bank.meta[idx].name);
+            if (sel && g_bank.dirty) fmt_cat(nm, "*");
+            cv_text(40, ry + 3, &FONT_B, nm, sel ? C_WHITE : C_GRAY);
             const char *tag = g_bank.meta[idx].fm_link ? "LINK" :
                               (g_bank.meta[idx].flags & 8u) ? "NOIS" :
                               (g_bank.meta[idx].flags & 4u) ? "PSG" : "ROM";
@@ -700,7 +1051,20 @@ static void ui_render_save(void)
     cv_text(20, 14, &FONT_T, "DESTINATION SLOT", C_GRAY);
     fmt_u2(b, g_ui.save_slot);
     cv_text(20, 32, &FONT_M, b, C_HI);
-    cv_text(58, 32, &FONT_M, g_bank.meta[g_ui.save_slot].name, C_WHITE);
+    const char *snm = g_bank.meta[g_ui.save_slot].name;
+    cv_text(58, 32, &FONT_M, snm, C_WHITE);
+    /* Character edit cursor underline under g_ui.save_pos */
+    {
+        char pre[14];
+        uint8_t pos = g_ui.save_pos < 12u ? g_ui.save_pos : 11u;
+        for (uint8_t j = 0; j < pos; j++) pre[j] = snm[j] ? snm[j] : ' ';
+        pre[pos] = 0;
+        char cur_s[2] = { snm[pos] ? snm[pos] : ' ', 0 };
+        int32_t cx = 58 + text_w(&FONT_M, pre);
+        int32_t cw = text_w(&FONT_M, cur_s);
+        if (cw < 8) cw = 10;
+        cv_rect(cx, 58, cw, 2, C_AMBER);
+    }
     cv_blit(0, 28);
 
     cv_begin(240, 74, C_BG_DARK);
@@ -713,9 +1077,15 @@ static void ui_render_save(void)
 
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
     k[0].label = "SLOT"; k[0].val[0] = 'P'; fmt_u2(k[0].val + 1, g_ui.save_slot); k[0].pct = (g_ui.save_slot * 100) / 63;
-    k[1].label = "REVERT"; fmt_cat(k[1].val, "K2>"); k[1].pct = 0;
-    k[2].label = ""; k[3].label = "";
-    k[0].active = 1;
+    k[1].label = "POS"; fmt_u(k[1].val, (uint32_t)g_ui.save_pos + 1u); fmt_cat(k[1].val, "/12"); k[1].pct = ((g_ui.save_pos + 1) * 100) / 12;
+    k[2].label = "CHAR";
+    {
+        char ch = snm[g_ui.save_pos] ? snm[g_ui.save_pos] : ' ';
+        k[2].val[0] = '\''; k[2].val[1] = ch; k[2].val[2] = '\''; k[2].val[3] = 0;
+        k[2].pct = 50;
+    }
+    k[3].label = "REVERT"; fmt_cat(k[3].val, "K4>"); k[3].pct = 0;
+    k[g_ui.last_knob & 3u].active = 1;
     ui_draw_knobs(k, NULL, NULL, 0, 0, C_RED);
 }
 
@@ -724,10 +1094,10 @@ static void ui_render_glo(void)
     static const char *const STABS[4] = {"ROUTE", "SYS", "USB", "HELP"};
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
 
-    if (g_ui.sub_glo == 0u || g_ui.sub_glo == 1u) {
+    if (g_ui.sub_glo == 0u) {
         ui_draw_header("GLOBAL", "GLO", "44.1kHz", C_GREEN, 0);
         cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 4, g_ui.sub_glo, C_GREEN);
+        ui_draw_subtabs("SEL:", STABS, 4, 0, C_GREEN);
         cv_text(8, 28, &FONT_T, "16-VOICE ALLOCATION", C_GRAY);
         for (int i = 0; i < 16; i++) {
             uint16_t c = (i < (int)g_bank.poly_limit) ? (g_bank.meta[g_bank.cur_slot].fm_link ? C_AMBER : C_HI) : C_PANEL;
@@ -754,7 +1124,7 @@ static void ui_render_glo(void)
         cv_text(14, 48, &FONT_T, "MIDI: USB  TRS", C_HI);
         fmt_u(b, plat_xruns());
         cv_text(152, 48, &FONT_T, "XRUN:", C_GRAY);
-        cv_text(184, 48, &FONT_T, b, C_GREEN);
+        cv_text(184, 48, &FONT_T, b, plat_xruns() ? C_RED : C_GREEN);
         cv_blit(0, 102);
 
         static const char *const VC[3] = {"SOFT", "NORM", "HARD"};
@@ -764,11 +1134,38 @@ static void ui_render_glo(void)
         k[3].label = "THEME"; fmt_cat(k[3].val, PALETTES[g_bank.theme % NPALETTES].name); k[3].pct = (g_bank.theme * 100) / 4;
         k[g_ui.last_knob & 3u].active = 1;
         ui_draw_knobs(k, NULL, NULL, 0, 0, C_GREEN);
+    } else if (g_ui.sub_glo == 1u) {
+        /* 2/4 SYSTEM DIAGNOSTICS */
+        ui_draw_header("GLOBAL", "SYS", "AC791N", C_GREEN, 0);
+        char b[32], nb[12];
+        cv_begin(240, 74, C_BG_DARK);
+        ui_draw_subtabs("SEL:", STABS, 4, 1, C_GREEN);
+        cv_rect(8, 28, 224, 46, C_PANEL);
+        cv_text(14, 32, &FONT_T, "ENGINE: TSC-16 AUN PI32V2", C_WHITE);
+        cv_text(14, 46, &FONT_T, "AUDIO: 44.1KHZ NATIVE  360MHZ", C_HI);
+        b[0] = 0; fmt_cat(b, "ACTIVE: "); fmt_u(nb, active_voice_count); fmt_cat(b, nb); fmt_cat(b, "/16V");
+        cv_text(14, 60, &FONT_T, b, C_GREEN);
+        cv_blit(0, 28);
+
+        cv_begin(240, 74, C_BG_DARK);
+        cv_rect(8, 4, 224, 62, C_PANEL);
+        b[0] = 0; fmt_cat(b, "CPU LOAD: "); fmt_u(nb, plat_cpu_pct()); fmt_cat(b, nb); fmt_cat(b, "%");
+        cv_text(14, 10, &FONT_XS, b, plat_cpu_pct() > 80u ? C_RED : C_GREEN);
+        b[0] = 0; fmt_cat(b, "XRUNS: "); fmt_u(nb, plat_xruns()); fmt_cat(b, nb);
+        cv_text(140, 10, &FONT_XS, b, plat_xruns() ? C_RED : C_WHITE);
+        cv_text(14, 30, &FONT_T, "FLASH BANK: 64 PATCHES + 256K PCM", C_GRAY);
+        cv_text(14, 46, &FONT_T, "HOLD [SAVE] AT BOOT: C SAFE MODE", C_AMBER);
+        cv_blit(0, 102);
+
+        k[0].label = "THEME"; fmt_cat(k[0].val, PALETTES[g_bank.theme % NPALETTES].name); k[0].pct = (g_bank.theme * 100) / 4;
+        k[1].label = ""; k[2].label = ""; k[3].label = "";
+        k[0].active = 1;
+        ui_draw_knobs(k, NULL, NULL, 0, 0, C_GREEN);
     } else if (g_ui.sub_glo == 2u) {
         /* 3/4 USB DISK MODE */
         ui_draw_header("GLOBAL", "USB DISK", "MSC", C_GREEN, 0);
         cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 4, 2, C_GREEN);
+        ui_draw_subtabs("SEL:", STABS, 4, 2, C_GREEN);
         cv_rect(10, 28, 220, 46, C_CARD);
         cv_rect(10, 28, 220, 1, C_GREEN);
         const char *st = !msc_active ? "OFF" :
@@ -776,7 +1173,21 @@ static void ui_render_glo(void)
                          (msc_state_last == PLAT_DISK_EJECTED) ? "EJECTED" : "WAITING";
         cv_pill(18, 36, 76, 15, &FONT_T, st, msc_active ? C_GREEN : C_PANEL, msc_active ? C_BLACK : C_GRAY);
         cv_text(102, 37, &FONT_XS, "TSC-16 DRIVE", C_WHITE);
-        cv_text(18, 56, &FONT_XS, "FILE: TSC16.BNK (266 KB)", C_HI);
+        char b[32], nb[12];
+        b[0] = 0;
+        if (msc_active && msc_write_secs) {
+            fmt_cat(b, "RX: "); fmt_u(nb, (uint32_t)msc_write_secs / 2u); fmt_cat(b, nb); fmt_cat(b, " KB WRITTEN");
+            cv_text(18, 56, &FONT_XS, b, C_AMBER);
+        } else if (msc_load_status == 1u) {
+            fmt_cat(b, "FLASH: LOADED ("); fmt_u(nb, g_bank.pcm_used_bytes / 1024u); fmt_cat(b, nb); fmt_cat(b, " KB)");
+            cv_text(18, 56, &FONT_XS, b, C_GREEN);
+        } else if (msc_load_status == 2u) {
+            cv_text(18, 56, &FONT_XS, "FLASH: BAD HEADER", C_RED);
+        } else if (msc_load_status == 3u) {
+            cv_text(18, 56, &FONT_XS, "FLASH: BAD SIZE", C_RED);
+        } else {
+            cv_text(18, 56, &FONT_XS, "FILE: TSC16.BNK (DEFAULT)", C_HI);
+        }
         cv_blit(0, 28);
 
         cv_begin(240, 74, C_BG_DARK);
@@ -795,17 +1206,17 @@ static void ui_render_glo(void)
         /* 4/4 HELP (Physical Controls Reference) */
         ui_draw_header("GLOBAL", "HELP", g_ui.bank_help ? "2/2" : "1/2", C_GREEN, 0);
         cv_begin(240, 74, C_BG_DARK);
-        ui_draw_subtabs("ALGO:", STABS, 4, 3, C_GREEN);
+        ui_draw_subtabs("SEL:", STABS, 4, 3, C_GREEN);
         if (g_ui.bank_help == 0u) {
             cv_text(8, 26, &FONT_T, "BUTTONS (SHORTCUTS)", C_HI);
             cv_rect(8, 38, 224, 36, C_PANEL);
             cv_text(12, 41, &FONT_T, "HOME  Root / Hold=Help", C_WHITE);
-            cv_text(12, 53, &FONT_T, "EDIT  OSC / FILT / FM", C_GRAY);
-            cv_text(12, 64, &FONT_T, "ENV   EG1-3   LFO  Mod", C_GRAY);
+            cv_text(12, 53, &FONT_T, "EDIT  CAR/MOD/FILT/FM", C_GRAY);
+            cv_text(12, 64, &FONT_T, "ENV   C1-3/M1-3  LFO Mod", C_GRAY);
         } else {
             cv_text(8, 26, &FONT_T, "FM LINK & SAFE MODE", C_AMBER);
             cv_rect(8, 38, 224, 36, C_PANEL);
-            cv_text(12, 41, &FONT_T, "EDIT>FM K2: CAR/MOD Toggle", C_WHITE);
+            cv_text(12, 41, &FONT_T, "SEL/EDIT/ENV: CAR<->MOD", C_WHITE);
             cv_text(12, 53, &FONT_T, "Cyan=CAR   Amber=MOD", C_AMBER);
             cv_text(12, 64, &FONT_T, "Hold [SAVE] at boot = Safe", C_RED);
         }
@@ -815,8 +1226,8 @@ static void ui_render_glo(void)
         if (g_ui.bank_help == 0u) {
             cv_text(8, 8, &FONT_T, "ENCODERS & EDIT BUFFER", C_AMBER);
             cv_rect(8, 20, 224, 44, C_PANEL);
-            cv_text(12, 23, &FONT_T, "PRESET Patch   ALGO Subpage", C_WHITE);
-            cv_text(12, 35, &FONT_T, "SELECT Bank    K1-4 Params", C_WHITE);
+            cv_text(12, 23, &FONT_T, "PRESET Patch   SEL Subpage", C_WHITE);
+            cv_text(12, 35, &FONT_T, "ALGO Bank      K1-4 Params", C_WHITE);
             cv_text(12, 47, &FONT_T, "* = Unsaved (SAVE or Revert)", C_AMBER);
         } else {
             cv_text(8, 8, &FONT_T, "USB DISK BANK TRANSFER", C_GREEN);
@@ -830,7 +1241,7 @@ static void ui_render_glo(void)
         static const char *const HTABS[2] = {"1/2 CONTROLS", "2/2 FM & USB"};
         k[0].label = "PAGE"; fmt_cat(k[0].val, g_ui.bank_help ? "2/2" : "1/2"); k[0].pct = g_ui.bank_help ? 100 : 50; k[0].active = 1;
         k[1].label = ""; k[2].label = ""; k[3].label = "";
-        ui_draw_knobs(k, "SEL:", HTABS, 2, g_ui.bank_help, C_GREEN);
+        ui_draw_knobs(k, "ALGO:", HTABS, 2, g_ui.bank_help, C_GREEN);
     }
 }
 

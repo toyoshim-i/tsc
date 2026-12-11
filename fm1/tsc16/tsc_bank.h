@@ -201,6 +201,8 @@ static void tsc_commit_edit_live(void)
         tsc_upload_hw_patch(ms, g_bank.mod);
 }
 
+static void tsc_persist_bank_to_flash(void);
+
 static void tsc_save_edit_to_slot(uint8_t dst_slot)
 {
     dst_slot &= 63u;
@@ -214,6 +216,7 @@ static void tsc_save_edit_to_slot(uint8_t dst_slot)
     tsc_upload_hw_patch(dst_slot, g_bank.car);
     if (g_bank.meta[dst_slot].fm_link)
         tsc_upload_hw_patch(ms, g_bank.mod);
+    tsc_persist_bank_to_flash();
 }
 
 static void tsc_revert_edit(void)
@@ -231,8 +234,15 @@ static void tsc_revert_edit(void)
 #define MSC_BANK_SECTORS  532u   /* 266 KiB file area for TSC16.BNK */
 
 static uint8_t msc_sec_buf[512];
+PLAT_SPARE static uint8_t msc_fat[1024];
+PLAT_SPARE static uint8_t msc_root[1024];
+PLAT_SPARE static uint8_t msc_rmw[4096];
+static uint8_t msc_erased[72];
 static uint8_t msc_active;
 static uint8_t msc_wrote_any;
+static uint16_t msc_write_secs;
+static uint32_t msc_bank_lba0;
+static uint8_t msc_load_status; /* 0=default, 1=loaded, 2=bad magic, 3=bad size */
 static int msc_state_last;
 
 static uint32_t msc_crc32(const uint8_t *p, uint32_t n)
@@ -280,6 +290,36 @@ static void msc_set_fat12(uint8_t *fat, uint32_t cl, uint16_t val)
     }
 }
 
+static void msc_disk_init(void)
+{
+    tsc_zero(msc_fat, sizeof msc_fat);
+    tsc_zero(msc_root, sizeof msc_root);
+    tsc_zero(msc_erased, sizeof msc_erased);
+    msc_wrote_any = 0u;
+    msc_write_secs = 0u;
+    msc_bank_lba0 = MSC_DATA_LBA;
+
+    /* Pre-populate FAT12 with TSC16.BNK occupying clusters 2..(2+MSC_BANK_SECTORS-1) */
+    msc_fat[0] = 0xF8u; msc_fat[1] = 0xFFu; msc_fat[2] = 0xFFu;
+    for (uint32_t i = 0; i < MSC_BANK_SECTORS; i++) {
+        uint32_t cl = 2u + i;
+        uint16_t nxt = (i + 1u < MSC_BANK_SECTORS) ? (uint16_t)(cl + 1u) : 0xFFFu;
+        msc_set_fat12(msc_fat, cl, nxt);
+    }
+
+    /* Root directory: Volume label + TSC16.BNK */
+    tsc_copy(msc_root + 0, "TSC-16     ", 11u);
+    msc_root[11] = 0x08u; /* Volume ID */
+    tsc_copy(msc_root + 32, "TSC16   BNK", 11u);
+    msc_root[32 + 11] = 0x20u; /* Archive */
+    msc_root[32 + 26] = 2u;    /* First cluster = 2 */
+    uint32_t fsz = MSC_BANK_SECTORS * 512u;
+    msc_root[32 + 28] = (uint8_t)(fsz & 0xFFu);
+    msc_root[32 + 29] = (uint8_t)((fsz >> 8) & 0xFFu);
+    msc_root[32 + 30] = (uint8_t)((fsz >> 16) & 0xFFu);
+    msc_root[32 + 31] = (uint8_t)((fsz >> 24) & 0xFFu);
+}
+
 static const uint8_t *msc_read_cb(uint32_t lba)
 {
     tsc_zero(msc_sec_buf, 512u);
@@ -288,29 +328,11 @@ static const uint8_t *msc_read_cb(uint32_t lba)
         return msc_sec_buf;
     }
     if (lba >= 1u && lba < 1u + MSC_FAT_SECTORS) {
-        static uint8_t fat_tmp[1024];
-        tsc_zero(fat_tmp, sizeof fat_tmp);
-        fat_tmp[0] = 0xF8u; fat_tmp[1] = 0xFFu; fat_tmp[2] = 0xFFu;
-        for (uint32_t i = 0; i < MSC_BANK_SECTORS; i++) {
-            uint32_t cl = 2u + i;
-            uint16_t nxt = (i + 1u < MSC_BANK_SECTORS) ? (uint16_t)(cl + 1u) : 0xFFFu;
-            msc_set_fat12(fat_tmp, cl, nxt);
-        }
-        tsc_copy(msc_sec_buf, fat_tmp + (lba - 1u) * 512u, 512u);
+        tsc_copy(msc_sec_buf, msc_fat + (lba - 1u) * 512u, 512u);
         return msc_sec_buf;
     }
-    if (lba == 1u + MSC_FAT_SECTORS) {
-        /* Volume label + TSC16.BNK entry */
-        tsc_copy(msc_sec_buf + 0, "TSC-16     ", 11u);
-        msc_sec_buf[11] = 0x08u; /* Volume ID */
-        tsc_copy(msc_sec_buf + 32, "TSC16   BNK", 11u);
-        msc_sec_buf[32 + 11] = 0x20u; /* Archive */
-        msc_sec_buf[32 + 26] = 2u;    /* First cluster = 2 */
-        uint32_t fsz = MSC_BANK_SECTORS * 512u;
-        msc_sec_buf[32 + 28] = (uint8_t)(fsz & 0xFFu);
-        msc_sec_buf[32 + 29] = (uint8_t)((fsz >> 8) & 0xFFu);
-        msc_sec_buf[32 + 30] = (uint8_t)((fsz >> 16) & 0xFFu);
-        msc_sec_buf[32 + 31] = (uint8_t)((fsz >> 24) & 0xFFu);
+    if (lba >= 1u + MSC_FAT_SECTORS && lba < MSC_DATA_LBA) {
+        tsc_copy(msc_sec_buf, msc_root + (lba - 1u - MSC_FAT_SECTORS) * 512u, 512u);
         return msc_sec_buf;
     }
     if (lba >= MSC_DATA_LBA && lba < MSC_DATA_LBA + MSC_BANK_SECTORS) {
@@ -324,16 +346,64 @@ static const uint8_t *msc_read_cb(uint32_t lba)
     return msc_sec_buf;
 }
 
+static void msc_flash_write_512(uint32_t off, const uint8_t *b)
+{
+    if (off + 512u > TSC_BANK_MAX_SZ) return;
+    uint32_t sec4k = off >> 12;
+    if (sec4k >= sizeof(msc_erased)) return;
+    uint32_t sec_addr = TSC_BANK_FLASH + (sec4k << 12);
+    uint32_t addr = TSC_BANK_FLASH + off;
+
+    if (!msc_erased[sec4k]) {
+        plat_data_erase(sec_addr);
+        msc_erased[sec4k] = 1u;
+        plat_data_write(addr, b, 512u);
+        return;
+    }
+
+    /* Check whether the 512-byte slot is still erased (all 0xFF) */
+    const uint8_t *cur = plat_data(addr);
+    int clean = 1;
+    if (cur) {
+        for (uint32_t i = 0; i < 512u; i++) {
+            if (cur[i] != 0xFFu) { clean = 0; break; }
+        }
+    }
+    if (clean) {
+        plat_data_write(addr, b, 512u);
+    } else {
+        /* Read-Modify-Write the 4 KiB sector so out-of-order / repeated writes never corrupt Flash */
+        const uint8_t *sec_p = plat_data(sec_addr);
+        if (sec_p) tsc_copy(msc_rmw, sec_p, 4096u);
+        else tsc_zero(msc_rmw, 4096u);
+        tsc_copy(msc_rmw + (off & 0xFFFu), b, 512u);
+        plat_data_erase(sec_addr);
+        plat_data_write(sec_addr, msc_rmw, 4096u);
+    }
+}
+
 static int msc_write_cb(uint32_t lba, const uint8_t *b)
 {
-    if (lba >= MSC_DATA_LBA && lba < MSC_DATA_LBA + MSC_BANK_SECTORS) {
-        uint32_t off = (lba - MSC_DATA_LBA) * 512u;
+    if (lba >= 1u && lba < 1u + MSC_FAT_SECTORS) {
+        tsc_copy(msc_fat + (lba - 1u) * 512u, b, 512u);
+        return 0;
+    }
+    if (lba >= 1u + MSC_FAT_SECTORS && lba < MSC_DATA_LBA) {
+        tsc_copy(msc_root + (lba - 1u - MSC_FAT_SECTORS) * 512u, b, 512u);
+        return 0;
+    }
+    if (lba >= MSC_DATA_LBA && lba < MSC_TOTAL_SECTORS) {
+        /* Auto-detect TSC16.BNK header LBA in case host allocated a different start cluster */
+        if (b[0] == 'T' && b[1] == 'S' && b[2] == 'C' && b[3] == 'B' &&
+            b[4] == 1u && b[5] == 0u && b[6] == 0u && b[7] == 0u) {
+            msc_bank_lba0 = lba;
+        }
+        uint32_t base_lba = (lba >= msc_bank_lba0) ? msc_bank_lba0 : MSC_DATA_LBA;
+        uint32_t off = (lba - base_lba) * 512u;
         if (off + 512u <= TSC_BANK_MAX_SZ) {
-            uint32_t addr = TSC_BANK_FLASH + off;
-            if ((addr & 0xFFFu) == 0u)
-                plat_data_erase(addr);
-            plat_data_write(addr, b, 512u);
+            msc_flash_write_512(off, b);
             msc_wrote_any = 1u;
+            if (msc_write_secs < 65535u) msc_write_secs++;
         }
     }
     return 0;
@@ -350,17 +420,51 @@ static const plat_disk_t tsc_msc_disk = {
     .product = "TSC-16 BANK     ",
 };
 
+/* Persist header + 64 meta + 64 hardware patches (first 8 KiB) to Flash, preserving Sample Table & PCM */
+static void tsc_persist_bank_to_flash(void)
+{
+    uint32_t pcm_len = (msc_load_status == 1u) ? g_bank.pcm_used_bytes : 0u;
+    /* Sector 0 (0x0000..0x0FFF): 64 B header + 1024 B meta + first 3008 B of bank_patches */
+    tsc_zero(msc_rmw, 4096u);
+    msc_rmw[0] = 'T'; msc_rmw[1] = 'S'; msc_rmw[2] = 'C'; msc_rmw[3] = 'B';
+    msc_rmw[4] = TSC_BANK_VER;
+    msc_rmw[8]  = (uint8_t)(pcm_len & 0xFFu);
+    msc_rmw[9]  = (uint8_t)((pcm_len >> 8) & 0xFFu);
+    msc_rmw[10] = (uint8_t)((pcm_len >> 16) & 0xFFu);
+    msc_rmw[11] = (uint8_t)((pcm_len >> 24) & 0xFFu);
+    msc_rmw[12] = g_bank.rev_level;
+    msc_rmw[13] = g_bank.rev_time;
+    msc_rmw[14] = g_bank.rev_damp;
+    msc_rmw[15] = g_bank.rev_predly;
+    tsc_copy(msc_rmw + TSC_META_OFF, g_bank.meta, sizeof(g_bank.meta));
+    const uint8_t *ptbl = (const uint8_t *)g_bank.bank_patches;
+    tsc_copy(msc_rmw + TSC_PTBL_OFF, ptbl, 4096u - TSC_PTBL_OFF);
+    plat_data_erase(TSC_BANK_FLASH);
+    plat_data_write(TSC_BANK_FLASH, msc_rmw, 4096u);
+
+    /* Sector 1 (0x1000..0x1FFF): remaining 1152 B of bank_patches + preserved Sample Table (0x1480..0x1FFF) */
+    const uint8_t *sec1 = plat_data(TSC_BANK_FLASH + 4096u);
+    if (sec1 && pcm_len > 0u) tsc_copy(msc_rmw, sec1, 4096u);
+    else tsc_zero(msc_rmw, 4096u);
+    uint32_t rem = sizeof(g_bank.bank_patches) - (4096u - TSC_PTBL_OFF);
+    tsc_copy(msc_rmw, ptbl + (4096u - TSC_PTBL_OFF), rem);
+    plat_data_erase(TSC_BANK_FLASH + 4096u);
+    plat_data_write(TSC_BANK_FLASH + 4096u, msc_rmw, 4096u);
+    msc_load_status = 1u;
+}
+
 /* Validate and load packed TSC16.BNK from Flash into RAM + Aun Sound Chip */
 static int tsc_try_load_bank_from_flash(void)
 {
     const uint8_t *base = plat_data(TSC_BANK_FLASH);
-    if (!base) return 0;
+    if (!base) { msc_load_status = 0u; return 0; }
     uint32_t magic = (uint32_t)base[0] | ((uint32_t)base[1] << 8) |
                      ((uint32_t)base[2] << 16) | ((uint32_t)base[3] << 24);
-    if (magic != TSC_BANK_MAGIC) return 0;
+    if (magic != TSC_BANK_MAGIC) { msc_load_status = (magic == 0xFFFFFFFFu) ? 0u : 2u; return 0; }
     uint32_t pcm_len = (uint32_t)base[8] | ((uint32_t)base[9] << 8) |
                        ((uint32_t)base[10] << 16) | ((uint32_t)base[11] << 24);
-    if (pcm_len > 262144u || TSC_PCM_OFF + pcm_len > TSC_BANK_MAX_SZ) return 0;
+    if (pcm_len > 262144u || TSC_PCM_OFF + pcm_len > TSC_BANK_MAX_SZ) { msc_load_status = 3u; return 0; }
+    msc_load_status = 1u;
 
     /* Copy metadata & 64 patches */
     tsc_copy(g_bank.meta, base + TSC_META_OFF, sizeof(g_bank.meta));
@@ -371,17 +475,19 @@ static int tsc_try_load_bank_from_flash(void)
     g_bank.rev_predly = base[15];
     g_bank.pcm_used_bytes = pcm_len;
 
-    /* Upload Sample Table (target 1) */
-    TSC_WRITE_REG(0x050u, 0u); TSC_WRITE_REG(0x051u, 0u); TSC_WRITE_REG(0x052u, 0u);
-    TSC_WRITE_REG(0x053u, 1u);
-    for (uint32_t i = 0; i < 4096u; i++)
-        TSC_WRITE_REG(0x054u, base[TSC_STBL_OFF + i]);
+    if (pcm_len > 0u) {
+        /* Upload User Sample Table entries 0..239 (preserving built-in ROM 240..255) */
+        TSC_WRITE_REG(0x050u, 0u); TSC_WRITE_REG(0x051u, 0u); TSC_WRITE_REG(0x052u, 0u);
+        TSC_WRITE_REG(0x053u, 1u);
+        for (uint32_t i = 0; i < 240u * 16u; i++)
+            TSC_WRITE_REG(0x054u, base[TSC_STBL_OFF + i]);
 
-    /* Upload PCM (target 0) */
-    TSC_WRITE_REG(0x050u, 0u); TSC_WRITE_REG(0x051u, 0u); TSC_WRITE_REG(0x052u, 0u);
-    TSC_WRITE_REG(0x053u, 0u);
-    for (uint32_t i = 0; i < pcm_len; i++)
-        TSC_WRITE_REG(0x054u, base[TSC_PCM_OFF + i]);
+        /* Upload PCM (target 0) */
+        TSC_WRITE_REG(0x050u, 0u); TSC_WRITE_REG(0x051u, 0u); TSC_WRITE_REG(0x052u, 0u);
+        TSC_WRITE_REG(0x053u, 0u);
+        for (uint32_t i = 0; i < pcm_len; i++)
+            TSC_WRITE_REG(0x054u, base[TSC_PCM_OFF + i]);
+    }
 
     tsc_upload_all_patches();
     tsc_load_slot_to_edit(0u);

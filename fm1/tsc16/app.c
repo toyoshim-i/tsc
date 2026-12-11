@@ -134,9 +134,12 @@ static void tsc_apply_reverb_regs(void)
     TSC_WRITE_REG(0x044u, g_bank.rev_predly);
 }
 
+static int16_t midi_bend_q8;
+
 static void tsc_apply_perf_offsets(void)
 {
-    int16_t bend = (int16_t)((int32_t)g_ui.perf_bend_st * 256);
+    int32_t b = (int32_t)g_ui.perf_bend_st * 256 + (int32_t)midi_bend_q8;
+    int16_t bend = (int16_t)clamp(b, -32768, 32767);
     for (uint32_t v = 0; v < MAX_VOICES; v++) {
         uint16_t base = (uint16_t)(0x100u + v * 16u);
         TSC_WRITE_REG(base + 5u, (uint8_t)g_ui.perf_pan_ofs);
@@ -152,9 +155,25 @@ static void tsc_apply_perf_offsets(void)
 /* =========================================================================
  * Voice Allocator (Supports 1-OP and FM LINK adjacent pairs n-1 -> n)
  * ========================================================================= */
+static uint8_t apply_velo_curve(uint8_t vel)
+{
+    if (vel == 0u) return 0u;
+    if (g_bank.velo_curve == 0u) {
+        /* SOFT: convex boost */
+        int32_t inv = 127 - (int32_t)vel;
+        return (uint8_t)clamp(127 - (inv * inv) / 127, 1, 127);
+    }
+    if (g_bank.velo_curve == 2u) {
+        /* HARD: concave curve */
+        return (uint8_t)clamp(((int32_t)vel * (int32_t)vel) / 127, 1, 127);
+    }
+    return vel;
+}
+
 static void synth_note_on(uint8_t note, uint8_t vel)
 {
     tsc_patch_meta_t *m = &g_bank.meta[g_bank.cur_slot];
+    vel = apply_velo_curve(vel);
     g_ui.last_note = note;
     g_ui.last_vel = vel;
 
@@ -236,9 +255,21 @@ static void poll_midi_in(void)
         if (g_bank.midi_ch != 0u && ch != g_bank.midi_ch) continue;
         if ((st & 0xF0u) == 0x90u && d2 > 0u) synth_note_on(d1, d2);
         else if ((st & 0xF0u) == 0x80u || (st & 0xF0u) == 0x90u) synth_note_off(d1);
-        else if ((st & 0xF0u) == 0xC0u) {
+        else if ((st & 0xF0u) == 0xB0u) {
+            if (d1 == 1u) {
+                g_ui.perf_mod_whl = d2;
+                tsc_apply_perf_offsets();
+                g_ui.dirty_screen = 1u;
+            } else if (d1 == 120u || d1 == 123u) {
+                app_panic();
+            }
+        } else if ((st & 0xF0u) == 0xC0u) {
             tsc_load_slot_to_edit(d1 & 63u);
             g_ui.dirty_screen = 1u;
+        } else if ((st & 0xF0u) == 0xE0u) {
+            int32_t pb = ((int32_t)d1 | ((int32_t)d2 << 7)) - 8192;
+            midi_bend_q8 = (int16_t)((pb * 512) / 8192); /* +/- 2 semitones */
+            tsc_apply_perf_offsets();
         }
     }
 }
@@ -336,7 +367,7 @@ static void msc_set_active(int on)
 {
     if (on && !msc_active) {
         app_panic();
-        msc_wrote_any = 0u;
+        msc_disk_init();
         msc_active = 1u;
         msc_state_last = PLAT_DISK_WAITING;
         plat_disk_mode(&tsc_msc_disk);
@@ -483,21 +514,80 @@ static void handle_knob(int ki, int32_t d)
 
     case PG_SAVE:
         if (ki == 0) g_ui.save_slot = (uint8_t)clamp((int32_t)g_ui.save_slot + d, 0, 63);
-        if (ki == 1 && d > 0) { tsc_revert_edit(); g_ui.page = PG_HOME; }
+        if (ki == 1) g_ui.save_pos = (uint8_t)clamp((int32_t)g_ui.save_pos + d, 0, 10);
+        if (ki == 2) {
+            static const char ALPHA[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_+#*";
+            const int n_alpha = (int)(sizeof(ALPHA) - 1u);
+            char *nm = g_bank.meta[g_ui.save_slot].name;
+            uint8_t pos = g_ui.save_pos;
+            if (pos > 10u) pos = 10u;
+            for (uint8_t j = 0; j < pos; j++) if (nm[j] == 0) nm[j] = ' ';
+            char cur = nm[pos] ? nm[pos] : ' ';
+            int idx = 0;
+            for (int j = 0; j < n_alpha; j++) if (ALPHA[j] == cur) { idx = j; break; }
+            idx = (idx + d) % n_alpha;
+            if (idx < 0) idx += n_alpha;
+            nm[pos] = ALPHA[idx];
+            nm[11] = 0;
+        }
+        if (ki == 3 && d > 0) { tsc_revert_edit(); g_ui.page = PG_HOME; }
         break;
 
     case PG_GLO:
-        if (g_ui.sub_glo <= 1u) {
+        if (g_ui.sub_glo == 0u) {
             if (ki == 0) g_bank.midi_ch = (uint8_t)clamp((int32_t)g_bank.midi_ch + d, 0, 16);
             if (ki == 1) g_bank.poly_limit = (uint8_t)clamp((int32_t)g_bank.poly_limit + d, 1, 16);
             if (ki == 2) g_bank.velo_curve = (uint8_t)clamp((int32_t)g_bank.velo_curve + d, 0, 2);
             if (ki == 3) { g_bank.theme = (uint8_t)clamp((int32_t)g_bank.theme + d, 0, (int32_t)NPALETTES - 1); palette_set(g_bank.theme); }
+        } else if (g_ui.sub_glo == 1u) {
+            if (ki == 0) { g_bank.theme = (uint8_t)clamp((int32_t)g_bank.theme + d, 0, (int32_t)NPALETTES - 1); palette_set(g_bank.theme); }
         } else if (g_ui.sub_glo == 2u) {
             if (ki == 0) msc_set_active(d > 0);
         } else {
             if (ki == 0) g_ui.bank_help = (uint8_t)clamp((int32_t)g_ui.bank_help + d, 0, 1);
         }
         break;
+    }
+}
+
+static int32_t wrap_idx(int32_t v, int32_t n)
+{
+    int32_t r = v % n;
+    return r < 0 ? r + n : r;
+}
+
+static void step_edit_sub(int32_t delta)
+{
+    if (g_bank.meta[g_bank.cur_slot].fm_link) {
+        /* 4-step cycle: 0=OSC(CAR), 1=OSC(MOD), 2=FILTER, 3=FM LINK */
+        int32_t cur = (g_ui.sub_edit == 0u) ? (g_bank.edit_mod ? 1 : 0) : ((int32_t)g_ui.sub_edit + 1);
+        int32_t nxt = wrap_idx(cur + delta, 4);
+        if (nxt == 0) {
+            g_ui.sub_edit = 0u;
+            g_bank.edit_mod = 0u;
+        } else if (nxt == 1) {
+            g_ui.sub_edit = 0u;
+            g_bank.edit_mod = 1u;
+        } else {
+            g_ui.sub_edit = (uint8_t)(nxt - 1);
+        }
+    } else {
+        g_bank.edit_mod = 0u;
+        g_ui.sub_edit = (uint8_t)wrap_idx((int32_t)g_ui.sub_edit + delta, 3);
+    }
+}
+
+static void step_env_sub(int32_t delta)
+{
+    if (g_bank.meta[g_bank.cur_slot].fm_link) {
+        /* 6-step cycle: 0..2 = CAR EG1..3, 3..5 = MOD EG1..3 */
+        int32_t cur = (g_bank.edit_mod ? 3 : 0) + (int32_t)g_ui.sub_env;
+        int32_t nxt = wrap_idx(cur + delta, 6);
+        g_bank.edit_mod = (uint8_t)(nxt >= 3 ? 1u : 0u);
+        g_ui.sub_env = (uint8_t)(nxt % 3);
+    } else {
+        g_bank.edit_mod = 0u;
+        g_ui.sub_env = (uint8_t)wrap_idx((int32_t)g_ui.sub_env + delta, 3);
     }
 }
 
@@ -527,24 +617,24 @@ void app_frame(void)
     }
 
     if (rise & (1u << B_EDIT)) {
-        if (g_ui.page == PG_EDIT) g_ui.sub_edit = (uint8_t)((g_ui.sub_edit + 1u) % 3u);
+        if (g_ui.page == PG_EDIT) step_edit_sub(1);
         else g_ui.page = PG_EDIT;
         g_ui.dirty_screen = 1u;
     }
     if (rise & (1u << B_ENV)) {
-        if (g_ui.page == PG_ENV) g_ui.sub_env = (uint8_t)((g_ui.sub_env + 1u) % 3u);
+        if (g_ui.page == PG_ENV) step_env_sub(1);
         else g_ui.page = PG_ENV;
         g_ui.dirty_screen = 1u;
     }
     if (rise & (1u << B_LFO)) {
-        if (g_ui.page == PG_LFO) g_ui.sub_lfo = (uint8_t)((g_ui.sub_lfo + 1u) % 2u);
+        if (g_ui.page == PG_LFO) g_ui.sub_lfo = (uint8_t)wrap_idx((int32_t)g_ui.sub_lfo + 1, 2);
         else g_ui.page = PG_LFO;
         g_ui.dirty_screen = 1u;
     }
     if (rise & (1u << B_FX))  { g_ui.page = PG_FX; g_ui.dirty_screen = 1u; }
     if (rise & (1u << B_SEL)) { g_ui.page = PG_PATCH_LIST; g_ui.dirty_screen = 1u; }
     if (rise & (1u << B_GLO)) {
-        if (g_ui.page == PG_GLO) g_ui.sub_glo = (uint8_t)((g_ui.sub_glo + 1u) % 4u);
+        if (g_ui.page == PG_GLO) g_ui.sub_glo = (uint8_t)wrap_idx((int32_t)g_ui.sub_glo + 1, 4);
         else g_ui.page = PG_GLO;
         g_ui.dirty_screen = 1u;
     }
@@ -568,26 +658,26 @@ void app_frame(void)
         g_ui.dirty_screen = 1u;
     }
 
-    /* ALGO encoder: switch sub-pages */
-    int32_t da = plat_enc(EN_ALGO);
-    if (da != 0) {
-        if (g_ui.page == PG_EDIT) g_ui.sub_edit = (uint8_t)clamp((int32_t)g_ui.sub_edit + da, 0, 2);
-        else if (g_ui.page == PG_ENV) g_ui.sub_env = (uint8_t)clamp((int32_t)g_ui.sub_env + da, 0, 2);
-        else if (g_ui.page == PG_LFO) g_ui.sub_lfo = (uint8_t)clamp((int32_t)g_ui.sub_lfo + da, 0, 1);
-        else if (g_ui.page == PG_GLO) g_ui.sub_glo = (uint8_t)clamp((int32_t)g_ui.sub_glo + da, 0, 3);
+    /* SELECT encoder (upper knob): switch top-pane sub-pages (wrapping CAR/MOD), or patch list */
+    int32_t ds = plat_enc(EN_SELECT);
+    if (ds != 0) {
+        if (g_ui.page == PG_EDIT) step_edit_sub(ds);
+        else if (g_ui.page == PG_ENV) step_env_sub(ds);
+        else if (g_ui.page == PG_LFO) g_ui.sub_lfo = (uint8_t)wrap_idx((int32_t)g_ui.sub_lfo + ds, 2);
+        else if (g_ui.page == PG_GLO) g_ui.sub_glo = (uint8_t)wrap_idx((int32_t)g_ui.sub_glo + ds, 4);
+        else if (g_ui.page == PG_PATCH_LIST) tsc_load_slot_to_edit((uint8_t)clamp((int32_t)g_bank.cur_slot + ds, 0, 63));
         g_ui.dirty_screen = 1u;
     }
 
-    /* SELECT encoder: switch K1-K4 banks or list selection */
-    int32_t ds = plat_enc(EN_SELECT);
-    if (ds != 0) {
-        if (g_ui.page == PG_HOME) g_ui.bank_home = (uint8_t)clamp((int32_t)g_ui.bank_home + ds, 0, 1);
-        else if (g_ui.page == PG_EDIT && g_ui.sub_edit == 0u) g_ui.bank_osc = (uint8_t)clamp((int32_t)g_ui.bank_osc + ds, 0, 1);
-        else if (g_ui.page == PG_ENV) g_ui.bank_env = (uint8_t)clamp((int32_t)g_ui.bank_env + ds, 0, 2);
-        else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 0u) g_ui.bank_lfo = (uint8_t)clamp((int32_t)g_ui.bank_lfo + ds, 0, 1);
-        else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 1u) g_ui.mod_slot_sel = (uint8_t)clamp((int32_t)g_ui.mod_slot_sel + ds, 0, 7);
-        else if (g_ui.page == PG_PATCH_LIST) tsc_load_slot_to_edit((uint8_t)clamp((int32_t)g_bank.cur_slot + ds, 0, 63));
-        else if (g_ui.page == PG_GLO && g_ui.sub_glo == 3u) g_ui.bank_help = (uint8_t)clamp((int32_t)g_ui.bank_help + ds, 0, 1);
+    /* ALGO encoder (lower knob): switch bottom-pane K1-K4 banks or slot/help selection */
+    int32_t da = plat_enc(EN_ALGO);
+    if (da != 0) {
+        if (g_ui.page == PG_HOME) g_ui.bank_home = (uint8_t)clamp((int32_t)g_ui.bank_home + da, 0, 1);
+        else if (g_ui.page == PG_EDIT && g_ui.sub_edit == 0u) g_ui.bank_osc = (uint8_t)clamp((int32_t)g_ui.bank_osc + da, 0, 1);
+        else if (g_ui.page == PG_ENV) g_ui.bank_env = (uint8_t)clamp((int32_t)g_ui.bank_env + da, 0, 2);
+        else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 0u) g_ui.bank_lfo = (uint8_t)clamp((int32_t)g_ui.bank_lfo + da, 0, 1);
+        else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 1u) g_ui.mod_slot_sel = (uint8_t)clamp((int32_t)g_ui.mod_slot_sel + da, 0, 7);
+        else if (g_ui.page == PG_GLO && g_ui.sub_glo == 3u) g_ui.bank_help = (uint8_t)clamp((int32_t)g_ui.bank_help + da, 0, 1);
         g_ui.dirty_screen = 1u;
     }
 
@@ -598,7 +688,7 @@ void app_frame(void)
     }
 
     int want_scope = (g_ui.page == PG_HOME && scope_ready && (now - last_scope_ms >= 33u));
-    int want_glo_refresh = (g_ui.page == PG_GLO && g_ui.sub_glo <= 1u && (now - last_scope_ms >= 250u));
+    int want_glo_refresh = (g_ui.page == PG_GLO && (g_ui.sub_glo <= 1u || (g_ui.sub_glo == 2u && msc_active)) && (now - last_scope_ms >= 250u));
     if (g_ui.dirty_screen || want_scope || want_glo_refresh) {
         g_ui.dirty_screen = 0u;
         if (want_scope) { scope_ready = 0u; last_scope_ms = now; }
