@@ -265,7 +265,7 @@ pub fn build_bank_and_midi(
     #[derive(Clone, Copy)]
     struct ChanState {
         program: Option<u8>,
-        active_note: Option<(u8, PatchPitchRef)>,
+        active_note: Option<(u8, u8, PatchPitchRef)>,
         cc_expr: u8,
         cc_pan: u8,
         cc_send: u8,
@@ -307,7 +307,7 @@ pub fn build_bank_and_midi(
                 echo,
             } => {
                 // Close any currently held note before retriggering.
-                if let Some((prev_note, _)) = st.active_note.take() {
+                if let Some((prev_note, _, _)) = st.active_note.take() {
                     trk.push((tick, MidiMsg::NoteOff(ch, prev_note, 0)));
                 }
 
@@ -331,8 +331,9 @@ pub fn build_bank_and_midi(
                 } else {
                     127
                 };
-                let (expr, pan) = vol_pan_from_sdsp(vol_l, vol_r, gain_scale, st.cc_pan);
+                let (vol, pan) = vol_pan_from_sdsp(vol_l, vol_r, gain_scale, st.cc_pan);
                 let send = if echo { 96 } else { 0 };
+                let (note_vel, expr) = if vol == 0 { (1u8, 0u8) } else { (vol, 127u8) };
 
                 if pan != st.cc_pan {
                     st.cc_pan = pan;
@@ -361,17 +362,17 @@ pub fn build_bank_and_midi(
                     trk.push((tick, MidiMsg::PitchBend(ch, pb)));
                 }
 
-                trk.push((tick, MidiMsg::NoteOn(ch, note, 127)));
-                st.active_note = Some((note, pref));
+                trk.push((tick, MidiMsg::NoteOn(ch, note, note_vel)));
+                st.active_note = Some((note, note_vel, pref));
                 total_notes += 1;
             }
             TraceEventKind::KeyOff => {
-                if let Some((note, _)) = st.active_note.take() {
+                if let Some((note, _, _)) = st.active_note.take() {
                     trk.push((tick, MidiMsg::NoteOff(ch, note, 0)));
                 }
             }
             TraceEventKind::Pitch { pitch } => {
-                if let Some((note, pref)) = st.active_note
+                if let Some((note, _, pref)) = st.active_note
                     && !pref.is_noise
                 {
                     let midi_f = sdsp_pitch_to_midi(pitch, pref.root_note, pref.fine_cents);
@@ -387,8 +388,9 @@ pub fn build_bank_and_midi(
                 vol_r,
                 gain_scale,
             } => {
-                if st.active_note.is_some() {
-                    let (expr, pan) = vol_pan_from_sdsp(vol_l, vol_r, gain_scale, st.cc_pan);
+                if let Some((_, note_vel, _)) = st.active_note {
+                    let (vol, pan) = vol_pan_from_sdsp(vol_l, vol_r, gain_scale, st.cc_pan);
+                    let expr = (((vol as u32) * 127) / (note_vel.max(1) as u32)).min(127) as u8;
                     if pan.abs_diff(st.cc_pan) >= 2 {
                         st.cc_pan = pan;
                         trk.push((tick, MidiMsg::ControlChange(ch, 10, pan)));
@@ -459,18 +461,26 @@ fn semitones_to_pitch_bend(semitones: f64) -> u16 {
     (8192.0 + norm * 8191.0).round().clamp(0.0, 16383.0) as u16
 }
 
+/// Convert S-DSP linear voice volume (`VOL_L`, `VOL_R`, `gain_scale`) into
+/// TSC-16 logarithmic MIDI volume (`0..=127`, 16 steps per 6 dB) and pan (`0..=127`).
 fn vol_pan_from_sdsp(vol_l: i8, vol_r: i8, gain_scale: u8, prev_pan: u8) -> (u8, u8) {
     let al = (vol_l as i32).abs();
     let ar = (vol_r as i32).abs();
-    let amp = al.max(ar).min(127);
-    let expr = ((amp * gain_scale as i32) / 127).clamp(0, 127) as u8;
+    let lin = ((al.max(ar).min(127) * (gain_scale as i32)) as f64) / (127.0 * 127.0);
+    // TSC-16 attenuation is `(127 - vol) * 16` where 256 units = -6 dB (amplitude / 2),
+    // so `vol = 127 + 16 * log2(lin)` matches S-DSP linear loudness to the dB.
+    let vol = if lin <= 0.0 {
+        0
+    } else {
+        (127.0 + 16.0 * lin.log2()).round().clamp(1.0, 127.0) as u8
+    };
     let sum = al + ar;
     let pan = if sum > 0 {
         (64 + ((ar - al) * 63) / sum).clamp(0, 127) as u8
     } else {
         prev_pan
     };
-    (expr, pan)
+    (vol, pan)
 }
 
 #[derive(Debug, Clone, Copy)]
