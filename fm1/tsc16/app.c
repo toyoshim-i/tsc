@@ -11,6 +11,7 @@
 #include <string.h>
 #endif
 #include "fastmath.h"
+#include "tsc_splash.h"
 
 #ifndef PLAT_HOST
 #include "fm1_pi32v2.h"
@@ -678,6 +679,23 @@ static uint32_t key_leds(void)
 }
 
 void app_say(const char *a, const char *b) { (void)a; (void)b; }
+
+void app_splash(void)
+{
+    const uint32_t size = TSC_SPLASH_SIZE;
+    const uint32_t margin = (240u - size) / 2u;
+    const uint32_t strip_rows = APP_CANVAS_PX / size;
+
+    lcd_fill(0, 0, 240, 240, TSC_SPLASH_BACKGROUND);
+    for (uint32_t y = 0; y < size; y += strip_rows) {
+        uint32_t rows = (size - y < strip_rows) ? size - y : strip_rows;
+        const uint8_t *pixels = tsc_splash_pixels + y * size;
+        cv_begin(size, rows, TSC_SPLASH_BACKGROUND);
+        for (uint32_t i = 0; i < rows * size; i++)
+            cv_px[i] = swap16(tsc_splash_palette[pixels[i]]);
+        cv_blit(margin, margin + y);
+    }
+}
 
 static void draw_safe_mode_screen(void)
 {
