@@ -349,19 +349,34 @@ def test_msx_pio() -> Tuple[int, int]:
     sm0, sm1, sm2, sm3 = build_msx_pio()
     idle = msx_pins()
 
-    # 1. MSX Read with 0-cyc and 5-cyc (33 ns) /SLTSL decoder skew
+    # 1. MSX Read across all /SLTSL vs /RD edge orderings:
+    #    - skew = 0:   simultaneous /SLTSL and /RD
+    #    - skew = +5:  /SLTSL lags /RD by 33 ns (decoder delay)
+    #    - skew = -21: /SLTSL leads /RD by 140 ns (un-gated address decode)
     worst_sm0_cyc = 0
     worst_sm1_cyc = 0
-    for idx, (skew_cyc, addr, resp_byte) in enumerate([(0, 0x4000, 0x5A), (5, 0x7FFF, 0xA5)]):
+    for skew_cyc, addr, resp_byte in [
+        (0, 0x4000, 0x5A),
+        (5, 0x7FFF, 0xA5),
+        (-21, 0x5234, 0x3C),
+    ]:
         for _ in range(4):
             for sm in (sm0, sm1, sm2, sm3):
                 sm.step(idle)
-        # /MREQ and /RD fall first; /SLTSL falls skew_cyc later
-        for _ in range(skew_cyc):
-            p = msx_pins(addr=addr, sltsl=1, mreq=0, rd=0, wr=1, reset=1)
-            for sm in (sm0, sm1, sm2, sm3):
-                sm.step(p)
-        # /SLTSL falls now
+        if skew_cyc > 0:
+            # /MREQ and /RD fall first; /SLTSL falls skew_cyc later
+            for _ in range(skew_cyc):
+                p = msx_pins(addr=addr, sltsl=1, mreq=0, rd=0, wr=1, reset=1)
+                for sm in (sm0, sm1, sm2, sm3):
+                    sm.step(p)
+        elif skew_cyc < 0:
+            # /SLTSL falls early while /RD is still high
+            for _ in range(-skew_cyc):
+                p = msx_pins(addr=addr, sltsl=0, mreq=1, rd=1, wr=1, reset=1)
+                for sm in (sm0, sm1, sm2, sm3):
+                    sm.step(p)
+            assert not sm0.rx_fifo, "SM0 falsely triggered before /RD fell!"
+        # Both /SLTSL and /RD are now low
         rd_active = msx_pins(addr=addr, sltsl=0, mreq=0, rd=0, wr=1, reset=1)
         capture_cyc = None
         for c in range(1, 12):
@@ -370,7 +385,7 @@ def test_msx_pio() -> Tuple[int, int]:
             if sm0.rx_fifo and capture_cyc is None:
                 capture_cyc = c
         assert capture_cyc is not None, f"MSX Read missed capture (skew={skew_cyc}c)"
-        assert capture_cyc <= 3, f"MSX SM0 capture too slow: {capture_cyc}c > 3c"
+        assert capture_cyc <= 3, f"MSX SM0 capture too slow (skew={skew_cyc}c): {capture_cyc}c > 3c"
         worst_sm0_cyc = max(worst_sm0_cyc, capture_cyc)
         assert len(sm0.rx_fifo) == 1 and not sm2.rx_fifo and not sm3.rx_fifo
         word = sm0.rx_fifo.pop(0)
@@ -398,6 +413,24 @@ def test_msx_pio() -> Tuple[int, int]:
                 sm.step(idle)
         assert sm1.out_pindirs == 0x00, f"SM1 failed to return to Hi-Z (pindirs=0x{sm1.out_pindirs:02X})"
         assert sm1.pc == 12, f"SM1 jumped out of loop (pc={sm1.pc}) - check 0xA063 encoding!"
+
+    # 1b. Back-to-back reads while /SLTSL stays continuously low
+    for addr in (0x4100, 0x4101):
+        rd_p = msx_pins(addr=addr, sltsl=0, mreq=0, rd=0, wr=1, reset=1)
+        for _ in range(6):
+            for sm in (sm0, sm1, sm2, sm3):
+                sm.step(rd_p)
+        assert len(sm0.rx_fifo) == 1 and (sm0.rx_fifo.pop(0) & 0xFFFF) == addr, (
+            f"Back-to-back read failed with /SLTSL held low at 0x{addr:04X}"
+        )
+        # Only /RD returns high between cycles; /SLTSL stays low
+        between = msx_pins(addr=addr + 1, sltsl=0, mreq=1, rd=1, wr=1, reset=1)
+        for _ in range(4):
+            for sm in (sm0, sm1, sm2, sm3):
+                sm.step(between)
+    for _ in range(4):
+        for sm in (sm0, sm1, sm2, sm3):
+            sm.step(idle)
 
     # 2. MSX Write (/SLTSL & /MREQ low 1T before /WR falls)
     for addr, val in [(0x5FFF, 0x55), (0x5FFF, 0xAA), (0x6000, 0x03)]:
