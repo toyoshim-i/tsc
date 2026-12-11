@@ -1223,6 +1223,8 @@ static void ui_render_glo(void)
             cv_text(18, 56, &FONT_XS, "FLASH: BAD SIZE", C_RED);
         } else if (msc_load_status == 4u) {
             cv_text(18, 56, &FONT_XS, "FLASH: CRC ERR", C_RED);
+        } else if (msc_load_status == 5u) {
+            cv_text(18, 56, &FONT_XS, "NO .BNK FILE FOUND", C_RED);
         } else {
             cv_text(18, 56, &FONT_XS, "FILE: TSC16.BNK (DEFAULT)", C_HI);
         }

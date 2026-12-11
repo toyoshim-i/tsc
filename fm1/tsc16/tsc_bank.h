@@ -337,22 +337,28 @@ static void tsc_revert_edit(void)
 /* =========================================================================
  * USB Mass Storage (FAT12 Virtual Drive "TSC-16" for TSC16.BNK import/export)
  * ========================================================================= */
-#define MSC_TOTAL_SECTORS 576u   /* 288 KiB virtual FAT12 drive */
+/* Virtual FAT12 drive. The data area maps 1:1 onto the bank Flash: cluster c (LBA MSC_DATA_LBA + c - 2) lives at
+ * TSC_BANK_FLASH + (c - 2) * 512, whatever file the computer puts there. Files never share clusters, so whatever else
+ * the computer writes (macOS: ._TSC16.BNK, .fseventsd, .Spotlight-V100; Linux: a new file starting at cluster 3) lands
+ * in its own clusters and never over the bank. On eject msc_finalize() reads the computer's FAT and root directory,
+ * finds the file that starts with a TSCB header and moves its clusters down to offset 0, where the loader reads it. */
 #define MSC_FAT_SECTORS   2u
 #define MSC_ROOT_SECTORS  2u
 #define MSC_DATA_LBA      (1u + MSC_FAT_SECTORS + MSC_ROOT_SECTORS) /* LBA 5 */
-#define MSC_BANK_SECTORS  532u   /* 266 KiB file area for TSC16.BNK */
+#define MSC_DATA_SECTORS  (TSC_BANK_MAX_SZ / 512u)                  /* 552: all of the bank Flash */
+#define MSC_TOTAL_SECTORS (MSC_DATA_LBA + MSC_DATA_SECTORS)
 
 static uint8_t msc_sec_buf[512];
 PLAT_SPARE static uint8_t msc_fat[1024];
 PLAT_SPARE static uint8_t msc_root[1024];
-PLAT_SPARE static uint8_t msc_rmw[4096];
-static uint8_t msc_erased[72];
+PLAT_SPARE static uint8_t msc_rmw[4096];       /* scratch sector; in disk mode the write-back cache */
+#define msc_cache msc_rmw
+static int32_t msc_cache_blk = -1;            /* the cached sector's index (offset >> 12), -1: none */
+static uint8_t msc_cache_dirty;
 static uint8_t msc_active;
 static uint8_t msc_wrote_any;
 static uint16_t msc_write_secs;
-static uint32_t msc_bank_lba0;
-static uint8_t msc_load_status; /* 0=default, 1=loaded, 2=bad magic, 3=bad size */
+static uint8_t msc_load_status; /* 0=default, 1=loaded, 2=bad magic, 3=bad size, 4=bad crc, 5=no bank file */
 static int msc_state_last;
 
 static uint32_t msc_crc32(const uint8_t *p, uint32_t n)
@@ -400,34 +406,79 @@ static void msc_set_fat12(uint8_t *fat, uint32_t cl, uint16_t val)
     }
 }
 
+static uint16_t msc_get_fat12(const uint8_t *fat, uint32_t cl)
+{
+    uint32_t o = cl + (cl >> 1);
+    uint16_t v = (uint16_t)(fat[o] | ((uint16_t)fat[o + 1u] << 8));
+    return (cl & 1u) ? (uint16_t)(v >> 4) : (uint16_t)(v & 0xFFFu);
+}
+
+static uint32_t msc_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* the bank Flash holds a TSCB header at offset `off` */
+static int msc_flash_has_bank_at(uint32_t off)
+{
+    const uint8_t *fl = plat_data(TSC_BANK_FLASH + off);
+    return fl && msc_rd32(fl) == TSC_BANK_MAGIC && msc_rd32(fl + 4) == TSC_BANK_VER;
+}
+
 static void msc_disk_init(void)
 {
     tsc_zero(msc_fat, sizeof msc_fat);
     tsc_zero(msc_root, sizeof msc_root);
-    tsc_zero(msc_erased, sizeof msc_erased);
+    msc_cache_blk = -1;
+    msc_cache_dirty = 0u;
     msc_wrote_any = 0u;
     msc_write_secs = 0u;
-    msc_bank_lba0 = MSC_DATA_LBA;
 
-    /* Pre-populate FAT12 with TSC16.BNK occupying clusters 2..(2+MSC_BANK_SECTORS-1) */
     msc_fat[0] = 0xF8u; msc_fat[1] = 0xFFu; msc_fat[2] = 0xFFu;
-    for (uint32_t i = 0; i < MSC_BANK_SECTORS; i++) {
-        uint32_t cl = 2u + i;
-        uint16_t nxt = (i + 1u < MSC_BANK_SECTORS) ? (uint16_t)(cl + 1u) : 0xFFFu;
-        msc_set_fat12(msc_fat, cl, nxt);
-    }
-
-    /* Root directory: Volume label + TSC16.BNK */
     tsc_copy(msc_root + 0, "TSC-16     ", 11u);
     msc_root[11] = 0x08u; /* Volume ID */
+
+    /* The current bank (if any) as TSC16.BNK at its real size in clusters 2.. */
+    if (!msc_flash_has_bank_at(0u)) return;
+    uint32_t pcm_len = msc_rd32(plat_data(TSC_BANK_FLASH) + 8);
+    if (pcm_len > 262144u || TSC_PCM_OFF + pcm_len > TSC_BANK_MAX_SZ) return;
+    uint32_t fsz = TSC_PCM_OFF + pcm_len;
+    uint32_t n = (fsz + 511u) / 512u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t cl = 2u + i;
+        msc_set_fat12(msc_fat, cl, (i + 1u < n) ? (uint16_t)(cl + 1u) : 0xFFFu);
+    }
     tsc_copy(msc_root + 32, "TSC16   BNK", 11u);
     msc_root[32 + 11] = 0x20u; /* Archive */
     msc_root[32 + 26] = 2u;    /* First cluster = 2 */
-    uint32_t fsz = MSC_BANK_SECTORS * 512u;
     msc_root[32 + 28] = (uint8_t)(fsz & 0xFFu);
     msc_root[32 + 29] = (uint8_t)((fsz >> 8) & 0xFFu);
     msc_root[32 + 30] = (uint8_t)((fsz >> 16) & 0xFFu);
     msc_root[32 + 31] = (uint8_t)((fsz >> 24) & 0xFFu);
+}
+
+/* write the cached 4 KiB sector back (only if it changed) */
+static void msc_cache_flush(void)
+{
+    if (msc_cache_blk < 0 || !msc_cache_dirty) return;
+    uint32_t addr = TSC_BANK_FLASH + ((uint32_t)msc_cache_blk << 12);
+    const uint8_t *cur = plat_data(addr);
+    if (!cur || !tsc_memeq(cur, msc_cache, 4096u)) {
+        plat_data_erase(addr);
+        plat_data_write(addr, msc_cache, 4096u);
+    }
+    msc_cache_dirty = 0u;
+}
+
+static void msc_cache_load(uint32_t blk)
+{
+    if (msc_cache_blk == (int32_t)blk) return;
+    msc_cache_flush();
+    const uint8_t *fl = plat_data(TSC_BANK_FLASH + (blk << 12));
+    if (fl) tsc_copy(msc_cache, fl, 4096u);
+    else for (uint32_t i = 0; i < 4096u; i++) msc_cache[i] = 0xFFu;
+    msc_cache_blk = (int32_t)blk;
+    msc_cache_dirty = 0u;
 }
 
 static const uint8_t *msc_read_cb(uint32_t lba)
@@ -445,51 +496,16 @@ static const uint8_t *msc_read_cb(uint32_t lba)
         tsc_copy(msc_sec_buf, msc_root + (lba - 1u - MSC_FAT_SECTORS) * 512u, 512u);
         return msc_sec_buf;
     }
-    if (lba >= MSC_DATA_LBA && lba < MSC_DATA_LBA + MSC_BANK_SECTORS) {
+    if (lba >= MSC_DATA_LBA && lba < MSC_TOTAL_SECTORS) {
         uint32_t off = (lba - MSC_DATA_LBA) * 512u;
-        if (off + 512u <= TSC_BANK_MAX_SZ) {
+        if (msc_cache_blk == (int32_t)(off >> 12)) {
+            tsc_copy(msc_sec_buf, msc_cache + (off & 0xFFFu), 512u);
+        } else {
             const uint8_t *fl = plat_data(TSC_BANK_FLASH + off);
             if (fl) tsc_copy(msc_sec_buf, fl, 512u);
         }
-        return msc_sec_buf;
     }
     return msc_sec_buf;
-}
-
-static void msc_flash_write_512(uint32_t off, const uint8_t *b)
-{
-    if (off + 512u > TSC_BANK_MAX_SZ) return;
-    uint32_t sec4k = off >> 12;
-    if (sec4k >= sizeof(msc_erased)) return;
-    uint32_t sec_addr = TSC_BANK_FLASH + (sec4k << 12);
-    uint32_t addr = TSC_BANK_FLASH + off;
-
-    if (!msc_erased[sec4k]) {
-        plat_data_erase(sec_addr);
-        msc_erased[sec4k] = 1u;
-        plat_data_write(addr, b, 512u);
-        return;
-    }
-
-    /* Check whether the 512-byte slot is still erased (all 0xFF) */
-    const uint8_t *cur = plat_data(addr);
-    int clean = 1;
-    if (cur) {
-        for (uint32_t i = 0; i < 512u; i++) {
-            if (cur[i] != 0xFFu) { clean = 0; break; }
-        }
-    }
-    if (clean) {
-        plat_data_write(addr, b, 512u);
-    } else {
-        /* Read-Modify-Write the 4 KiB sector so out-of-order / repeated writes never corrupt Flash */
-        const uint8_t *sec_p = plat_data(sec_addr);
-        if (sec_p) tsc_copy(msc_rmw, sec_p, 4096u);
-        else tsc_zero(msc_rmw, 4096u);
-        tsc_copy(msc_rmw + (off & 0xFFFu), b, 512u);
-        plat_data_erase(sec_addr);
-        plat_data_write(sec_addr, msc_rmw, 4096u);
-    }
 }
 
 static int msc_write_cb(uint32_t lba, const uint8_t *b)
@@ -503,23 +519,70 @@ static int msc_write_cb(uint32_t lba, const uint8_t *b)
         return 0;
     }
     if (lba >= MSC_DATA_LBA && lba < MSC_TOTAL_SECTORS) {
-        /* Auto-detect TSC16.BNK header LBA in case host allocated a different start cluster */
-        if (b[0] == 'T' && b[1] == 'S' && b[2] == 'C' && b[3] == 'B' &&
-            b[4] == 1u && b[5] == 0u && b[6] == 0u && b[7] == 0u) {
-            msc_bank_lba0 = lba;
-        }
-        uint32_t base_lba = (lba >= msc_bank_lba0) ? msc_bank_lba0 : MSC_DATA_LBA;
-        uint32_t off = (lba - base_lba) * 512u;
-        if (off + 512u <= TSC_BANK_MAX_SZ) {
-            msc_flash_write_512(off, b);
-            msc_wrote_any = 1u;
-            if (msc_write_secs < 65535u) msc_write_secs++;
-        }
+        uint32_t off = (lba - MSC_DATA_LBA) * 512u;
+        msc_cache_load(off >> 12);
+        tsc_copy(msc_cache + (off & 0xFFFu), b, 512u);
+        msc_cache_dirty = 1u;
+        msc_wrote_any = 1u;
+        if (msc_write_secs < 65535u) msc_write_secs++;
     }
     return 0;
 }
 
-static void msc_flush_cb(void) {}
+static void msc_flush_cb(void) { msc_cache_flush(); }
+
+/* After eject: find the bank file the computer wrote (any root file whose first cluster starts with a TSCB header)
+ * and move its cluster chain down to Flash offset 0. 1 = a bank is at offset 0 now, 0 = none found / unusable */
+static int msc_finalize(void)
+{
+    msc_cache_flush();
+    msc_cache_blk = -1;
+    const uint32_t last_cl = 1u + MSC_DATA_SECTORS; /* clusters 2..553 */
+    for (uint32_t e = 0; e < (MSC_ROOT_SECTORS * 512u) / 32u; e++) {
+        const uint8_t *d = msc_root + e * 32u;
+        if (d[0] == 0x00u) break;                       /* end of directory */
+        if (d[0] == 0xE5u || d[11] == 0x0Fu || (d[11] & 0x18u)) continue; /* deleted, LFN, volume, directory */
+        uint32_t cl0 = (uint32_t)d[26] | ((uint32_t)d[27] << 8);
+        uint32_t fsz = msc_rd32(d + 28);
+        if (cl0 < 2u || cl0 > last_cl || fsz < TSC_PCM_OFF) continue;
+        if (!msc_flash_has_bank_at((cl0 - 2u) * 512u)) continue;
+        uint32_t n = (fsz + 511u) / 512u;
+        if (n > MSC_DATA_SECTORS) return 0;
+
+        /* The chain must climb (each next cluster above the last): then every source sits at or past its
+         * destination, and moving 4 KiB sector by sector from the bottom never overwrites a source still needed */
+        uint32_t cl = cl0, prev = 1u, identity = 1u;
+        for (uint32_t i = 0; i < n; i++) {
+            if (cl < 2u || cl > last_cl || cl <= prev) return 0;
+            if (cl != 2u + i) identity = 0u;
+            prev = cl;
+            cl = msc_get_fat12(msc_fat, cl);
+        }
+        if (identity) return 1;
+
+        uint32_t blocks = (n * 512u + 4095u) >> 12;
+        cl = cl0;
+        for (uint32_t k = 0; k < blocks; k++) {
+            for (uint32_t j = 0; j < 8u; j++) {
+                uint32_t i = k * 8u + j;
+                uint8_t *dst = msc_cache + j * 512u;
+                if (i < n) {
+                    const uint8_t *src = plat_data(TSC_BANK_FLASH + (cl - 2u) * 512u);
+                    if (src) tsc_copy(dst, src, 512u);
+                    else tsc_zero(dst, 512u);
+                    cl = msc_get_fat12(msc_fat, cl);
+                } else {
+                    for (uint32_t q = 0; q < 512u; q++) dst[q] = 0xFFu;
+                }
+            }
+            uint32_t addr = TSC_BANK_FLASH + (k << 12);
+            plat_data_erase(addr);
+            plat_data_write(addr, msc_cache, 4096u);
+        }
+        return 1;
+    }
+    return 0;
+}
 
 static const plat_disk_t tsc_msc_disk = {
     .blocks = MSC_TOTAL_SECTORS,
@@ -553,6 +616,8 @@ static void tsc_load_builtin_user_from_flash(void)
 
 static void tsc_persist_builtin_user_to_flash(void)
 {
+    msc_cache_flush(); /* msc_rmw doubles as the disk cache: write it back first */
+    msc_cache_blk = -1;
     const uint32_t n = TSC_NBUILTIN - TSC_NBUILTIN_RO;
     const uint32_t payload_sz = n * (sizeof(tsc_patch_meta_t) + TSC_PATCH_BYTES * 2u);
     tsc_zero(msc_rmw, 4096u);
@@ -575,6 +640,8 @@ static void tsc_persist_builtin_user_to_flash(void)
 /* Persist header + 64 meta + 64 hardware patches (first 8 KiB) to Flash, preserving Sample Table & PCM */
 static void tsc_persist_bank_to_flash(void)
 {
+    msc_cache_flush(); /* msc_rmw doubles as the disk cache: write it back first */
+    msc_cache_blk = -1;
     uint32_t pcm_len = (msc_load_status == 1u) ? g_bank.pcm_used_bytes : 0u;
     /* Sector 0 (0x0000..0x0FFF): 64 B header + 1024 B meta + first 3008 B of bank_patches */
     tsc_zero(msc_rmw, 4096u);

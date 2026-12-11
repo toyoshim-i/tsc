@@ -659,7 +659,9 @@ static void msc_set_active(int on)
         plat_disk_mode(0);
         msc_active = 0u;
         if (msc_wrote_any) {
-            tsc_try_load_bank_from_flash();
+            if (msc_finalize()) tsc_try_load_bank_from_flash();
+            else msc_load_status = 5u;
+            mt_reset_programs();
             tsc_apply_reverb_regs();
         }
         g_ui.dirty_screen = 1u;
