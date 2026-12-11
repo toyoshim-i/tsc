@@ -197,8 +197,8 @@ module TPS7A2033 (
 );
 endmodule
 
-// JSCJ B5819W 40 V 1 A Schottky, SOD-123, JLCPCB Basic. Pad 1 = cathode (kinema std D has pad 1 = anode)
-(* footprint = "Diode_SMD:D_SOD-123", mpn = "B5819W SL", prefix = "D", property = "LCSC PN=C8598" *)
+// JSCJ B5819W 40 V 1 A Schottky, SOD-123, JLCPCB Basic. Pad 1 = cathode (KiCad Diode_* convention, same as kinema std D)
+(* footprint = "Diode_SMD:D_SOD-123", mpn = "B5819W SL", prefix = "D", property = "LCSC PN=C8598", value = "B5819W" *)
 module B5819W (
     (* pad = "1", etype = "passive" *) inout K,
     (* pad = "2", etype = "passive" *) inout A
@@ -206,7 +206,7 @@ module B5819W (
 endmodule
 
 // Abracon ABM8-272-T3 12 MHz, CL 10 pF, ESR 50 ohm max (RP2350 recommended crystal)
-(* footprint = "tsc_msx:Crystal_Abracon_ABM8_3.2x2.5mm", mpn = "ABM8-272-T3", prefix = "Y", property = "LCSC PN=C20625731" *)
+(* footprint = "tsc_msx:Crystal_Abracon_ABM8_3.2x2.5mm", mpn = "ABM8-272-T3", prefix = "Y", property = "LCSC PN=C20625731", value = "12MHz" *)
 module ABM8_272_T3 (
     (* pad = "1", etype = "passive" *) inout X1,
     (* pad = "2", etype = "passive" *) inout GND2,
@@ -216,7 +216,7 @@ module ABM8_272_T3 (
 endmodule
 
 // Abracon AOTA-B201610S3R3 3.3 uH polarized inductor; DOT (pad 1) goes to RP2350 VREG_LX
-(* footprint = "tsc_msx:L_Abracon_AOTA-B201610_2.0x1.6mm", mpn = "AOTA-B201610S3R3-101-T", prefix = "L", property = "LCSC PN=C42411119" *)
+(* footprint = "tsc_msx:L_Abracon_AOTA-B201610_2.0x1.6mm", mpn = "AOTA-B201610S3R3-101-T", prefix = "L", property = "LCSC PN=C42411119", value = "3.3uH" *)
 module AOTA_3U3 (
     (* pad = "1", etype = "passive" *) inout DOT,
     (* pad = "2", etype = "passive" *) inout END
@@ -333,7 +333,7 @@ module MSX_EDGE (
 endmodule
 
 // UNI-ROYAL 27R 1% 0603, JLCPCB Extended
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF270JT5E", prefix = "R", property = "LCSC PN=C25190" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF270JT5E", prefix = "R", property = "LCSC PN=C25190", value = "27" *)
 module R0603_27R (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -341,7 +341,7 @@ module R0603_27R (
 endmodule
 
 // UNI-ROYAL 33R 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF330JT5E", prefix = "R", property = "LCSC PN=C23140" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF330JT5E", prefix = "R", property = "LCSC PN=C23140", value = "33" *)
 module R0603_33R (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -349,7 +349,7 @@ module R0603_33R (
 endmodule
 
 // UNI-ROYAL 150R 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1500T5E", prefix = "R", property = "LCSC PN=C22808" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1500T5E", prefix = "R", property = "LCSC PN=C22808", value = "150" *)
 module R0603_150R (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -357,7 +357,7 @@ module R0603_150R (
 endmodule
 
 // UNI-ROYAL 220R 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF2200T5E", prefix = "R", property = "LCSC PN=C22962" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF2200T5E", prefix = "R", property = "LCSC PN=C22962", value = "220" *)
 module R0603_220R (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -365,7 +365,7 @@ module R0603_220R (
 endmodule
 
 // UNI-ROYAL 1K 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1001T5E", prefix = "R", property = "LCSC PN=C21190" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1001T5E", prefix = "R", property = "LCSC PN=C21190", value = "1k" *)
 module R0603_1K (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -373,7 +373,7 @@ module R0603_1K (
 endmodule
 
 // UNI-ROYAL 5K1 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF5101T5E", prefix = "R", property = "LCSC PN=C23186" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF5101T5E", prefix = "R", property = "LCSC PN=C23186", value = "5.1k" *)
 module R0603_5K1 (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -381,7 +381,7 @@ module R0603_5K1 (
 endmodule
 
 // UNI-ROYAL 10K 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1002T5E", prefix = "R", property = "LCSC PN=C25804" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1002T5E", prefix = "R", property = "LCSC PN=C25804", value = "10k" *)
 module R0603_10K (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -389,7 +389,7 @@ module R0603_10K (
 endmodule
 
 // UNI-ROYAL 47K 1% 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF4702T5E", prefix = "R", property = "LCSC PN=C25819" *)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF4702T5E", prefix = "R", property = "LCSC PN=C25819", value = "47k" *)
 module R0603_47K (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -397,7 +397,7 @@ module R0603_47K (
 endmodule
 
 // 15 pF C0G 50 V 0603, Basic
-(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CL10C150JB8NNNC", prefix = "C", property = "LCSC PN=C1644" *)
+(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CL10C150JB8NNNC", prefix = "C", property = "LCSC PN=C1644", value = "15p C0G" *)
 module C0603_15P (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -405,7 +405,7 @@ module C0603_15P (
 endmodule
 
 // 6.8 nF C0G 50 V 0603 (Murata), Extended, LPF stage 2
-(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "GRM1885C1H682JA01D", prefix = "C", property = "LCSC PN=C162241" *)
+(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "GRM1885C1H682JA01D", prefix = "C", property = "LCSC PN=C162241", value = "6.8n C0G" *)
 module C0603_6N8_C0G (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -413,7 +413,7 @@ module C0603_6N8_C0G (
 endmodule
 
 // 100 nF X7R 50 V 0603, Basic
-(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CC0603KRX7R9BB104", prefix = "C", property = "LCSC PN=C14663" *)
+(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CC0603KRX7R9BB104", prefix = "C", property = "LCSC PN=C14663", value = "100n" *)
 module C0603_100N (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -421,7 +421,7 @@ module C0603_100N (
 endmodule
 
 // 1 uF X5R 50 V 0603, Basic
-(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CL10A105KB8NNNC", prefix = "C", property = "LCSC PN=C15849" *)
+(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CL10A105KB8NNNC", prefix = "C", property = "LCSC PN=C15849", value = "1u" *)
 module C0603_1U (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -429,7 +429,7 @@ module C0603_1U (
 endmodule
 
 // 4.7 uF X5R 16 V 0603, Basic
-(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CL10A475KO8NNNC", prefix = "C", property = "LCSC PN=C19666" *)
+(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CL10A475KO8NNNC", prefix = "C", property = "LCSC PN=C19666", value = "4.7u" *)
 module C0603_4U7 (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -437,7 +437,7 @@ module C0603_4U7 (
 endmodule
 
 // 12 nF C0G 50 V 0805 (Murata), Extended, LPF stage 1
-(* footprint = "Capacitor_SMD:C_0805_2012Metric", mpn = "GRM2195C1H123JA01D", prefix = "C", property = "LCSC PN=C97906" *)
+(* footprint = "Capacitor_SMD:C_0805_2012Metric", mpn = "GRM2195C1H123JA01D", prefix = "C", property = "LCSC PN=C97906", value = "12n C0G" *)
 module C0805_12N_C0G (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -445,7 +445,7 @@ module C0805_12N_C0G (
 endmodule
 
 // 10 uF X5R 25 V 0805, Basic
-(* footprint = "Capacitor_SMD:C_0805_2012Metric", mpn = "CL21A106KAYNNNE", prefix = "C", property = "LCSC PN=C15850" *)
+(* footprint = "Capacitor_SMD:C_0805_2012Metric", mpn = "CL21A106KAYNNNE", prefix = "C", property = "LCSC PN=C15850", value = "10u" *)
 module C0805_10U (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
@@ -453,14 +453,14 @@ module C0805_10U (
 endmodule
 
 // Bare copper test pad (no assembled part)
-(* footprint = "TestPoint:TestPoint_Pad_D1.0mm", prefix = "TP" *)
+(* footprint = "TestPoint:TestPoint_Pad_D1.0mm", prefix = "TP", value = "TP" *)
 module TESTPAD (
     (* pad = "1", etype = "passive" *) inout P
 );
 endmodule
 
 // Net tie joining the analog ground pour to digital ground at one point (no assembled part)
-(* footprint = "NetTie:NetTie-2_SMD_Pad2.0mm", prefix = "NT" *)
+(* footprint = "NetTie:NetTie-2_SMD_Pad2.0mm", prefix = "NT", value = "NetTie" *)
 module NETTIE2 (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B

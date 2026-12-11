@@ -30,12 +30,9 @@ K=../../third_party/kinema/target/release/kinema
 $K fmt
 $K check --stage lint
 $K netlist -o target/board.net
-$K graph > target/graph.json
-npx netlistsvg target/graph.json -o target/schematic.svg
+$K graph -o target/sheets   # one JSON per module, power nets as symbols
+for f in target/sheets/*.json; do npx netlistsvg "$f" -o "${f%.json}.svg"; done
 ```
 
-Run `kinema graph` without a file argument: `kinema graph src/top.v` does not
-load the sibling modules in `src/` (toyoshim-i/kinema#3).
-
-Avoid `(` in footprint `descr` strings: kinema v0.6.4 counts any `(pad`
-substring as a pad when checking pad counts.
+Pass no file argument to `kinema graph`: with `src/top.v` it does not load
+the sibling modules in `src/`.
