@@ -8,14 +8,14 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 ## 1. Hardware Platform & Circuit Architecture
 
-- **MCU**: RP2350B (A4 stepping, QFN-80, 48 GPIOs), 12 MHz crystal (`XOSC`), **150 MHz** `CLK_SYS` (`12 MHz × 125 ÷ 5 ÷ 2`). Core SMPS, crystal load capacitors, and decoupling follow the *RP2350 Hardware Design Guide* reference circuit.
-- **Flash**: External QSPI NOR Flash (4–16 MiB, 3.3 V, 133 MHz capable) connected to RP2350B dedicated QSPI pins.
+- **MCU**: RP2350B (A4 stepping, QFN-80, 48 GPIOs), 12 MHz crystal (`XOSC`), **150 MHz** `CLK_SYS` (`12 MHz × 125 ÷ 5 ÷ 2`). Core SMPS, crystal, and decoupling follow the *Hardware design with RP2350* minimal design: `ABM8-272-T3` + 2× `15 pF` + `1 kΩ` series on `XOUT`; `AOTA-B201610S3R3` 3.3 µH with its polarity dot on `VREG_LX`; `4.7 µF` on `VREG_VIN`, `VREG_FB`/`DVDD` output and `VREG_AVDD` (fed via `33 Ω`); `100 nF` per remaining supply pin.
+- **Flash**: `W25Q128JVSIQ` (16 MiB, **SOIC-8 208-mil**) on the dedicated QSPI pins, `QSPI_SS` 10 kΩ pull-up footprint left DNP as in the RP2350 minimal design.
 
 ### 1.1 Power
 
 | Rail | Source | Part | Load |
 | --- | --- | --- | --- |
-| `+5V_IN` | MSX slot `+5V` (Pins 45, 47) **OR** USB-C `VBUS`, each through a Schottky diode (e.g. `PMEG3010` / `SS14`) | — | Diode-OR prevents USB from back-feeding the MSX and vice versa |
+| `+5V_IN` | MSX slot `+5V` (Pins 45, 47) **OR** USB-C `VBUS`, each through a `B5819W` Schottky diode | — | Diode-OR prevents USB from back-feeding the MSX and vice versa |
 | `3V3_D` | `+5V_IN` | `AP2112K-3.3` (600 mA) | RP2350B, Flash, `74LVC245A` ×3, `74CB3T3245`, `74LVC1G07` |
 | `3V3_A` | `+5V_IN` | `TPS7A20` 3.3 V (low-noise, 300 mA) | `74LVC1G125` ×3 (ΣΔ PWM re-clock buffers) only |
 
@@ -40,9 +40,9 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 - **LPF (per channel, optimized for low output impedance)**:
 
 ```text
-1G125 ──[150 Ω]──┬──[220 Ω]──┬──|| 10 µF (X7R) ──> output stage
+1G125 ──[150 Ω]──┬──[220 Ω]──┬──|| 10 µF (X5R) ──> output stage
                  │           │
-               12 nF       6.8 nF   (C0G/NP0)
+               12 nF       6.8 nF   (C0G/NP0; 12 nF is 0805)
                  │           │
                 AGND        AGND
 ```
@@ -56,7 +56,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
   Peak charging current ≈ 1.65 V / 150 Ω ≈ 11 mA per channel, which the 1G125 (±24 mA) handles with margin.
 - **Line out (`GPIO 32` L / `GPIO 33` R)**: LPF → `10 µF` → 3.5 mm stereo TRS jack, with a `47 kΩ` bleeder to AGND on each channel after the capacitor (prevents plug-in pops). **Line level only**: headphones are not supported (≈ 400 Ω source).
-- **`SOUNDIN` (`GPIO 34` Mono)**: LPF → `10 µF` (X7R) → Pin 49 directly, with no divider or mixing resistor on the cartridge. This follows Konami's SCC cartridges, which make it the de-facto reference.
+- **`SOUNDIN` (`GPIO 34` Mono)**: LPF → `10 µF` → Pin 49 directly, with no divider or mixing resistor on the cartridge. This follows Konami's SCC cartridges, which make it the de-facto reference.
   - **Konami SCC**: the `051650` R-2R ladder + CR LPF (R = 500 Ω, 2R = 1 kΩ, 220 pF) drives Pin 49 directly from 5 V CMOS. That is a low source impedance (≈ 500 Ω) at up to ≈ 5 Vpp, DC-coupled, with no coupling capacitor on the cartridge.
   - **MSX side**: the MSX mixes through its own coupling capacitor and series resistor (e.g. Philips: 10 µF + 2.4 kΩ; Goldstar FC-200: 10 kΩ). The PSG/cartridge balance is therefore set by each machine, and those values were chosen with SCC-class sources in mind.
   - **This design**: ≈ 400 Ω source and ≤ 3.3 Vpp full scale. That matches the SCC's impedance class and is ≈ −3.6 dB below the SCC's theoretical full scale, so each machine's balance stays close to what it gives SCC games. A cartridge-side divider is deliberately avoided because a ≈ 2.4 kΩ source would interact with low-value MSX mixing resistors (e.g. 2.4 kΩ) and make the level machine-dependent.
@@ -75,6 +75,48 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 - **Shell**: standard MSX ROM cartridge shell (Konami-style form factor). The PCB outline, mounting holes/bosses, shell rib keep-outs, and component height limits are taken from the chosen shell's PCB template.
 - **Edge connector**: 50 contacts (25 per side), 2.54 mm pitch, hard-gold fingers, bevelled insertion edge. Board thickness is 1.6 mm (confirm against a real MSX cartridge before ordering).
 - **Top edge**: 3.5 mm jack and USB-C, with matching cutouts in the shell, plus the BOOTSEL pin hole.
+
+### 1.6 Parts (JLCPCB assembly)
+
+All parts are chosen from the JLCPCB/LCSC catalog for JLCPCB PCBA ("Basic" parts avoid the extended-part fee). LCSC numbers were checked on 2026-12-11; re-check stock when ordering. The kinema leaf definitions live in `hw/msx-cartridge/lib/parts.v`.
+
+| Ref / role | Part | LCSC | JLC class | Footprint | Footprint source |
+| --- | --- | --- | --- | --- | --- |
+| MCU | Raspberry Pi `RP2350B` | C42415655 | Ext | `tsc_msx:RP2350B_QFN-80_10x10mm_P0.4mm_EP3.4mm` | RP2350 Datasheet Fig. 150 (0.78×0.22 lands, EP 3.40, 2×2 paste, 5 GND vias) |
+| Flash | Winbond `W25Q128JVSIQ` | C97521 | Basic | `Package_SO:SOIC-8_5.3x5.3mm_P1.27mm` | Matches datasheet §10.1 (E1 5.23, H 7.90, L 0.65) |
+| Crystal | Abracon `ABM8-272-T3` 12 MHz | C20625731 | Ext | `tsc_msx:Crystal_Abracon_ABM8_3.2x2.5mm` | Abracon drawing 456603 (1.4×1.1 lands, 1.6 pitch) |
+| Core inductor | Abracon `AOTA-B201610S3R3-101-T` | C42411119 | Ext | `tsc_msx:L_Abracon_AOTA-B201610_2.0x1.6mm` | Datasheet p.4 land pattern; pad 1 = polarity dot |
+| Addr/ctrl buffers ×3 | Nexperia `74LVC245APW,118` | C6082 | Ext | `Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm` | SOT360-1 |
+| Data bus switch | TI `SN74CB3T3245PWR` | C15298 | Ext | `Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm` | TI PW |
+| `/WAIT` driver | TI `SN74LVC1G07DBVR` | C7829 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV |
+| PWM re-clock ×3 | TI `SN74LVC1G125DBVR` | C23654 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV |
+| `3V3_D` LDO | Diodes `AP2112K-3.3TRG1` | C51118 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | SOT-25 (1 VIN, 2 GND, 3 EN, 5 VOUT) |
+| `3V3_A` LDO | TI `TPS7A2033PDBVR` | C2862740 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV (1 IN, 2 GND, 3 EN, 5 OUT) |
+| Power OR ×2 | JSCJ `B5819W SL` | C8598 | Basic | `Diode_SMD:D_SOD-123` | Pad 1 = cathode |
+| USB-C | HRO `TYPE-C-31-M-12` | C165948 | Ext | `Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12` | Same HRO drawing |
+| SWD | JST `SM03B-SRSS-TB(LF)(SN)` | C160403 | Ext | `Connector_JST:JST_SH_SM03B-SRSS-TB_1x03-1MP_P1.00mm_Horizontal` | JST SH |
+| BOOTSEL | XKB `TS-1187A-B-A-B` | C318884 | Basic | `Button_Switch_SMD:SW_Push_1P1T_XKB_TS-1187A` | Identical to XKB P.C.B LAYOUT |
+| Line out | SHOU HAN `PJ-320D` | C431535 | Ext | `tsc_msx:Jack_3.5mm_SHOUHAN_PJ-320D_Horizontal` | Maker P.C.B LAYOUT. Tip = B, Ring = C, A and D to AGND |
+| Slot edge | PCB fingers | — | — | `tsc_msx:MSX_Cartridge_Edge_2x25_P2.54mm` | MSX Wiki pin/side order; 1.7×8.0 fingers |
+| R 27 Ω ×2 (USB) | `0603WAF270JT5E` | C25190 | Ext | `R_0603_1608Metric` | |
+| R 33 Ω (`VREG_AVDD`) | `0603WAF330JT5E` | C23140 | Basic | 0603 | |
+| R 150 Ω ×3 / 220 Ω ×3 (LPF) | `0603WAF1500T5E` / `0603WAF2200T5E` | C22808 / C22962 | Basic | 0603 | |
+| R 1 kΩ (XOUT, BOOTSEL) | `0603WAF1001T5E` | C21190 | Basic | 0603 | |
+| R 5.1 kΩ ×2 (CC) | `0603WAF5101T5E` | C23186 | Basic | 0603 | |
+| R 10 kΩ (pull-ups) | `0603WAF1002T5E` | C25804 | Basic | 0603 | |
+| R 47 kΩ ×2 (jack bleeders) | `0603WAF4702T5E` | C25819 | Basic | 0603 | |
+| C 15 pF ×2 (crystal) | Samsung `CL10C150JB8NNNC` C0G | C1644 | Basic | 0603 | |
+| C 6.8 nF ×3 (LPF stage 2) | Murata `GRM1885C1H682JA01D` C0G | C162241 | Ext | 0603 | |
+| C 12 nF ×3 (LPF stage 1) | Murata `GRM2195C1H123JA01D` C0G | C97906 | Ext | `C_0805_2012Metric` | 12 nF C0G is not offered in 0603 |
+| C 100 nF | Yageo `CC0603KRX7R9BB104` | C14663 | Basic | 0603 | |
+| C 1 µF | Samsung `CL10A105KB8NNNC` | C15849 | Basic | 0603 | |
+| C 4.7 µF ×3 (core SMPS) | Samsung `CL10A475KO8NNNC` 16 V | C19666 | Basic | 0603 | |
+| C 10 µF (bulk, AC coupling ×3) | Samsung `CL21A106KAYNNNE` X5R 25 V | C15850 | Basic | `C_0805_2012Metric` | |
+
+Notes:
+- The custom footprints are generated by `hw/msx-cartridge/footprints/gen_footprints.py` into `tsc_msx.pretty`; edit the script, not the `.kicad_mod` files.
+- The `+5V` budget stays well inside the MSX slot allowance of 300 mA per slot (MSX Wiki, cartridge slot notes).
+- `PJ-320D` hole Y position is not dimensioned in the maker drawing; it is placed on the contact-row midline, as KiCad's PJ320D footprints do.
 
 ---
 
