@@ -4,6 +4,9 @@
 //! Usage:
 //!   cargo run -p spc2tsc -- <input.spc> [-o output.tscbank] [--patches-dir dir] [--no-autopitch]
 
+mod midi;
+mod trace;
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -18,23 +21,23 @@ const SPC_ARAM_SIZE: usize = 0x10000;
 const SPC_DSP_OFFSET: usize = 0x10100;
 const SPC_DSP_SIZE: usize = 0x80;
 const SPC_MIN_SIZE: usize = SPC_DSP_OFFSET + SPC_DSP_SIZE;
-const SDSP_NATIVE_RATE: u32 = 32_000;
+pub(crate) const SDSP_NATIVE_RATE: u32 = 32_000;
 
 #[derive(Debug, Clone)]
-struct DecodedBrr {
-    samples: Vec<i16>,
-    loop_enabled: bool,
-    loop_start: u32,
-    start_addr: u16,
-    loop_addr: u16,
+pub(crate) struct DecodedBrr {
+    pub(crate) samples: Vec<i16>,
+    pub(crate) loop_enabled: bool,
+    pub(crate) loop_start: u32,
+    pub(crate) start_addr: u16,
+    pub(crate) loop_addr: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct VoiceHint {
-    adsr1: u8,
-    adsr2: u8,
-    echo_on: bool,
-    pan: i8,
+pub(crate) struct VoiceHint {
+    pub(crate) adsr1: u8,
+    pub(crate) adsr2: u8,
+    pub(crate) echo_on: bool,
+    pub(crate) pan: i8,
 }
 
 fn clamp_i16(v: i32) -> i32 {
@@ -49,7 +52,11 @@ fn clip_brr(v: i32) -> i32 {
 }
 
 /// Decode a single BRR sample from 64 KB ARAM starting at `start_addr`.
-fn decode_brr(aram: &[u8; SPC_ARAM_SIZE], start_addr: u16, loop_addr: u16) -> Option<DecodedBrr> {
+pub(crate) fn decode_brr(
+    aram: &[u8; SPC_ARAM_SIZE],
+    start_addr: u16,
+    loop_addr: u16,
+) -> Option<DecodedBrr> {
     if start_addr == 0 {
         return None;
     }
@@ -161,7 +168,7 @@ fn decode_brr(aram: &[u8; SPC_ARAM_SIZE], start_addr: u16, loop_addr: u16) -> Op
 }
 
 /// Estimate MIDI `(root_note, fine_cents)` for a looped sample at 32 kHz via autocorrelation.
-fn estimate_loop_pitch(samples: &[i16], loop_start: usize) -> Option<(u8, i16)> {
+pub(crate) fn estimate_loop_pitch(samples: &[i16], loop_start: usize) -> Option<(u8, i16)> {
     let region = &samples[loop_start..];
     let len = region.len();
     if len < 16 {
@@ -260,7 +267,7 @@ fn extract_sdsp_reverb(dsp: &[u8; SPC_DSP_SIZE]) -> PatchReverb {
 }
 
 /// Map S-DSP `ADSR1/2` to TSC-16 `PatchParams`.
-fn build_patch_params(loop_enabled: bool, hint: Option<VoiceHint>) -> PatchParams {
+pub(crate) fn build_patch_params(loop_enabled: bool, hint: Option<VoiceHint>) -> PatchParams {
     let mut params = PatchParams {
         level: 8,
         send: if hint.map(|h| h.echo_on).unwrap_or(true) {
@@ -685,11 +692,14 @@ fn merge_spcs(spcs: Vec<ExtractedSpc>) -> (PatchSet, Vec<String>) {
 
 fn print_usage() {
     eprintln!(
-        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
+        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--bnk output.bnk] [--midi output.mid] [--duration secs] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
          \n\
          Multiple inputs are merged into one bank with identical waveforms de-duplicated.\n\
-         --contiguous-dir  only accept directory entries laid out back-to-back from SRCN 0\n\
-         \x20                 (rejects stale pointers left by previously loaded songs)"
+         --bnk, -b <out.bnk>   also export M-VAVE FM-1 TSC16.BNK binary image\n\
+         --midi, -m <out.mid>  trace SPC700 playback and emit a paired SMF (.mid) + .tscbank\n\
+         --duration, -d <sec>  trace duration in seconds (default: ID666 tag or 120s)\n\
+         --contiguous-dir      only accept directory entries laid out back-to-back from SRCN 0\n\
+         \x20                     (rejects stale pointers left by previously loaded songs)"
     );
 }
 
@@ -702,6 +712,9 @@ fn main() {
 
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut output: Option<PathBuf> = None;
+    let mut bnk_output: Option<PathBuf> = None;
+    let mut midi_output: Option<PathBuf> = None;
+    let mut duration_secs: Option<f64> = None;
     let mut patches_dir: Option<PathBuf> = None;
     let mut autopitch = true;
     let mut contiguous_dir = false;
@@ -713,6 +726,30 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     output = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "-b" | "--bnk" => {
+                i += 1;
+                if i < args.len() {
+                    bnk_output = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "-m" | "--midi" => {
+                i += 1;
+                if i < args.len() {
+                    midi_output = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "-d" | "--duration" => {
+                i += 1;
+                if i < args.len() {
+                    match args[i].parse::<f64>() {
+                        Ok(s) if s > 0.0 => duration_secs = Some(s),
+                        _ => {
+                            eprintln!("Invalid --duration value: {}", args[i]);
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
             "--patches-dir" => {
@@ -746,8 +783,12 @@ fn main() {
 
     let out_path = output.unwrap_or_else(|| inputs[0].with_extension("tscbank"));
 
-    let mut spcs = Vec::with_capacity(inputs.len());
-    for in_path in &inputs {
+    let (set, logs, smf_bytes) = if let Some(midi_path) = midi_output.as_ref() {
+        if inputs.len() != 1 {
+            eprintln!("--midi mode requires exactly one input .spc file");
+            std::process::exit(1);
+        }
+        let in_path = &inputs[0];
         let stem = in_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -759,21 +800,66 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        match extract_spc(&bytes, stem, autopitch, contiguous_dir) {
-            Ok(spc) => spcs.push(spc),
+        if bytes.len() < SPC_MIN_SIZE || !bytes.starts_with(SPC_HEADER_MAGIC) {
+            eprintln!("Invalid SPC file: {}", in_path.display());
+            std::process::exit(1);
+        }
+        let song_title = read_ascii_trimmed(&bytes[0x2E..0x4E]);
+        let title = if !song_title.is_empty() {
+            song_title
+        } else {
+            stem.to_string()
+        };
+        let dur = duration_secs
+            .or_else(|| trace::parse_id666_duration_secs(&bytes).map(|s| s as f64))
+            .unwrap_or(120.0);
+
+        let spc_trace = match trace::trace_spc(&bytes, dur) {
+            Ok(t) => t,
             Err(e) => {
-                eprintln!("Error in {}: {e}", in_path.display());
+                eprintln!("Trace error in {}: {e}", in_path.display());
                 std::process::exit(1);
             }
-        }
-    }
-
-    let (set, logs) = if spcs.len() == 1 {
-        let spc = spcs.pop().expect("one input");
-        let pool = spc.patches.into_iter().map(|p| p.patch).collect();
-        (build_patch_set(pool, spc.reverb), spc.log_lines)
+        };
+        let (set, smf, logs) = match midi::build_bank_and_midi(&spc_trace, &title, autopitch) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("MIDI conversion error in {}: {e}", in_path.display());
+                std::process::exit(1);
+            }
+        };
+        (set, logs, Some((midi_path.clone(), smf)))
     } else {
-        merge_spcs(spcs)
+        let mut spcs = Vec::with_capacity(inputs.len());
+        for in_path in &inputs {
+            let stem = in_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("spc");
+            let bytes = match fs::read(in_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed to read {}: {e}", in_path.display());
+                    std::process::exit(1);
+                }
+            };
+            match extract_spc(&bytes, stem, autopitch, contiguous_dir) {
+                Ok(spc) => spcs.push(spc),
+                Err(e) => {
+                    eprintln!("Error in {}: {e}", in_path.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        let (set, logs) = if spcs.len() == 1 {
+            let spc = spcs.pop().expect("one input");
+            let pool = spc.patches.into_iter().map(|p| p.patch).collect();
+            (build_patch_set(pool, spc.reverb), spc.log_lines)
+        } else {
+            merge_spcs(spcs)
+        };
+        (set, logs, None)
     };
 
     for line in &logs {
@@ -804,6 +890,27 @@ fn main() {
         std::process::exit(1);
     }
     println!("Wrote {}", out_path.display());
+
+    if let Some(bnk_path) = bnk_output {
+        let (bnk_bytes, _) = set.to_fm1_bnk_bytes();
+        if let Err(e) = fs::write(&bnk_path, &bnk_bytes) {
+            eprintln!("Failed to write {}: {e}", bnk_path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote {} ({} bytes, M-VAVE FM-1 TSC16.BNK)",
+            bnk_path.display(),
+            bnk_bytes.len()
+        );
+    }
+
+    if let Some((midi_path, smf)) = smf_bytes {
+        if let Err(e) = fs::write(&midi_path, &smf) {
+            eprintln!("Failed to write {}: {e}", midi_path.display());
+            std::process::exit(1);
+        }
+        println!("Wrote {} ({} bytes)", midi_path.display(), smf.len());
+    }
 
     if let Some(dir) = patches_dir {
         if let Err(e) = fs::create_dir_all(&dir) {
@@ -964,5 +1071,77 @@ mod tests {
         assert_eq!(names, vec!["Common 00", "Song A 01", "Song B 01"]);
         assert_eq!(set.patches.iter().filter(|p| p.is_some()).count(), 3);
         assert!(!set.pack().overflow_pcm);
+    }
+
+    #[test]
+    fn traces_spc700_program_into_paired_bank_and_smf() {
+        // Build a synthetic SPC whose SPC700 code keys on Voice 0 (SRCN 0, PITCH=$1000),
+        // waits one Timer 0 tick, bends pitch to $1100, waits another tick, then keys off and stops.
+        let mut spc = vec![0u8; 0x10200];
+        spc[..SPC_HEADER_MAGIC.len()].copy_from_slice(SPC_HEADER_MAGIC);
+        spc[0x2E..0x39].copy_from_slice(b"Trace Test\0");
+
+        // Initial PC = $0400, SP = $EF
+        spc[0x25..0x27].copy_from_slice(&0x0400u16.to_le_bytes());
+        spc[0x2B] = 0xEF;
+
+        // DIR page = $02 -> ARAM $0200, SRCN 0 -> start/loop $1000 (2-block looped square wave)
+        spc[SPC_DSP_OFFSET + 0x5D] = 0x02;
+        let dir0 = SPC_ARAM_OFFSET + 0x0200;
+        spc[dir0..dir0 + 2].copy_from_slice(&0x1000u16.to_le_bytes());
+        spc[dir0 + 2..dir0 + 4].copy_from_slice(&0x1000u16.to_le_bytes());
+        let b0 = SPC_ARAM_OFFSET + 0x1000;
+        spc[b0] = 0xA0;
+        spc[b0 + 1..b0 + 9].fill(0x77);
+        spc[b0 + 9] = 0xA3;
+        spc[b0 + 10..b0 + 18].fill(0x99);
+
+        // Enable Timer 0 (target = 64 -> 8ms) in ARAM $F1/$FA
+        spc[SPC_ARAM_OFFSET + 0xFA] = 64;
+        spc[SPC_ARAM_OFFSET + 0xF1] = 0x01;
+
+        // Assemble tiny SPC700 program at $0400:
+        // Helper macro: MOV $F2,#reg (8F reg F2); MOV $F3,#val (8F val F3)
+        let mut code: Vec<u8> = Vec::new();
+        fn dsp_wr(code: &mut Vec<u8>, reg: u8, val: u8) {
+            code.extend_from_slice(&[0x8F, reg, 0xF2, 0x8F, val, 0xF3]);
+        }
+        dsp_wr(&mut code, 0x00, 100); // V0 VOLL
+        dsp_wr(&mut code, 0x01, 100); // V0 VOLR
+        dsp_wr(&mut code, 0x02, 0x00); // V0 PITCHL = $00
+        dsp_wr(&mut code, 0x03, 0x10); // V0 PITCHH = $10 ($1000 = 32kHz)
+        dsp_wr(&mut code, 0x04, 0x00); // V0 SRCN = 0
+        dsp_wr(&mut code, 0x05, 0xFF); // V0 ADSR1
+        dsp_wr(&mut code, 0x06, 0xE0); // V0 ADSR2
+        dsp_wr(&mut code, 0x4C, 0x01); // KON voice 0
+
+        // Wait for Timer 0 ($FD != 0): E4 FD (MOV A,$FD), F0 FC (BEQ -4)
+        code.extend_from_slice(&[0xE4, 0xFD, 0xF0, 0xFC]);
+        // Clear KON and bend pitch up to $1100
+        dsp_wr(&mut code, 0x4C, 0x00);
+        dsp_wr(&mut code, 0x03, 0x11);
+        // Wait for Timer 0 again
+        code.extend_from_slice(&[0xE4, 0xFD, 0xF0, 0xFC]);
+        // Key off voice 0
+        dsp_wr(&mut code, 0x5C, 0x01);
+        // Wait one more tick so S-DSP polls KOF, then STOP ($FF)
+        code.extend_from_slice(&[0xE4, 0xFD, 0xF0, 0xFC, 0xFF]);
+
+        let pc_off = SPC_ARAM_OFFSET + 0x0400;
+        spc[pc_off..pc_off + code.len()].copy_from_slice(&code);
+
+        let tr = trace::trace_spc(&spc, 0.2).unwrap();
+        assert!(tr.events.len() >= 3, "expected KeyOn, Pitch, KeyOff; got {:?}", tr.events);
+
+        let (set, smf, _logs) = midi::build_bank_and_midi(&tr, "Trace Test", true).unwrap();
+        assert_eq!(set.pool.len(), 1);
+        assert!(set.midi_channels[0].enabled);
+        assert_eq!(set.midi_channels[0].polyphony, 2);
+        assert!(!set.pack().overflow_pcm);
+        assert!(smf.starts_with(b"MThd"));
+        // Verify MIDI Note On (0x90), Pitch Bend (0xE0), and Note Off (0x80) are present.
+        assert!(smf.windows(1).any(|w| w[0] == 0x90));
+        assert!(smf.windows(1).any(|w| w[0] == 0xE0));
+        assert!(smf.windows(1).any(|w| w[0] == 0x80));
     }
 }
