@@ -1321,10 +1321,10 @@ fn render_voice_mix(
     len: u32,
     is_mod_voice: bool,
 ) {
-    let p_gl: i32 = V_PREV_GL[v];
-    let p_gr: i32 = V_PREV_GR[v];
-    let p_gm: i32 = V_PREV_GM[v];
-    let p_gs: i32 = V_PREV_GS[v];
+    let p_gl: i32 in 0..=65536 = V_PREV_GL[v] as! _;
+    let p_gr: i32 in 0..=65536 = V_PREV_GR[v] as! _;
+    let p_gm: i32 in 0..=65536 = V_PREV_GM[v] as! _;
+    let p_gs: i32 in 0..=65536 = V_PREV_GS[v] as! _;
     let d_gl: i32 = V_TGT_GL[v] -% p_gl;
     let d_gr: i32 = V_TGT_GR[v] -% p_gr;
     let d_gm: i32 = V_TGT_GM[v] -% p_gm;
