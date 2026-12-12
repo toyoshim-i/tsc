@@ -22,6 +22,17 @@ class Tsc16Processor extends AudioWorkletProcessor {
     this.maskCounter = 0;
     this.pendingMsgs = [];
 
+    // Worklet-timed SMF sequencer (32-sample / 0.667 ms chip-block accuracy, zero UI jitter)
+    this.smfStream = null;
+    this.smfAno = null;
+    this.smfCursor = 0;
+    this.smfBlock = 0;
+    this.smfDurationBlocks = 0;
+    this.smfEndBlocks = 0;
+    this.smfPlaying = false;
+    this.smfLooping = true;
+    this.smfReportCounter = 0;
+
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (msg.type === "init") {
@@ -51,14 +62,41 @@ class Tsc16Processor extends AudioWorkletProcessor {
     };
   }
 
+  execRegs(data) {
+    if (!data || data.length === 0) return;
+    const ex = this.ex;
+    for (let i = 0; i < data.length; i++) {
+      const packed = data[i];
+      ex.tsc_write_reg(packed >>> 8, packed & 0xff);
+    }
+  }
+
+  seekSmfCursor(targetBlock) {
+    const stream = this.smfStream;
+    if (!stream) {
+      this.smfCursor = 0;
+      return;
+    }
+    let cur = 0;
+    const len = stream.length;
+    while (cur + 1 < len && stream[cur] < targetBlock) {
+      cur += 2 + stream[cur + 1];
+    }
+    this.smfCursor = cur;
+  }
+
+  reportSmfPos() {
+    this.port.postMessage({
+      type: "smfPos",
+      block: this.smfBlock,
+      playing: this.smfPlaying,
+    });
+  }
+
   handleCmd(msg) {
     const ex = this.ex;
     if (msg.type === "regs") {
-      const data = msg.data;
-      for (let i = 0; i < data.length; i++) {
-        const packed = data[i];
-        ex.tsc_write_reg(packed >>> 8, packed & 0xff);
-      }
+      this.execRegs(msg.data);
     } else if (msg.type === "bulk") {
       const { target, addr, bytes } = msg;
       ex.tsc_write_reg(0x053, target & 0xff);
@@ -71,12 +109,103 @@ class Tsc16Processor extends AudioWorkletProcessor {
     } else if (msg.type === "reset") {
       ex.tsc_reset();
       this.blockPos = BLOCK_SIZE;
+    } else if (msg.type === "smfLoad") {
+      if (msg.ano && msg.ano.length > 0) {
+        this.execRegs(msg.ano);
+      }
+      this.smfStream = msg.stream || null;
+      this.smfAno = msg.ano || null;
+      this.smfDurationBlocks = msg.durationBlocks | 0;
+      this.smfEndBlocks = msg.endBlocks | 0;
+      this.smfLooping = !!msg.looping;
+      this.smfBlock = Math.max(0, msg.startBlock | 0);
+      this.smfPlaying = !!msg.playing;
+      this.smfReportCounter = 0;
+      if (msg.stateRegs && msg.stateRegs.length > 0) {
+        this.execRegs(msg.stateRegs);
+      }
+      this.seekSmfCursor(this.smfBlock);
+      this.reportSmfPos();
+    } else if (msg.type === "smfPlay") {
+      if (this.smfStream) {
+        if (this.smfBlock >= this.smfDurationBlocks) {
+          this.smfBlock = 0;
+          this.smfCursor = 0;
+        }
+        this.smfPlaying = true;
+        this.reportSmfPos();
+      }
+    } else if (msg.type === "smfPause") {
+      this.smfPlaying = false;
+      this.execRegs(this.smfAno);
+      this.reportSmfPos();
+    } else if (msg.type === "smfStop") {
+      this.smfPlaying = false;
+      this.smfBlock = 0;
+      this.smfCursor = 0;
+      this.execRegs(this.smfAno);
+      this.reportSmfPos();
+    } else if (msg.type === "smfSeek") {
+      this.execRegs(this.smfAno);
+      if (msg.stateRegs && msg.stateRegs.length > 0) {
+        this.execRegs(msg.stateRegs);
+      }
+      this.smfBlock = Math.max(0, Math.min(msg.block | 0, this.smfDurationBlocks));
+      this.seekSmfCursor(this.smfBlock);
+      this.reportSmfPos();
+    } else if (msg.type === "smfLoop") {
+      this.smfLooping = !!msg.looping;
     }
+  }
+
+  stepSmfBlock() {
+    if (this.smfBlock >= this.smfEndBlocks) {
+      this.execRegs(this.smfAno);
+      if (this.smfLooping) {
+        this.smfBlock = 0;
+        this.smfCursor = 0;
+        this.reportSmfPos();
+      } else {
+        this.smfPlaying = false;
+        this.smfBlock = this.smfDurationBlocks;
+        this.reportSmfPos();
+        return;
+      }
+    }
+    const stream = this.smfStream;
+    const ex = this.ex;
+    if (stream) {
+      let cur = this.smfCursor;
+      const len = stream.length;
+      const blk = this.smfBlock;
+      while (cur + 1 < len && stream[cur] <= blk) {
+        const count = stream[cur + 1];
+        const end = cur + 2 + count;
+        for (let i = cur + 2; i < end && i < len; i++) {
+          const packed = stream[i];
+          ex.tsc_write_reg(packed >>> 8, packed & 0xff);
+        }
+        cur = end;
+      }
+      this.smfCursor = cur;
+    }
+    this.smfBlock++;
+    if (++this.smfReportCounter >= 16) {
+      this.smfReportCounter = 0;
+      this.reportSmfPos();
+    }
+  }
+
+  renderOneChipBlock() {
+    if (this.smfPlaying) {
+      this.stepSmfBlock();
+    }
+    this.ex.tsc_render_block_internal();
   }
 
   nextChipSample() {
     if (this.blockPos >= BLOCK_SIZE) {
-      this.ex.tsc_render_block_internal();
+      this.renderOneChipBlock();
       this.blockPos = 0;
     }
     const idx = this.blockPos++;
@@ -100,7 +229,7 @@ class Tsc16Processor extends AudioWorkletProcessor {
 
     if (exact48k && frames % BLOCK_SIZE === 0) {
       for (let base = 0; base < frames; base += BLOCK_SIZE) {
-        this.ex.tsc_render_block_internal();
+        this.renderOneChipBlock();
         const outL = this.outL;
         const outR = this.outR;
         if (chR) {
