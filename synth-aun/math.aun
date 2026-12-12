@@ -56,7 +56,6 @@ pub fn floor_div_i32(a: i32, b: i32) -> i32 {
     let r: i32 = a -% q *% b;
     q +% (r >> 31i32)
 }
-}
 
 pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
     let r: i32 = a % b;
@@ -292,7 +291,9 @@ pub fn mul_div_i32(a: i32, b: i32, d: u32) -> i32 {
     };
     let lo: u32 = ua *% ub;
     let hi: u32 = umul_hi_u32(ua, ub);
-    let q: u32 = div_u64_u32(hi, lo, d);
+    // The product almost always fits in 32 bits (EG and portamento ramps only
+    // overflow on the longest times); use the hardware 32/32 divide then.
+    let q: u32 = if hi == 0u32 { lo / d } else { div_u64_u32(hi, lo, d) };
     if neg {
         (0u32 -% q) as i32
     } else {

@@ -938,6 +938,16 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
     }
 }
 
+// Exact trunc(x * 32767 / 4129024) for |x| <= 2^22 without a 64-bit product:
+// split x by 127^2 so both partial products fit in 32 bits, then drop the 2^8.
+fn slot_scale_32767(x: i32) -> i32 {
+    let ux: u32 = if x < 0i32 { (0i32 -% x) as u32 } else { x as u32 };
+    let q: u32 = ux / 16129u32;
+    let r: u32 = ux -% q *% 16129u32;
+    let m: u32 = (q *% 32767u32 +% (r *% 32767u32) / 16129u32) >> 8u32;
+    if x < 0i32 { (0u32 -% m) as i32 } else { m as i32 }
+}
+
 fn eg_advance(ei: u8, pbase: u16, note: i32) {
     let st: u8 = EG_STAGE[ei];
     if st == 0u8 || st == 5u8 {
@@ -1066,24 +1076,27 @@ fn update_voice_control(v: u8) {
             if eg_i < 3u8 {
                 let ev: i32 = EG_V[(v *% 3u8) +% eg_i];
                 match dst {
+                    // Depth scale = 4129024 = 256 * 127^2; each term cancels the
+                    // common factor so the product fits in 32 bits and one
+                    // hardware divide gives the exact truncated quotient.
                     1u8 => {
                         let vc: i32 = ev as| i32 in 0..=32512;
                         let dc: i32 = dep as| i32 in 0..=127;
-                        s1 = s1 +% (4096i32 -% mul_div_i32(vc *% dc, 4096i32, 4129024u32));
+                        s1 = s1 +% (4096i32 -% (vc *% dc *% 16i32) / 16129i32);
                     },
                     6u8 => {
                         let vc: i32 = ev as| i32 in 0..=32512;
                         let dc: i32 = dep as| i32 in 0..=127;
-                        s6 = s6 +% (4096i32 -% mul_div_i32(vc *% dc, 4096i32, 4129024u32));
+                        s6 = s6 +% (4096i32 -% (vc *% dc *% 16i32) / 16129i32);
                     },
-                    2u8 => { s2 = s2 +% mul_div_i32(ev *% dep, 12288i32, 4129024u32); },
-                    3u8 => { s3 = s3 +% mul_div_i32(ev *% dep, 24576i32, 4129024u32); },
-                    4u8 => { s4 = s4 +% mul_div_i32(ev *% dep, 127i32, 4129024u32); },
-                    5u8 => { s5 = s5 +% mul_div_i32(ev *% dep, 127i32, 4129024u32); },
-                    7u8 => { s7 = s7 +% mul_div_i32(ev *% dep, 96i32, 4129024u32); },
+                    2u8 => { s2 = s2 +% (ev *% dep *% 48i32) / 16129i32; },
+                    3u8 => { s3 = s3 +% (ev *% dep *% 96i32) / 16129i32; },
+                    4u8 => { s4 = s4 +% (ev *% dep) / 32512i32; },
+                    5u8 => { s5 = s5 +% (ev *% dep) / 32512i32; },
+                    7u8 => { s7 = s7 +% (ev *% dep *% 3i32) / 129032i32; },
                     8u8 => {
                         has_s8 = true;
-                        s8 = s8 +% mul_div_i32(ev *% dep, 32767i32, 4129024u32);
+                        s8 = s8 +% slot_scale_32767(ev *% dep);
                     },
                     _ => {},
                 }
