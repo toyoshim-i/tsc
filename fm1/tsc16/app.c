@@ -585,11 +585,26 @@ static void poll_midi_in(void)
     }
 }
 
-/* GS Voice Reserve: F0 41 <dev> 42 12 40 01 10 <16 bytes: parts 10,1..9,11..16> <sum> F7 */
+/* GS Voice Reserve + TSC-16 SysEx Bank Transfer (F0 7D 54 53 ...) */
 int app_sysex(const uint8_t *p, uint32_t n)
 {
     static const uint8_t GS_PART_CH[NMIDI] = {9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15};
     if (fw_safe_mode) return 0;
+
+    /* TSC-16 Bank Transfer SysEx: F0 7D 54 53 <cmd> ... F7 */
+    if (n >= 4u && p[0] == 0x7Du && p[1] == 0x54u && p[2] == 0x53u) {
+        if (p[3] == 0x01u) app_panic();
+        uint8_t reloaded = 0u;
+        tsc_syx_handle(p, n, &reloaded);
+        if (reloaded) {
+            tsc_upload_all_patches();
+            mt_reset_programs();
+            tsc_apply_reverb_regs();
+            g_ui.dirty_screen = 1u;
+        }
+        return 1;
+    }
+
     if (n != 24u || p[0] != 0x41u || p[2] != 0x42u || p[3] != 0x12u) return 0;
     if (!((p[1] >= 0x10u && p[1] <= 0x1Fu) || p[1] == 0x7Fu)) return 0;
     if (p[4] != 0x40u || p[5] != 0x01u || p[6] != 0x10u) return 0;

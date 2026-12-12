@@ -731,3 +731,126 @@ static int tsc_try_load_bank_from_flash(void)
     tsc_load_preset(1u, 0u);
     return 1;
 }
+
+/* =========================================================================
+ * USB-MIDI SysEx Bank Transfer Receiver (F0 7D 54 53 <cmd> ... F7)
+ *   cmd 0x00: PING -> ACK [7F 00 01]
+ *   cmd 0x01: BEGIN <total_len as 5x7-bit LE> -> ACK [7F 01 status]
+ *   cmd 0x02: DATA  <seq_lo> <seq_hi> <7-bit packed <=512B> -> ACK [7F 02 status seq_lo seq_hi]
+ *   cmd 0x03: COMMIT -> flush + tsc_try_load_bank_from_flash() -> ACK [7F 03 status]
+ * ========================================================================= */
+static uint8_t  syx_rx_active = 0u;
+static uint32_t syx_rx_total  = 0u;
+static uint32_t syx_rx_off    = 0u;
+static int32_t  syx_sec_blk   = -1;
+
+static void tsc_syx_send_ack(uint8_t cmd, uint8_t status, uint8_t has_seq, uint16_t seq)
+{
+    uint8_t frame[12];
+    uint32_t n = 0u;
+    frame[n++] = 0xF0u;
+    frame[n++] = 0x7Du;
+    frame[n++] = 0x54u; /* 'T' */
+    frame[n++] = 0x53u; /* 'S' */
+    frame[n++] = 0x7Fu; /* ACK */
+    frame[n++] = cmd & 0x7Fu;
+    frame[n++] = status & 0x7Fu;
+    if (has_seq) {
+        frame[n++] = (uint8_t)(seq & 0x7Fu);
+        frame[n++] = (uint8_t)((seq >> 7) & 0x7Fu);
+    }
+    frame[n++] = 0xF7u;
+    (void)plat_sysex_send(frame, n);
+}
+
+static void tsc_syx_flush_sector(void)
+{
+    if (syx_sec_blk < 0) return;
+    uint32_t addr = TSC_BANK_FLASH + ((uint32_t)syx_sec_blk << 12);
+    plat_data_erase(addr);
+    plat_data_write(addr, msc_rmw, 4096u);
+    syx_sec_blk = -1;
+}
+
+static int tsc_syx_handle(const uint8_t *p, uint32_t n, uint8_t *out_reloaded)
+{
+    if (out_reloaded) *out_reloaded = 0u;
+    if (n < 4u || p[0] != 0x7Du || p[1] != 0x54u || p[2] != 0x53u) return 0;
+    uint8_t cmd = p[3];
+    if (cmd == 0x00u) {
+        tsc_syx_send_ack(0x00u, 1u, 0u, 0u);
+        return 1;
+    }
+    if (cmd == 0x01u) {
+        if (n < 9u) { tsc_syx_send_ack(0x01u, 1u, 0u, 0u); return 1; }
+        uint32_t len = (uint32_t)p[4]
+                     | ((uint32_t)p[5] << 7)
+                     | ((uint32_t)p[6] << 14)
+                     | ((uint32_t)p[7] << 21)
+                     | ((uint32_t)(p[8] & 0x0Fu) << 28);
+        if (len < TSC_PCM_OFF || len > TSC_BANK_MAX_SZ) {
+            syx_rx_active = 0u;
+            tsc_syx_send_ack(0x01u, 2u, 0u, 0u);
+            return 1;
+        }
+        msc_cache_flush();
+        msc_cache_blk = -1;
+        syx_rx_active = 1u;
+        syx_rx_total  = len;
+        syx_rx_off    = 0u;
+        syx_sec_blk   = -1;
+        tsc_syx_send_ack(0x01u, 0u, 0u, 0u);
+        return 1;
+    }
+    if (cmd == 0x02u) {
+        if (n < 6u) { tsc_syx_send_ack(0x02u, 1u, 0u, 0u); return 1; }
+        uint16_t seq = (uint16_t)((uint32_t)p[4] | ((uint32_t)p[5] << 7));
+        if (!syx_rx_active) {
+            tsc_syx_send_ack(0x02u, 2u, 1u, seq);
+            return 1;
+        }
+        uint32_t expect_off = (uint32_t)seq << 9;
+        if (expect_off != syx_rx_off || expect_off >= syx_rx_total) {
+            tsc_syx_send_ack(0x02u, 3u, 1u, seq);
+            return 1;
+        }
+        /* Decode 7-bit packed bytes (groups of [hi_bits, b0..b6]) directly into 4 KiB sector buffer */
+        uint32_t i = 6u;
+        while (i < n && syx_rx_off < syx_rx_total) {
+            uint8_t hi = p[i++];
+            for (uint32_t k = 0u; k < 7u && i < n && syx_rx_off < syx_rx_total; k++) {
+                uint8_t raw = (uint8_t)(p[i++] | (((hi >> k) & 1u) << 7));
+                int32_t blk = (int32_t)(syx_rx_off >> 12);
+                if (blk != syx_sec_blk) {
+                    tsc_syx_flush_sector();
+                    for (uint32_t q = 0u; q < 4096u; q++) msc_rmw[q] = 0xFFu;
+                    syx_sec_blk = blk;
+                }
+                msc_rmw[syx_rx_off & 4095u] = raw;
+                syx_rx_off++;
+                if ((syx_rx_off & 4095u) == 0u) {
+                    tsc_syx_flush_sector();
+                }
+            }
+        }
+        tsc_syx_send_ack(0x02u, 0u, 1u, seq);
+        return 1;
+    }
+    if (cmd == 0x03u) {
+        if (!syx_rx_active) {
+            tsc_syx_send_ack(0x03u, 1u, 0u, 0u);
+            return 1;
+        }
+        tsc_syx_flush_sector();
+        syx_rx_active = 0u;
+        int ok = tsc_try_load_bank_from_flash();
+        if (ok) {
+            if (out_reloaded) *out_reloaded = 1u;
+            tsc_syx_send_ack(0x03u, 0u, 0u, 0u);
+        } else {
+            tsc_syx_send_ack(0x03u, 2u, 0u, 0u);
+        }
+        return 1;
+    }
+    return 1;
+}
