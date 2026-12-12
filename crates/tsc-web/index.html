@@ -167,6 +167,20 @@
       border-color: #c88628;
       color: #fff;
     }
+    .smf-select {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      border-radius: 4px;
+      padding: 3px 6px;
+      font-size: 11px;
+      max-inline-size: 170px;
+      cursor: pointer;
+    }
+    .smf-select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
     #smf_name {
       min-inline-size: 0;
       max-inline-size: 240px;
@@ -265,6 +279,10 @@
         <button id="smf_loop" class="smf-btn" type="button" aria-pressed="true" title="Toggle loop playback">Loop</button>
         <button id="smf_pc" class="smf-btn" type="button" aria-pressed="true" title="Apply MIDI Program Changes (when slot 0..63 exists in bank)">PC</button>
         <button id="smf_autoroute" class="smf-btn" type="button" disabled title="Auto-allocate TSC-16's 16 voices across this MIDI's active channels">Auto-Ch</button>
+        <select id="smf_out" class="smf-select" aria-label="SMF Playback Output" title="Select SMF playback output (default: Wasm Synth)">
+          <option value="wasm">Out: Wasm Synth</option>
+        </select>
+        <button id="smf_send_bank" class="smf-btn" type="button" disabled title="Send current ROM BANK to connected FM-1 via USB-MIDI SysEx">Send Bank</button>
         <span id="smf_status" role="status" aria-live="polite"></span>
       </div>
       <div id="smf_ch_row" aria-label="MIDI Channel Mute / Solo">

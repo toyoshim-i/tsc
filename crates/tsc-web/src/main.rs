@@ -72,6 +72,31 @@ mod web_app {
 
         #[wasm_bindgen(js_namespace = tscSmf, js_name = takeCommand)]
         fn smf_take_command() -> JsValue;
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = sendBankSysEx)]
+        fn smf_send_bank_sysex(bytes: &[u8]);
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutLoad)]
+        fn smf_midi_out_load(
+            events: &[f64],
+            state_bytes: &[u8],
+            duration_sec: f64,
+            start_sec: f64,
+            playing: bool,
+            looping: bool,
+        );
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutPlay)]
+        fn smf_midi_out_play();
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutPause)]
+        fn smf_midi_out_pause();
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutStop)]
+        fn smf_midi_out_stop();
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutSeek)]
+        fn smf_midi_out_seek(target_sec: f64, state_bytes: &[u8]);
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutSetLoop)]
+        fn smf_midi_out_set_loop(looping: bool);
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutGetPosSec)]
+        fn smf_midi_out_get_pos_sec() -> f64;
+        #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutIsPlaying)]
+        fn smf_midi_out_is_playing() -> bool;
         #[wasm_bindgen(js_namespace = tscSmf, js_name = setState)]
         #[allow(clippy::too_many_arguments)]
         fn smf_set_state(
@@ -138,6 +163,7 @@ mod web_app {
         smf: SmfPlayer,
         smf_error: String,
         smf_pending_upload: Option<(u32, bool)>,
+        smf_use_midi_out: bool,
         smf_ch_mask: u16,
         smf_vis_idx: usize,
         smf_vis_notes: [[bool; 128]; 16],
@@ -164,6 +190,7 @@ mod web_app {
                 smf: SmfPlayer::new(),
                 smf_error: String::new(),
                 smf_pending_upload: None,
+                smf_use_midi_out: false,
                 smf_ch_mask: 0xFFFF,
                 smf_vis_idx: 0,
                 smf_vis_notes: [[false; 128]; 16],
@@ -241,14 +268,23 @@ mod web_app {
             self.enabled_ch_mask = ch_mask;
             drop(st);
 
-            if smf_routing_changed && self.smf.song.is_some() && self.smf_pending_upload.is_none() {
+            if smf_routing_changed
+                && !self.smf_use_midi_out
+                && self.smf.song.is_some()
+                && self.smf_pending_upload.is_none()
+            {
                 let cur_block = audio_smf_get_block();
                 self.smf_pending_upload = Some((cur_block, self.smf.playing));
             }
             if let Some((start_block, playing)) = self.smf_pending_upload.take() {
-                // Flush any pending bank/routing/reverb register writes before starting SMF in Worklet
+                // Flush any pending bank/routing/reverb register writes before starting SMF
                 self.sink.flush();
-                self.compile_and_upload_smf(start_block, playing);
+                if self.smf_use_midi_out {
+                    let start_sec = start_block as f64 / CHIP_BLOCKS_PER_SEC;
+                    self.upload_smf_to_midi_out(start_sec, playing);
+                } else {
+                    self.compile_and_upload_smf(start_block, playing);
+                }
             }
         }
 
@@ -386,13 +422,107 @@ mod web_app {
             self.smf.playing = playing;
         }
 
+        fn encode_smf_event_midi(&self, ev: &SmfEvent) -> Option<[u8; 3]> {
+            match ev.kind {
+                SmfEventKind::NoteOn { ch, note, vel } => {
+                    if (self.smf_ch_mask & (1u16 << (ch & 0x0f))) == 0 {
+                        return None;
+                    }
+                    Some([0x90 | (ch & 0x0f), note & 0x7f, vel & 0x7f])
+                }
+                SmfEventKind::NoteOff { ch, note } => Some([0x80 | (ch & 0x0f), note & 0x7f, 0]),
+                SmfEventKind::ControlChange { ch, cc, val } => {
+                    Some([0xB0 | (ch & 0x0f), cc & 0x7f, val & 0x7f])
+                }
+                SmfEventKind::ProgramChange { ch, program } => {
+                    if self.smf.apply_program_change {
+                        Some([0xC0 | (ch & 0x0f), program & 0x7f, 0])
+                    } else {
+                        None
+                    }
+                }
+                SmfEventKind::PitchBend { ch, normalized } => {
+                    let raw14 = ((normalized + 1.0) * 8192.0).round().clamp(0.0, 16383.0) as u16;
+                    Some([
+                        0xE0 | (ch & 0x0f),
+                        (raw14 & 0x7f) as u8,
+                        ((raw14 >> 7) & 0x7f) as u8,
+                    ])
+                }
+            }
+        }
+
+        fn build_midi_out_state(&self, target_sec: f64) -> Vec<u8> {
+            let Some(song) = &self.smf.song else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let idx = song.events.partition_point(|e| e.time_sec < target_sec);
+            for ev in &song.events[..idx] {
+                match ev.kind {
+                    SmfEventKind::ControlChange { .. }
+                    | SmfEventKind::ProgramChange { .. }
+                    | SmfEventKind::PitchBend { .. } => {
+                        if let Some(bytes) = self.encode_smf_event_midi(ev) {
+                            out.extend_from_slice(&bytes);
+                        }
+                    }
+                    SmfEventKind::NoteOn { .. } | SmfEventKind::NoteOff { .. } => {}
+                }
+            }
+            out
+        }
+
+        fn upload_smf_to_midi_out(&mut self, start_sec: f64, playing: bool) {
+            let Some(song) = &self.smf.song else {
+                return;
+            };
+            let mut flat: Vec<f64> = Vec::with_capacity(song.events.len() * 4);
+            for ev in &song.events {
+                if let Some([st, d1, d2]) = self.encode_smf_event_midi(ev) {
+                    flat.push(ev.time_sec);
+                    flat.push(st as f64);
+                    flat.push(d1 as f64);
+                    flat.push(d2 as f64);
+                }
+            }
+            let clamped = start_sec.clamp(0.0, song.duration_sec);
+            let state_bytes = if clamped > 0.0 {
+                self.build_midi_out_state(clamped)
+            } else {
+                Vec::new()
+            };
+            smf_midi_out_load(
+                &flat,
+                &state_bytes,
+                song.duration_sec,
+                clamped,
+                playing,
+                self.smf.looping,
+            );
+            self.smf.pos_sec = clamped;
+            self.smf.playing = playing;
+        }
+
+        fn current_smf_pos_block(&self) -> u32 {
+            if self.smf_use_midi_out {
+                (smf_midi_out_get_pos_sec() * CHIP_BLOCKS_PER_SEC)
+                    .round()
+                    .max(0.0) as u32
+            } else {
+                audio_smf_get_block()
+            }
+        }
+
         fn load_smf_bytes(&mut self, name: String, bytes: &[u8]) {
             self.smf_vis_idx = 0;
             self.smf_vis_notes = [[false; 128]; 16];
             match self.smf.load(name.clone(), bytes) {
                 Ok(()) => {
                     self.smf_error.clear();
-                    audio_start();
+                    if !self.smf_use_midi_out {
+                        audio_start();
+                    }
                     self.smf_pending_upload = Some((0, true));
                     if let Some(song) = &self.smf.song {
                         let n_ch = song.used_channels.count_ones();
@@ -506,9 +636,14 @@ mod web_app {
             if self.smf.song.is_none() || self.smf_pending_upload.is_some() {
                 return;
             }
-            let block = audio_smf_get_block();
-            self.smf.pos_sec = (block as f64) / CHIP_BLOCKS_PER_SEC;
-            self.smf.playing = audio_smf_is_playing();
+            if self.smf_use_midi_out {
+                self.smf.pos_sec = smf_midi_out_get_pos_sec();
+                self.smf.playing = smf_midi_out_is_playing();
+            } else {
+                let block = audio_smf_get_block();
+                self.smf.pos_sec = (block as f64) / CHIP_BLOCKS_PER_SEC;
+                self.smf.playing = audio_smf_is_playing();
+            }
 
             if !self.smf.playing {
                 if self.smf_vis_idx != 0 {
@@ -581,16 +716,28 @@ mod web_app {
                     "togglePlay" => {
                         if self.smf.playing {
                             self.smf.playing = false;
-                            audio_smf_pause();
+                            if self.smf_use_midi_out {
+                                smf_midi_out_pause();
+                            } else {
+                                audio_smf_pause();
+                            }
                         } else if self.smf.song.is_some() {
-                            audio_start();
                             self.smf.playing = true;
-                            audio_smf_play();
+                            if self.smf_use_midi_out {
+                                smf_midi_out_play();
+                            } else {
+                                audio_start();
+                                audio_smf_play();
+                            }
                         }
                     }
                     "stop" => {
                         self.smf.stop();
-                        audio_smf_stop();
+                        if self.smf_use_midi_out {
+                            smf_midi_out_stop();
+                        } else {
+                            audio_smf_stop();
+                        }
                     }
                     "seek" => {
                         let pos = js_sys::Reflect::get(&val, &"value".into())
@@ -599,25 +746,53 @@ mod web_app {
                             .unwrap_or(0.0);
                         if let Some(dur) = self.smf.song.as_ref().map(|s| s.duration_sec) {
                             let clamped = pos.clamp(0.0, dur);
-                            let block = (clamped * CHIP_BLOCKS_PER_SEC).round().max(0.0) as u32;
-                            let state_regs = self.build_smf_state_regs(clamped);
-                            audio_smf_seek(block, &state_regs);
+                            if self.smf_use_midi_out {
+                                let state_bytes = self.build_midi_out_state(clamped);
+                                smf_midi_out_seek(clamped, &state_bytes);
+                            } else {
+                                let block =
+                                    (clamped * CHIP_BLOCKS_PER_SEC).round().max(0.0) as u32;
+                                let state_regs = self.build_smf_state_regs(clamped);
+                                audio_smf_seek(block, &state_regs);
+                            }
                             self.smf.pos_sec = clamped;
                         }
                     }
                     "toggleLoop" => {
                         self.smf.looping = !self.smf.looping;
                         audio_smf_set_loop(self.smf.looping);
+                        smf_midi_out_set_loop(self.smf.looping);
                     }
                     "togglePc" => {
                         self.smf.apply_program_change = !self.smf.apply_program_change;
                         if self.smf.song.is_some() {
-                            let cur_block = audio_smf_get_block();
+                            let cur_block = self.current_smf_pos_block();
                             self.smf_pending_upload = Some((cur_block, self.smf.playing));
                         }
                     }
                     "autoRoute" => {
                         self.auto_route_for_smf();
+                    }
+                    "setOutput" => {
+                        let target = js_sys::Reflect::get(&val, &"name".into())
+                            .ok()
+                            .and_then(|v| v.as_string())
+                            .unwrap_or_else(|| "wasm".into());
+                        let next_is_midi = target.starts_with("midi:");
+                        let cur_block = self.current_smf_pos_block();
+                        let was_playing = self.smf.playing;
+                        if self.smf_use_midi_out {
+                            smf_midi_out_stop();
+                        } else {
+                            audio_smf_pause();
+                        }
+                        self.smf_use_midi_out = next_is_midi;
+                        if !next_is_midi && was_playing {
+                            audio_start();
+                        }
+                        if self.smf.song.is_some() {
+                            self.smf_pending_upload = Some((cur_block, was_playing));
+                        }
                     }
                     "toggleCh" => {
                         let ch = js_sys::Reflect::get(&val, &"value".into())
@@ -627,7 +802,7 @@ mod web_app {
                         if ch < 16 {
                             self.smf_ch_mask ^= 1u16 << ch;
                             if self.smf.song.is_some() {
-                                let cur_block = audio_smf_get_block();
+                                let cur_block = self.current_smf_pos_block();
                                 self.smf_pending_upload = Some((cur_block, self.smf.playing));
                             }
                         }
@@ -645,7 +820,7 @@ mod web_app {
                                 solo_bit
                             };
                             if self.smf.song.is_some() {
-                                let cur_block = audio_smf_get_block();
+                                let cur_block = self.current_smf_pos_block();
                                 self.smf_pending_upload = Some((cur_block, self.smf.playing));
                             }
                         }
@@ -653,8 +828,15 @@ mod web_app {
                     "unmuteAll" => {
                         self.smf_ch_mask = 0xFFFF;
                         if self.smf.song.is_some() {
-                            let cur_block = audio_smf_get_block();
+                            let cur_block = self.current_smf_pos_block();
                             self.smf_pending_upload = Some((cur_block, self.smf.playing));
+                        }
+                    }
+                    "sendBankToFm1" => {
+                        if let Ok(st) = self.shared.lock() {
+                            let (bnk_bytes, _packed) = st.bank.to_fm1_bnk_bytes();
+                            drop(st);
+                            smf_send_bank_sysex(&bnk_bytes);
                         }
                     }
                     _ => {}

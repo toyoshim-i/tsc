@@ -151,18 +151,84 @@
     },
   };
 
-  // Web MIDI input queue
+  // Web MIDI input queue & output registry
   const midiQueue = [];
   let midiInputs = 0;
   let midiState = "unavailable";
+  let midiAccess = null;
+  let midiSysexEnabled = false;
+  let selectedSmfOutput = "wasm";
+  let bankSending = false;
+  let syxAckWaiter = null;
+
+  function updateSendBankButton() {
+    const btn = document.getElementById("smf_send_bank");
+    if (!btn) return;
+    const hasOut = !!getSelectedMidiOutput();
+    btn.disabled = !hasOut || !midiSysexEnabled || bankSending;
+    if (!hasOut) {
+      btn.title = "Select a Web MIDI output (e.g. FM-1) to enable SysEx bank transfer";
+    } else if (!midiSysexEnabled) {
+      btn.title = "Browser SysEx permission is required for FM-1 bank transfer";
+    } else if (bankSending) {
+      btn.title = "Transferring ROM BANK to FM-1...";
+    } else {
+      btn.title = "Send current ROM BANK (TSC16.BNK) to FM-1 via USB-MIDI SysEx";
+    }
+  }
+
+  function getSelectedMidiOutput() {
+    if (!midiAccess || !selectedSmfOutput || !selectedSmfOutput.startsWith("midi:")) return null;
+    const id = selectedSmfOutput.slice(5);
+    return midiAccess.outputs.get(id) || null;
+  }
+
+  function refreshMidiOutputs() {
+    const sel = document.getElementById("smf_out");
+    if (!sel) return;
+    const prev = selectedSmfOutput;
+    while (sel.options.length > 1) sel.remove(1);
+    let foundPrev = prev === "wasm";
+    if (midiAccess) {
+      for (const output of midiAccess.outputs.values()) {
+        if (output.state === "disconnected") continue;
+        const val = "midi:" + output.id;
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = "MIDI: " + (output.name || output.id);
+        sel.appendChild(opt);
+        if (val === prev) foundPrev = true;
+      }
+    }
+    if (!foundPrev) {
+      midiOutStop();
+      selectedSmfOutput = "wasm";
+      sel.value = "wasm";
+      smfCommands.push({ kind: "setOutput", name: "wasm", bytes: new Uint8Array(0), value: 0 });
+    } else {
+      sel.value = prev;
+    }
+    updateSendBankButton();
+  }
 
   function bindMidiInputs(access) {
+    midiAccess = access;
     midiInputs = 0;
     for (const input of access.inputs.values()) {
       midiInputs++;
       input.onmidimessage = (ev) => {
         const d = ev.data;
         if (!d || d.length === 0) return;
+        // Intercept TSC-16 SysEx ACK frames: F0 7D 54 53 7F <cmd> <status> [seq_lo seq_hi] F7
+        if (d[0] === 0xf0 && d.length >= 8 && d[1] === 0x7d && d[2] === 0x54 && d[3] === 0x53 && d[4] === 0x7f) {
+          if (syxAckWaiter) {
+            const w = syxAckWaiter;
+            syxAckWaiter = null;
+            w(d);
+          }
+          return;
+        }
+        if (d[0] === 0xf0) return;
         const b0 = d[0] || 0;
         const b1 = d.length > 1 ? d[1] : 0;
         const b2 = d.length > 2 ? d[2] : 0;
@@ -170,17 +236,294 @@
       };
     }
     midiState = midiInputs > 0 ? midiInputs + " MIDI In" : "No MIDI";
+    refreshMidiOutputs();
+  }
+
+  function setTransferStatus(msg, isError) {
+    const statusEl = document.getElementById("smf_status");
+    if (!statusEl) return;
+    statusEl.textContent = msg || "";
+    statusEl.style.color = isError ? "#f87171" : "#4ade80";
+  }
+
+  function pack7Bit(rawSlice) {
+    const out = [];
+    for (let i = 0; i < rawSlice.length; i += 7) {
+      let hi = 0;
+      const chunkLen = Math.min(7, rawSlice.length - i);
+      const hiPos = out.length;
+      out.push(0);
+      for (let k = 0; k < chunkLen; k++) {
+        const b = rawSlice[i + k];
+        if (b & 0x80) hi |= (1 << k);
+        out.push(b & 0x7f);
+      }
+      out[hiPos] = hi;
+    }
+    return out;
+  }
+
+  function sendSysExAndWaitAck(out, frame, expectCmd, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (syxAckWaiter) syxAckWaiter = null;
+        reject(new Error("FM-1 SysEx ACK timeout (cmd 0x" + expectCmd.toString(16) + ")"));
+      }, timeoutMs || 3000);
+      syxAckWaiter = (d) => {
+        if (d[5] !== expectCmd) return;
+        clearTimeout(timer);
+        resolve(d);
+      };
+      try {
+        out.send(frame);
+      } catch (e) {
+        clearTimeout(timer);
+        syxAckWaiter = null;
+        reject(e);
+      }
+    });
+  }
+
+  async function sendBankSysEx(bnkU8) {
+    if (bankSending) return;
+    const out = getSelectedMidiOutput();
+    if (!out) {
+      setTransferStatus("No Web MIDI output selected", true);
+      return;
+    }
+    if (!midiSysexEnabled) {
+      setTransferStatus("SysEx permission denied", true);
+      return;
+    }
+    const bytes = new Uint8Array(bnkU8 || 0);
+    if (bytes.length < 9344) {
+      setTransferStatus("Invalid bank image", true);
+      return;
+    }
+    bankSending = true;
+    updateSendBankButton();
+    midiOutPause();
+    try {
+      setTransferStatus("Sending bank 0%...", false);
+      const len = bytes.length;
+      const beginFrame = [
+        0xf0, 0x7d, 0x54, 0x53, 0x01,
+        len & 0x7f, (len >>> 7) & 0x7f, (len >>> 14) & 0x7f, (len >>> 21) & 0x7f, (len >>> 28) & 0x0f,
+        0xf7,
+      ];
+      const beginAck = await sendSysExAndWaitAck(out, beginFrame, 0x01, 4000);
+      if (beginAck[6] !== 0) {
+        throw new Error("FM-1 rejected bank BEGIN (code " + beginAck[6] + ")");
+      }
+
+      const CHUNK = 512;
+      const totalChunks = Math.ceil(len / CHUNK);
+      for (let seq = 0; seq < totalChunks; seq++) {
+        const off = seq * CHUNK;
+        const slice = bytes.subarray(off, Math.min(off + CHUNK, len));
+        const packed = pack7Bit(slice);
+        const frame = [0xf0, 0x7d, 0x54, 0x53, 0x02, seq & 0x7f, (seq >>> 7) & 0x7f, ...packed, 0xf7];
+        const ack = await sendSysExAndWaitAck(out, frame, 0x02, 4000);
+        if (ack[6] !== 0) {
+          throw new Error("FM-1 DATA error at chunk " + seq + " (code " + ack[6] + ")");
+        }
+        if ((seq & 3) === 0 || seq + 1 === totalChunks) {
+          const pct = Math.round(((seq + 1) / totalChunks) * 100);
+          setTransferStatus("Sending bank " + pct + "%...", false);
+        }
+      }
+
+      setTransferStatus("Committing bank...", false);
+      const commitAck = await sendSysExAndWaitAck(out, [0xf0, 0x7d, 0x54, 0x53, 0x03, 0xf7], 0x03, 6000);
+      if (commitAck[6] !== 0) {
+        throw new Error("FM-1 bank CRC/load failed (code " + commitAck[6] + ")");
+      }
+      setTransferStatus("Bank sent to FM-1 (" + (len / 1024).toFixed(1) + " KiB)", false);
+    } catch (err) {
+      console.error("[FM-1 SysEx Bank]", err);
+      setTransferStatus(String(err.message || err), true);
+    } finally {
+      bankSending = false;
+      updateSendBankButton();
+    }
+  }
+
+  // Hardware-timestamped Web MIDI Output SMF sequencer (100 ms lookahead via MIDIOutput.send)
+  let moEvents = null; // Float64Array [timeSec, status, d1, d2, ...]
+  let moDurationSec = 0;
+  let moPlaying = false;
+  let moLooping = true;
+  let moStartPerfMs = 0;
+  let moPosSec = 0;
+  let moCursor = 0;
+  let moTimer = null;
+
+  function moSendRaw(out, st, d1, d2, tsMs) {
+    const hi = st & 0xf0;
+    const msg = (hi === 0xc0 || hi === 0xd0) ? [st & 0xff, d1 & 0x7f] : [st & 0xff, d1 & 0x7f, d2 & 0x7f];
+    try {
+      if (tsMs !== undefined) out.send(msg, tsMs);
+      else out.send(msg);
+    } catch (_) {}
+  }
+
+  function moSendAllNotesOff(out) {
+    if (!out) return;
+    try {
+      if (typeof out.clear === "function") out.clear();
+    } catch (_) {}
+    for (let ch = 0; ch < 16; ch++) {
+      moSendRaw(out, 0xb0 | ch, 123, 0);
+    }
+  }
+
+  function moSendStateTriples(out, stateBytes) {
+    if (!out || !stateBytes || stateBytes.length < 3) return;
+    for (let i = 0; i + 2 < stateBytes.length; i += 3) {
+      moSendRaw(out, stateBytes[i], stateBytes[i + 1], stateBytes[i + 2]);
+    }
+  }
+
+  function moSeekCursor(targetSec) {
+    if (!moEvents) { moCursor = 0; return; }
+    let idx = 0;
+    const len = moEvents.length;
+    while (idx + 3 < len && moEvents[idx] < targetSec) idx += 4;
+    moCursor = idx;
+  }
+
+  function moTick() {
+    if (!moPlaying || !moEvents) return;
+    const out = getSelectedMidiOutput();
+    if (!out) {
+      midiOutPause();
+      return;
+    }
+    const now = performance.now();
+    moPosSec = Math.max(0, (now - moStartPerfMs) * 0.001);
+    const horizonSec = moPosSec + 0.10;
+    const len = moEvents.length;
+
+    while (moPlaying) {
+      while (moCursor + 3 < len && moEvents[moCursor] <= horizonSec) {
+        const evSec = moEvents[moCursor];
+        const tsMs = moStartPerfMs + evSec * 1000.0;
+        moSendRaw(out, moEvents[moCursor + 1] | 0, moEvents[moCursor + 2] | 0, moEvents[moCursor + 3] | 0, tsMs);
+        moCursor += 4;
+      }
+      if (moDurationSec > 0 && horizonSec >= moDurationSec) {
+        if (moLooping) {
+          moStartPerfMs += moDurationSec * 1000.0;
+          moPosSec = Math.max(0, (now - moStartPerfMs) * 0.001);
+          moCursor = 0;
+          if (moPosSec + 0.10 < moDurationSec) continue;
+        } else if (moPosSec >= moDurationSec) {
+          moPlaying = false;
+          moPosSec = moDurationSec;
+          moStopTimer();
+          moSendAllNotesOff(out);
+        }
+      }
+      break;
+    }
+  }
+
+  function moStartTimer() {
+    if (moTimer !== null) return;
+    moTimer = setInterval(moTick, 25);
+  }
+
+  function moStopTimer() {
+    if (moTimer !== null) {
+      clearInterval(moTimer);
+      moTimer = null;
+    }
+  }
+
+  function midiOutLoad(eventsF64, stateU8, durationSec, startSec, playing, looping) {
+    const out = getSelectedMidiOutput();
+    moSendAllNotesOff(out);
+    moEvents = new Float64Array(eventsF64 || 0);
+    moDurationSec = Math.max(0, Number(durationSec) || 0);
+    moLooping = !!looping;
+    moPosSec = Math.max(0, Math.min(Number(startSec) || 0, moDurationSec));
+    moSendStateTriples(out, stateU8);
+    moSeekCursor(moPosSec);
+    moPlaying = !!(playing && out && moEvents.length > 0);
+    if (moPlaying) {
+      moStartPerfMs = performance.now() - moPosSec * 1000.0;
+      moTick();
+      moStartTimer();
+    } else {
+      moStopTimer();
+    }
+  }
+
+  function midiOutPlay() {
+    const out = getSelectedMidiOutput();
+    if (!out || !moEvents || moEvents.length === 0) return;
+    if (moDurationSec > 0 && moPosSec >= moDurationSec) {
+      moPosSec = 0;
+      moCursor = 0;
+    }
+    moStartPerfMs = performance.now() - moPosSec * 1000.0;
+    moPlaying = true;
+    moTick();
+    moStartTimer();
+  }
+
+  function midiOutPause() {
+    if (moPlaying) {
+      moPosSec = Math.max(0, Math.min((performance.now() - moStartPerfMs) * 0.001, moDurationSec));
+    }
+    moPlaying = false;
+    moStopTimer();
+    moSendAllNotesOff(getSelectedMidiOutput());
+  }
+
+  function midiOutStop() {
+    moPlaying = false;
+    moPosSec = 0;
+    moCursor = 0;
+    moStopTimer();
+    moSendAllNotesOff(getSelectedMidiOutput());
+  }
+
+  function midiOutSeek(targetSec, stateU8) {
+    const out = getSelectedMidiOutput();
+    moSendAllNotesOff(out);
+    moPosSec = Math.max(0, Math.min(Number(targetSec) || 0, moDurationSec));
+    moSendStateTriples(out, stateU8);
+    moSeekCursor(moPosSec);
+    if (moPlaying) {
+      moStartPerfMs = performance.now() - moPosSec * 1000.0;
+      moTick();
+    }
+  }
+
+  function midiOutSetLoop(looping) {
+    moLooping = !!looping;
   }
 
   if (navigator.requestMIDIAccess) {
     midiState = "Init...";
-    navigator.requestMIDIAccess({ sysex: false }).then(
+    navigator.requestMIDIAccess({ sysex: true }).then(
       (access) => {
+        midiSysexEnabled = true;
         bindMidiInputs(access);
         access.onstatechange = () => bindMidiInputs(access);
       },
       () => {
-        midiState = "MIDI Denied";
+        navigator.requestMIDIAccess({ sysex: false }).then(
+          (access) => {
+            midiSysexEnabled = false;
+            bindMidiInputs(access);
+            access.onstatechange = () => bindMidiInputs(access);
+          },
+          () => {
+            midiState = "MIDI Denied";
+          }
+        );
       }
     );
   }
@@ -316,6 +659,30 @@
       smfCommands.push({ kind: "autoRoute", name: "", bytes: new Uint8Array(0), value: 0 });
     });
 
+    const outSel = document.getElementById("smf_out");
+    if (outSel) {
+      refreshMidiOutputs();
+      outSel.addEventListener("change", () => {
+        const nextVal = outSel.value || "wasm";
+        if (nextVal !== selectedSmfOutput) {
+          if (selectedSmfOutput.startsWith("midi:")) {
+            midiOutStop();
+          }
+          selectedSmfOutput = nextVal;
+          updateSendBankButton();
+          smfCommands.push({ kind: "setOutput", name: nextVal, bytes: new Uint8Array(0), value: 0 });
+        }
+      });
+    }
+
+    const sendBankBtn = document.getElementById("smf_send_bank");
+    if (sendBankBtn) {
+      sendBankBtn.addEventListener("click", () => {
+        smfCommands.push({ kind: "sendBankToFm1", name: "", bytes: new Uint8Array(0), value: 0 });
+      });
+      updateSendBankButton();
+    }
+
     const chBox = document.getElementById("smf_ch_buttons");
     const chAllBtn = document.getElementById("smf_ch_all");
     if (chBox) {
@@ -387,6 +754,23 @@
   window.tscSmf = {
     takeCommand() {
       return smfCommands.length > 0 ? smfCommands.shift() : null;
+    },
+    sendBankSysEx,
+    midiOutLoad,
+    midiOutPlay,
+    midiOutPause,
+    midiOutStop,
+    midiOutSeek,
+    midiOutSetLoop,
+    midiOutGetPosSec() {
+      if (moPlaying) {
+        const p = (performance.now() - moStartPerfMs) * 0.001;
+        return moDurationSec > 0 ? Math.max(0, Math.min(p, moDurationSec)) : Math.max(0, p);
+      }
+      return moPosSec;
+    },
+    midiOutIsPlaying() {
+      return moPlaying;
     },
     setState(loaded, name, playing, looping, applyPc, missingCh, posSec, durSec, usedChCount, usedChMask, chMask, errMsg) {
       smfDurSec = durSec || 0;
