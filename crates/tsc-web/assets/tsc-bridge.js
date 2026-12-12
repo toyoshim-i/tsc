@@ -400,24 +400,26 @@
       return;
     }
     const now = performance.now();
-    moPosSec = Math.max(0, (now - moStartPerfMs) * 0.001);
-    const horizonSec = moPosSec + 0.10;
     const len = moEvents.length;
 
-    while (moPlaying) {
+    for (let guard = 0; guard < 2 && moPlaying; guard++) {
+      const rawPosSec = (now - moStartPerfMs) * 0.001;
+      moPosSec = Math.max(0, rawPosSec);
+      const horizonSec = rawPosSec + 0.10;
+
       while (moCursor + 3 < len && moEvents[moCursor] <= horizonSec) {
         const evSec = moEvents[moCursor];
         const tsMs = moStartPerfMs + evSec * 1000.0;
         moSendRaw(out, moEvents[moCursor + 1] | 0, moEvents[moCursor + 2] | 0, moEvents[moCursor + 3] | 0, tsMs);
         moCursor += 4;
       }
+
       if (moDurationSec > 0 && horizonSec >= moDurationSec) {
         if (moLooping) {
           moStartPerfMs += moDurationSec * 1000.0;
-          moPosSec = Math.max(0, (now - moStartPerfMs) * 0.001);
           moCursor = 0;
-          if (moPosSec + 0.10 < moDurationSec) continue;
-        } else if (moPosSec >= moDurationSec) {
+          continue;
+        } else if (rawPosSec >= moDurationSec) {
           moPlaying = false;
           moPosSec = moDurationSec;
           moStopTimer();
@@ -427,6 +429,10 @@
       break;
     }
   }
+
+  window.addEventListener("beforeunload", () => {
+    midiOutStop();
+  });
 
   function moStartTimer() {
     if (moTimer !== null) return;
