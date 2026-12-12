@@ -353,11 +353,10 @@ pub fn build_merged_bank_and_midis(
 
     // 2. Configure shared PatchSet for 8 MIDI channels (ch 1..=8), 2 voices each = 16 voices total.
     let mut patches: Vec<Option<StandalonePatch>> = vec![None; 64];
-    let mut slot_refs: Vec<Option<usize>> = vec![None; 64];
     for (i, p) in pool.iter().take(64).enumerate() {
         patches[i] = Some(p.clone());
-        slot_refs[i] = Some(i);
     }
+    let patch_count = pool.len().min(64);
 
     let mut midi_channels = [MidiChannelConfig::default(); 16];
     for ch in 0..8 {
@@ -395,8 +394,6 @@ pub fn build_merged_bank_and_midis(
     }
 
     let patch_set = PatchSet {
-        pool,
-        slot_refs,
         patches,
         master_vol: 127,
         rev_level: reverb.level,
@@ -417,7 +414,7 @@ pub fn build_merged_bank_and_midis(
                 reverb.level,
                 reverb.time,
                 reverb.predly,
-                patch_set.pool.len(),
+                patch_count,
             ),
         );
     } else {
@@ -426,7 +423,7 @@ pub fn build_merged_bank_and_midis(
             format!(
                 "Traced {} SPC songs into 1 shared bank ({} patches{}, Echo lvl={} time={} pre={}ms, {total_notes_all} total notes):",
                 songs.len(),
-                patch_set.pool.len(),
+                patch_count,
                 if wave_only { ", waveform-only dedup" } else { "" },
                 reverb.level,
                 reverb.time,

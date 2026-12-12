@@ -35,8 +35,9 @@ An independent preset that owns both its **synthesis parameters** and its **own 
   - `pitch_offset: i16` (in 1/256 semitones; e.g., `0` = ×1, `+3072` = ×2, `+4869` = ×3, `+6144` = ×4, `-3072` = ×0.5, plus fine detune)
   - `use_noise: bool`, `params: PatchParams`, `sample: Option<StandaloneSample>` (the modulator's own waveform, filter, EGs, LFO, and modulation slots)
 
-### 2. Patch Set / Bank (`.tscbank`)
-A song/cartridge bank holding up to **64 standalone patches** (`slots: [Option<StandalonePatch>; 64]`), global **Master/Reverb defaults**, and **16 MIDI Channel Routing** settings.
+### 2. ROM Bank (`.tscbank`) & Persistent User Library (`USER 1, 2, ...`)
+- **`ROM BANK` (Bank 0)**: The active song/cartridge bank holding up to **64 standalone patches** (`patches: [Option<StandalonePatch>; 64]`), global **Master/Reverb defaults**, and **16 MIDI Channel Routing** settings. Always Bank 0 so MIDI Program Changes (`0..63`) and hardware exports stay consistent.
+- **`USER 1, 2, ...`**: Independent persistent User Library banks (128 pre-initialized slots each; `USER 1` starts with the factory presets). Stored on disk for VST and in `IndexedDB` for Web. Slots can be edited, auditioned, `Init`ed, or copied to any bank/slot via `Copy To…` (`Store here`, preserving patch names); `ROM BANK` also offers `Import to User…` for bulk copying.
 
 ### 3. Chip SRAM Packer
 **Only when packing a Patch Set** (to load into the virtual `SoundChip` or export chip ROM binaries) are Sample Table indices and 256 KB PCM addresses determined:
@@ -82,24 +83,23 @@ A compact, landscape hardware-synth layout (~1120 × 620 px) with **tick-marked 
 
 ### Persistent Chrome
 - **Top Bar**:
-  - `TSC-16` badge + 4 view buttons: `PATCH` | `WAVEFORM` | `PATCH SET` | `ROUTING`
-  - Active Patch selector (`◀ [00: Name ▾] ▶`) + `Load` / `Save` / `Init` (standalone `.tscpatch`)
+  - `TSC-16` badge + 3 view buttons: `PATCH` | `ROM BANK` | `MIDI`
   - Global rotary knobs: `MASTER`, `REV LVL`, `TIME`, `DAMP`, `PRE`
 - **Bottom Status Bar**:
   - Left: dedicated status message (file I/O, pack results, warnings)
   - Right: live `VOICES used/16` and `PCM used/256 KB`
 
-### 4 Views
-1. **`PATCH`**: Modular landscape synth panel:
-   - Row 1: `OSC / SAMPLE` (mini waveform preview, Noise toggle, `LEVEL`, `PAN`, `SEND`, `PORTA`, `Legato`), `FILTER (SVF)` (`OFF/LP/BP/HP/NT`, `CUTOFF`, `RESO`, `KEYTRK`), `LFO` (wave, `Sync/P/A`, `RATE`, `AMP`, `P.DEP`, `A.DEP`), `FM MOD` (modulator patch, pitch ratio, `DETUNE`).
+### 3 Views
+1. **`PATCH`**: Modular landscape synth & inline waveform editor:
+   - Patch bar: fixed-width hierarchical selector (`◀ [ROM BANK › 00: Name ▾] ▶` / `USER 1..N`), editable name, `Copy To…` (`Store here`), `Load` / `Save` (`.tscpatch`), `Init`, and `CARRIER` / `MODULATOR` operator tabs.
+   - Row 1:
+     - `OSC / WAVEFORM`: Source selector (Built-in ROM waveforms `240..255`, Patch copy, WAV import), interactive zoom/pan waveform canvas with `START`, `LOOP_S`, `LOOP_E` markers, `[Loop] [Ping-Pong] [− 1x +] | Trim Norm DC 0-X | Undo` (`Cmd/Ctrl+Z`, 16-step history), `LEVEL`, `PAN`, `SEND`, `PORTA`, `Legato`, `START`, `LOOP S`, `LOOP E`, `ROOT`, `FINE`, and non-destructive pack format (`BIT` 8/16-bit, `RATE`).
+     - `FILTER (SVF)`: `OFF/LP/BP/HP/NT`, `CUTOFF`, `RESO`, `KEYTRK`.
+     - `LFO`: Waveform (`Sine/Tri/SawUp/SawDn/Square/S&H`), `Sync`, `RATE`, `PITCH`, `AMP`, `CUTOFF` (zero-cost skip when all 3 depths are 0).
+     - `FM MOD`: Modulator enable, pitch ratio, `DETUNE`.
    - Row 2: `5-STAGE EG` (`EG0/1/2` selector, `KS`, live envelope curve, 2×5 rotary knobs for Time & Level) + `MOD SLOTS (×8)` (`SRC`, `DEST`, `DEPTH`).
-2. **`WAVEFORM`**: Edits the standalone sample owned by the current patch (no global SRAM addresses):
-   - `Import WAV` / `Export WAV` / `▶ Preview`
-   - Wide waveform canvas with `START`, `LOOP_S`, `LOOP_E` markers
-   - `LOOP & TUNING` (`Loop`, `Ping-Pong`, `START/LOOP_S/LOOP_E` knobs, `Root Note`, computed `RATE`)
-   - `PROCESS / FORMAT` (Resample `48k/32k/24k/16k/12k`, `16-bit / 8-bit`, `Trim`, `Normalize`, `DC Remove`, `0-Cross Snap`)
-3. **`PATCH SET`**: 64-slot bank assembler & 256 KB SRAM packer:
-   - Top 256 KB SRAM layout bar + `Load Set` / `Save Set` / `Export Chip ROM`
-   - Left: 64 patch slots (`00–63`)
+2. **`ROM BANK`**: 64-slot hardware bank assembler & 256 KB SRAM packer:
+   - Top 256 KB SRAM layout bar + `Load Bank` / `Save Bank` / `Export ROM Bin` / `Import to User…`
+   - Left: 64 hardware patch slots (`00–63`)
    - Right: Auto-packed Sample Table (`000–254`) showing computed `$offset`, size, and referencing patch IDs
-4. **`ROUTING`**: 16-voice hardware strip (`V0–V15` with FM link & SFX reserve) + 2-column compact table for MIDI channels `01–08` and `09–16`.
+3. **`MIDI`**: 16-voice hardware strip (`V0–V15` with FM link & SFX reserve) + 2-column compact table for MIDI channels `01–08` and `09–16`.

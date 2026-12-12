@@ -612,13 +612,11 @@ fn extract_spc(
     })
 }
 
-/// Build a `PatchSet` whose pool holds every patch and whose first 64 go into `PATCH SET` slots.
+/// Build a `PatchSet` (`BANK 0`) whose first 64 slots hold the extracted patches.
 fn build_patch_set(pool: Vec<StandalonePatch>, reverb: PatchReverb) -> PatchSet {
     let mut patches: Vec<Option<StandalonePatch>> = vec![None; 64];
-    let mut slot_refs: Vec<Option<usize>> = vec![None; 64];
-    for (i, p) in pool.iter().take(64).enumerate() {
-        patches[i] = Some(p.clone());
-        slot_refs[i] = Some(i);
+    for (i, p) in pool.into_iter().take(64).enumerate() {
+        patches[i] = Some(p);
     }
 
     let mut midi_channels = [MidiChannelConfig::default(); 16];
@@ -630,8 +628,6 @@ fn build_patch_set(pool: Vec<StandalonePatch>, reverb: PatchReverb) -> PatchSet 
     };
 
     PatchSet {
-        pool,
-        slot_refs,
         patches,
         master_vol: 127,
         rev_level: reverb.level,
@@ -1128,7 +1124,9 @@ fn main() {
             eprintln!("Failed to create {}: {e}", dir.display());
             std::process::exit(1);
         }
-        for (idx, p) in set.pool.iter().enumerate() {
+        let mut wrote = 0usize;
+        for (idx, p) in set.patches.iter().enumerate() {
+            let Some(p) = p else { continue };
             let fname = format!(
                 "{idx:03}_{}.tscpatch",
                 p.name.replace([' ', '/', '\\'], "_")
@@ -1139,10 +1137,11 @@ fn main() {
                 eprintln!("Failed to write {}: {e}", ppath.display());
                 std::process::exit(1);
             }
+            wrote += 1;
         }
         println!(
             "Wrote {} .tscpatch files to {}",
-            set.pool.len(),
+            wrote,
             dir.display()
         );
     }
@@ -1202,9 +1201,9 @@ mod tests {
         }
 
         let (set, _logs) = convert_spc_bytes(&spc, "test", true).unwrap();
-        assert_eq!(set.pool.len(), 2);
+        assert_eq!(set.patches.iter().filter(|p| p.is_some()).count(), 2);
 
-        let s0 = set.pool[0].sample.as_ref().unwrap();
+        let s0 = set.patches[0].as_ref().unwrap().sample.as_ref().unwrap();
         assert!(s0.loop_enabled);
         assert_eq!(s0.sample_count(), 32);
         assert_eq!(s0.loop_start, 0);
@@ -1215,7 +1214,7 @@ mod tests {
             s0.root_note
         );
 
-        let s1 = set.pool[1].sample.as_ref().unwrap();
+        let s1 = set.patches[1].as_ref().unwrap().sample.as_ref().unwrap();
         assert!(!s1.loop_enabled);
         assert_eq!(s1.sample_count(), 16);
 
@@ -1278,7 +1277,7 @@ mod tests {
             extract_spc(&b, "b", false, true).unwrap(),
         ];
         let (set, _logs) = merge_spcs(spcs);
-        let names: Vec<&str> = set.pool.iter().map(|p| p.name.as_str()).collect();
+        let names: Vec<&str> = set.patches.iter().flatten().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["Common 00", "Song A 01", "Song B 01"]);
         assert_eq!(set.patches.iter().filter(|p| p.is_some()).count(), 3);
         assert!(!set.pack().overflow_pcm);
@@ -1345,7 +1344,7 @@ mod tests {
         assert!(tr.events.len() >= 3, "expected KeyOn, Pitch, KeyOff; got {:?}", tr.events);
 
         let (set, smf, _logs) = midi::build_bank_and_midi(&tr, "Trace Test", true).unwrap();
-        assert_eq!(set.pool.len(), 1);
+        assert_eq!(set.patches.iter().filter(|p| p.is_some()).count(), 1);
         assert!(set.midi_channels[0].enabled);
         assert_eq!(set.midi_channels[0].polyphony, 2);
         assert!(!set.pack().overflow_pcm);

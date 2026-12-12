@@ -635,10 +635,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         let mut params = PatchParams {
             level: 6,
             send: 52,
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 82,
-            lfo_amp: 8,
-            lfo_pitch_depth: 6,
+            lfo_pitch_depth: 1,
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 3, 56, 76, 44];
@@ -746,10 +745,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         let mut params = PatchParams {
             level: 12,
             send: 36,
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 88,
-            lfo_amp: 12,
-            lfo_pitch_depth: 6,
+            lfo_pitch_depth: 1,
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 1, 40, 56, 26];
@@ -772,10 +770,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
             send: 40,
             porta_time: 22,
             porta_mode: 1, // Legato
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 90,
-            lfo_amp: 16,
-            lfo_pitch_depth: 8,
+            lfo_pitch_depth: 1,
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 2, 42, 56, 28];
@@ -874,10 +871,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         let mut params = PatchParams {
             level: 10,
             send: 44,
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 92,
-            lfo_amp: 14,
-            lfo_pitch_depth: 5,
+            lfo_pitch_depth: 1,
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 2, 10, 10, 16];
@@ -982,10 +978,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         let mut params = PatchParams {
             level: 8,
             send: 96,
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 80,
-            lfo_amp: 10,
-            lfo_pitch_depth: 5,
+            lfo_pitch_depth: 1,
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 46, 56, 64, 58];
@@ -1006,10 +1001,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         let mut params = PatchParams {
             level: 8,
             send: 84,
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 84,
-            lfo_amp: 10,
-            lfo_pitch_depth: 4,
+            lfo_pitch_depth: 1,
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 42, 52, 60, 54];
@@ -1030,10 +1024,9 @@ pub fn factory_patches() -> Vec<StandalonePatch> {
         let mut params = PatchParams {
             level: 6,
             send: 72,
-            lfo_mode: (1 << 3) | (1 << 4),
+            lfo_mode: 1 << 3,
             lfo_rate: 86,
-            lfo_amp: 0, // driven by EG1 -> Slot 1 (LFO Amp) for delayed vibrato
-            lfo_pitch_depth: 10,
+            lfo_pitch_depth: 10, // driven by EG1 -> Slot 1 (LFO Amp) for delayed vibrato
             ..PatchParams::default()
         };
         params.eg_time[0] = [0, 14, 40, 56, 36];

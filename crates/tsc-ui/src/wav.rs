@@ -222,7 +222,24 @@ pub fn resample(sample: &mut StandaloneSample, target_rate: u32) {
     if src.len() < 2 {
         return;
     }
-    let ratio = (target_rate as f64) / (sample.source_rate as f64);
+    let old_rate = sample.source_rate as f64;
+    let raw_ratio = (target_rate as f64) / old_rate;
+
+    // For looped samples (especially short 1-2 cycle wavetable/FM loops), snapping the loop
+    // length to an integer at an arbitrary ratio shifts pitch by up to +-100+ cents.
+    // Snap `ratio` so `new_loop_len / new_rate == orig_loop_len / old_rate` (exact pitch!).
+    let orig_loop_len = sample.loop_end.saturating_sub(sample.loop_start);
+    let (ratio, effective_rate, fixed_loop_len) = if sample.loop_enabled && orig_loop_len > 0 {
+        let new_loop_len = ((orig_loop_len as f64) * raw_ratio)
+            .round()
+            .max(4.0) as u32;
+        let exact_ratio = (new_loop_len as f64) / (orig_loop_len as f64);
+        let eff_rate = (old_rate * exact_ratio).round().max(1.0) as u32;
+        (exact_ratio, eff_rate, Some(new_loop_len))
+    } else {
+        (raw_ratio, target_rate, None)
+    };
+
     let dst_len = ((src.len() as f64) * ratio).round().max(2.0) as usize;
     let mut dst = Vec::with_capacity(dst_len);
     for i in 0..dst_len {
@@ -233,15 +250,23 @@ pub fn resample(sample: &mut StandaloneSample, target_rate: u32) {
     }
 
     sample.pcm = encode_f32(&dst, sample.is_16bit);
-    sample.source_rate = target_rate;
+    sample.source_rate = effective_rate;
     let max_idx = dst_len as u32;
     sample.start = ((sample.start as f64) * ratio).round().min((max_idx - 1) as f64) as u32;
-    sample.loop_start = ((sample.loop_start as f64) * ratio)
-        .round()
-        .min((max_idx - 1) as f64) as u32;
-    sample.loop_end = ((sample.loop_end as f64) * ratio)
-        .round()
-        .clamp((sample.loop_start + 1) as f64, max_idx as f64) as u32;
+    if let Some(new_ll) = fixed_loop_len {
+        let ls = ((sample.loop_start as f64) * ratio)
+            .round()
+            .min(max_idx.saturating_sub(new_ll) as f64) as u32;
+        sample.loop_start = ls;
+        sample.loop_end = (ls + new_ll).min(max_idx);
+    } else {
+        sample.loop_start = ((sample.loop_start as f64) * ratio)
+            .round()
+            .min((max_idx - 1) as f64) as u32;
+        sample.loop_end = ((sample.loop_end as f64) * ratio)
+            .round()
+            .clamp((sample.loop_start + 1) as f64, max_idx as f64) as u32;
+    }
 }
 
 /// Convert storage format between 16-bit signed and 8-bit signed PCM.

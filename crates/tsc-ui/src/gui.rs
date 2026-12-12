@@ -1,6 +1,8 @@
 //! Landscape hardware-synth-style egui interface with tick-marked rotary knobs.
 
-use crate::bank::{PackedBank, PatchSet, StandalonePatch, StandaloneSample};
+use crate::bank::{
+    PackedBank, PatchSet, StandalonePatch, StandaloneSample, UserLibrary, USER_BANK_SLOTS,
+};
 use crate::wav;
 use egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
@@ -19,34 +21,122 @@ pub enum ViewTab {
 
 /// Shared state between GUI and audio processor.
 pub struct SharedState {
+    /// Active Song / Cartridge Bank (`BANK 0`, 64 hardware slots + routing + reverb).
     pub bank: PatchSet,
+    /// Persistent User Library (`USER 1`, `USER 2`, ..., each up to 128 patches),
+    /// completely independent of `BANK 0`.
+    pub library: UserLibrary,
     pub packed: PackedBank,
     pub bank_dirty: bool,
     pub routing_dirty: bool,
+    pub library_dirty: bool,
     pub preview_cmd: Option<(u8, bool)>,
-    pub audition_pool_idx: Option<usize>,
+    /// When editing a `USER 1..N` patch, `(user_bank_idx, slot)` packed into `AUDITION_PROGRAM`.
+    pub audition_source: Option<(usize, usize)>,
     pub voice_active_mask: Arc<AtomicU16>,
 }
 
 impl SharedState {
     pub fn new() -> Self {
         let bank = PatchSet::default_bank();
-        let packed = bank.pack_with_audition(Some(0));
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut library = UserLibrary::load_from_disk();
+        #[cfg(target_arch = "wasm32")]
+        let mut library = UserLibrary::default();
+        library.ensure_initialized();
+        let packed = bank.pack_with_audition(None);
         Self {
             bank,
+            library,
             packed,
             bank_dirty: true,
             routing_dirty: true,
+            library_dirty: false,
             preview_cmd: None,
-            audition_pool_idx: Some(0),
+            audition_source: None,
             voice_active_mask: Arc::new(AtomicU16::new(0)),
         }
     }
 
+    pub fn bank_slot_count(&self, bank_idx: usize) -> usize {
+        if bank_idx == 0 {
+            PATCH_COUNT
+        } else {
+            USER_BANK_SLOTS
+        }
+    }
+
+    pub fn bank_display_name(&self, bank_idx: usize) -> String {
+        if bank_idx == 0 {
+            "ROM BANK".to_string()
+        } else {
+            self.library
+                .banks
+                .get(bank_idx - 1)
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| format!("USER {bank_idx}"))
+        }
+    }
+
+    pub fn get_patch(&self, bank_idx: usize, slot: usize) -> Option<&StandalonePatch> {
+        if bank_idx == 0 {
+            self.bank.patches.get(slot)?.as_ref()
+        } else {
+            self.library.get_patch(bank_idx - 1, slot)
+        }
+    }
+
+    pub fn get_patch_mut(&mut self, bank_idx: usize, slot: usize) -> Option<&mut StandalonePatch> {
+        if bank_idx == 0 {
+            self.bank.patches.get_mut(slot)?.as_mut()
+        } else {
+            self.library_dirty = true;
+            self.library.get_patch_mut(bank_idx - 1, slot)
+        }
+    }
+
+    pub fn set_patch(&mut self, bank_idx: usize, slot: usize, patch: Option<StandalonePatch>) {
+        if bank_idx == 0 {
+            self.bank.set_slot(slot, patch);
+        } else {
+            let p = patch.unwrap_or_else(|| StandalonePatch::init_patch(&format!("Init {slot:03}")));
+            self.library.set_patch(bank_idx - 1, slot, p);
+            self.library_dirty = true;
+        }
+    }
+
+    pub fn first_empty_slot(&self, bank_idx: usize) -> usize {
+        if bank_idx == 0 {
+            self.bank.first_empty_slot().unwrap_or(0)
+        } else {
+            self.library
+                .banks
+                .get(bank_idx - 1)
+                .and_then(|b| b.first_init_slot())
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn active_audition_program(&self, bank_idx: usize, slot: usize) -> u8 {
+        if bank_idx == 0 {
+            slot.min(PATCH_COUNT - 1) as u8
+        } else {
+            crate::router::AUDITION_PROGRAM
+        }
+    }
+
     pub fn repack(&mut self) {
-        self.packed = self.bank.pack_with_audition(self.audition_pool_idx);
+        let aud = self
+            .audition_source
+            .and_then(|(ub, sl)| self.library.get_patch(ub, sl));
+        self.packed = self.bank.pack_with_audition(aud);
         self.bank_dirty = true;
         self.routing_dirty = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.library_dirty {
+            self.library.save_to_disk();
+            self.library_dirty = false;
+        }
     }
 }
 
@@ -87,22 +177,24 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
         FileResult::PatchLoaded { slot, json } => {
             match serde_json::from_str::<StandalonePatch>(&json) {
                 Ok(patch) => {
-                    st.bank.ensure_pool_initialized();
+                    st.bank.ensure_slots();
+                    st.library.ensure_initialized();
+                    let rev = patch.reverb;
                     ui_state.status = format!("Loaded patch '{}'", patch.name);
                     if ui_state.tab == ViewTab::PatchSet && slot < PATCH_COUNT {
-                        let pi = st.bank.add_to_pool(patch);
-                        st.bank.assign_pool_to_slot(slot, pi);
-                        st.repack();
-                    } else if slot < st.bank.pool.len() {
-                        st.bank.pool[slot] = patch;
-                        st.bank.sync_pool_to_slots(slot);
-                        st.bank.apply_patch_reverb(slot);
+                        st.bank.set_slot(slot, Some(patch));
                         st.repack();
                     } else {
-                        let pi = st.bank.add_to_pool(patch);
-                        ui_state.active_patch = pi;
-                        st.audition_pool_idx = Some(pi);
-                        st.bank.apply_patch_reverb(pi);
+                        let bank_idx = ui_state.active_bank;
+                        let target_slot = slot.min(st.bank_slot_count(bank_idx) - 1);
+                        st.set_patch(bank_idx, target_slot, Some(patch));
+                        ui_state.active_patch = target_slot;
+                        st.audition_source = if bank_idx > 0 {
+                            Some((bank_idx - 1, target_slot))
+                        } else {
+                            None
+                        };
+                        st.bank.apply_reverb(rev);
                         st.repack();
                     }
                 }
@@ -111,13 +203,15 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
         }
         FileResult::WavImported { slot, name, bytes } => match wav::import_wav_bytes(&name, &bytes) {
             Ok(smpl) => {
-                st.bank.ensure_pool_initialized();
+                st.bank.ensure_slots();
+                st.library.ensure_initialized();
                 ui_state.status = format!(
                     "Imported {} ({:.1} KB)",
                     smpl.name,
                     smpl.pcm.len() as f32 / 1024.0
                 );
-                if let Some(patch) = st.bank.pool.get_mut(slot) {
+                let bank_idx = ui_state.active_bank;
+                if let Some(patch) = st.get_patch_mut(bank_idx, slot) {
                     if ui_state.editing_modulator {
                         if let Some(m) = patch.fm_mod.as_mut() {
                             m.sample = Some(smpl);
@@ -129,7 +223,6 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
                         patch.builtin_sample = None;
                         patch.use_noise = false;
                     }
-                    st.bank.sync_pool_to_slots(slot);
                     st.repack();
                 }
             }
@@ -137,13 +230,12 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
         },
         FileResult::BankLoaded { name, json } => match serde_json::from_str::<PatchSet>(&json) {
             Ok(mut bank) => {
-                bank.ensure_pool_initialized();
+                bank.ensure_slots();
                 st.bank = bank;
-                if ui_state.active_patch >= st.bank.pool.len() {
+                if ui_state.active_bank == 0 && ui_state.active_patch >= PATCH_COUNT {
                     ui_state.active_patch = 0;
                 }
-                st.audition_pool_idx = Some(ui_state.active_patch);
-                ui_state.status = format!("Loaded {name}");
+                ui_state.status = format!("Loaded ROM BANK: {name}");
                 st.repack();
             }
             Err(e) => ui_state.status = format!("Load failed: {e}"),
@@ -154,19 +246,30 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
     }
 }
 
-/// Local UI-only state (selected tab, patch, EG tab, status bar text).
+/// Local UI-only state (selected tab, bank/slot, EG tab, status bar text).
 pub struct UiState {
     pub tab: ViewTab,
+    /// Selected bank in `PATCH` tab: `0` = `BANK 0` (active song bank), `1..` = `USER 1, 2, ...`
+    pub active_bank: usize,
+    /// Selected patch slot within `active_bank` (`0..64` for `BANK 0`, `0..128` for `USER n`).
     pub active_patch: usize,
     pub editing_modulator: bool,
     pub active_eg: usize,
     pub bank_selected_slot: usize,
+    /// Target bank/slot for the `Copy To...` action in `PATCH` tab.
+    pub copy_target_bank: usize,
+    pub copy_target_slot: usize,
+    /// Target user bank (0-based into `library.banks`) and starting slot for `Import to User...`.
+    pub import_user_bank: usize,
+    pub import_user_slot: usize,
     pub status: String,
     pub previewing: bool,
     pub pending_file_req: Option<FileRequest>,
     pub wave_zoom: f32,
     pub wave_pan: f32,
     pub wave_drag: Option<u8>,
+    pub sample_undo_stack: Vec<StandaloneSample>,
+    pub sample_undo_key: (usize, usize, bool),
     logo_tex: Option<egui::TextureHandle>,
 }
 
@@ -174,16 +277,23 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             tab: ViewTab::Patch,
+            active_bank: 0,
             active_patch: 0,
             editing_modulator: false,
             active_eg: 0,
             bank_selected_slot: 0,
+            copy_target_bank: 1,
+            copy_target_slot: 0,
+            import_user_bank: 0,
+            import_user_slot: 0,
             status: "Ready".to_string(),
             previewing: false,
             pending_file_req: None,
             wave_zoom: 1.0,
             wave_pan: 0.0,
             wave_drag: None,
+            sample_undo_stack: Vec::new(),
+            sample_undo_key: (0, 0, false),
             logo_tex: None,
         }
     }
@@ -688,6 +798,30 @@ fn dropdown_menu(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut 
     paint_sleek_arrow(ui, icon_rect, visuals, false, egui::AboveOrBelow::Below);
 }
 
+fn dropdown_menu_fixed(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(width);
+            let btn = egui::Button::new(format!("{label}    "))
+                .min_size(Vec2::new(width, 20.0))
+                .truncate();
+            let resp = egui::menu::menu_custom_button(ui, btn, add_contents);
+            let r = resp.response.rect;
+            let icon_rect =
+                Rect::from_center_size(Pos2::new(r.right() - 8.5, r.center().y), Vec2::splat(10.0));
+            let visuals = ui.style().interact(&resp.response);
+            paint_sleek_arrow(ui, icon_rect, visuals, false, egui::AboveOrBelow::Below);
+        },
+    );
+}
+
 fn dark_synth_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL_BG;
@@ -890,9 +1024,15 @@ pub fn draw_gui_with_host_slots(
     let mut need_repack = false;
     let mut need_routing = false;
 
-    st.bank.ensure_pool_initialized();
-    if ui_state.active_patch >= st.bank.pool.len() {
-        ui_state.active_patch = st.bank.pool.len().saturating_sub(1);
+    st.bank.ensure_slots();
+    st.library.ensure_initialized();
+    let total_banks = 1 + st.library.banks.len();
+    if ui_state.active_bank >= total_banks {
+        ui_state.active_bank = 0;
+    }
+    let max_slots = st.bank_slot_count(ui_state.active_bank);
+    if ui_state.active_patch >= max_slots {
+        ui_state.active_patch = max_slots.saturating_sub(1);
     }
 
     // ---- GLOBAL HEADER: BRAND + 4 WORKSPACE PANE TABS (CLEAN SINGLE STRIP) ----
@@ -937,7 +1077,7 @@ pub fn draw_gui_with_host_slots(
 
                 for (tab, title) in [
                     (ViewTab::Patch, "PATCH"),
-                    (ViewTab::PatchSet, "PATCH SET"),
+                    (ViewTab::PatchSet, "ROM BANK"),
                     (ViewTab::Routing, "ROUTING"),
                 ] {
                     if pane_tab(ui, ui_state.tab == tab, title).clicked() {
@@ -974,7 +1114,7 @@ pub fn draw_gui_with_host_slots(
                     }) {
                         st.bank.rev_predly = pre as u8;
                         if ui_state.tab == ViewTab::Patch {
-                            if let Some(p) = st.bank.pool.get_mut(ui_state.active_patch) {
+                            if let Some(p) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) {
                                 p.reverb.predly = pre as u8;
                             }
                         }
@@ -991,7 +1131,7 @@ pub fn draw_gui_with_host_slots(
                     }) {
                         st.bank.rev_damp = damp as u8;
                         if ui_state.tab == ViewTab::Patch {
-                            if let Some(p) = st.bank.pool.get_mut(ui_state.active_patch) {
+                            if let Some(p) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) {
                                 p.reverb.damp = damp as u8;
                             }
                         }
@@ -1003,7 +1143,7 @@ pub fn draw_gui_with_host_slots(
                     }) {
                         st.bank.rev_time = rtime as u8;
                         if ui_state.tab == ViewTab::Patch {
-                            if let Some(p) = st.bank.pool.get_mut(ui_state.active_patch) {
+                            if let Some(p) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) {
                                 p.reverb.time = rtime as u8;
                             }
                         }
@@ -1019,7 +1159,7 @@ pub fn draw_gui_with_host_slots(
                     }) {
                         st.bank.rev_level = rlvl as u8;
                         if ui_state.tab == ViewTab::Patch {
-                            if let Some(p) = st.bank.pool.get_mut(ui_state.active_patch) {
+                            if let Some(p) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) {
                                 p.reverb.level = rlvl as u8;
                             }
                         }
@@ -1070,14 +1210,20 @@ fn draw_patch_view(
     need_repack: &mut bool,
     need_routing: &mut bool,
 ) {
-    st.bank.ensure_pool_initialized();
-    let pool_len = st.bank.pool.len();
-    if ui_state.active_patch >= pool_len {
-        ui_state.active_patch = pool_len.saturating_sub(1);
+    st.bank.ensure_slots();
+    st.library.ensure_initialized();
+    let total_banks = 1 + st.library.banks.len();
+    if ui_state.active_bank >= total_banks {
+        ui_state.active_bank = 0;
     }
+    let slot_count = st.bank_slot_count(ui_state.active_bank);
+    if ui_state.active_patch >= slot_count {
+        ui_state.active_patch = slot_count.saturating_sub(1);
+    }
+    let prev_bank = ui_state.active_bank;
     let prev_active = ui_state.active_patch;
 
-    // Row 0: Unlimited Patch Pool Selector & Name Bar
+    // Row 0: Bank (BANK 0 / USER 1, 2, ...) + Patch Slot Selector + Copy To... + Name Bar
     egui::Frame::NONE
         .fill(PANEL_BG)
         .stroke(Stroke::new(1.0_f32, BORDER_COL))
@@ -1085,82 +1231,204 @@ fn draw_patch_view(
         .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                section_title(ui, "PATCH");
-                if ui.button("◀").clicked() && pool_len > 0 {
-                    ui_state.active_patch = (ui_state.active_patch + pool_len - 1) % pool_len;
-                }
-                let cur_name = st
-                    .bank
-                    .pool
-                    .get(ui_state.active_patch)
-                    .map(|p| format!("{:03}: {}", ui_state.active_patch, p.name))
-                    .unwrap_or_else(|| format!("{:03}: (Empty)", ui_state.active_patch));
-                synth_combo("active_patch_cb")
-                    .selected_text(cur_name)
-                    .width(175.0)
-                    .show_ui(ui, |ui| {
-                        for (i, p) in st.bank.pool.iter().enumerate() {
-                            let lbl = format!("{i:03}: {}", p.name);
-                            if ui.selectable_value(&mut ui_state.active_patch, i, lbl).clicked() {}
-                        }
-                    });
-                if ui.button("▶").clicked() && pool_len > 0 {
-                    ui_state.active_patch = (ui_state.active_patch + 1) % pool_len;
+                let fmt_slot = |bank_i: usize, idx: usize, name: Option<&str>| -> String {
+                    let n = name.unwrap_or("(Empty)");
+                    if bank_i == 0 {
+                        format!("{idx:02}: {n}")
+                    } else {
+                        format!("{idx:03}: {n}")
+                    }
+                };
+                let cur_slot_count = st.bank_slot_count(ui_state.active_bank);
+                if ui.button("◀").clicked() && cur_slot_count > 0 {
+                    ui_state.active_patch =
+                        (ui_state.active_patch + cur_slot_count - 1) % cur_slot_count;
                 }
 
-                // Pool management: + New / Dup / Del
-                if ui.button("+").on_hover_text("New patch in pool").clicked() {
-                    let idx = st.bank.add_to_pool(StandalonePatch::default_sine(&format!(
-                        "Init {:03}",
-                        st.bank.pool.len()
-                    )));
-                    ui_state.active_patch = idx;
-                    *need_repack = true;
-                }
-                if ui.button("Dup").on_hover_text("Duplicate current patch").clicked() {
-                    if let Some(mut copy) = st.bank.pool.get(ui_state.active_patch).cloned() {
-                        copy.name = format!("{} Copy", copy.name);
-                        let idx = st.bank.add_to_pool(copy);
-                        ui_state.active_patch = idx;
-                        *need_repack = true;
+                // Single hierarchical Bank > Patch selector (BANK | USER 1 | USER 2 | ...)
+                let cur_bank_lbl = st.bank_display_name(ui_state.active_bank);
+                let cur_slot_lbl = fmt_slot(
+                    ui_state.active_bank,
+                    ui_state.active_patch,
+                    st.get_patch(ui_state.active_bank, ui_state.active_patch)
+                        .map(|p| p.name.as_str()),
+                );
+                let menu_btn_lbl = format!("{cur_bank_lbl} › {cur_slot_lbl}");
+                dropdown_menu_fixed(ui, 236.0, &menu_btn_lbl, |ui| {
+                    for b in 0..total_banks {
+                        let b_title = if b == 0 {
+                            "ROM BANK (00–63)".to_string()
+                        } else {
+                            let cnt = st.library.banks[b - 1].custom_count();
+                            format!("{} ({cnt}/128)", st.library.banks[b - 1].name)
+                        };
+                        let slots_n = st.bank_slot_count(b);
+                        ui.menu_button(b_title, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("patch_hier_scroll", b))
+                                .max_height(340.0)
+                                .show(ui, |ui| {
+                                    for i in 0..slots_n {
+                                        let lbl = fmt_slot(
+                                            b,
+                                            i,
+                                            st.get_patch(b, i).map(|p| p.name.as_str()),
+                                        );
+                                        let is_cur = ui_state.active_bank == b
+                                            && ui_state.active_patch == i;
+                                        if ui.selectable_label(is_cur, lbl).clicked() {
+                                            ui_state.active_bank = b;
+                                            ui_state.active_patch = i;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                        });
                     }
-                }
-                ui.add_enabled_ui(st.bank.pool.len() > 1, |ui| {
-                    if ui.button("Del").on_hover_text("Delete patch from pool").clicked() {
-                        st.bank.remove_from_pool(ui_state.active_patch);
-                        if ui_state.active_patch >= st.bank.pool.len() {
-                            ui_state.active_patch = st.bank.pool.len().saturating_sub(1);
+                    ui.separator();
+                    if ui.button("+ New User Bank").clicked() {
+                        let new_ub = st.library.add_bank();
+                        st.library_dirty = true;
+                        ui_state.active_bank = 1 + new_ub;
+                        ui_state.active_patch = 0;
+                        *need_repack = true;
+                        ui.close_menu();
+                    }
+                    if ui_state.active_bank > 0 && st.library.banks.len() > 1 {
+                        let cur_name = st.bank_display_name(ui_state.active_bank);
+                        if ui
+                            .button(
+                                egui::RichText::new(format!("Delete {cur_name}"))
+                                    .color(Color32::from_rgb(248, 113, 113)),
+                            )
+                            .clicked()
+                        {
+                            st.library.remove_bank(ui_state.active_bank - 1);
+                            st.library_dirty = true;
+                            ui_state.active_bank =
+                                ui_state.active_bank.min(st.library.banks.len());
+                            ui_state.active_patch = 0;
+                            *need_repack = true;
+                            ui.close_menu();
                         }
-                        *need_repack = true;
                     }
+                });
+
+                if ui.button("▶").clicked() && cur_slot_count > 0 {
+                    ui_state.active_patch = (ui_state.active_patch + 1) % cur_slot_count;
+                }
+
+                // Copy To... (copies patch with its original name intact to any Bank / Slot)
+                let has_cur_patch = st.get_patch(ui_state.active_bank, ui_state.active_patch).is_some();
+                ui.add_enabled_ui(has_cur_patch, |ui| {
+                    dropdown_menu(ui, "Copy To…", |ui| {
+                        ui.set_min_width(210.0);
+                        let tb_count = 1 + st.library.banks.len();
+                        if ui_state.copy_target_bank >= tb_count {
+                            ui_state.copy_target_bank = 1.min(tb_count - 1);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Bank").size(10.5).color(MUTED_COL));
+                            let tb_name = st.bank_display_name(ui_state.copy_target_bank);
+                            synth_combo("copy_tgt_bank_cb")
+                                .selected_text(tb_name)
+                                .width(130.0)
+                                .show_ui(ui, |ui| {
+                                    for b in 0..tb_count {
+                                        let lbl = st.bank_display_name(b);
+                                        if ui
+                                            .selectable_value(&mut ui_state.copy_target_bank, b, lbl)
+                                            .clicked()
+                                        {
+                                            ui_state.copy_target_slot = st.first_empty_slot(b);
+                                        }
+                                    }
+                                });
+                        });
+                        let tgt_slots = st.bank_slot_count(ui_state.copy_target_bank);
+                        if ui_state.copy_target_slot >= tgt_slots {
+                            ui_state.copy_target_slot = 0;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Slot").size(10.5).color(MUTED_COL));
+                            let ts_lbl = fmt_slot(
+                                ui_state.copy_target_bank,
+                                ui_state.copy_target_slot,
+                                st.get_patch(ui_state.copy_target_bank, ui_state.copy_target_slot)
+                                    .map(|p| p.name.as_str()),
+                            );
+                            synth_combo("copy_tgt_slot_cb")
+                                .selected_text(ts_lbl)
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for s in 0..tgt_slots {
+                                        let lbl = fmt_slot(
+                                            ui_state.copy_target_bank,
+                                            s,
+                                            st.get_patch(ui_state.copy_target_bank, s)
+                                                .map(|p| p.name.as_str()),
+                                        );
+                                        if ui
+                                            .selectable_value(&mut ui_state.copy_target_slot, s, lbl)
+                                            .clicked()
+                                        {}
+                                    }
+                                });
+                        });
+                        ui.add_space(4.0);
+                        if ui.button("Store here").clicked() {
+                            if let Some(copy) =
+                                st.get_patch(ui_state.active_bank, ui_state.active_patch).cloned()
+                            {
+                                let bname = st.bank_display_name(ui_state.copy_target_bank);
+                                let pname = copy.name.clone();
+                                st.set_patch(
+                                    ui_state.copy_target_bank,
+                                    ui_state.copy_target_slot,
+                                    Some(copy),
+                                );
+                                ui_state.status = format!(
+                                    "Copied '{}' -> {} slot {:02}",
+                                    pname, bname, ui_state.copy_target_slot
+                                );
+                                *need_repack = true;
+                            }
+                            ui.close_menu();
+                        }
+                    });
                 });
 
                 ui.separator();
                 ui.label(egui::RichText::new("Name").size(10.5).color(MUTED_COL));
-                if let Some(patch) = st.bank.pool.get_mut(ui_state.active_patch) {
+                if let Some(patch) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) {
                     if ui
-                        .add(egui::TextEdit::singleline(&mut patch.name).desired_width(140.0))
+                        .add(egui::TextEdit::singleline(&mut patch.name).desired_width(132.0))
                         .changed()
                     {
                         *need_repack = true;
                     }
+                } else {
+                    ui.label(egui::RichText::new("(Empty slot)").size(10.5).color(MUTED_COL));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Init").clicked() {
-                        if let Some(dst) = st.bank.pool.get_mut(ui_state.active_patch) {
-                            *dst = StandalonePatch::default_sine(&format!(
-                                "Init {:03}",
-                                ui_state.active_patch
-                            ));
-                            ui_state.status =
-                                format!("Initialized patch {:03}", ui_state.active_patch);
-                            st.bank.apply_patch_reverb(ui_state.active_patch);
-                            *need_repack = true;
-                        }
+                        let init_p = StandalonePatch::init_patch(&format!(
+                            "Init {:03}",
+                            ui_state.active_patch
+                        ));
+                        let rev = init_p.reverb;
+                        st.set_patch(ui_state.active_bank, ui_state.active_patch, Some(init_p));
+                        ui_state.status = format!(
+                            "Initialized {} slot {:02}",
+                            st.bank_display_name(ui_state.active_bank),
+                            ui_state.active_patch
+                        );
+                        st.bank.apply_reverb(rev);
+                        *need_repack = true;
                     }
                     if ui.button("Save .tscpatch").clicked() {
-                        if let Some(patch) = st.bank.pool.get(ui_state.active_patch) {
+                        if let Some(patch) = st.get_patch(ui_state.active_bank, ui_state.active_patch) {
                             match serde_json::to_string_pretty(patch) {
                                 Ok(json) => {
                                     ui_state.pending_file_req = Some(FileRequest::SavePatch {
@@ -1181,29 +1449,40 @@ fn draw_patch_view(
             });
         });
 
-    if ui_state.active_patch != prev_active || st.audition_pool_idx != Some(ui_state.active_patch) {
-        if ui_state.active_patch != prev_active {
+    let desired_aud = if ui_state.active_bank > 0 {
+        Some((ui_state.active_bank - 1, ui_state.active_patch))
+    } else {
+        None
+    };
+    if ui_state.active_bank != prev_bank
+        || ui_state.active_patch != prev_active
+        || st.audition_source != desired_aud
+    {
+        if ui_state.active_bank != prev_bank || ui_state.active_patch != prev_active {
             ui_state.wave_zoom = 1.0;
             ui_state.wave_pan = 0.0;
             ui_state.wave_drag = None;
         }
-        st.audition_pool_idx = Some(ui_state.active_patch);
-        st.bank.apply_patch_reverb(ui_state.active_patch);
-        *need_routing = true;
-        if st.bank.find_slot_for_pool(ui_state.active_patch).is_none() {
+        st.audition_source = desired_aud;
+        if let Some(rev) = st
+            .get_patch(ui_state.active_bank, ui_state.active_patch)
+            .map(|p| p.reverb)
+        {
+            st.bank.apply_reverb(rev);
+            *need_routing = true;
+        }
+        if desired_aud.is_some() {
             *need_repack = true;
         }
     }
 
     ui.add_space(6.0);
 
-    // Lightweight index of pool patches that own a waveform (Built-in ROM or PCM) for "Import from -> Patch"
-    let other_patch_waves: Vec<(usize, String)> = st
-        .bank
-        .pool
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
+    // Lightweight index of patches in the current bank that own a waveform for "Import from -> Patch"
+    let cur_slots = st.bank_slot_count(ui_state.active_bank);
+    let other_patch_waves: Vec<(usize, String)> = (0..cur_slots)
+        .filter_map(|i| {
+            let p = st.get_patch(ui_state.active_bank, i)?;
             let wave_lbl = if let Some(bid) = p.effective_builtin() {
                 tsc_synth::builtin_sample_name(bid)
                     .unwrap_or("Built-in")
@@ -1218,7 +1497,43 @@ fn draw_patch_view(
         .collect();
     let mut copy_wave_from_patch: Option<usize> = None;
 
-    let Some(patch) = st.bank.pool.get_mut(ui_state.active_patch) else {
+    if st.get_patch(ui_state.active_bank, ui_state.active_patch).is_none() {
+        module_frame().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} — Slot {:02} is empty",
+                        st.bank_display_name(ui_state.active_bank),
+                        ui_state.active_patch
+                    ))
+                    .size(15.0)
+                    .color(MUTED_COL),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 240.0).max(0.0) * 0.5);
+                    if ui.button("+ Create Init Patch").clicked() {
+                        let init_p = StandalonePatch::default_sine(&format!(
+                            "Init {:02}",
+                            ui_state.active_patch
+                        ));
+                        st.set_patch(ui_state.active_bank, ui_state.active_patch, Some(init_p));
+                        *need_repack = true;
+                    }
+                    if ui.button("Load .tscpatch…").clicked() {
+                        ui_state.pending_file_req = Some(FileRequest::LoadPatch {
+                            slot: ui_state.active_patch,
+                        });
+                    }
+                });
+                ui.add_space(140.0);
+            });
+        });
+        return;
+    }
+
+    let Some(patch) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) else {
         return;
     };
 
@@ -1408,7 +1723,7 @@ fn draw_patch_view(
                     ui.separator();
 
                     // Tall hero waveform canvas (interactive markers + horizontal zoom/pan)
-                    let wave_h = (body_h - 148.0).max(180.0);
+                    let wave_h = (body_h - 144.0).max(160.0);
                     if draw_inline_waveform_canvas(
                         ui,
                         op_sample.as_mut(),
@@ -1420,70 +1735,169 @@ fn draw_patch_view(
                     ) {
                         *need_repack = true;
                     }
+                    ui.add_space(6.0);
 
-                    // Compact Loop, Zoom & DSP strip (PCM samples only; Built-in ROM waveforms are fixed)
+                    // Clear sample undo history whenever the active bank / patch / operator changes
+                    let cur_undo_key = (
+                        ui_state.active_bank,
+                        ui_state.active_patch,
+                        ui_state.editing_modulator,
+                    );
+                    if ui_state.sample_undo_key != cur_undo_key {
+                        ui_state.sample_undo_stack.clear();
+                        ui_state.sample_undo_key = cur_undo_key;
+                    }
+
+                    // Compact Loop + Pill Zoom | Trim Norm DC 0-X | Undo strip (PCM samples only)
                     if active_builtin.is_none() {
                         if let Some(sample) = op_sample.as_mut() {
+                            const MAX_SAMPLE_UNDO: usize = 16;
+                            let push_undo = |stack: &mut Vec<StandaloneSample>, s: &StandaloneSample| {
+                                if stack.len() >= MAX_SAMPLE_UNDO {
+                                    stack.remove(0);
+                                }
+                                stack.push(s.clone());
+                            };
+
+                            // Support Cmd/Ctrl+Z shortcut for sample undo when not typing in a text field
+                            let undo_shortcut = !ui.ctx().wants_keyboard_input()
+                                && !ui_state.sample_undo_stack.is_empty()
+                                && ui.input(|i| {
+                                    i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z)
+                                });
+                            if undo_shortcut {
+                                if let Some(prev) = ui_state.sample_undo_stack.pop() {
+                                    *sample = prev;
+                                    *need_repack = true;
+                                }
+                            }
+
+                            let zoom_pill = egui::Frame::NONE
+                                .fill(Color32::from_rgb(26, 29, 36))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 70)))
+                                .corner_radius(3.0)
+                                .inner_margin(egui::Margin::symmetric(2, 0));
+
                             ui.horizontal(|ui| {
+                                // Right-align the combined Loop + Zoom | DSP | Undo bar over START..Pack
+                                let bar_w = 398.0;
+                                let pad = (ui.available_width() - bar_w).max(0.0);
+                                ui.add_space(pad);
+
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                if ui.checkbox(&mut sample.loop_enabled, "Loop").changed()
-                                    | ui.checkbox(&mut sample.ping_pong, "Ping-Pong").changed()
+                                if ui.checkbox(&mut sample.loop_enabled, "Loop").changed() {
+                                    *need_repack = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        sample.loop_enabled,
+                                        egui::Checkbox::new(&mut sample.ping_pong, "Ping-Pong"),
+                                    )
+                                    .changed()
                                 {
                                     *need_repack = true;
                                 }
+
+                                // Compact pill zoom stepper [− 1x +] matching Oct / Ch style
+                                zoom_pill.show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                    if ui
+                                        .add(egui::Button::new("−").small().frame(false))
+                                        .on_hover_text("Zoom out")
+                                        .clicked()
+                                    {
+                                        let old_span = 1.0 / ui_state.wave_zoom;
+                                        let center = ui_state.wave_pan + old_span * 0.5;
+                                        ui_state.wave_zoom =
+                                            (ui_state.wave_zoom / 1.6).clamp(1.0, 64.0);
+                                        let new_span = 1.0 / ui_state.wave_zoom;
+                                        ui_state.wave_pan = (center - new_span * 0.5)
+                                            .clamp(0.0, (1.0 - new_span).max(0.0));
+                                    }
+                                    let z_lbl = if ui_state.wave_zoom <= 1.01 {
+                                        "1x".to_string()
+                                    } else {
+                                        format!("{:.1}x", ui_state.wave_zoom)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(&z_lbl)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(Color32::from_rgb(228, 232, 238)),
+                                            )
+                                            .small()
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Reset zoom (1x)")
+                                        .clicked()
+                                    {
+                                        ui_state.wave_zoom = 1.0;
+                                        ui_state.wave_pan = 0.0;
+                                    }
+                                    if ui
+                                        .add(egui::Button::new("+").small().frame(false))
+                                        .on_hover_text("Zoom in")
+                                        .clicked()
+                                    {
+                                        let old_span = 1.0 / ui_state.wave_zoom;
+                                        let center = ui_state.wave_pan + old_span * 0.5;
+                                        ui_state.wave_zoom =
+                                            (ui_state.wave_zoom * 1.6).clamp(1.0, 64.0);
+                                        let new_span = 1.0 / ui_state.wave_zoom;
+                                        ui_state.wave_pan = (center - new_span * 0.5)
+                                            .clamp(0.0, (1.0 - new_span).max(0.0));
+                                    }
+                                });
+
                                 ui.separator();
+
                                 ui.spacing_mut().item_spacing.x = 3.0;
-                                if ui.small_button("−").on_hover_text("Zoom out").clicked() {
-                                    let old_span = 1.0 / ui_state.wave_zoom;
-                                    let center = ui_state.wave_pan + old_span * 0.5;
-                                    ui_state.wave_zoom = (ui_state.wave_zoom / 1.6).clamp(1.0, 64.0);
-                                    let new_span = 1.0 / ui_state.wave_zoom;
-                                    ui_state.wave_pan =
-                                        (center - new_span * 0.5).clamp(0.0, (1.0 - new_span).max(0.0));
+                                if ui.small_button("Trim").clicked() {
+                                    push_undo(&mut ui_state.sample_undo_stack, sample);
+                                    wav::trim_to_markers(sample);
+                                    *need_repack = true;
                                 }
-                                let z_lbl = if ui_state.wave_zoom <= 1.01 {
-                                    "1x".to_string()
+                                if ui.small_button("Norm").clicked() {
+                                    push_undo(&mut ui_state.sample_undo_stack, sample);
+                                    wav::normalize(sample);
+                                    *need_repack = true;
+                                }
+                                if ui.small_button("DC").clicked() {
+                                    push_undo(&mut ui_state.sample_undo_stack, sample);
+                                    wav::remove_dc(sample);
+                                    *need_repack = true;
+                                }
+                                if ui.small_button("0-X").clicked() {
+                                    push_undo(&mut ui_state.sample_undo_stack, sample);
+                                    wav::snap_loops_to_zero_crossing(sample);
+                                    *need_repack = true;
+                                }
+
+                                ui.separator();
+
+                                let undo_count = ui_state.sample_undo_stack.len();
+                                let undo_tip = if undo_count > 0 {
+                                    format!("Undo sample edit ({undo_count} in history, Cmd/Ctrl+Z)")
                                 } else {
-                                    format!("{:.1}x", ui_state.wave_zoom)
+                                    "Nothing to undo".to_string()
                                 };
-                                if ui.small_button(&z_lbl).on_hover_text("Reset zoom (1x)").clicked()
+                                if ui
+                                    .add_enabled(undo_count > 0, egui::Button::new("Undo").small())
+                                    .on_hover_text(undo_tip)
+                                    .clicked()
                                 {
-                                    ui_state.wave_zoom = 1.0;
-                                    ui_state.wave_pan = 0.0;
+                                    if let Some(prev) = ui_state.sample_undo_stack.pop() {
+                                        *sample = prev;
+                                        *need_repack = true;
+                                    }
                                 }
-                                if ui.small_button("+").on_hover_text("Zoom in").clicked() {
-                                    let old_span = 1.0 / ui_state.wave_zoom;
-                                    let center = ui_state.wave_pan + old_span * 0.5;
-                                    ui_state.wave_zoom = (ui_state.wave_zoom * 1.6).clamp(1.0, 64.0);
-                                    let new_span = 1.0 / ui_state.wave_zoom;
-                                    ui_state.wave_pan =
-                                        (center - new_span * 0.5).clamp(0.0, (1.0 - new_span).max(0.0));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        if ui.small_button("0-X").clicked() {
-                                            wav::snap_loops_to_zero_crossing(sample);
-                                            *need_repack = true;
-                                        }
-                                        if ui.small_button("DC").clicked() {
-                                            wav::remove_dc(sample);
-                                            *need_repack = true;
-                                        }
-                                        if ui.small_button("Norm").clicked() {
-                                            wav::normalize(sample);
-                                            *need_repack = true;
-                                        }
-                                        if ui.small_button("Trim").clicked() {
-                                            wav::trim_to_markers(sample);
-                                            *need_repack = true;
-                                        }
-                                    },
-                                );
                             });
                         }
                     }
+
+                    ui.add_space(4.0);
 
                     // Combined OSC + Portamento + Sample Tuning + Pack Format knobs (fits strictly within w_osc)
                     ui.horizontal(|ui| {
@@ -1863,17 +2277,10 @@ fn draw_patch_view(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
-                                            let mut a_on = (op_params.lfo_mode & (1 << 5)) != 0;
-                                            let mut p_on = (op_params.lfo_mode & (1 << 4)) != 0;
                                             let mut sync = (op_params.lfo_mode & (1 << 3)) != 0;
-                                            if ui.checkbox(&mut a_on, "Amp").changed()
-                                                | ui.checkbox(&mut p_on, "Pitch").changed()
-                                                | ui.checkbox(&mut sync, "Sync").changed()
-                                            {
+                                            if ui.checkbox(&mut sync, "Sync").changed() {
                                                 op_params.lfo_mode = (op_params.lfo_mode & 0x07)
-                                                    | if sync { 1 << 3 } else { 0 }
-                                                    | if p_on { 1 << 4 } else { 0 }
-                                                    | if a_on { 1 << 5 } else { 0 };
+                                                    | if sync { 1 << 3 } else { 0 };
                                                 *need_repack = true;
                                             }
                                         },
@@ -1904,24 +2311,17 @@ fn draw_patch_view(
                                         op_params.lfo_rate = rate as u8;
                                         *need_repack = true;
                                     }
-                                    let mut amp = op_params.lfo_amp as i32;
-                                    if rotary_knob(ui, "AMP", &mut amp, 0, 127, 0, 34.0, false, |v| {
-                                        v.to_string()
-                                    }) {
-                                        op_params.lfo_amp = amp as u8;
-                                        *need_repack = true;
-                                    }
                                     ui.add_space(8.0);
                                     ui.separator();
                                     ui.add_space(8.0);
                                     let mut pd = op_params.lfo_pitch_depth as i32;
                                     if rotary_knob(
                                         ui,
-                                        "P.DEP",
+                                        "PITCH",
                                         &mut pd,
                                         0,
                                         127,
-                                        8,
+                                        0,
                                         34.0,
                                         false,
                                         |v| v.to_string(),
@@ -1932,7 +2332,7 @@ fn draw_patch_view(
                                     let mut ad = op_params.lfo_amp_depth as i32;
                                     if rotary_knob(
                                         ui,
-                                        "A.DEP",
+                                        "AMP",
                                         &mut ad,
                                         0,
                                         127,
@@ -1942,6 +2342,21 @@ fn draw_patch_view(
                                         |v| v.to_string(),
                                     ) {
                                         op_params.lfo_amp_depth = ad as u8;
+                                        *need_repack = true;
+                                    }
+                                    let mut cd = op_params.lfo_cutoff_depth as i32;
+                                    if rotary_knob(
+                                        ui,
+                                        "CUTOFF",
+                                        &mut cd,
+                                        0,
+                                        127,
+                                        0,
+                                        34.0,
+                                        false,
+                                        |v| v.to_string(),
+                                    ) {
+                                        op_params.lfo_cutoff_depth = cd as u8;
                                         *need_repack = true;
                                     }
                                 });
@@ -2119,7 +2534,7 @@ fn draw_patch_view(
                                                         .color(MUTED_COL),
                                                 ),
                                             );
-                                            let mut src = op_params.slot_eg[s].min(3);
+                                            let mut eg_i = op_params.slot_eg[s].min(3);
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(50.0, 22.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -2127,8 +2542,8 @@ fn draw_patch_view(
                                                     ui.spacing_mut().button_padding.x = 3.0;
                                                     ui.spacing_mut().icon_spacing = 2.0;
                                                     synth_combo(format!("slot_eg_{s}"))
-                                                    .selected_text(if src < 3 {
-                                                        format!("EG{src}")
+                                                    .selected_text(if eg_i < 3 {
+                                                        format!("EG{eg_i}")
                                                     } else {
                                                         "—".to_string()
                                                     })
@@ -2139,13 +2554,13 @@ fn draw_patch_view(
                                                             let t = if e < 3 {
                                                                 format!("EG {e}")
                                                             } else {
-                                                                "Off".to_string()
+                                                                "—".to_string()
                                                             };
                                                             if ui
-                                                                .selectable_value(&mut src, e, t)
+                                                                .selectable_value(&mut eg_i, e, t)
                                                                 .changed()
                                                             {
-                                                                op_params.slot_eg[s] = src;
+                                                                op_params.slot_eg[s] = eg_i;
                                                                 *need_repack = true;
                                                             }
                                                         }
@@ -2225,12 +2640,10 @@ fn draw_patch_view(
     }
     if let Some(src_idx) = copy_wave_from_patch {
         let copied = st
-            .bank
-            .pool
-            .get(src_idx)
+            .get_patch(ui_state.active_bank, src_idx)
             .map(|p| (p.effective_builtin(), p.sample.clone()));
         if let Some((copied_builtin, copied_sample)) = copied {
-            if let Some(dst_patch) = st.bank.pool.get_mut(ui_state.active_patch) {
+            if let Some(dst_patch) = st.get_patch_mut(ui_state.active_bank, ui_state.active_patch) {
                 if ui_state.editing_modulator {
                     if let Some(m) = dst_patch.fm_mod.as_mut() {
                         m.builtin_sample = copied_builtin;
@@ -2249,9 +2662,6 @@ fn draw_patch_view(
                 *need_repack = true;
             }
         }
-    }
-    if *need_repack {
-        st.bank.sync_pool_to_slots(ui_state.active_patch);
     }
 }
 
@@ -2845,7 +3255,118 @@ fn draw_patch_set_view(
                         patches: st.packed.patch_table.clone(),
                     });
                 }
-                if ui.button("Save Set").clicked() {
+                dropdown_menu(ui, "Import to User…", |ui| {
+                    ui.set_min_width(230.0);
+                    st.library.ensure_initialized();
+                    let ub_count = st.library.banks.len();
+                    if ui_state.import_user_bank >= ub_count {
+                        ui_state.import_user_bank = 0;
+                    }
+                    if ui_state.import_user_slot >= USER_BANK_SLOTS {
+                        ui_state.import_user_slot = 0;
+                    }
+                    let active_count = st.bank.patches.iter().take(PATCH_COUNT).filter(|p| p.is_some()).count();
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Bank").size(10.5).color(MUTED_COL));
+                        let bname = st.library.banks[ui_state.import_user_bank].name.clone();
+                        synth_combo("imp_user_bank_cb")
+                            .selected_text(bname)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for ub in 0..ub_count {
+                                    let lbl = format!(
+                                        "{} ({}/128)",
+                                        st.library.banks[ub].name,
+                                        st.library.banks[ub].custom_count()
+                                    );
+                                    if ui
+                                        .selectable_value(&mut ui_state.import_user_bank, ub, lbl)
+                                        .clicked()
+                                    {
+                                        ui_state.import_user_slot =
+                                            st.library.banks[ub].first_init_slot().unwrap_or(0);
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Start").size(10.5).color(MUTED_COL));
+                        let s_cur = ui_state.import_user_slot;
+                        let s_lbl = format!(
+                            "{s_cur:03}: {}",
+                            st.library.banks[ui_state.import_user_bank].patches[s_cur].name
+                        );
+                        synth_combo("imp_user_slot_cb")
+                            .selected_text(s_lbl)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for s in 0..USER_BANK_SLOTS {
+                                    let lbl = format!(
+                                        "{s:03}: {}",
+                                        st.library.banks[ui_state.import_user_bank].patches[s].name
+                                    );
+                                    if ui
+                                        .selectable_value(&mut ui_state.import_user_slot, s, lbl)
+                                        .clicked()
+                                    {}
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(active_count > 0, |ui| {
+                        if ui
+                            .button(format!("Copy {active_count} active patches from here"))
+                            .clicked()
+                        {
+                            let ub = ui_state.import_user_bank;
+                            let start = ui_state.import_user_slot;
+                            let mut dst = start;
+                            let mut copied = 0usize;
+                            for p in st.bank.patches.iter().take(PATCH_COUNT).flatten() {
+                                if dst >= USER_BANK_SLOTS {
+                                    break;
+                                }
+                                st.library.set_patch(ub, dst, p.clone());
+                                dst += 1;
+                                copied += 1;
+                            }
+                            st.library_dirty = true;
+                            *need_repack = true;
+                            ui_state.status = format!(
+                                "Imported {copied} patches -> {} ({start:03}..{:03})",
+                                st.library.banks[ub].name,
+                                dst.saturating_sub(1)
+                            );
+                            ui.close_menu();
+                        }
+                    });
+                    ui.separator();
+                    if ui
+                        .button("Copy all to New User Bank (gaps = Init)")
+                        .clicked()
+                    {
+                        let new_ub = st.library.add_bank();
+                        let mut copied = 0usize;
+                        for (i, p) in st.bank.patches.iter().take(PATCH_COUNT).enumerate() {
+                            if let Some(patch) = p {
+                                st.library.set_patch(new_ub, i, patch.clone());
+                                copied += 1;
+                            }
+                        }
+                        st.library_dirty = true;
+                        ui_state.import_user_bank = new_ub;
+                        ui_state.import_user_slot =
+                            st.library.banks[new_ub].first_init_slot().unwrap_or(0);
+                        *need_repack = true;
+                        ui_state.status = format!(
+                            "Created {} with {copied} patches (remaining slots Init)",
+                            st.library.banks[new_ub].name
+                        );
+                        ui.close_menu();
+                    }
+                });
+                if ui.button("Save Bank").clicked() {
                     match serde_json::to_string_pretty(&st.bank) {
                         Ok(json) => {
                             ui_state.pending_file_req = Some(FileRequest::SaveBank {
@@ -2856,7 +3377,7 @@ fn draw_patch_set_view(
                         Err(e) => ui_state.status = format!("Save failed: {e}"),
                     }
                 }
-                if ui.button("Load Set").clicked() {
+                if ui.button("Load Bank").clicked() {
                     ui_state.pending_file_req = Some(FileRequest::LoadBank);
                 }
             });
@@ -2929,38 +3450,49 @@ fn draw_patch_set_view(
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     if ui.small_button("Edit").clicked() {
                                         ui_state.bank_selected_slot = i;
-                                        if let Some(pi) = st.bank.ensure_slot_in_pool(i) {
-                                            ui_state.active_patch = pi;
-                                            st.audition_pool_idx = Some(pi);
-                                            st.bank.apply_patch_reverb(pi);
-                                            *_need_routing = true;
-                                            ui_state.tab = ViewTab::Patch;
+                                        ui_state.active_bank = 0;
+                                        ui_state.active_patch = i;
+                                        st.audition_source = None;
+                                        if let Some(rev) = st.bank.patches[i].as_ref().map(|p| p.reverb) {
+                                            st.bank.apply_reverb(rev);
                                         }
+                                        *_need_routing = true;
+                                        ui_state.tab = ViewTab::Patch;
                                     }
                                     ui.push_id(i, |ui| {
                                         dropdown_menu(ui, "Assign", |ui| {
-                                            ui.menu_button("From Pool", |ui| {
-                                                egui::ScrollArea::vertical()
-                                                    .max_height(280.0)
-                                                    .show(ui, |ui| {
-                                                        let pool_items: Vec<(usize, String)> = st
-                                                            .bank
-                                                            .pool
-                                                            .iter()
-                                                            .enumerate()
-                                                            .map(|(pi, p)| {
-                                                                (pi, format!("{pi:03}: {}", p.name))
-                                                            })
-                                                            .collect();
-                                                        for (pi, plbl) in pool_items {
-                                                            if ui.button(plbl).clicked() {
-                                                                st.bank.assign_pool_to_slot(i, pi);
-                                                                *need_repack = true;
-                                                                ui.close_menu();
+                                            for ub in 0..st.library.banks.len() {
+                                                let bname = st.library.banks[ub].name.clone();
+                                                ui.menu_button(format!("From {bname}"), |ui| {
+                                                    egui::ScrollArea::vertical()
+                                                        .max_height(280.0)
+                                                        .show(ui, |ui| {
+                                                            let items: Vec<(usize, String)> = st
+                                                                .library
+                                                                .banks[ub]
+                                                                .patches
+                                                                .iter()
+                                                                .enumerate()
+                                                                .map(|(pi, p)| {
+                                                                    (pi, format!("{pi:03}: {}", p.name))
+                                                                })
+                                                                .collect();
+                                                            for (pi, plbl) in items {
+                                                                if ui.button(plbl).clicked() {
+                                                                    if let Some(p) = st
+                                                                        .library
+                                                                        .get_patch(ub, pi)
+                                                                        .cloned()
+                                                                    {
+                                                                        st.bank.set_slot(i, Some(p));
+                                                                        *need_repack = true;
+                                                                    }
+                                                                    ui.close_menu();
+                                                                }
                                                             }
-                                                        }
-                                                    });
-                                            });
+                                                        });
+                                                });
+                                            }
                                             if ui.button("Load .tscpatch...").clicked() {
                                                 ui_state.pending_file_req =
                                                     Some(FileRequest::LoadPatch { slot: i });
@@ -3111,7 +3643,7 @@ fn draw_routing_view(ui: &mut egui::Ui, st: &mut SharedState, need_routing: &mut
                         bold_label(ui, "MODE", 10.5, MUTED_COL);
                         bold_label(ui, "POLY", 10.5, MUTED_COL);
                         bold_label(ui, "VOICES", 10.5, MUTED_COL);
-                        bold_label(ui, "PATCH SET PROG", 10.5, MUTED_COL);
+                        bold_label(ui, "ROM PROG", 10.5, MUTED_COL);
                         ui.end_row();
 
                         for (ch, range) in ranges

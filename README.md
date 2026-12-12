@@ -108,11 +108,10 @@ cp -r target/bundled/tsc-vst.clap ~/.clap/
 
 - In your DAW, load **TSC-16 Cartridge Synth** (VST3 or CLAP).
 - Set your DAW project sample rate to **48 kHz** for bit-exact pass-through (other sample rates are supported via lightweight linear resampling).
-- Use the four top-bar views:
-  - **`PATCH`**: Edit oscillator, filter, LFO, FM modulator link, 5-stage EGs, and modulation slots.
-  - **`WAVEFORM`**: Import/export WAV files, configure loop/ping-pong points and tuning, resample, trim, normalize, and zero-cross snap.
-  - **`PATCH SET`**: Assemble up to 64 patches (`.tscbank`), inspect live 256 KiB SRAM packing, and export Chip ROM binaries.
-  - **`ROUTING`**: Configure per-MIDI-channel polyphony, FM 2-op voice pairs, and SFX voice reservations across the 16 hardware voices.
+- Use the three top-bar views:
+  - **`PATCH`**: Edit oscillator/waveform (inline zoom/pan, loop/ping-pong, Trim/Norm/DC/0-X with Undo, non-destructive bit/rate packing), SVF filter, LFO (`RATE`, `PITCH`, `AMP`, `CUTOFF`), FM modulator link, 5-stage EGs, and modulation slots across `ROM BANK` and persistent `USER 1, 2, ...` banks.
+  - **`ROM BANK`**: Assemble up to 64 hardware patches (`.tscbank`), inspect live 256 KiB SRAM packing, export Chip ROM binaries, and bulk-import patches to User Banks.
+  - **`MIDI`**: Configure per-MIDI-channel polyphony, FM 2-op voice pairs, and SFX voice reservations across the 16 hardware voices.
 
 See [docs/vst-spec.md](docs/vst-spec.md) for the full plugin and MIDI CC specification.
 

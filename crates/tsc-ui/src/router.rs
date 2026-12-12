@@ -373,29 +373,58 @@ impl MidiRouter {
         }
     }
 
-    /// Trigger a quick preview of a specific patch slot at A4 on voice 15 (or 14->15 for 2-op FM).
-    pub fn trigger_preview<C: ChipSink>(&mut self, patch_slot: u8, key_on: bool, chip: &mut C) {
-        let slot = patch_slot.min(63) as usize;
+    /// Returns true if the given MIDI channel (`0..16`) currently has at least one voice allocated.
+    pub fn has_channel_voices(&self, channel: u8) -> bool {
+        self.ranges[(channel & 0x0F) as usize].is_some()
+    }
+
+    /// Trigger an audition note on voice 15 (or 14->15 for 2-op FM) for a given program (`0..63`
+    /// or `AUDITION_PROGRAM`), used as fallback when the target keyboard channel has 0 voices.
+    pub fn trigger_audition_note<C: ChipSink>(
+        &mut self,
+        program: u8,
+        note: u8,
+        velocity: u8,
+        key_on: bool,
+        chip: &mut C,
+    ) {
         let car_v = NUM_VOICES - 1;
         let mod_v = NUM_VOICES - 2;
         if key_on {
-            let car_hw = self.slot_carrier_hw[slot];
-            let pitch = 69 * 256;
-            if let Some(mod_hw) = self.slot_mod_hw[slot] {
-                let mod_pitch = (pitch as i32 + self.fm_pitch_offset[slot] as i32)
-                    .clamp(0, 32_767) as u16;
+            let (car_hw, mod_hw_opt, fm_ofs) = if program == AUDITION_PROGRAM {
+                (
+                    self.audition_carrier_hw,
+                    self.audition_mod_hw,
+                    self.audition_fm_offset,
+                )
+            } else {
+                let slot = program.min(63) as usize;
+                (
+                    self.slot_carrier_hw[slot],
+                    self.slot_mod_hw[slot],
+                    self.fm_pitch_offset[slot],
+                )
+            };
+            let pitch = (note as u16) * 256;
+            if let Some(mod_hw) = mod_hw_opt {
+                let mod_pitch = (pitch as i32 + fm_ofs as i32).clamp(0, 32_767) as u16;
                 self.write_voice_params(mod_v, mod_hw, mod_pitch, 127, 0, 0, 0, 0, 0, 0, chip);
                 chip.write_reg(reg::voice_reg(mod_v, reg::voice::LINK), 0);
                 chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 1);
             } else {
                 chip.write_reg(reg::voice_reg(car_v, reg::voice::LINK), 0);
             }
-            self.write_voice_params(car_v, car_hw, pitch, 110, 0, 0, 32, 0, 0, 0, chip);
+            self.write_voice_params(car_v, car_hw, pitch, velocity.min(127), 0, 0, 32, 0, 0, 0, chip);
             chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x80);
         } else {
             chip.write_reg(reg::voice_reg(car_v, reg::voice::KEY), 0x00);
             chip.write_reg(reg::voice_reg(mod_v, reg::voice::KEY), 0x00);
         }
+    }
+
+    /// Trigger a quick preview of a specific patch slot at A4 on voice 15 (or 14->15 for 2-op FM).
+    pub fn trigger_preview<C: ChipSink>(&mut self, patch_slot: u8, key_on: bool, chip: &mut C) {
+        self.trigger_audition_note(patch_slot.min(63), 69, 110, key_on, chip);
     }
 
     fn compute_volume(vel: u8, cc_vol: u8, cc_expr: u8) -> u8 {
