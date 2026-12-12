@@ -1690,11 +1690,15 @@ pub fn export_mucom_midi_and_bank(
     }
     println!();
 
-    // Auto-discover all FM voice IDs + their median played MIDI note, and all ADPCM IDs
+    // Auto-discover all FM voice IDs + their median played MIDI note, all ADPCM IDs,
+    // and all unique MUCOM88 SSG software envelopes (`E sv,ar,dr,sl,sr,rr`).
     let mut fm_cur_vid = [0usize; 6];
     let mut fm_notes: HashMap<usize, Vec<u8>> = HashMap::new();
     let mut fm_order: Vec<usize> = Vec::new();
     let mut adpcm_ids_set: Vec<usize> = Vec::new();
+    let default_ssg_env: [u8; 6] = [255, 255, 255, 255, 0, 255];
+    let mut ssg_env_order: Vec<[u8; 6]> = Vec::new();
+    let mut ssg_cur_env = [default_ssg_env; 3];
 
     for acts in &timeline {
         for act in acts {
@@ -1709,6 +1713,15 @@ pub fn export_mucom_midi_and_bank(
                 TimedAction::FmKeyOn { ch, midi, .. } => {
                     let vid = fm_cur_vid[ch];
                     fm_notes.entry(vid).or_default().push(midi);
+                }
+                TimedAction::SsgEnv { ch, env } => {
+                    ssg_cur_env[ch] = env;
+                }
+                TimedAction::SsgKeyOn { ch, .. } => {
+                    let e = ssg_cur_env[ch];
+                    if !ssg_env_order.contains(&e) {
+                        ssg_env_order.push(e);
+                    }
                 }
                 TimedAction::AdpcmVoice { id } => {
                     if !adpcm_ids_set.contains(&id) {
@@ -1962,40 +1975,108 @@ pub fn export_mucom_midi_and_bank(
         }
     }
 
-    // 2 SSG built-in Square 247 patches
-    let make_ssg_sp = |name: &str, pluck: bool| -> StandalonePatch {
+    // SSG built-in Square 247 patches: one per unique MUCOM88 `E sv,ar,dr,sl,sr,rr` envelope,
+    // properly calibrated for YM2608 SSG's 3.0103 dB/step volume table vs TSC-16 EG0's 0.7584 dB/unit.
+    if ssg_env_order.is_empty() {
+        ssg_env_order.push(default_ssg_env);
+    }
+    let mucom_ssg_env_to_eg = |env: [u8; 6]| -> EgParams {
+        const DB_PER_SSG_ENV: f64 = 3.0103 / 16.0; // 0.18814 dB per 8-bit software-env unit
+        const DB_PER_TSC_EG: f64 = (4096.0 / 127.0) * (6.0206 / 256.0); // 0.7584 dB per EG0 unit
+
+        let env_to_tsc = |e: u8| -> i8 {
+            if e == 0 {
+                return 0;
+            }
+            let att_db = (255.0 - e as f64) * DB_PER_SSG_ENV;
+            (127.0 - att_db / DB_PER_TSC_EG).round().clamp(0.0, 127.0) as i8
+        };
+
+        let [sv, ar, dr, sl, sr, rr] = env;
+
+        // Attack: sv -> 255 at `ar` env units/tick
+        let l0 = env_to_tsc(sv);
+        let (l1, t1) = if sv == 255 {
+            (127i8, 0u8)
+        } else if ar == 0 {
+            (l0, 0u8)
+        } else {
+            let ticks = ((255 - sv) as f64 / ar as f64).max(1.0);
+            (127i8, crate::fitter::sec_to_eg_time(ticks * sec_per_tick))
+        };
+
+        // Decay1: l1 -> sl at `dr` env units/tick (keep >=1 tick attack accent when sl < 255)
+        let (l2, t2) = if sl >= 255 || dr == 0 {
+            (l1, 0u8)
+        } else {
+            let target = env_to_tsc(sl).min(l1);
+            let ticks = ((255 - sl) as f64 / dr as f64).max(1.0);
+            (target, crate::fitter::sec_to_eg_time(ticks * sec_per_tick))
+        };
+
+        // Decay2 (Sustain slope): l2 -> 0 at `sr` env units/tick, matching exact SSG dB/sec slope
+        let (l3, t3) = if sr == 0 || l2 == 0 {
+            (l2, 0u8)
+        } else {
+            let db_span = l2 as f64 * DB_PER_TSC_EG;
+            let ticks = db_span / (sr as f64 * DB_PER_SSG_ENV);
+            (0i8, crate::fitter::sec_to_eg_time(ticks * sec_per_tick))
+        };
+
+        // Release: current -> 0 at `rr` env units/tick, matching exact SSG dB/sec slope
+        let t4 = if rr == 0 {
+            127u8
+        } else if rr >= 255 {
+            crate::fitter::sec_to_eg_time(0.005)
+        } else {
+            let ref_l = if l2 > 0 { l2 } else { l1.max(68) };
+            let db_span = ref_l as f64 * DB_PER_TSC_EG;
+            let ticks = db_span / (rr as f64 * DB_PER_SSG_ENV);
+            crate::fitter::sec_to_eg_time(ticks * sec_per_tick)
+        };
+
+        EgParams {
+            time: [0, t1, t2, t3, t4],
+            level: [l0, l1, l2, l3, 0],
+            ks: 0,
+        }
+    };
+    let fmt_u8_short = |x: u8| -> String {
+        if x == 255 { "FF".to_string() } else { format!("{x}") }
+    };
+    let mut ssg_patch_map: HashMap<[u8; 6], u8> = HashMap::new();
+    for &env in &ssg_env_order {
         let mut p = Patch::default();
         p.level = 18; // Calibrated to PC-8801 OPNA SSG:FM ratio (-2.25 dB vs FM TL=0 level=15)
         p.send = 104; // -8.6 dB
-        p.eg[0] = if pluck {
-            EgParams {
-                time: [0, 0, 36, 60, 20],
-                level: [127, 127, 92, 64, 0],
-                ks: 0,
-            }
-        } else {
-            EgParams {
-                time: [0, 0, 50, 80, 28],
-                level: [127, 127, 114, 108, 0],
-                ks: 0,
-            }
-        };
+        p.eg[0] = mucom_ssg_env_to_eg(env);
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
         for i in 1..8 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
-        StandalonePatch {
-            name: name.to_string(),
+        let mut name = format!(
+            "SSG {}/{}/{}",
+            fmt_u8_short(env[3]),
+            fmt_u8_short(env[4]),
+            fmt_u8_short(env[5])
+        );
+        name.truncate(12);
+        println!(
+            "  SSG E{},{},{},{},{},{} -> '{}' EG0 time={:?} level={:?}",
+            env[0], env[1], env[2], env[3], env[4], env[5], name, p.eg[0].time, p.eg[0].level
+        );
+        let idx = push_patch(StandalonePatch {
+            name,
             sample: None,
             builtin_sample: Some(247),
             use_noise: false,
             params: patch_to_params(&p),
             fm_mod: None,
             reverb: default_rev,
-        }
-    };
-    let ssg_sustain_patch = push_patch(make_ssg_sp("SSG Sustain", false));
-    let ssg_pluck_patch = push_patch(make_ssg_sp("SSG Pluck", true));
+        });
+        ssg_patch_map.insert(env, idx);
+    }
+    let default_ssg_patch = ssg_patch_map[&ssg_env_order[0]];
 
     // 2 Rhythm built-in Noise 255 patches
     let hh_patch = {
@@ -2066,7 +2147,7 @@ pub fn export_mucom_midi_and_bank(
     for ch in 0..16 {
         let prog = match ch {
             0..=5 => default_fm_p,
-            6..=8 => ssg_sustain_patch,
+            6..=8 => default_ssg_patch,
             9 => default_adpcm_p,
             10 => hh_patch,
             11 => rim_patch,
@@ -2174,7 +2255,7 @@ pub fn export_mucom_midi_and_bank(
 
     let mut ssg_vol = [10usize; 3];
     let mut ssg_dt = [0i32; 3];
-    let mut ssg_pluck = [false; 3];
+    let mut ssg_env = [default_ssg_env; 3];
     let mut adpcm_id = 1usize;
     let mut adpcm_vol = 46i32;
     let mut adpcm_pan = 64u8;
@@ -2330,7 +2411,7 @@ pub fn export_mucom_midi_and_bank(
                     emit(tick, &[0xB0 | (v as u8), 7, tv]);
                 }
                 TimedAction::SsgDetune { ch, detune } => ssg_dt[ch] = detune,
-                TimedAction::SsgEnv { ch, env } => ssg_pluck[ch] = env[5] >= 200,
+                TimedAction::SsgEnv { ch, env } => ssg_env[ch] = env,
                 TimedAction::SsgKeyOn { ch, midi, tied } => {
                     let v = 6 + ch;
                     if tied && cur_note[v] == Some(midi) {
@@ -2339,11 +2420,10 @@ pub fn export_mucom_midi_and_bank(
                     if let Some(old) = cur_note[v].take() {
                         emit(tick, &[0x80 | (v as u8), old, 0]);
                     }
-                    let p = if ssg_pluck[ch] {
-                        ssg_pluck_patch
-                    } else {
-                        ssg_sustain_patch
-                    };
+                    let p = ssg_patch_map
+                        .get(&ssg_env[ch])
+                        .copied()
+                        .unwrap_or(default_ssg_patch);
                     let tv = if ssg_vol[ch] == 0 {
                         0
                     } else {
