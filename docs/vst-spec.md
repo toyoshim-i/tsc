@@ -53,13 +53,15 @@ An independent preset that owns both its **synthesis parameters** and its **own 
 
 ## MIDI Channel Routing & SMF Compatibility
 
+See the [MIDI Implementation Chart](midi-implementation.md) for the common VAVE and plugin MIDI interface and host-specific differences.
+
 To keep both DAW composition and downstream SMF-to-cartridge conversion clean and predictable:
 
 - **Static Channel Allocation (Global)**: Each MIDI channel `1..16` is configured with:
   - `enabled: bool`
   - `fm_2op: bool` (`false` = Normal 1 voice/note, `true` = FM 2-op 2 adjacent voices `mod → carrier` per note)
   - `polyphony: u8` (`1..16`, constrained so total allocated voices across all enabled MIDI channels ≤ 16; remaining voices are implicitly reserved for game SFX)
-- **Shared Program per MIDI Channel**: Program Change (`0..63`) is supported mid-song and applies uniformly to **all hardware voices owned by that MIDI channel**.
+- **Shared Program per MIDI Channel**: CLAP Program Change (`0..63`) is supported mid-song and applies uniformly to **all hardware voices owned by that MIDI channel**.
 - **MIDI Message Mapping**:
 
 | MIDI Event | Chip Register Action |
@@ -67,7 +69,8 @@ To keep both DAW composition and downstream SMF-to-cartridge conversion clean an
 | Note On (`vel > 0`) | Allocate voice (or voice pair `(mod, car)` for FM) in channel's pool; write `PATCH`, `PITCH` (and `mod_pitch = pitch + fm_pair.pitch_offset` + `LINK=1` for FM), `VOLUME` (scaled by velocity × CC7 × CC11), `KEY = 0x80` |
 | Note Off (or `vel == 0`) | Write `KEY = 0x00` to matching voice (and modulator for FM if desired, or carrier only per chip spec) |
 | Program Change (`0..63`) | Set channel's current patch for subsequent Note On events |
-| Pitch Bend | Write `BEND` (±2 semitones = ±512 units default) to all voices in channel |
+| Pitch Bend | Write `BEND` to all voices in the channel (default ±2 semitones) |
+| RPN 0 | Set the channel pitch bend range via CC 6 (semitones) and CC 38 (cents) |
 | CC 7 (Volume) / CC 11 (Expr) | Update channel gain → `VOLUME` |
 | CC 10 (Pan) | Update channel `PAN` (`val - 64`) |
 | CC 91 (Reverb Send) | Update channel `SEND` |

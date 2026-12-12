@@ -173,6 +173,7 @@ cargo test -p tsc-synth-aun
 ## Documentation
 
 - [Chip Core Specification](docs/chip-spec.md) — Registers (`+$000..=+$1FF`), sample/patch formats, and integer DSP pipeline
+- [MIDI Implementation Chart](docs/midi-implementation.md) — VAVE and VST3 / CLAP MIDI support, defaults, banks, and voice routing
 - [VST3 / CLAP Plugin Specification](docs/vst-spec.md) — Data model (`.tscpatch` / `.tscbank`), SRAM packer, MIDI mapping, and GUI
 - [Pico 2 USB-MIDI Evaluation Board](docs/pico2-eval-spec.md) — Breadboard RC LPF circuit, USB-MIDI / SysEx protocol, and flashing
 - [Famicom Cartridge Hardware & Firmware](docs/fc-cartridge-spec.md) — RP2350B pinout, level shifting, bus interface, and dual-core layout
