@@ -184,25 +184,40 @@ static int8_t ch_ratio(uint8_t c)
     return (c == kbd_ch) ? g_bank.cur_meta.fm_ratio : ch_fm_ratio[c];
 }
 
-/* Performance registers of voice v from its channel; the HOME performance knobs belong to the keyboard channel */
-static void voice_apply_ch(uint32_t v)
+static int16_t ch_current_bend(uint8_t c)
 {
-    uint8_t c = voice_ch[v];
-    int k = (c == kbd_ch);
-    int32_t pan = (int32_t)ch_pan[c] - 64 + (k ? (int32_t)g_ui.perf_pan_ofs : 0);
     int32_t range_q8 = (int32_t)ch_bend_semitones[c] * 256
                      + ((int32_t)ch_bend_cents[c] * 256 + 50) / 100;
     int32_t scaled = (int32_t)ch_bend[c] * range_q8;
     int32_t b = (scaled + (scaled < 0 ? -4096 : 4096)) / 8192
-              + (k ? (int32_t)g_ui.perf_bend_st * 256 : 0);
-    int16_t bend = (int16_t)clamp(b, -32768, 32767);
+              + (c == kbd_ch ? (int32_t)g_ui.perf_bend_st * 256 : 0);
+    return (int16_t)clamp(b, -32768, 32767);
+}
+
+static void voice_write_bend(uint16_t base, int16_t bend)
+{
+    TSC_WRITE_REG(base + 8u, (uint8_t)((uint16_t)bend & 0xFFu));
+    TSC_WRITE_REG(base + 9u, (uint8_t)((uint16_t)bend >> 8));
+}
+
+static void ch_apply_bend(uint8_t c)
+{
+    int16_t bend = ch_current_bend(c);
+    for (uint32_t v = 0; v < MAX_VOICES; v++)
+        if (voice_ch[v] == c) voice_write_bend((uint16_t)(0x100u + v * 16u), bend);
+}
+
+/* Performance registers of voice v from its channel; the HOME performance knobs belong to the keyboard channel */
+static void voice_apply_ch(uint32_t v)
+{
+    uint8_t c = voice_ch[v];
+    int32_t pan = (int32_t)ch_pan[c] - 64 + (c == kbd_ch ? (int32_t)g_ui.perf_pan_ofs : 0);
     uint16_t base = (uint16_t)(0x100u + v * 16u);
     int carrier = !voice_is_mod[v];
     TSC_WRITE_REG(base + 5u, carrier ? (uint8_t)(int8_t)clamp(pan, -64, 63) : 0u);
     TSC_WRITE_REG(base + 6u, carrier ? (uint8_t)ch_cut_ofs[c] : 0u);
     TSC_WRITE_REG(base + 7u, carrier ? ch_rev_snd[c] : 0u);
-    TSC_WRITE_REG(base + 8u, (uint8_t)(bend & 0xFF));
-    TSC_WRITE_REG(base + 9u, (uint8_t)((bend >> 8) & 0xFF));
+    voice_write_bend(base, ch_current_bend(c));
     TSC_WRITE_REG(base + 10u, carrier ? ch_modw[c] : 0u);
     TSC_WRITE_REG(base + 11u, carrier ? (uint8_t)ch_lfo_spd[c] : 0u);
 }
@@ -257,7 +272,7 @@ static void ch_load_program(uint8_t c, uint8_t bank, uint8_t slot)
     ch_fm_link[c] = m->fm_link;
     ch_fm_ratio[c] = m->fm_ratio;
     tsc_upload_hw_patch((uint8_t)(c * 2u), car);
-    tsc_upload_hw_patch((uint8_t)(c * 2u + 1u), mod);
+    if (m->fm_link) tsc_upload_hw_patch((uint8_t)(c * 2u + 1u), mod);
 }
 
 /* Every channel back to program 0 of its default bank (U00 with a USB bank, else B00); the keyboard keeps its preset */
@@ -556,7 +571,7 @@ static void poll_midi_in(void)
             } else if ((d1 == 6u || d1 == 38u) && ch_rpn_msb[c] == 0u && ch_rpn_lsb[c] == 0u) {
                 if (d1 == 6u) ch_bend_semitones[c] = d2;
                 else ch_bend_cents[c] = (uint8_t)clamp(d2, 0, 99);
-                ch_apply_perf(c);
+                ch_apply_bend(c);
             } else if (d1 == 120u || d1 == 123u) {
                 synth_ch_notes_off(c);
                 midi_led_ch_clear(c);
@@ -565,7 +580,7 @@ static void poll_midi_in(void)
             ch_load_program(c, ch_bank_sel[c] ? 0u : 1u, d1);
         } else if (kind == 0xE0u) {
             ch_bend[c] = (int16_t)(((int32_t)d1 | ((int32_t)d2 << 7)) - 8192);
-            ch_apply_perf(c);
+            ch_apply_bend(c);
         }
     }
 }
