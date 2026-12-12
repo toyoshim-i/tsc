@@ -1,1 +1,3 @@
 target/
+board.kicad_prl
+tools/__pycache__/

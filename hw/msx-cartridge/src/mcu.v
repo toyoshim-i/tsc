@@ -12,18 +12,25 @@ module mcu (
     (* etype = "bidirectional" *) inout USB_D_P,
     (* etype = "bidirectional" *) inout USB_D_N
 );
-    (* netclass = "Power" *)
+    (* netclass = "SMPS" *)
     wire V1_1;
     wire VREG_AVDD_F;
+    (* netclass = "SMPS" *)
     wire VREG_LX;
     wire XIN;
     wire XOUT;
     wire XOUT_R;
+    (* netclass = "QSPI" *)
     wire QSPI_SS;
+    (* netclass = "QSPI" *)
     wire QSPI_SCLK;
+    (* netclass = "QSPI" *)
     wire QSPI_SD0;
+    (* netclass = "QSPI" *)
     wire QSPI_SD1;
+    (* netclass = "QSPI" *)
     wire QSPI_SD2;
+    (* netclass = "QSPI" *)
     wire QSPI_SD3;
     wire BOOTSEL;
     wire RUN;

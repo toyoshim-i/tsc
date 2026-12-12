@@ -23,16 +23,46 @@ Regenerate the custom footprints after editing the script:
 python3 footprints/gen_footprints.py
 ```
 
-Lint, netlist export, and schematic preview (run from this directory):
+Lint, rules, board sync, and schematic preview (run from this directory):
 
 ```bash
 K=../../third_party/kinema/target/release/kinema
 $K fmt
 $K check --stage lint
-$K netlist -o target/board.net
-$K graph -o target/sheets   # one JSON per module, power nets as symbols
-for f in target/sheets/*.json; do npx netlistsvg "$f" -o "${f%.json}.svg"; done
+$K rules && python3 tools/rules_post.py      # netclasses/minimums from kinema.toml + QSPI length rules
+$K ir --json > target/ir.json && python3 tools/pcbsync.py   # headless netlist import into board.kicad_pcb
+$K check --strict                             # lint + board equivalence + DRC
+$K graph -o target/sheets
+SKIN=$(npm root -g)/netlistsvg/lib/analog.svg  # or the npx cache copy
+for f in target/sheets/*.json; do npx netlistsvg "$f" --skin "$SKIN" -o "${f%.json}.svg"; done
 ```
 
-Pass no file argument to `kinema graph`: with `src/top.v` it does not load
-the sibling modules in `src/`.
+`tools/pcbsync.py` stands in for KiCad's "Update PCB from netlist" (the
+KiCad 10 pcbnew Python module crashes here): footprints are matched by
+kinema UUID, kept in place, and placed from `tools/placement.py`; board
+mechanics for the RGR Konami-style shell come from `tools/shell.py`.
+
+## Layout and fabrication outputs
+
+The board is routed by scripts, not by hand in the KiCad GUI. Run from this
+directory. `maze.py` compiles its A* core (`tools/maze.c`) with `cc` on first
+use, needs a `.kicad_pro` next to the board copy it routes, and takes about 5
+minutes.
+
+```bash
+K=../../third_party/kinema/target/release/kinema
+$K ir --json > target/ir.json && python3 tools/pcbsync.py target/ir.json board.kicad_pcb
+python3 tools/fanout.py          # via fan-out of the QFN/TSSOP pads
+python3 tools/handroute.py       # fixed routes: crystal, caps, SWD/RUN/TP fan, PWM escapes
+kicad-cli pcb upgrade --force board.kicad_pcb
+cp board.kicad_pcb /tmp/t2.kicad_pcb && cp board.kicad_pro /tmp/t2.kicad_pro && cp board.kicad_dru /tmp/t2.kicad_dru
+python3 -u tools/maze.py /tmp/t2.kicad_pcb && cp /tmp/t2.kicad_pcb board.kicad_pcb   # bus lanes + rest
+python3 tools/pours.py && kicad-cli pcb upgrade --force board.kicad_pcb   # GND / AGND pours
+python3 tools/cleanup.py         # drop dangling vias/stubs, refill zones (loops on DRC)
+(cd tools && python3 silk.py ../board.kicad_pcb)   # reference designator placement
+$K check --strict
+python3 tools/fab.py             # target/fab: gerber.zip, bom.csv, cpl.csv (JLCPCB)
+```
+
+At JLCPCB, order 1.6 mm with gold fingers and a 45° bevel, and check part
+rotations in the CPL preview before paying.

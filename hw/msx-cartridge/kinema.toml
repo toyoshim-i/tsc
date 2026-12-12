@@ -1,4 +1,34 @@
 [project]
 name = "tsc_msx_cartridge"
+board = "board.kicad_pcb"
 sources = ["src/*.v"]
 libraries = ["lib/*.v", "../../third_party/kinema/lib/std.v"]
+
+# JLCPCB 2-layer minimums; Default class 0.2 mm track / 0.15 mm clearance.
+[rules]
+preset = "jlcpcb-2layer"
+default = { track_width = "0.2mm", clearance = "0.15mm" }
+
+# Netclasses are named in src/*.v; dimensions live here (no min-width DRC,
+# so wide power traces may neck down into fine-pitch pads).
+[netclass.QSPI]
+track_width = "0.2mm"
+clearance = "0.15mm"
+
+[netclass.Ground]
+track_width = "0.5mm"
+clearance = "0.15mm"
+
+[netclass.Power5V]
+track_width = "1.0mm"
+clearance = "0.2mm"
+via_diameter = "0.8mm"
+via_drill = "0.4mm"
+
+[netclass.Power3V3]
+track_width = "0.8mm"
+clearance = "0.15mm"
+
+[netclass.SMPS]
+track_width = "0.8mm"
+clearance = "0.15mm"

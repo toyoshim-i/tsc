@@ -10,7 +10,7 @@ module power (
     (* etype = "power_in" *) inout GND,
     (* etype = "power_in" *) inout AGND
 );
-    (* current = "300mA" *)
+    (* current = "300mA", netclass = "Power5V" *)
     wire V5_IN;
     (* nearby *)
     wire v5_in_u_ldo_d_vin;

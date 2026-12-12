@@ -66,7 +66,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 ### 1.4 Programming & Debug
 
 - **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used for UF2 flashing through the BOOTSEL ROM bootloader. The MSX firmware itself does not use USB.
-- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, reachable through a pin hole in the shell next to the USB-C cutout.
+- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, next to the USB-C receptacle. Both stay inside the closed shell; reflashing TSC itself is rare and is done with the top shell half removed (power-cycle the MSX or plug USB while holding BOOTSEL). No reset button: a full reset is an MSX power cycle.
 - **RUN**: `10 kΩ` pull-up + test pad. **Not** connected to MSX `/RESET`, so an MSX reset does not reboot the RP2350B; firmware observes `/RESET` via `GPIO 28`.
 - **SWD**: 3-pin JST-SH (Raspberry Pi Debug Probe compatible: `SWCLK`, `GND`, `SWDIO`).
 
@@ -74,7 +74,8 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 - **Shell**: standard MSX ROM cartridge shell (Konami-style form factor). The PCB outline, mounting holes/bosses, shell rib keep-outs, and component height limits are taken from the chosen shell's PCB template.
 - **Edge connector**: 50 contacts (25 per side), 2.54 mm pitch, hard-gold fingers, bevelled insertion edge. Board thickness is 1.6 mm (confirm against a real MSX cartridge before ordering).
-- **Top edge**: 3.5 mm jack and USB-C, with matching cutouts in the shell, plus the BOOTSEL pin hole.
+- **Top edge**: 3.5 mm jack only, through a hole in the shell's top wall.
+- **USB-C**: on the right edge near the top, facing right into the free space inside the shell (the RGR shell's cavity is ≈ 103 mm wide, wider than the 65.44 mm board), so a plug fits with the board resting in the bottom shell half.
 
 ### 1.6 Parts (JLCPCB assembly)
 
@@ -122,7 +123,7 @@ Notes:
 
 ## 2. MSX 50-Pin Cartridge Slot ↔ RP2350B Pinout
 
-All MSX bus signals fit contiguously within `GPIO 0..=29`, while 3-channel ΣΔ PWM audio uses RP2350B's extended `GPIO 32..=34`. The slot's pin order is scrambled, so the level shifters absorb the reordering: GPIO ↔ signal is fixed, while buffer channel assignment may be permuted within a device for routing.
+All MSX bus signals fit contiguously within `GPIO 0..=29`, while 3-channel ΣΔ PWM audio uses RP2350B's extended `GPIO 32..=34`. The slot's pin order is scrambled, so the level shifters absorb the reordering: GPIO ↔ signal is fixed, while buffer channel assignment may be permuted freely for routing, including across the two address `74LVC245A`s (the board splits `A0–A15` by slot finger position, not by bit number).
 
 | RP2350B GPIO | Signal | MSX Slot Pin | Buffer | Direction (at RP2350B) |
 | --- | --- | --- | --- | --- |
@@ -132,15 +133,15 @@ All MSX bus signals fit contiguously within `GPIO 0..=29`, while 3-channel ΣΔ 
 | `GPIO 3` | `A3` | 29 | U1 | In |
 | `GPIO 4` | `A4` | 32 | U1 | In |
 | `GPIO 5` | `A5` | 31 | U1 | In |
-| `GPIO 6` | `A6` | 22 | U1 | In |
-| `GPIO 7` | `A7` | 21 | U1 | In |
+| `GPIO 6` | `A6` | 22 | U2 | In |
+| `GPIO 7` | `A7` | 21 | U2 | In |
 | `GPIO 8` | `A8` | 24 | U2 `74LVC245A` | In |
 | `GPIO 9` | `A9` | 17 | U2 | In |
 | `GPIO 10` | `A10` | 20 | U2 | In |
 | `GPIO 11` | `A11` | 19 | U2 | In |
 | `GPIO 12` | `A12` | 23 | U2 | In |
-| `GPIO 13` | `A13` | 26 | U2 | In |
-| `GPIO 14` | `A14` | 25 | U2 | In |
+| `GPIO 13` | `A13` | 26 | U1 | In |
+| `GPIO 14` | `A14` | 25 | U1 | In |
 | `GPIO 15` | `A15` | 18 | U2 | In |
 | `GPIO 16` | `D0` | 34 | U4 `74CB3T3245` | In / Out (`PIO0` SM1) |
 | `GPIO 17` | `D1` | 33 | U4 | In / Out |

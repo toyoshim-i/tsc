@@ -4,3 +4,4 @@ fm1/tsc16/build/
 fm1/tsc16/web/
 Cargo.lock
 .DS_Store
+__pycache__/

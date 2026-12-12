@@ -1,15 +1,17 @@
 // Top level: RP2350B MSX cartridge (docs/msx-cartridge-spec.md).
 module tsc_msx_cartridge (
 );
+    (* netclass = "Ground" *)
     wire GND;
+    (* netclass = "Ground" *)
     wire AGND;
-    (* netclass = "Power" *)
+    (* netclass = "Power5V" *)
     wire MSX_5V;
-    (* netclass = "Power" *)
+    (* netclass = "Power5V" *)
     wire VBUS;
-    (* netclass = "Power" *)
+    (* netclass = "Power3V3" *)
     wire V3_D;
-    (* netclass = "Power" *)
+    (* netclass = "Power3V3" *)
     wire V3_A;
     wire [15:0] MSX_A;
     wire [7:0] MSX_D;
