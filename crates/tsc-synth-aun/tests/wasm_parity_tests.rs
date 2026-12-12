@@ -525,3 +525,47 @@ fn wasm_parity_soft_clip_with_overlapping_voices() {
     }
     assert!(reached_knee && reached_full_scale);
 }
+
+#[test]
+fn wasm_parity_looped_16bit_pcm_with_lead_in() {
+    let mut dual = DualWasmChip::new();
+    dual.load_sine(0, 0);
+    let sample = SampleEntry {
+        start: 0,
+        loop_start: 256 * 2,
+        loop_end: 341 * 2,
+        rate: 440 * 1024,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &sample.to_bytes());
+    dual.write_data(DataTarget::Patch, 0, &basic_patch(0).to_bytes());
+
+    for voice in 0..7 {
+        dual.write_reg(reg::voice_reg(voice, reg::voice::PATCH), 0);
+        dual.write_pitch(voice, (65 + voice as u16) * 256);
+        dual.write_reg(reg::voice_reg(voice, reg::voice::KEY), 0x80);
+    }
+
+    dual.assert_blocks_exact(100, "16-bit PCM lead-in and repeated loop crossings");
+}
+
+#[test]
+fn wasm_parity_multiple_loop_wraps_per_sample() {
+    for loop_mode in [0, SampleEntry::FLAG_PING_PONG] {
+        let mut dual = DualWasmChip::new();
+        dual.load_sine(0, 0);
+        let sample = SampleEntry {
+            start: 64 * 2,
+            loop_start: 73 * 2,
+            loop_end: 78 * 2,
+            rate: 3_072_000,
+            flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT | loop_mode,
+        };
+        dual.write_data(DataTarget::SampleTable, 0, &sample.to_bytes());
+        dual.write_data(DataTarget::Patch, 0, &basic_patch(0).to_bytes());
+        dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        dual.write_pitch(0, 81 * 256);
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+        dual.assert_blocks_exact(40, "short loop at a high phase increment");
+    }
+}

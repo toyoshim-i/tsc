@@ -1448,7 +1448,8 @@ fn render_voice_block(
     let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
     let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
     let loop_l: u32 = (le -% ls) as u32;
-    let pp_lim: u32 = (ls as u32) +% (loop_l << 1u32);
+    let loop_period: u32 = if is_pp { loop_l << 1u32 } else { loop_l };
+    let loop_limit: u32 = (ls as u32) +% loop_period;
 
     let is_noise: bool = V_IS_NOISE[v];
     let is_sfx: bool = V_IS_SFX[v];
@@ -1458,14 +1459,19 @@ fn render_voice_block(
     // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len]
     let mut active_len: u32 = 0u32;
     let max_adv: u32 = (inc >> 17u32) +% 2u32;
+    // Before the loop, fetch_sample reads straight from the sample start.
+    // Keep all four interpolation taps strictly inside that region.
+    let in_lead_in: bool = is_loop && (pos_hi as i32) < ls;
+    let block_lo: i32 = if in_lead_in { s } else { fast_lo };
+    let block_hi: i32 = if in_lead_in && ls < fast_hi { ls } else { fast_hi };
     if likely(
         !ended
             && !is_noise
             && !is_fm_carrier
             && is_16
-            && (pos_hi as i32) > fast_lo
-            && (pos_hi as i32) < fast_hi
-            && ((pos_hi +% max_adv) as i32) +% 2i32 < fast_hi
+            && (pos_hi as i32) > block_lo
+            && (pos_hi as i32) < block_hi
+            && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
     ) {
         render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
         active_len = 32u32;
@@ -1539,10 +1545,12 @@ fn render_voice_block(
             let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
             let mut hi1: u32 = pos_hi +% inc_hi +% carry;
             if is_loop {
-                if is_pp {
-                    while hi1 >= pp_lim { hi1 = hi1 -% (loop_l << 1u32); }
-                } else {
-                    while hi1 >= (le as u32) { hi1 = hi1 -% loop_l; }
+                if hi1 >= loop_limit {
+                    hi1 = hi1 -% loop_period;
+                    if hi1 >= loop_limit {
+                        // A short loop at high pitch may cross several periods per step.
+                        hi1 = (ls as u32) +% ((hi1 -% loop_limit) % loop_period);
+                    }
                 }
             } else if hi1 >= (le as u32) {
                 ended = true;
