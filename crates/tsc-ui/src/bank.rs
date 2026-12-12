@@ -1104,6 +1104,13 @@ impl PatchSet {
         out[14] = self.rev_damp;
         out[15] = self.rev_predly;
 
+        // routing[16]: voices reserved per MIDI channel, as VST/Web allocate them, so the FM-1
+        // takes the same reserve when it loads the bank
+        let (ranges, _) = self.compute_voice_ranges();
+        for (c, r) in ranges.iter().enumerate() {
+            out[16 + c] = r.map_or(0, |(_, n)| n as u8);
+        }
+
         // CRC32 over payload (0x0040..raw_len)
         let mut crc: u32 = 0xFFFF_FFFF;
         for &b in &out[META_OFF..raw_len] {

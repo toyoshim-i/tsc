@@ -362,6 +362,12 @@ static void mt_request_reserve(const uint8_t *r)
     mt_pending = 1u;
 }
 
+/* The loaded bank's ROUTING as the reserve, as VST/Web allocate it; applied like GS Voice Reserve (next MIDI poll) */
+static void mt_reserve_from_bank(void)
+{
+    if (g_bank.has_usb_bank && g_bank.has_routing) mt_request_reserve(g_bank.routing);
+}
+
 /* Default reserve: CH1..8 one voice each, CH9..15 none, CH16 eight */
 static void mt_init(void)
 {
@@ -598,6 +604,7 @@ int app_sysex(const uint8_t *p, uint32_t n)
         tsc_syx_handle(p, n, &reloaded);
         if (reloaded) {
             tsc_upload_all_patches();
+            mt_reserve_from_bank();
             mt_reset_programs();
             tsc_apply_reverb_regs();
             g_ui.dirty_screen = 1u;
@@ -683,6 +690,7 @@ void app_init(void)
         tsc_load_preset(0u, 1u); /* Boot on Built-in B01 FM BASS */
     }
     mt_init();
+    mt_reserve_from_bank();
     mt_reset_programs();
     tsc_apply_reverb_regs();
     tsc_apply_perf_offsets();
@@ -757,8 +765,11 @@ static void msc_set_active(int on)
         plat_disk_mode(0);
         msc_active = 0u;
         if (msc_wrote_any) {
-            if (msc_finalize()) tsc_try_load_bank_from_flash();
-            else msc_load_status = 5u;
+            if (msc_finalize()) {
+                if (tsc_try_load_bank_from_flash()) mt_reserve_from_bank();
+            } else {
+                msc_load_status = 5u;
+            }
             mt_reset_programs();
             tsc_apply_reverb_regs();
         }

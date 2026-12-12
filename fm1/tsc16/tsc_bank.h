@@ -2,6 +2,8 @@
  *
  * Packed bank binary format ("TSC16.BNK", max ~272 KiB, stored in Flash at PLAT_DATA_LO):
  *   Offset 0x0000 (  64 B): Header (magic "TSCB", ver=1, pcm_len, rev[4], routing[16], crc32)
+ *                           routing[c] = voices reserved for MIDI channel c (0..16, total <= 16), the
+ *                           VST/Web ROUTING; all zero = none (the reserve in effect stays)
  *   Offset 0x0040 (1024 B): 64 x 16 B Patch Meta (name[12], fm_link, fm_ratio, fm_mod_slot, flags)
  *   Offset 0x0440 (4160 B): 64 x 65 B Hardware Patch Table
  *   Offset 0x1480 (4096 B): 256 x 16 B Sample Table
@@ -51,6 +53,8 @@ typedef struct {
     uint8_t velo_curve;                /* 0=SOFT, 1=NORM, 2=HARD */
     uint8_t theme;                     /* 0..4 (PALETTES index) */
     uint32_t pcm_used_bytes;
+    uint8_t routing[16];               /* voice reserve per MIDI channel from the loaded bank */
+    uint8_t has_routing;               /* 1 = routing[] is valid and should become the reserve */
 } tsc_bank_state_t;
 
 PLAT_SPARE static tsc_bank_state_t g_bank;
@@ -712,6 +716,14 @@ static int tsc_try_load_bank_from_flash(void)
     g_bank.rev_damp = base[14];
     g_bank.rev_predly = base[15];
     g_bank.pcm_used_bytes = pcm_len;
+
+    /* Voice reserve (routing[16]): used only when present and not over the 16-voice pool */
+    uint32_t total = 0u;
+    for (uint32_t c = 0; c < 16u; c++) {
+        g_bank.routing[c] = base[16u + c];
+        total += base[16u + c];
+    }
+    g_bank.has_routing = (total > 0u && total <= 16u) ? 1u : 0u;
 
     if (pcm_len > 0u) {
         /* Upload User Sample Table entries 0..239 (preserving built-in ROM 240..255) */
