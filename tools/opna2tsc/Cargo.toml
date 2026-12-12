@@ -1,0 +1,11 @@
+[package]
+name = "opna2tsc"
+version = "0.1.0"
+edition = "2024"
+description = "Analyze OPNA (YM2608) FM voices with fmpack and fit ultra-short PCM + Filter EG patches for TSC-16"
+
+[dependencies]
+fmpack = { git = "https://github.com/toyoshim-i/fmpack.git" }
+serde_json = "1"
+tsc-synth = { path = "../../crates/tsc-synth" }
+tsc-ui = { path = "../../crates/tsc-ui" }
