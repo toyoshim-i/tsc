@@ -353,9 +353,9 @@ impl SampleEntry {
 pub struct LfoParams {
     pub mode: u8,
     pub rate: u8,
-    pub amp: u8,
     pub pitch_depth: u8,
     pub amp_depth: u8,
+    pub cutoff_depth: u8,
 }
 
 impl LfoParams {
@@ -367,16 +367,6 @@ impl LfoParams {
     #[inline]
     pub fn key_sync(&self) -> bool {
         (self.mode & (1 << 3)) != 0
-    }
-
-    #[inline]
-    pub fn pitch_on(&self) -> bool {
-        (self.mode & (1 << 4)) != 0
-    }
-
-    #[inline]
-    pub fn amp_on(&self) -> bool {
-        (self.mode & (1 << 5)) != 0
     }
 }
 
@@ -394,9 +384,9 @@ pub struct EgParams {
 /// Decoded 2-byte modulation slot inside a patch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Slot {
-    /// Source EG index (0..=2, 3 = unused).
+    /// EG index (0..=2, 3 = unused).
     pub eg: u8,
-    /// Destination ID (0..=8).
+    /// Destination ID (0 = None / unused, 1..=8).
     pub dest: u8,
     /// Modulation depth (-128..=127, 127 = full scale).
     pub depth: i8,
@@ -436,9 +426,9 @@ impl Patch {
             lfo: LfoParams {
                 mode: bytes[11],
                 rate: bytes[12].min(127),
-                amp: bytes[13].min(127),
-                pitch_depth: bytes[14].min(127),
-                amp_depth: bytes[15].min(127),
+                pitch_depth: bytes[13].min(127),
+                amp_depth: bytes[14].min(127),
+                cutoff_depth: bytes[15].min(127),
             },
             eg: [EgParams::default(); 3],
             slots: [Slot::default(); 8],
@@ -486,9 +476,9 @@ impl Patch {
         b[10] = self.porta_mode;
         b[11] = self.lfo.mode;
         b[12] = self.lfo.rate;
-        b[13] = self.lfo.amp;
-        b[14] = self.lfo.pitch_depth;
-        b[15] = self.lfo.amp_depth;
+        b[13] = self.lfo.pitch_depth;
+        b[14] = self.lfo.amp_depth;
+        b[15] = self.lfo.cutoff_depth;
 
         for i in 0..3 {
             let base = 16 + i * 11;

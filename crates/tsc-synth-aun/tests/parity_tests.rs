@@ -131,11 +131,11 @@ fn parity_sine_fm_filter_lfo_reverb() {
     car.pan = -16;
     car.send = 96;
     car.lfo = LfoParams {
-        mode: (1 << 3) | (1 << 4) | (1 << 5), // Sine, sync, pitch+amp ON
+        mode: 1 << 3, // Sine + KeySync
         rate: 88,
-        amp: 64,
         pitch_depth: 16,
         amp_depth: 24,
+        cutoff_depth: 0,
     };
     car.eg[1] = EgParams {
         time: [4, 24, 40, 52, 32],
@@ -243,4 +243,37 @@ fn parity_portamento_pingpong_8bit_and_sfx() {
         dual.rust.read_reg(reg::voice_reg(15, reg::voice::SEND)),
         dual.aun.read_reg(reg::voice_reg(15, reg::voice::SEND))
     );
+}
+
+#[test]
+fn parity_lfo_cutoff_and_delayed_amp() {
+    let mut dual = DualChip::new();
+    // Use built-in Saw (251) so SVF Notch / Cutoff modulation is rich in harmonics
+    let mut p = basic_patch(251);
+    p.filter_mode = 4; // Notch
+    p.filter_cutoff = 72 * 256;
+    p.filter_reso = 24;
+    p.lfo = LfoParams {
+        mode: 1 << 3, // Sine + KeySync
+        rate: 80,     // ~3.04 Hz
+        pitch_depth: 4,
+        amp_depth: 12,
+        cutoff_depth: 24,
+    };
+    // EG[2] -> Slot dest 8 (LFO Amplitude fade-in)
+    p.eg[2] = EgParams {
+        time: [10, 24, 0, 0, 20],
+        level: [0, 127, 127, 127, 0],
+        ks: 0,
+    };
+    p.slots[1] = tsc_synth::registers::Slot { eg: 2, dest: 8, depth: 127 }; // EG2 -> LFO Amp
+    dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    dual.write_pitch(0, 60 * 256);
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+    dual.assert_blocks_exact(120, "lfo-slots-sustain");
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    dual.assert_blocks_exact(40, "lfo-slots-release");
 }

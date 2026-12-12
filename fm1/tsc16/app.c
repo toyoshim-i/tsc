@@ -867,12 +867,16 @@ static void handle_knob(int ki, int32_t d)
     case PG_LFO:
         if (g_ui.sub_lfo == 0u) {
             if (g_ui.bank_lfo == 0u) {
-                if (ki == 0) p[11] = (uint8_t)clamp((int32_t)p[11] + d, 0, 5);
+                if (ki == 0) {
+                    uint8_t wf = (uint8_t)clamp((int32_t)(p[11] & 7u) + d, 0, 5);
+                    p[11] = (uint8_t)((p[11] & ~7u) | wf);
+                }
                 if (ki == 1) p[12] = (uint8_t)clamp((int32_t)p[12] + d * 2, 0, 127);
                 if (ki == 2) p[13] = (uint8_t)clamp((int32_t)p[13] + d * 2, 0, 127);
                 if (ki == 3) p[14] = (uint8_t)clamp((int32_t)p[14] + d * 2, 0, 127);
             } else {
                 if (ki == 0) p[15] = (uint8_t)clamp((int32_t)p[15] + d * 2, 0, 127);
+                if (ki == 1) p[11] = (uint8_t)((p[11] & ~8u) | (d > 0 ? 8u : 0u));
             }
         } else {
             uint8_t *sp = p + 49u + (uint32_t)g_ui.mod_slot_sel * 2u;

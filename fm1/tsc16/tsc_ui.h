@@ -814,7 +814,7 @@ static void ui_render_lfo(void)
         static const char *const WF[6] = {"SINE", "TRI", "SAW+", "SAW-", "SQR", "S&H"};
         static const int8_t SIN16[17] = {0,10,18,24,26,24,18,10,0,-10,-18,-24,-26,-24,-18,-10,0};
         static const int8_t SH8[8] = {20,-16,26,-6,-22,14,8,-18};
-        uint8_t wf = p[11] % 6u;
+        uint8_t wf = (p[11] & 7u) % 6u;
         int32_t cyc = 1 + (int32_t)p[12] / 48; /* 1..3 cycles by RATE */
 
         for (int strip = 0; strip < 2; strip++) {
@@ -847,11 +847,11 @@ static void ui_render_lfo(void)
                 char b[32], nb[8];
                 b[0] = 0; fmt_cat(b, "RATE: "); fmt_u(nb, p[12]); fmt_cat(b, nb);
                 cv_text(14, 40, &FONT_XS, b, C_WHITE);
-                b[0] = 0; fmt_cat(b, "AMP: "); fmt_u(nb, (uint32_t)((p[13] * 100u) / 127u)); fmt_cat(b, nb); fmt_cat(b, "%");
+                b[0] = 0; fmt_cat(b, "PITCH: "); fmt_u(nb, p[13]); fmt_cat(b, nb);
                 cv_text(122, 40, &FONT_XS, b, acc);
-                b[0] = 0; fmt_cat(b, "PITCH: "); fmt_u(nb, p[14]); fmt_cat(b, nb);
+                b[0] = 0; fmt_cat(b, "AMP: "); fmt_u(nb, p[14]); fmt_cat(b, nb);
                 cv_text(14, 54, &FONT_T, b, C_GRAY);
-                b[0] = 0; fmt_cat(b, "AMP DEP: "); fmt_u(nb, p[15]); fmt_cat(b, nb);
+                b[0] = 0; fmt_cat(b, "CUT: "); fmt_u(nb, p[15]); fmt_cat(b, nb);
                 cv_text(122, 54, &FONT_T, b, C_GRAY);
             }
             int32_t px0 = 14, py0 = 65;
@@ -871,15 +871,17 @@ static void ui_render_lfo(void)
             cv_blit(0, strip == 0 ? 28 : 102);
         }
 
-        static const char *const BTABS[2] = {"WAVE / RATE", "AMP DEPTH"};
+        static const char *const BTABS[2] = {"WAVE / DEP", "CUT / SYNC"};
         if (g_ui.bank_lfo == 0u) {
-            k[0].label = "WAVE"; fmt_cat(k[0].val, WF[p[11] % 6u]); k[0].pct = (p[11] * 100) / 5;
+            k[0].label = "WAVE"; fmt_cat(k[0].val, WF[wf]); k[0].pct = (wf * 100) / 5;
             k[1].label = "RATE"; fmt_u(k[1].val, p[12]); k[1].pct = (p[12] * 100) / 127;
-            k[2].label = "AMP";  fmt_u(k[2].val, p[13]); k[2].pct = (p[13] * 100) / 127;
-            k[3].label = "PITCH"; fmt_u(k[3].val, p[14]); k[3].pct = (p[14] * 100) / 127;
+            k[2].label = "PITCH"; fmt_u(k[2].val, p[13]); k[2].pct = (p[13] * 100) / 127;
+            k[3].label = "AMP"; fmt_u(k[3].val, p[14]); k[3].pct = (p[14] * 100) / 127;
         } else {
-            k[0].label = "AMP DEP"; fmt_u(k[0].val, p[15]); k[0].pct = (p[15] * 100) / 127;
-            k[1].label = ""; k[2].label = ""; k[3].label = "";
+            uint8_t sync = (p[11] >> 3) & 1u;
+            k[0].label = "CUTOFF"; fmt_u(k[0].val, p[15]); k[0].pct = (p[15] * 100) / 127;
+            k[1].label = "SYNC"; fmt_cat(k[1].val, sync ? "ON" : "OFF"); k[1].pct = sync ? 100 : 0;
+            k[2].label = ""; k[3].label = "";
         }
         k[g_ui.last_knob & 3u].active = 1;
         ui_draw_knobs(k, "ALGO:", BTABS, 2, g_ui.bank_lfo, acc);

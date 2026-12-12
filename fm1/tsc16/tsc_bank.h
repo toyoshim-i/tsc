@@ -105,7 +105,7 @@ static void tsc_make_patch(uint8_t p[65], uint8_t smp, uint8_t lvl, uint8_t fmod
     p[32] = 0u;   p[33] = 127u; p[34] = 48u;  p[35] = 24u; p[36] = 0u;
     p[37] = 16u;
     /* LFO: Triangle, gentle */
-    p[11] = 1u; p[12] = 48u; p[13] = 96u; p[14] = 18u; p[15] = 0u;
+    p[11] = 1u; p[12] = 48u; p[13] = 14u; p[14] = 0u; p[15] = 0u;
     /* Mod slots: Slot0 EG1->Vol, Slot1 EG2->Cutoff */
     p[49] = (uint8_t)((0u << 6) | 1u); p[50] = 100u;
     if (fmode != 0u) {

@@ -617,8 +617,9 @@ impl Voice {
             }
         }
 
-        // 3. Slots for LFO (destinations 7 and 8)
+        // 3. Slots (EG0..EG2)
         let mut slot_sum = [0i64; 9];
+        let mut has_s8 = false;
         if !self.is_sfx {
             for s in &self.patch.slots {
                 if s.eg >= 3 {
@@ -637,16 +638,22 @@ impl Voice {
                     4 => slot_sum[4] += (v * d * 127) / 4_129_024,
                     5 => slot_sum[5] += (v * d * 127) / 4_129_024,
                     7 => slot_sum[7] += (v * d * 96) / 4_129_024,
-                    8 => slot_sum[8] += (v * d * 32_767) / 4_129_024,
+                    8 => {
+                        has_s8 = true;
+                        slot_sum[8] += (v * d * 32_767) / 4_129_024;
+                    }
                     _ => {}
                 }
             }
         }
 
-        // 4. LFO
-        let (lfo_pitch, lfo_att) = if self.is_sfx {
-            (0i64, 0i64)
-        } else {
+        // 4. LFO (skipped entirely when all target depths are 0)
+        let mut lfo_pitch = 0i64;
+        let mut lfo_att = 0i64;
+        let lpdep = self.patch.lfo.pitch_depth as i64;
+        let ladep = self.patch.lfo.amp_depth as i64;
+        let lcdep = self.patch.lfo.cutoff_depth as i64;
+        if !self.is_sfx && (lpdep | ladep | lcdep) != 0 {
             let c = (self.patch.lfo.rate as i64 + self.reg_lfo_rate as i64 + slot_sum[7])
                 .clamp(0, 127) as usize;
             if self.pending_key_on && self.patch.lfo.key_sync() {
@@ -683,24 +690,23 @@ impl Voice {
                 _ => 0,
             };
 
-            let a = (self.patch.lfo.amp as i64 * 258
-                + self.reg_lfo_amp as i64 * 258
-                + slot_sum[8])
-                .clamp(0, 32_767);
-            let o = (w as i64 * a) >> 15;
+            let (a, o) = if has_s8 {
+                let a = (self.reg_lfo_amp as i64 * 258 + slot_sum[8]).clamp(0, 32_767);
+                (a, (w as i64 * a) >> 15)
+            } else {
+                (32_767i64, w as i64)
+            };
 
-            let lp = if self.patch.lfo.pitch_on() {
-                (o * self.patch.lfo.pitch_depth as i64 * 32) >> 15
-            } else {
-                0
-            };
-            let la = if self.patch.lfo.amp_on() {
-                ((a - o) * self.patch.lfo.amp_depth as i64 * 16) >> 16
-            } else {
-                0
-            };
-            (lp, la)
-        };
+            if lpdep != 0 {
+                lfo_pitch = (o * lpdep * 32) >> 15;
+            }
+            if ladep != 0 {
+                lfo_att = ((a - o) * ladep * 16) >> 16;
+            }
+            if lcdep != 0 {
+                slot_sum[3] += (o * lcdep * 192) >> 15;
+            }
+        }
 
         // 5. Oscillator increment (Q10.22)
         let p = (pk as i64 + slot_sum[2] + lfo_pitch).clamp(0, 32_767) as i32;

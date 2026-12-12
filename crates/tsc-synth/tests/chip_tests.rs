@@ -200,11 +200,17 @@ fn lfo_zero_amp_produces_no_tremolo_attenuation() {
     let p_no_lfo = make_basic_patch(0);
     let mut p_zero_amp = make_basic_patch(0);
     p_zero_amp.lfo = LfoParams {
-        mode: 1 << 5, // amp ON, sine wave
+        mode: 0, // sine wave
         rate: 64,
-        amp: 0, // zero amplitude -> must produce zero attenuation
         pitch_depth: 0,
         amp_depth: 127,
+        cutoff_depth: 0,
+    };
+    // EG[2] at level 0 targeting Slot 8 (LFO Amplitude) -> must produce zero attenuation
+    p_zero_amp.slots[1] = tsc_synth::registers::Slot {
+        eg: 2,
+        dest: 8,
+        depth: 127,
     };
 
     write_data_via_regs(&mut chip_no_lfo, DataTarget::Patch, 0, &p_no_lfo.to_bytes());

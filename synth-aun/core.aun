@@ -1055,6 +1055,7 @@ fn update_voice_control(v: u8) {
     let mut s6: i32 = 0i32;
     let mut s7: i32 = 0i32;
     let mut s8: i32 = 0i32;
+    let mut has_s8: bool = false;
 
     if !V_IS_SFX[v] {
         for si in 0u8..8u8 {
@@ -1080,57 +1081,69 @@ fn update_voice_control(v: u8) {
                     4u8 => { s4 = s4 +% mul_div_i32(ev *% dep, 127i32, 4129024u32); },
                     5u8 => { s5 = s5 +% mul_div_i32(ev *% dep, 127i32, 4129024u32); },
                     7u8 => { s7 = s7 +% mul_div_i32(ev *% dep, 96i32, 4129024u32); },
-                    8u8 => { s8 = s8 +% mul_div_i32(ev *% dep, 32767i32, 4129024u32); },
+                    8u8 => {
+                        has_s8 = true;
+                        s8 = s8 +% mul_div_i32(ev *% dep, 32767i32, 4129024u32);
+                    },
                     _ => {},
                 }
             }
         }
     }
 
-    // 4. LFO
+    // 4. LFO (skipped entirely when all target depths are 0)
     let mut lfo_pitch: i32 = 0i32;
     let mut lfo_att: i32 = 0i32;
     if !V_IS_SFX[v] {
-        let lmode: u8 = V_PBUF[pbase +% 11u16];
-        let lrate: i32 = (V_PBUF[pbase +% 12u16] as| u8 in 0..=127) as i32;
-        let lamp: i32 = (V_PBUF[pbase +% 13u16] as| u8 in 0..=127) as i32;
-        let lpdep: i32 = (V_PBUF[pbase +% 14u16] as| u8 in 0..=127) as i32;
-        let ladep: i32 = (V_PBUF[pbase +% 15u16] as| u8 in 0..=127) as i32;
+        let lpdep: i32 = (V_PBUF[pbase +% 13u16] as| u8 in 0..=127) as i32;
+        let ladep: i32 = (V_PBUF[pbase +% 14u16] as| u8 in 0..=127) as i32;
+        let lcdep: i32 = (V_PBUF[pbase +% 15u16] as| u8 in 0..=127) as i32;
+        if (lpdep | ladep | lcdep) != 0i32 {
+            let lmode: u8 = V_PBUF[pbase +% 11u16];
+            let lrate: i32 = (V_PBUF[pbase +% 12u16] as| u8 in 0..=127) as i32;
 
-        let lc: u8 = (lrate +% (V_LFO_RATE[v] as i32) +% s7) as| u8 in 0..=127;
-        if V_PEND_ON[v] && (lmode & 8u8) != 0u8 {
-            V_LFO_PHI[v] = 0u32;
-        }
-        let old: u32 = V_LFO_PHI[v];
-        let phi: u32 = old +% LFOINC[lc];
-        V_LFO_PHI[v] = phi;
+            let lc: u8 = (lrate +% (V_LFO_RATE[v] as i32) +% s7) as| u8 in 0..=127;
+            if V_PEND_ON[v] && (lmode & 8u8) != 0u8 {
+                V_LFO_PHI[v] = 0u32;
+            }
+            let old: u32 = V_LFO_PHI[v];
+            let phi: u32 = old +% LFOINC[lc];
+            V_LFO_PHI[v] = phi;
 
-        let wf: u8 = lmode & 7u8;
-        let w: i32 = match wf {
-            0u8 => SINT[(phi >> 24u32) as u8] as i32,
-            1u8 => {
-                let u: i32 = (phi >> 16u32) as i32;
-                if u < 32768i32 { (u *% 2i32) -% 32768i32 } else { 98303i32 -% (u *% 2i32) }
-            },
-            2u8 => ((phi >> 16u32) as i32) -% 32768i32,
-            3u8 => 32767i32 -% ((phi >> 16u32) as i32),
-            4u8 => if phi < 0x80000000u32 { 32767i32 } else { -32768i32 },
-            5u8 => {
-                if phi < old || V_PEND_ON[v] {
-                    V_LFO_HOLD[v] = next_noise(v);
-                }
-                V_LFO_HOLD[v] as i32
-            },
-            _ => 0i32,
-        };
+            let wf: u8 = lmode & 7u8;
+            let w: i32 = match wf {
+                0u8 => SINT[(phi >> 24u32) as u8] as i32,
+                1u8 => {
+                    let u: i32 = (phi >> 16u32) as i32;
+                    if u < 32768i32 { (u *% 2i32) -% 32768i32 } else { 98303i32 -% (u *% 2i32) }
+                },
+                2u8 => ((phi >> 16u32) as i32) -% 32768i32,
+                3u8 => 32767i32 -% ((phi >> 16u32) as i32),
+                4u8 => if phi < 0x80000000u32 { 32767i32 } else { -32768i32 },
+                5u8 => {
+                    if phi < old || V_PEND_ON[v] {
+                        V_LFO_HOLD[v] = next_noise(v);
+                    }
+                    V_LFO_HOLD[v] as i32
+                },
+                _ => 0i32,
+            };
 
-        let a: i32 = ((lamp *% 258i32) +% ((V_LFO_AMP[v] as i32) *% 258i32) +% s8) as| i32 in 0..=32767;
-        let o: i32 = (w *% a) >> 15i32;
-        if (lmode & 16u8) != 0u8 {
-            lfo_pitch = (o *% lpdep *% 32i32) >> 15i32;
-        }
-        if (lmode & 32u8) != 0u8 {
-            lfo_att = mul_shr16_i32(a -% o, ladep *% 16i32);
+            let mut a: i32 = 32767i32;
+            let mut o: i32 = w;
+            if has_s8 {
+                a = (((V_LFO_AMP[v] as i32) *% 258i32) +% s8) as| i32 in 0..=32767;
+                o = (w *% a) >> 15i32;
+            }
+            if lpdep != 0i32 {
+                lfo_pitch = (o *% lpdep *% 32i32) >> 15i32;
+            }
+            if ladep != 0i32 {
+                lfo_att = mul_shr16_i32(a -% o, ladep *% 16i32);
+            }
+            if lcdep != 0i32 {
+                s3 = s3 +% ((o *% lcdep *% 192i32) >> 15i32);
+            }
         }
     }
 

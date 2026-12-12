@@ -268,11 +268,11 @@ fn wasm_parity_sine_fm_filter_lfo_reverb() {
     car.pan = -16;
     car.send = 96;
     car.lfo = LfoParams {
-        mode: (1 << 3) | (1 << 4) | (1 << 5),
+        mode: 1 << 3,
         rate: 88,
-        amp: 64,
         pitch_depth: 16,
         amp_depth: 24,
+        cutoff_depth: 16,
     };
     car.eg[1] = EgParams {
         time: [4, 24, 40, 52, 32],

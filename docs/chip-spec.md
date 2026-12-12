@@ -130,9 +130,9 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | 8 | 1 | `SEND` | Reverb send (0–127) |
 | 9 | 1 | `PORTA_TIME` | EG time code (0 = off) |
 | 10 | 1 | `PORTA_MODE` | bit0=1 legato only, bit0=0 always |
-| 11 | 5 | `LFO` | `[MODE, RATE, AMP, PITCH_DEPTH, AMP_DEPTH]` |
+| 11 | 5 | `LFO` | `[MODE, RATE, PITCH_DEPTH, AMP_DEPTH, CUTOFF_DEPTH]` (`MODE` bits 0–2 waveform, bit 3 key-sync) |
 | 16 | 33 | `EG[3]` | 3× 11-byte 5-stage Time/Level EG (`TIME[5]`, `LEVEL[5]`, `KS`) |
-| 49 | 16 | `SLOT[8]` | 8× 2-byte slots (`b0: eg<<6 \| dest`, `b1: depth i8`) |
+| 49 | 16 | `SLOT[8]` | 8× 2-byte slots (`b0: eg<<6 \| dest`, `b1: depth i8`; `eg`: `0..=2` = `EG[0..2]`, `3` = unused) |
 
 #### Modulation Slot Destinations
 
@@ -166,7 +166,7 @@ All synthesis uses two's-complement integer arithmetic with `int64` intermediate
 - **Phase & FM**: `m = (int64_t)pos + ((int64_t)fm_y << 29)`; `j0 = m >> 32`; `t = (uint32_t)m >> 17`. 4-point Catmull-Rom interpolation on `j0-1..j0+2`. One-shot with `fm == 0` clamps `j < S` to `S` and `j >= LE` to `0`.
 - **TPT SVF**: Q28 coefficients `g` (from `GT[545]`), `k` (from `KT[128]`), `D = (1<<28) + ((g*(g+k))>>28)`, `a1 = (1<<56)/D`, `a2 = (g*a1)>>28`, `a3 = (g*a2)>>28`. States `ic1`, `ic2` clamped to `[-2^30, 2^30 - 1]`.
 - **EG**: `v = level * 256`. Key-on holds `INITIAL` on block 0 and advances `n` on subsequent blocks. Key-off enters `RELEASE` from current `v` without advancing the prior stage. Key-scale: `c' = clamp(c - (KS * (note - 60)) / 6, 1, 127)`. Voices with destination-1 slots release when all such EGs finish `RELEASE`; voices without destination-1 slots release at sample end for one-shot samples, or on key-off for looped samples and noise.
-- **LFO**: 6 waveforms (0 Sine, 1 Tri, 2 SawUp, 3 SawDn, 4 Square, 5 S&H using voice xorshift). `A = clamp(LFO.AMP*258 + reg_lfo_amp*258 + slot[8], 0, 32767)`; `o = (w * A) >> 15`; `lfo_pitch = (o * PITCH_DEPTH * 32) >> 15`; `lfo_att = ((A - o) * AMP_DEPTH * 16) >> 16`.
+- **LFO**: 6 waveforms (0 Sine, 1 Tri, 2 SawUp, 3 SawDn, 4 Square, 5 S&H using voice xorshift). Skipped entirely when `PITCH_DEPTH | AMP_DEPTH | CUTOFF_DEPTH == 0`. When any EG targets `slot[8]` (LFO Amplitude): `A = clamp(reg_lfo_amp*258 + slot[8], 0, 32767)`, `o = (w * A) >> 15`; otherwise `A = 32767`, `o = w` (no multiply). `lfo_pitch = (o * PITCH_DEPTH * 32) >> 15`; `lfo_att = ((A - o) * AMP_DEPTH * 16) >> 16`; `lfo_cutoff = (o * CUTOFF_DEPTH * 192) >> 15` added to `slot[3]`.
 - **Gain & Master**: `gX_n = prevX + (((gX - prevX) * (n + 1)) >> 5)`. `outL = sat16(((busL + revL) * MG) >> 16)`, `outR = sat16(((busR + revR) * MG) >> 16)`, `outM = sat16(((busM + ((revL + revR) >> 1)) * MG) >> 16)`.
 - **Reverb (24 kHz FDN)**: Predelay `Dp = min(REV_PREDLY, 100) * 24` → 4 series allpass `(114,24576), (86,24576), (306,20480), (223,20480)` → 8-line FDN `N = {601, 691, 797, 919, 1063, 1201, 1361, 1499}` with ±8-sample sine modulation on lines 0 (0.5 Hz) and 4 (0.7 Hz), 1-pole LP damping (`DAMPT`), decay (`DECAYT`), fast Hadamard transform scaled by `11585 >> 15`, linear 48 kHz upsampling with 1-sample delay.
 
