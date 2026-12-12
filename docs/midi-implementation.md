@@ -53,7 +53,7 @@ distinct timestamps when the host groups simultaneous CCs by controller.
 | | VAVE | VST3 / CLAP |
 | --- | --- | --- |
 | Banks | Factory B00–B15 and user U00–U63 (`TSC16.BNK`). Bank Select starts at U. U Program Changes are ignored until a user bank is loaded. | One loaded `.tscbank` patch set, slots 00–63. |
-| Voice allocation | Without a user bank, channels 1–8 reserve one voice each and channel 16 reserves eight. Loading a `TSC16.BNK` whose header carries ROUTING (at boot, after USB storage eject, or by SysEx bank transfer) sets the reserve from it. GS Voice Reserve over USB or the local **GLOBAL → ROUTE** controls can change the allocation afterwards. | **ROUTING** sets each channel's enabled state, polyphony, FM mode and initial program. These settings remain in effect when the song sends GS Voice Reserve. |
+| Voice allocation | Without a user bank, channels 1–8 reserve one voice each and channel 16 reserves eight. Loading a `TSC16.BNK` whose header ROUTING totals 1–16 voices (at boot, after USB storage eject, or by SysEx bank transfer) sets the reserve from it. GS Voice Reserve over USB or the local **GLOBAL → ROUTE** controls can change the allocation afterwards. | **ROUTING** sets each channel's enabled state, polyphony, FM mode and initial program. These settings remain in effect when the song sends GS Voice Reserve. |
 | FM assignment | The selected patch determines whether a note uses an FM pair. A channel with only one reserved voice cannot play an FM patch. | **ROUTING** determines how many voices to reserve per note. An FM patch uses its modulator when the channel is in FM mode. |
 | Local controls | The panel keyboard uses **KBD CH** (default 16), with its own velocity curve. The panel pan and bend offsets add to that channel's MIDI values. | Initial programs follow the loaded bank's routing. The DAW provides the MIDI input. |
 
@@ -67,15 +67,16 @@ ignores SysEx.
 
 ### GS Voice Reserve
 
-`F0 41 <dev> 42 12 40 01 10 <v1> … <v16> <sum> F7` (24 bytes)
+`F0 41 <dev> 42 12 40 01 10 <v1> … <v16> <sum> F7` (26 bytes
+including `F0` and `F7`)
 
-- `<dev>` is `10`–`1F` or `7F`; any device ID is accepted.
+- `<dev>` is `10`–`1F` or `7F`.
 - `<v1>`…`<v16>` follow GS part order: part 1 is MIDI channel 10, parts
   2–10 are channels 1–9 and parts 11–16 are channels 11–16.
 - `<sum>` is the Roland checksum over `40 01 10 <v1> … <v16>`. A message
   with a bad checksum is ignored.
-- The new reserve applies at the next audio block and stops all sounding
-  notes. Voices are assigned in MIDI channel order; when the total exceeds
+- The new reserve applies at the next audio block and keys off all
+  voices. Voices are assigned in MIDI channel order; when the total exceeds
   16, later channels get only the remainder.
 
 ### TSC-16 bank transfer
@@ -95,17 +96,20 @@ for it before sending the next frame.
 - **BEGIN** silences all voices and starts a transfer. The image length
   is sent as five 7-bit groups, least significant first. It must be at
   least 9344 bytes (`0x2480`, the header, patches and sample table) and
-  at most 282,624 bytes (276 KiB). Status `0` is OK and `2` is a bad
-  length.
+  at most 282,624 bytes (276 KiB). Status `0` is OK, `1` is a
+  truncated frame and `2` is a bad length.
 - **DATA** carries 512 bytes of the image at offset `seq × 512`, with
   `seq` split into two 7-bit bytes. The last chunk may be shorter. Each
   group of up to 7 bytes is sent as a high-bit byte (bit *k* is bit 7 of
   byte *k*) followed by the low 7 bits of each byte. Chunks must arrive
-  in order. Status `0` is OK, `2` means no transfer is active and `3`
-  means an unexpected `seq`.
-- **COMMIT** writes the last flash sector and validates the image (magic,
-  version and CRC32). On success it loads the patches and samples, sets
-  the voice reserve from the bank's ROUTING when present, resets each
+  in order. Status `0` is OK, `1` is a truncated frame (this ACK has no
+  `seq`), `2` means no transfer is active and `3` means an unexpected
+  `seq`. Flash is written as data arrives, so an interrupted transfer
+  leaves the stored bank incomplete.
+- **COMMIT** writes the last flash sector and validates the image: magic,
+  PCM length (at most 256 KiB) and CRC32. A CRC field of 0 skips the CRC
+  check, and the version field is not checked. On success it loads the patches and samples, sets
+  the voice reserve from the bank's ROUTING when it totals 1–16, resets each
   channel's program and applies the bank's reverb. Status `0` is OK, `1`
   means no transfer is active and `2` means the image failed validation.
 
