@@ -49,14 +49,13 @@ pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
+// Floor division for b > 0. Branch-free (q + (r >> 31)), as JieLi's clang emits it: the
+// predicated `ifs` form Aun produced for the `if r < 0` select never fired on FM-1 hardware.
 pub fn floor_div_i32(a: i32, b: i32) -> i32 {
     let q: i32 = a / b;
-    let r: i32 = a - q *% b;
-    if r < 0i32 {
-        q -% 1i32
-    } else {
-        q
-    }
+    let r: i32 = a -% q *% b;
+    q +% (r >> 31i32)
+}
 }
 
 pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
