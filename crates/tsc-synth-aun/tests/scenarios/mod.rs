@@ -1,0 +1,494 @@
+//! Differential scenarios shared by every Aun target: each one drives the Aun core and the Rust
+//! reference (`tsc_synth::SoundChip`) with the same register writes and compares the output
+//! sample by sample. List new scenarios in `parity_tests!` so that all targets run them.
+
+use tsc_synth::{
+    BlockOutput, DataTarget, EgParams, LfoParams, NOISE_SAMPLE, PATCH_SIZE, Patch,
+    SAMPLE_ENTRY_SIZE, SampleEntry, SoundChip, reg,
+};
+
+/// One Aun-compiled chip under test, reset and ready after `new`.
+pub trait AunChip {
+    fn new() -> Self;
+    fn write_reg(&mut self, offset: u16, value: u8);
+    fn read_reg(&mut self, offset: u16) -> u8;
+    fn is_voice_active(&mut self, voice: usize) -> bool;
+    fn render_block(&mut self) -> BlockOutput;
+}
+
+/// Instantiates every scenario as a `#[test]` for the given chip.
+#[macro_export]
+macro_rules! parity_tests {
+    ($chip:ty) => {
+        $crate::parity_tests!(@each $chip:
+            sine_fm_filter_lfo_reverb,
+            portamento_pingpong_8bit_and_sfx,
+            no_vol_eg_with_pitch_eg_loops_until_key_off,
+            svf_max_cutoff_no_overflow,
+            all_16_builtin_rom_waveforms,
+            soft_clip_with_overlapping_voices,
+            looped_16bit_pcm_with_lead_in,
+            multiple_loop_wraps_per_sample,
+            lfo_cutoff_and_delayed_amp,
+        );
+    };
+    (@each $chip:ty: $($name:ident,)*) => {
+        $(#[test]
+        fn $name() {
+            $crate::scenarios::$name::<$chip>();
+        })*
+    };
+}
+
+pub struct Dual<C> {
+    rust: SoundChip,
+    aun: C,
+}
+
+impl<C: AunChip> Dual<C> {
+    fn new() -> Self {
+        Self {
+            rust: SoundChip::new(),
+            aun: C::new(),
+        }
+    }
+
+    fn write_reg(&mut self, offset: u16, value: u8) {
+        self.rust.write_reg(offset, value);
+        self.aun.write_reg(offset, value);
+    }
+
+    fn write_data(&mut self, target: DataTarget, addr: u32, bytes: &[u8]) {
+        self.write_reg(reg::DATA_TGT, target as u8);
+        self.write_reg(reg::DATA_ADDR_0, (addr & 0xFF) as u8);
+        self.write_reg(reg::DATA_ADDR_1, ((addr >> 8) & 0xFF) as u8);
+        self.write_reg(reg::DATA_ADDR_2, ((addr >> 16) & 0xFF) as u8);
+        for &b in bytes {
+            self.write_reg(reg::DATA, b);
+        }
+    }
+
+    fn write_pitch(&mut self, voice: usize, pitch: u16) {
+        let le = pitch.to_le_bytes();
+        self.write_reg(reg::voice_reg(voice, reg::voice::PITCH_LO), le[0]);
+        self.write_reg(reg::voice_reg(voice, reg::voice::PITCH_HI), le[1]);
+    }
+
+    fn load_sine(&mut self, sample_num: u8, pcm_offset: u32) {
+        let mut pcm = Vec::with_capacity(1024 * 2);
+        for i in 0..1024 {
+            let s =
+                (32000.0 * (2.0 * std::f64::consts::PI * (i as f64) / 1024.0).sin()).round() as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        self.write_data(DataTarget::Pcm, pcm_offset, &pcm);
+        let entry = SampleEntry {
+            start: pcm_offset,
+            loop_start: pcm_offset,
+            loop_end: pcm_offset + 1024 * 2,
+            rate: 440 * 1024,
+            flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+        };
+        self.write_data(
+            DataTarget::SampleTable,
+            (sample_num as u32) * (SAMPLE_ENTRY_SIZE as u32),
+            &entry.to_bytes(),
+        );
+    }
+
+    fn assert_blocks_exact(&mut self, blocks: usize, label: &str) {
+        let mut any_nonzero = false;
+        for b in 0..blocks {
+            let r = self.rust.render_block();
+            let w = self.aun.render_block();
+            if r.l.iter().any(|&s| s != 0) || r.r.iter().any(|&s| s != 0) {
+                any_nonzero = true;
+            }
+            assert_eq!(
+                w.l, r.l,
+                "[{label}] L channel mismatch at block {b}:\naun={:?}\nrust={:?}",
+                w.l, r.l
+            );
+            assert_eq!(
+                w.r, r.r,
+                "[{label}] R channel mismatch at block {b}:\naun={:?}\nrust={:?}",
+                w.r, r.r
+            );
+            assert_eq!(
+                w.m, r.m,
+                "[{label}] M channel mismatch at block {b}:\naun={:?}\nrust={:?}",
+                w.m, r.m
+            );
+        }
+        assert!(any_nonzero, "[{label}] expected non-zero audio");
+    }
+}
+
+fn basic_patch(sample: u8) -> Patch {
+    let mut p = Patch {
+        sample,
+        level: 4,
+        filter_mode: 0,
+        pan: 0,
+        send: 0,
+        ..Patch::default()
+    };
+    p.eg[0] = EgParams {
+        time: [0, 8, 32, 48, 24],
+        level: [0, 127, 96, 80, 0],
+        ks: 1,
+    };
+    for s in &mut p.slots {
+        s.eg = 3;
+        s.dest = 0;
+    }
+    p.slots[0] = tsc_synth::registers::Slot {
+        eg: 0,
+        dest: 1,
+        depth: 127,
+    };
+    p
+}
+
+pub fn sine_fm_filter_lfo_reverb<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    dual.load_sine(0, 0);
+
+    let mut car = basic_patch(0);
+    car.filter_mode = 1;
+    car.filter_cutoff = 76 * 256;
+    car.filter_keytrack = 32;
+    car.filter_reso = 48;
+    car.pan = -16;
+    car.send = 96;
+    car.lfo = LfoParams {
+        mode: 1 << 3,
+        rate: 88,
+        pitch_depth: 16,
+        amp_depth: 24,
+        cutoff_depth: 16,
+    };
+    car.eg[1] = EgParams {
+        time: [4, 24, 40, 52, 32],
+        level: [0, 127, 48, 32, 0],
+        ks: 2,
+    };
+    car.slots[1] = tsc_synth::registers::Slot {
+        eg: 1,
+        dest: 3,
+        depth: 64,
+    };
+
+    let mut mod_p = basic_patch(0);
+    mod_p.level = 20;
+
+    let mut noise_p = basic_patch(NOISE_SAMPLE);
+    noise_p.filter_mode = 2;
+    noise_p.filter_cutoff = 84 * 256;
+    noise_p.filter_reso = 80;
+    noise_p.pan = 24;
+    noise_p.send = 64;
+
+    dual.write_data(DataTarget::Patch, 0, &car.to_bytes());
+    dual.write_data(DataTarget::Patch, PATCH_SIZE as u32, &mod_p.to_bytes());
+    dual.write_data(
+        DataTarget::Patch,
+        (PATCH_SIZE * 2) as u32,
+        &noise_p.to_bytes(),
+    );
+
+    dual.write_reg(reg::REV_LEVEL, 110);
+    dual.write_reg(reg::REV_TIME, 72);
+    dual.write_reg(reg::REV_DAMP, 36);
+    dual.write_reg(reg::REV_PREDLY, 12);
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 1);
+    dual.write_pitch(0, 81 * 256);
+    dual.write_reg(reg::voice_reg(1, reg::voice::PATCH), 0);
+    dual.write_pitch(1, 69 * 256);
+    dual.write_reg(reg::voice_reg(1, reg::voice::LINK), 1);
+    dual.write_reg(reg::voice_reg(1, reg::voice::KEY), 0x80);
+
+    dual.write_reg(reg::voice_reg(2, reg::voice::PATCH), 2);
+    dual.write_pitch(2, 64 * 256);
+    dual.write_reg(reg::voice_reg(2, reg::voice::KEY), 0x80);
+
+    dual.assert_blocks_exact(100, "fm+svf+lfo+noise+reverb key-on");
+
+    dual.write_reg(reg::voice_reg(1, reg::voice::KEY), 0x00);
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    dual.write_reg(reg::voice_reg(2, reg::voice::KEY), 0x00);
+    dual.assert_blocks_exact(150, "release+reverb-tail");
+}
+
+pub fn portamento_pingpong_8bit_and_sfx<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+
+    let mut pcm8 = Vec::with_capacity(256);
+    for i in 0..256 {
+        let s = (100.0 * (2.0 * std::f64::consts::PI * (i as f64) / 256.0).sin()).round() as i8;
+        pcm8.push(s as u8);
+    }
+    dual.write_data(DataTarget::Pcm, 0x10000, &pcm8);
+    let entry = SampleEntry {
+        start: 0x10000,
+        loop_start: 0x10000 + 32,
+        loop_end: 0x10000 + 256,
+        rate: 24_000,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_PING_PONG,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    let mut p = basic_patch(0);
+    p.porta_time = 24;
+    p.porta_mode = 0;
+    p.filter_mode = 3;
+    p.filter_cutoff = 48 * 256;
+    p.filter_reso = 32;
+    dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    dual.write_pitch(0, 60 * 256);
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+    dual.assert_blocks_exact(20, "8bit-pingpong-initial");
+
+    dual.write_pitch(0, 72 * 256);
+    dual.assert_blocks_exact(40, "8bit-pingpong-portamento");
+
+    let mask = (1u16 << 15).to_le_bytes();
+    dual.write_reg(reg::SFX_GROUP_BASE, mask[0]);
+    dual.write_reg(reg::SFX_GROUP_BASE + 1, mask[1]);
+    dual.write_reg(reg::SFX_CTRL, 0x80);
+    dual.write_reg(reg::SFX_VOLPAN, 0xE3);
+    dual.write_reg(reg::SFX_NUM, 0);
+    dual.assert_blocks_exact(20, "sfx-oneshot-with-portamento");
+
+    assert_eq!(dual.rust.is_voice_active(15), dual.aun.is_voice_active(15));
+    assert_eq!(
+        dual.rust.read_reg(reg::voice_reg(15, reg::voice::SEND)),
+        dual.aun.read_reg(reg::voice_reg(15, reg::voice::SEND))
+    );
+}
+
+pub fn no_vol_eg_with_pitch_eg_loops_until_key_off<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+
+    // 1024-sample 16-bit looped sine
+    let mut pcm_bytes = Vec::with_capacity(1024 * 2);
+    for i in 0..1024 {
+        let s = (30000.0 * (2.0 * std::f64::consts::PI * (i as f64) / 1024.0).sin()).round() as i16;
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    dual.write_data(DataTarget::Pcm, 0, &pcm_bytes);
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 1024 * 2,
+        rate: 440 * 1024,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    // EG0 -> None, EG1 -> Pitch (+64)
+    let mut p = basic_patch(0);
+    p.slots[0].dest = 0; // EG0 -> None
+    p.slots[1].eg = 1;
+    p.slots[1].dest = 2; // EG1 -> Pitch
+    p.slots[1].depth = 64;
+    p.eg[1] = EgParams {
+        time: [0, 10, 40, 0, 20],
+        level: [0, 127, 64, 64, 0],
+        ks: 0,
+    };
+    dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    dual.write_pitch(0, 60 * 256);
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+
+    // 150 blocks = 4800 samples (~100 ms): must keep looping and stay active in BOTH Rust and Wasm
+    dual.assert_blocks_exact(150, "no-vol-eg pitch-eg sustain");
+    assert!(dual.rust.is_voice_active(0));
+    assert!(dual.aun.is_voice_active(0));
+
+    // Key-off stops immediately (silent on next block)
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    let r = dual.rust.render_block();
+    let w = dual.aun.render_block();
+    assert_eq!(r.m, w.m);
+    assert!(!dual.rust.is_voice_active(0));
+    assert!(!dual.aun.is_voice_active(0));
+}
+
+pub fn svf_max_cutoff_no_overflow<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+
+    // 1024-sample 16-bit looped saw
+    let mut pcm_bytes = Vec::with_capacity(1024 * 2);
+    for i in 0..1024 {
+        let s = (((i as i32) * 60 - 30720).clamp(-32768, 32767)) as i16;
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    dual.write_data(DataTarget::Pcm, 0, &pcm_bytes);
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 1024 * 2,
+        rate: 440 * 1024,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &entry.to_bytes());
+
+    // Test LP (1), BP (2), HP (3), Notch (4) at max cutoff (135*256 + EG -> clamped to 34815)
+    for mode in 1u8..=4u8 {
+        let mut p = basic_patch(0);
+        p.filter_mode = mode;
+        p.filter_cutoff = 135 * 256;
+        p.filter_reso = 0; // worst-case k = KT[0] = 2.0 in Q28 -> largest denom (~1.03e10)
+        p.slots[1].eg = 0;
+        p.slots[1].dest = 3; // Cutoff EG (+24576 -> clamps fc to 34815)
+        p.slots[1].depth = 127;
+        dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+        dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        dual.write_pitch(0, 60 * 256);
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+        dual.assert_blocks_exact(16, &format!("svf-max-cutoff mode={mode}"));
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+        for _ in 0..20 {
+            let r = dual.rust.render_block();
+            let w = dual.aun.render_block();
+            assert_eq!(r.m, w.m);
+        }
+    }
+}
+
+pub fn all_16_builtin_rom_waveforms<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+
+    // Test every built-in waveform 240..=255 with ZERO user PCM uploaded!
+    for snum in 240u8..=255u8 {
+        let p = basic_patch(snum);
+        dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+        dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        dual.write_pitch(0, 60 * 256);
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+        dual.assert_blocks_exact(8, &format!("builtin-rom snum={snum}"));
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+        for _ in 0..16 {
+            let r = dual.rust.render_block();
+            let w = dual.aun.render_block();
+            assert_eq!(r.m, w.m);
+        }
+    }
+}
+
+pub fn soft_clip_with_overlapping_voices<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    dual.load_sine(0, 0);
+
+    let mut patch = basic_patch(0);
+    patch.level = 0;
+    patch.send = 127;
+    dual.write_data(DataTarget::Patch, 0, &patch.to_bytes());
+    dual.write_reg(reg::REV_LEVEL, 127);
+
+    for voice in 0..16 {
+        dual.write_reg(reg::voice_reg(voice, reg::voice::PATCH), 0);
+        dual.write_pitch(voice, 69 * 256);
+        dual.write_reg(reg::voice_reg(voice, reg::voice::KEY), 0x80);
+    }
+
+    let mut reached_knee = false;
+    let mut reached_full_scale = false;
+    for block in 0..200 {
+        let rust = dual.rust.render_block();
+        let wasm = dual.aun.render_block();
+        assert_eq!(wasm.l, rust.l, "left channel, block {block}");
+        assert_eq!(wasm.r, rust.r, "right channel, block {block}");
+        assert_eq!(wasm.m, rust.m, "mono channel, block {block}");
+        for sample in rust.m {
+            reached_knee |= (24_577..32_767).contains(&sample.unsigned_abs());
+            reached_full_scale |= sample == i16::MAX || sample == i16::MIN;
+        }
+    }
+    assert!(reached_knee && reached_full_scale);
+}
+
+pub fn looped_16bit_pcm_with_lead_in<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    dual.load_sine(0, 0);
+    let sample = SampleEntry {
+        start: 0,
+        loop_start: 256 * 2,
+        loop_end: 341 * 2,
+        rate: 440 * 1024,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    dual.write_data(DataTarget::SampleTable, 0, &sample.to_bytes());
+    dual.write_data(DataTarget::Patch, 0, &basic_patch(0).to_bytes());
+
+    for voice in 0..7 {
+        dual.write_reg(reg::voice_reg(voice, reg::voice::PATCH), 0);
+        dual.write_pitch(voice, (65 + voice as u16) * 256);
+        dual.write_reg(reg::voice_reg(voice, reg::voice::KEY), 0x80);
+    }
+
+    dual.assert_blocks_exact(100, "16-bit PCM lead-in and repeated loop crossings");
+}
+
+pub fn multiple_loop_wraps_per_sample<C: AunChip>() {
+    for loop_mode in [0, SampleEntry::FLAG_PING_PONG] {
+        let mut dual = Dual::<C>::new();
+        dual.load_sine(0, 0);
+        let sample = SampleEntry {
+            start: 64 * 2,
+            loop_start: 73 * 2,
+            loop_end: 78 * 2,
+            rate: 3_072_000,
+            flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT | loop_mode,
+        };
+        dual.write_data(DataTarget::SampleTable, 0, &sample.to_bytes());
+        dual.write_data(DataTarget::Patch, 0, &basic_patch(0).to_bytes());
+        dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+        dual.write_pitch(0, 81 * 256);
+        dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+        dual.assert_blocks_exact(40, "short loop at a high phase increment");
+    }
+}
+
+pub fn lfo_cutoff_and_delayed_amp<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    // Use built-in Saw (251) so SVF Notch / Cutoff modulation is rich in harmonics
+    let mut p = basic_patch(251);
+    p.filter_mode = 4; // Notch
+    p.filter_cutoff = 72 * 256;
+    p.filter_reso = 24;
+    p.lfo = LfoParams {
+        mode: 1 << 3, // Sine + KeySync
+        rate: 80,     // ~3.04 Hz
+        pitch_depth: 4,
+        amp_depth: 12,
+        cutoff_depth: 24,
+    };
+    // EG[2] -> Slot dest 8 (LFO Amplitude fade-in)
+    p.eg[2] = EgParams {
+        time: [10, 24, 0, 0, 20],
+        level: [0, 127, 127, 127, 0],
+        ks: 0,
+    };
+    p.slots[1] = tsc_synth::registers::Slot {
+        eg: 2,
+        dest: 8,
+        depth: 127,
+    }; // EG2 -> LFO Amp
+    dual.write_data(DataTarget::Patch, 0, &p.to_bytes());
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::PATCH), 0);
+    dual.write_pitch(0, 60 * 256);
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x80);
+    dual.assert_blocks_exact(120, "lfo-slots-sustain");
+
+    dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
+    dual.assert_blocks_exact(40, "lfo-slots-release");
+}

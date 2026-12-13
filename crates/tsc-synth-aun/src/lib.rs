@@ -1,4 +1,7 @@
 //! Safe Rust FFI wrapper around the Aun-compiled AArch64 TSC-16 sound core.
+//! The core links natively on macOS Apple Silicon only; elsewhere this crate is empty and just
+//! hosts the Wasm and pi32v2 parity tests.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;

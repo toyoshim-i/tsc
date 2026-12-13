@@ -8,7 +8,7 @@
 
 - **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
 
-The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`synth-aun/`) targeting RP2350 (ARM Cortex-M33), macOS Apple Silicon (AArch64), and WebAssembly (`wasm32`).
+The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`synth-aun/`) targeting RP2350 (ARM Cortex-M33), macOS Apple Silicon (AArch64), and WebAssembly (`wasm32`). The M-VAVE FM-1 (pi32v2) build uses the same core at 44.1 kHz instead of 48 kHz, so its output differs from the reference by design.
 
 ---
 
@@ -123,7 +123,7 @@ See [docs/vst-spec.md](docs/vst-spec.md) for the full plugin and MIDI CC specifi
 | --- | --- |
 | `crates/tsc-synth` | Bit-exact Rust reference implementation of the TSC-16 sound chip |
 | `crates/tsc-vst` | VST3 / CLAP DAW plugin (`nih-plug` + `nih_plug_egui`) |
-| `crates/tsc-synth-aun` | Rust FFI wrapper & bit-exact differential test harness for the Aun AArch64 core (macOS Apple Silicon) |
+| `crates/tsc-synth-aun` | Bit-exact differential tests of the Aun core (Wasm, FM-1 pi32v2, AArch64) against the Rust reference, and the Rust FFI wrapper for AArch64 |
 | `synth-aun/` | Shared Aun sound core (`tables.aun`, `math.aun`, `core.aun`) and RP2350 / macOS targets |
 | `xtask/` | `nih_plug_xtask` bundler for building `.vst3` and `.clap` packages |
 | `third_party/aun` | Git submodule for the Aun compiler |
@@ -164,9 +164,11 @@ To flash a Pico 2 evaluation board, hold **BOOTSEL** while plugging in USB and d
 # Cross-platform Rust core & VST unit tests
 cargo test -p tsc-synth -p tsc-vst
 
-# Bit-exact differential test: Rust reference vs. Aun AArch64 core (macOS Apple Silicon; requires submodule)
-cargo test -p tsc-synth-aun
+# Bit-exact differential tests: Rust reference vs. Aun cores (requires the Aun submodule and Node.js)
+cargo test --release -p tsc-synth-aun
 ```
+
+The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's pi32v2 interpreter. On macOS Apple Silicon they also run the AArch64 core natively. The FM-1 core is compiled with its sample rate constants and tables switched to 48 kHz so that it can match the reference; the 44.1 kHz tables and FM-1 hardware behavior are not covered. CI runs all three targets.
 
 ---
 

@@ -1,0 +1,50 @@
+name: Sound core parity
+
+on:
+  push:
+    branches: ["main"]
+    paths: &paths
+      - "crates/tsc-synth/**"
+      - "crates/tsc-synth-aun/**"
+      - "synth-aun/**"
+      - "third_party/aun"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/parity.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Wasm and FM-1 (pi32v2)
+            os: ubuntu-latest
+            args: -p tsc-synth -p tsc-synth-aun
+          - name: AArch64
+            os: macos-latest
+            args: -p tsc-synth-aun --test parity_tests
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the Aun submodule
+        run: git submodule update --init --recursive --depth 1 third_party/aun
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            third_party/aun -> third_party/aun/target
+
+      - name: Compare the Aun cores with the Rust reference
+        run: cargo test --release ${{ matrix.args }}

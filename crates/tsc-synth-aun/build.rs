@@ -4,6 +4,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    // The AArch64 core links natively on macOS Apple Silicon only (see src/lib.rs).
+    let target = |key: &str| env::var(key).unwrap();
+    if target("CARGO_CFG_TARGET_OS") != "macos" || target("CARGO_CFG_TARGET_ARCH") != "aarch64" {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
