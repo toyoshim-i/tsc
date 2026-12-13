@@ -30,6 +30,7 @@ macro_rules! parity_tests {
             looped_16bit_pcm_with_lead_in,
             multiple_loop_wraps_per_sample,
             lfo_cutoff_and_delayed_amp,
+            oscillator_paths_fuzz,
         );
     };
     (@each $chip:ty: $($name:ident,)*) => {
@@ -491,4 +492,132 @@ pub fn lfo_cutoff_and_delayed_amp<C: AunChip>() {
 
     dual.write_reg(reg::voice_reg(0, reg::voice::KEY), 0x00);
     dual.assert_blocks_exact(40, "lfo-slots-release");
+}
+
+/// Deterministic xorshift for the fuzz scenarios.
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+}
+
+/// Every oscillator path at once: 8/16-bit, forward and ping-pong loops from 1 sample up,
+/// lead-in, one-shots, FM pairs and chains, high pitches, and frequent re-triggers.
+pub fn oscillator_paths_fuzz<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    let mut rng = Rng(std::env::var("TSC_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x1234_5678));
+    let pcm: Vec<u8> = (0..8192).map(|_| rng.next() as u8).collect();
+    dual.write_data(DataTarget::Pcm, 0, &pcm);
+
+    // Sample table entries 0..32: (start, loop start, loop end) in samples.
+    for n in 0..32u32 {
+        let is16 = n % 2 == 0;
+        let kind = n / 2 % 4; // 0 forward loop, 1 ping-pong, 2 one-shot, 3 forward loop with lead-in
+        let len = match n / 8 {
+            0 => 1 + n % 4,
+            1 => 4 + rng.below(30),
+            2 => 30 + rng.below(100),
+            _ => 200 + rng.below(1500),
+        };
+        let start = rng.below(1000);
+        let lead = if kind == 3 { 1 + rng.below(80) } else { 0 };
+        let ls = start + lead;
+        let le = ls + len;
+        let bytes = if is16 { 2 } else { 1 };
+        let flags = match kind {
+            0 | 3 => SampleEntry::FLAG_LOOP,
+            1 => SampleEntry::FLAG_LOOP | SampleEntry::FLAG_PING_PONG,
+            _ => 0,
+        } | if is16 { SampleEntry::FLAG_16BIT } else { 0 };
+        let entry = SampleEntry {
+            start: start * bytes,
+            loop_start: ls * bytes,
+            loop_end: le * bytes,
+            rate: [44_100, 450_560, 3_072_000, 16_000_000][rng.below(4) as usize],
+            flags,
+        };
+        dual.write_data(
+            DataTarget::SampleTable,
+            n * SAMPLE_ENTRY_SIZE as u32,
+            &entry.to_bytes(),
+        );
+    }
+
+    // Patches 0..32 play sample n; even ones hold the volume EG so one-shots keep running ended.
+    for n in 0..32u8 {
+        let mut p = basic_patch(n);
+        if n % 2 == 1 {
+            p.slots[0].eg = 3;
+        }
+        p.eg[0].time = [0, 0, 0, 0, 4];
+        p.eg[0].level = [127, 127, 127, 127, 0];
+        p.level = 8;
+        dual.write_data(
+            DataTarget::Patch,
+            n as u32 * PATCH_SIZE as u32,
+            &p.to_bytes(),
+        );
+    }
+
+    let mut any_nonzero = false;
+    for b in 0..600 {
+        for _ in 0..rng.below(4) {
+            let v = rng.below(16) as usize;
+            match rng.below(8) {
+                0..=3 => {
+                    dual.write_reg(reg::voice_reg(v, reg::voice::PATCH), rng.below(32) as u8);
+                    let pitch = if rng.below(4) == 0 {
+                        0xFFFF
+                    } else {
+                        rng.below(0x8000) as u16 + 0x2000
+                    };
+                    dual.write_pitch(v, pitch);
+                    dual.write_reg(
+                        reg::voice_reg(v, reg::voice::LINK),
+                        (rng.below(3) == 0) as u8,
+                    );
+                    dual.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x80);
+                }
+                4 => dual.write_reg(reg::voice_reg(v, reg::voice::KEY), 0),
+                5 => {
+                    let bend = rng.next() as u16;
+                    dual.write_reg(reg::voice_reg(v, reg::voice::BEND_LO), bend as u8);
+                    dual.write_reg(reg::voice_reg(v, reg::voice::BEND_HI), (bend >> 8) as u8);
+                }
+                6 => dual.write_pitch(v, rng.below(0x10000) as u16),
+                _ => {
+                    // Silent modulators give FM carriers a zero offset (the one-shot clamp rule).
+                    let vol = if rng.below(3) == 0 {
+                        0
+                    } else {
+                        64 + rng.below(64) as u8
+                    };
+                    dual.write_reg(reg::voice_reg(v, reg::voice::VOLUME), vol);
+                }
+            }
+        }
+        let r = dual.rust.render_block();
+        let w = dual.aun.render_block();
+        any_nonzero |= r.l.iter().any(|&s| s != 0);
+        assert_eq!(
+            (w.l, w.r, w.m),
+            (r.l, r.r, r.m),
+            "oscillator fuzz mismatch at block {b}"
+        );
+    }
+    assert!(any_nonzero);
 }

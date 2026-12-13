@@ -3,7 +3,7 @@
 
 use super::math::{
     div_q20_u32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
-    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
+    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr31_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
     soft_clip16,
     svf_a1_q28,
 };
@@ -102,6 +102,11 @@ static mut V_S_LEND: [i32; 16];
 static mut V_S_FLAGS: [u8; 16];
 static mut V_IS_NOISE: [bool; 16];
 static mut V_BASE_INC: [u32; 16];
+// Divide-free reduction of sample indices into the loop (or one-shot) range; see wrap_mod.
+static mut V_WRAP_M: [i32; 16];
+static mut V_WRAP_BIAS: [i32; 16];
+static mut V_WRAP_RINV: [u32; 16];
+static mut OSC_W: [i16; 68];
 static mut V_VOL_EG_MASK: [u8; 16];
 
 // SFX override
@@ -626,6 +631,15 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     V_S_LEND[v] = le;
     V_S_FLAGS[v] = flags;
     V_BASE_INC[v] = div_q20_u32(rate, SYNTH_FS);
+    let wm: i32 = if is_loop { if (flags & 2u8) != 0u8 { (le -% ls) *% 2i32 } else { le -% ls } } else { le -% s };
+    V_WRAP_M[v] = wm;
+    if wm < 4100i32 {
+        V_WRAP_BIAS[v] = wm *% ((4104i32 / wm) +% 1i32);
+        V_WRAP_RINV[v] = 0x7FFF_FFFFu32 / (wm as u32);
+    } else {
+        V_WRAP_BIAS[v] = 0i32;
+        V_WRAP_RINV[v] = 0u32;
+    }
     true
 }
 
@@ -1254,6 +1268,31 @@ fn update_voice_control(v: u8) {
 // Per-Sample Oscillator + SVF (Step 3)
 // ---------------------------------------------------------------------------
 #[hot]
+// x mod m for the sample index offsets the oscillator can produce: x in [-m, 2m) costs one compare
+// and add; FM moves a tap at most 4100 samples, so a farther x only occurs when m < 4100 and is
+// reduced with a Barrett multiply (V_WRAP_BIAS makes it non-negative, below 2^15).
+#[hot]
+fn wrap_mod(v: u8 in 0..=15, x: i32, m: i32) -> i32 {
+    if x >= 0i32 {
+        if x < m {
+            return x;
+        }
+        if x < m *% 2i32 {
+            return x -% m;
+        }
+    } else if x >= 0i32 -% m {
+        return x +% m;
+    }
+    let bias: i32 = V_WRAP_BIAS[v];
+    if bias == 0i32 {
+        return rem_euclid_i32(x, m);
+    }
+    let xp: u32 = (x +% bias) as u32;
+    let q: u32 = mul_shr31_u32(xp, V_WRAP_RINV[v]);
+    let r: u32 = xp -% q *% (m as u32);
+    if r >= (m as u32) { (r -% (m as u32)) as i32 } else { r as i32 }
+}
+
 fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
     let s: i32 = V_S_START[v];
     let ls: i32 = V_S_LSTART[v];
@@ -1268,11 +1307,11 @@ fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
             return pcm_read_sample(is_16, idx);
         }
         if (fl & 2u8) != 0u8 {
-            let k: i32 = rem_euclid_i32(j -% ls, l *% 2i32);
+            let k: i32 = wrap_mod(v, j -% ls, l *% 2i32);
             let idx: i32 = if k < l { ls +% k } else { ls +% (l *% 2i32) -% 1i32 -% k };
             pcm_read_sample(is_16, idx)
         } else {
-            let idx: i32 = ls +% rem_euclid_i32(j -% ls, l);
+            let idx: i32 = ls +% wrap_mod(v, j -% ls, l);
             pcm_read_sample(is_16, idx)
         }
     } else if fm_zero {
@@ -1284,7 +1323,7 @@ fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
             pcm_read_sample(is_16, j)
         }
     } else {
-        let idx: i32 = s +% rem_euclid_i32(j -% s, le -% s);
+        let idx: i32 = s +% wrap_mod(v, j -% s, le -% s);
         pcm_read_sample(is_16, idx)
     }
 }
@@ -1464,6 +1503,821 @@ fn render_osc_16bit_fast(
     *pos_lo_out = pos_lo;
 }
 
+// Contiguous Catmull-Rom over `cnt` samples from VOICE_OSC[n0]; the caller guarantees every tap
+// stays inside the sample and that the phase never reaches a loop or one-shot end.
+#[hot]
+#[inline(never)]
+fn osc_run16(
+    n0: u32,
+    cnt: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_hi: u32,
+    inc_lo: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = (pos_hi -% 1u32) << 1u32;
+        let a: i32 = load_pcm_i16(b0);
+        let b: i32 = load_pcm_i16(b0 +% 2u32);
+        let c: i32 = load_pcm_i16(b0 +% 4u32);
+        let d: i32 = load_pcm_i16(b0 +% 6u32);
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+// 8-bit form of osc_run16.
+#[hot]
+#[inline(never)]
+fn osc_run8(
+    n0: u32,
+    cnt: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_hi: u32,
+    inc_lo: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = pos_hi -% 1u32;
+        let a: i32 = ((PCM[b0] as i8) as i32) << 8i32;
+        let b: i32 = ((PCM[b0 +% 1u32] as i8) as i32) << 8i32;
+        let c: i32 = ((PCM[b0 +% 2u32] as i8) as i32) << 8i32;
+        let d: i32 = ((PCM[b0 +% 3u32] as i8) as i32) << 8i32;
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+// Unrolls one loop period into OSC_W: OSC_W[k] is the sample at loop offset (k - 1) mod p
+// (ping-pong reflected), for k in 0..p+3, so the four taps of offset r are OSC_W[r..r+4].
+#[hot]
+fn osc_build_w(ls: i32, l: i32, p: u32, is_pp: bool, is_16: bool) {
+    let mut c: u32 = p -% 1u32;
+    for k in 0u32..(p +% 3u32) {
+        let off: i32 = if is_pp && (c as i32) >= l { (l *% 2i32) -% 1i32 -% (c as i32) } else { c as i32 };
+        let idx: u32 = (ls +% off) as u32;
+        OSC_W[k] = if is_16 { load_pcm_i16(idx << 1u32) as i16 } else { (((PCM[idx] as i8) as i32) << 8i32) as i16 };
+        c = c +% 1u32;
+        if c >= p {
+            c = 0u32;
+        }
+    }
+}
+
+// Loop of period p <= 64 from OSC_W, for VOICE_OSC[n0..32]. r is the loop offset of the phase,
+// step = inc_hi mod p, so one subtraction keeps r in 0..p.
+#[hot]
+#[inline(never)]
+fn osc_run_w(
+    n0: u32,
+    r_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    p: u32,
+    r_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut r: u32 = r_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let a: i32 = OSC_W[r] as i32;
+        let b: i32 = OSC_W[r +% 1u32] as i32;
+        let c: i32 = OSC_W[r +% 2u32] as i32;
+        let d: i32 = OSC_W[r +% 3u32] as i32;
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r = r +% step +% carry;
+        if r >= p {
+            r = r -% p;
+        }
+        pos_lo = lo1;
+    }
+    *r_out = r;
+    *pos_lo_out = pos_lo;
+}
+
+// One tap at loop offset k in 0..p (ping-pong reflected).
+#[hot]
+#[inline(always)]
+fn loop_tap(ls: i32, l: i32, k: i32, is_pp: bool, is_16: bool) -> i32 {
+    let off: i32 = if is_pp && k >= l { (l *% 2i32) -% 1i32 -% k } else { k };
+    let idx: u32 = (ls +% off) as u32;
+    if is_16 { load_pcm_i16(idx << 1u32) } else { ((PCM[idx] as i8) as i32) << 8i32 }
+}
+
+// Loop of period p > 64 across its seam, from VOICE_OSC[n0]: each tap needs at most one wrap,
+// and step = inc_hi mod p. Stops at the end of the block, or (with stop_clear) once the phase
+// is back where a contiguous run can take over (1 <= r and r + 2 < l). Returns the next index.
+#[hot]
+#[inline(never)]
+fn osc_run_wrap(
+    n0: u32,
+    stop_clear: bool,
+    r_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    ls: i32,
+    l: i32,
+    p: u32,
+    is_pp: bool,
+    is_16: bool,
+    r_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let mut r: u32 = r_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let pi: i32 = p as i32;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let ri: i32 = r as i32;
+        let ka: i32 = if ri == 0i32 { pi -% 1i32 } else { ri -% 1i32 };
+        let kc0: i32 = ri +% 1i32;
+        let kc: i32 = if kc0 >= pi { kc0 -% pi } else { kc0 };
+        let kd0: i32 = ri +% 2i32;
+        let kd: i32 = if kd0 >= pi { kd0 -% pi } else { kd0 };
+        let a: i32 = loop_tap(ls, l, ka, is_pp, is_16);
+        let b: i32 = loop_tap(ls, l, ri, is_pp, is_16);
+        let c: i32 = loop_tap(ls, l, kc, is_pp, is_16);
+        let d: i32 = loop_tap(ls, l, kd, is_pp, is_16);
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r = r +% step +% carry;
+        if r >= p {
+            r = r -% p;
+        }
+        pos_lo = lo1;
+        if stop_clear && r >= 1u32 && ((r +% 2u32) as i32) < l {
+            break;
+        }
+    }
+    *r_out = r;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// How many samples osc_run16/osc_run8 may render from phase (j0, pos_lo) so that every tap of
+// every rendered sample, and of the phase after the last one, lies inside (lo, hi): j > lo and
+// j + 2 < hi. Positions only grow, so checking the first and the last phase suffices.
+#[hot]
+fn osc_run_len(j0: i32, pos_lo: u32, inc: u32, inc_hi: u32, lo: i32, hi: i32, max_n: u32) -> u32 {
+    if j0 <= lo {
+        return 0u32;
+    }
+    let d: i32 = hi -% 3i32 -% j0;
+    if d < 0i32 {
+        return 0u32;
+    }
+    if inc == 0u32 {
+        return max_n;
+    }
+    // m steps move the phase by floor((frac + m * inc) / 2^22) samples, at most m * (inc_hi + 1).
+    let m: u32 = if d < 1023i32 {
+        ((((d +% 1i32) as u32) << 22u32) -% 1u32 -% (pos_lo >> 10u32)) / inc
+    } else {
+        (d as u32) / (inc_hi +% 1u32)
+    };
+    if m < max_n { m } else { max_n }
+}
+
+static mut FM_TAPS: [i32; 4];
+
+// Taps of an FM sample that leave the contiguous range, into FM_TAPS. One reduction of the
+// center tap places all four: inside the loop (or a whole one-shot) the others are at most one
+// period away, so a compare fixes them.
+#[inline(never)]
+fn osc_fm_taps_slow(v: u8 in 0..=15, j0: i32, pos_hi: u32, fm_zero: bool, use_w: bool, p: u32) {
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_pp: bool = (fl & 2u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    if is_loop && (pos_hi as i32) < ls {
+        // Lead-in: taps before the loop read the sample (clamped to its start), others wrap.
+        for k in 0u32..4u32 {
+            let j: i32 = j0 -% 1i32 +% (k as i32);
+            FM_TAPS[k] = if j < ls {
+                pcm_read_sample(is_16, if j < s { s } else { j })
+            } else {
+                loop_tap(ls, le -% ls, wrap_mod(v, j -% ls, p as i32), is_pp, is_16)
+            };
+        }
+        return;
+    }
+    if !is_loop && fm_zero {
+        for k in 0u32..4u32 {
+            let j: i32 = j0 -% 1i32 +% (k as i32);
+            FM_TAPS[k] = if j < s { pcm_read_sample(is_16, s) } else if j >= le { 0i32 } else { pcm_read_sample(is_16, j) };
+        }
+        return;
+    }
+    let base: i32 = if is_loop { ls } else { s };
+    let m: i32 = if is_loop { p as i32 } else { le -% s };
+    let r: i32 = wrap_mod(v, j0 -% base, m);
+    if use_w {
+        let ru: u32 = r as u32;
+        FM_TAPS[0u32] = OSC_W[ru] as i32;
+        FM_TAPS[1u32] = OSC_W[ru +% 1u32] as i32;
+        FM_TAPS[2u32] = OSC_W[ru +% 2u32] as i32;
+        FM_TAPS[3u32] = OSC_W[ru +% 3u32] as i32;
+        return;
+    }
+    let l: i32 = if is_loop { le -% ls } else { m };
+    let pp: bool = is_loop && is_pp;
+    for k in 0u32..4u32 {
+        let mut kk: i32 = r -% 1i32 +% (k as i32);
+        if kk < 0i32 {
+            kk = kk +% m;
+        } else if kk >= m {
+            kk = kk -% m;
+            if kk >= m {
+                kk = wrap_mod(v, kk, m);
+            }
+        }
+        FM_TAPS[k] = loop_tap(base, l, kk, pp, is_16);
+    }
+}
+
+// FM carrier samples VOICE_OSC[n0..32] while one phase rule holds: hi += step + carry, minus p
+// at wrap_at (a second wrap, only possible before the loop, takes the full modulo), and stop
+// after the sample whose new phase reaches stop_at. Returns the next sample index.
+#[hot]
+#[inline(never)]
+fn osc_fm(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    wrap_at: u32,
+    p: u32,
+    stop_at: u32,
+    fast_lo: i32,
+    fast_hi: i32,
+    use_w: bool,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let is_16: bool = (V_S_FLAGS[v] & 4u8) != 0u8;
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let j0: i32 = (pos_hi as i32) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if j0 > fast_lo && (j0 +% 2i32) < fast_hi {
+            if is_16 {
+                let b0: u32 = ((j0 -% 1i32) as u32) << 1u32;
+                a = load_pcm_i16(b0);
+                b = load_pcm_i16(b0 +% 2u32);
+                c = load_pcm_i16(b0 +% 4u32);
+                d = load_pcm_i16(b0 +% 6u32);
+            } else {
+                let b0: u32 = (j0 -% 1i32) as u32;
+                a = ((PCM[b0] as i8) as i32) << 8i32;
+                b = ((PCM[b0 +% 1u32] as i8) as i32) << 8i32;
+                c = ((PCM[b0 +% 2u32] as i8) as i32) << 8i32;
+                d = ((PCM[b0 +% 3u32] as i8) as i32) << 8i32;
+            }
+        } else {
+            osc_fm_taps_slow(v, j0, pos_hi, fm_i == 0i32, use_w, p);
+            a = FM_TAPS[0u32];
+            b = FM_TAPS[1u32];
+            c = FM_TAPS[2u32];
+            d = FM_TAPS[3u32];
+        }
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        let mut hi1: u32 = pos_hi +% step +% carry;
+        if hi1 >= wrap_at {
+            hi1 = hi1 -% p;
+            if hi1 >= wrap_at {
+                hi1 = (V_S_LSTART[v] as u32) +% ((hi1 -% wrap_at) % p);
+            }
+        }
+        pos_hi = hi1;
+        pos_lo = lo1;
+        if hi1 >= stop_at {
+            break;
+        }
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// FM carrier inside the loop (or a whole one-shot of m >= 3 samples), 16-bit PCM: the center tap
+// offset x is reduced into 0..m once (compare, or a Barrett multiply past one period), the other
+// taps are one compare away, and offsets at or past l reflect (ping-pong; l = m otherwise).
+// One-shots stop after the sample whose phase reaches stop_at; a zero FM offset there clamps
+// instead of wrapping, so those taps go to osc_fm_taps_slow.
+#[hot]
+#[inline(never)]
+fn osc_fm_r16(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    base: i32,
+    m: i32,
+    l: i32,
+    stop_at: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let bias: i32 = V_WRAP_BIAS[v];
+    let rinv: u32 = V_WRAP_RINV[v];
+    let oneshot: bool = stop_at != 0xFFFF_FFFFu32;
+    let l2: i32 = (l *% 2i32) -% 1i32;
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let x: i32 = ((pos_hi as i32) -% base) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if oneshot && fm_i == 0i32 && (x < 1i32 || x +% 2i32 >= m) {
+            osc_fm_taps_slow(v, base +% x, pos_hi, true, false, m as u32);
+            a = FM_TAPS[0u32];
+            b = FM_TAPS[1u32];
+            c = FM_TAPS[2u32];
+            d = FM_TAPS[3u32];
+        } else {
+            let mut r: i32 = x;
+            if r < 0i32 {
+                r = r +% m;
+            } else if r >= m {
+                r = r -% m;
+            }
+            if r < 0i32 || r >= m {
+                let xp: u32 = (x +% bias) as u32;
+                let q: u32 = mul_shr31_u32(xp, rinv);
+                let rr: u32 = xp -% q *% (m as u32);
+                r = (if rr >= (m as u32) { rr -% (m as u32) } else { rr }) as i32;
+            }
+            let ka0: i32 = r -% 1i32;
+            let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
+            let kc0: i32 = r +% 1i32;
+            let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
+            let kd0: i32 = r +% 2i32;
+            let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
+            let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
+            let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
+            let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
+            let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
+            a = load_pcm_i16(ia << 1u32);
+            b = load_pcm_i16(ib << 1u32);
+            c = load_pcm_i16(ic << 1u32);
+            d = load_pcm_i16(id << 1u32);
+        }
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        let mut hi1: u32 = pos_hi +% step +% carry;
+        if !oneshot && hi1 >= (base as u32) +% (m as u32) {
+            hi1 = hi1 -% (m as u32);
+        }
+        pos_hi = hi1;
+        pos_lo = lo1;
+        if hi1 >= stop_at {
+            break;
+        }
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// FM carrier inside the loop (or a whole one-shot of m >= 3 samples), 8-bit PCM: the center tap
+// offset x is reduced into 0..m once (compare, or a Barrett multiply past one period), the other
+// taps are one compare away, and offsets at or past l reflect (ping-pong; l = m otherwise).
+// One-shots stop after the sample whose phase reaches stop_at; a zero FM offset there clamps
+// instead of wrapping, so those taps go to osc_fm_taps_slow.
+#[hot]
+#[inline(never)]
+fn osc_fm_r8(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    base: i32,
+    m: i32,
+    l: i32,
+    stop_at: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let bias: i32 = V_WRAP_BIAS[v];
+    let rinv: u32 = V_WRAP_RINV[v];
+    let oneshot: bool = stop_at != 0xFFFF_FFFFu32;
+    let l2: i32 = (l *% 2i32) -% 1i32;
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let x: i32 = ((pos_hi as i32) -% base) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if oneshot && fm_i == 0i32 && (x < 1i32 || x +% 2i32 >= m) {
+            osc_fm_taps_slow(v, base +% x, pos_hi, true, false, m as u32);
+            a = FM_TAPS[0u32];
+            b = FM_TAPS[1u32];
+            c = FM_TAPS[2u32];
+            d = FM_TAPS[3u32];
+        } else {
+            let mut r: i32 = x;
+            if r < 0i32 {
+                r = r +% m;
+            } else if r >= m {
+                r = r -% m;
+            }
+            if r < 0i32 || r >= m {
+                let xp: u32 = (x +% bias) as u32;
+                let q: u32 = mul_shr31_u32(xp, rinv);
+                let rr: u32 = xp -% q *% (m as u32);
+                r = (if rr >= (m as u32) { rr -% (m as u32) } else { rr }) as i32;
+            }
+            let ka0: i32 = r -% 1i32;
+            let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
+            let kc0: i32 = r +% 1i32;
+            let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
+            let kd0: i32 = r +% 2i32;
+            let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
+            let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
+            let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
+            let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
+            let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
+            a = ((PCM[ia] as i8) as i32) << 8i32;
+            b = ((PCM[ib] as i8) as i32) << 8i32;
+            c = ((PCM[ic] as i8) as i32) << 8i32;
+            d = ((PCM[id] as i8) as i32) << 8i32;
+        }
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        let mut hi1: u32 = pos_hi +% step +% carry;
+        if !oneshot && hi1 >= (base as u32) +% (m as u32) {
+            hi1 = hi1 -% (m as u32);
+        }
+        pos_hi = hi1;
+        pos_lo = lo1;
+        if hi1 >= stop_at {
+            break;
+        }
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// FM carrier inside a loop of period p <= 64, from OSC_W.
+#[hot]
+#[inline(never)]
+fn osc_fm_w(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    ls: i32,
+    p: i32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let bias: i32 = V_WRAP_BIAS[v];
+    let rinv: u32 = V_WRAP_RINV[v];
+    let mut r_ph: u32 = pos_hi_in -% (ls as u32);
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let x: i32 = (r_ph as i32) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut r: i32 = x;
+        if r < 0i32 {
+            r = r +% p;
+        } else if r >= p {
+            r = r -% p;
+        }
+        if r < 0i32 || r >= p {
+            let xp: u32 = (x +% bias) as u32;
+            let q: u32 = mul_shr31_u32(xp, rinv);
+            let rr: u32 = xp -% q *% (p as u32);
+            r = (if rr >= (p as u32) { rr -% (p as u32) } else { rr }) as i32;
+        }
+        let ru: u32 = r as u32;
+        let a: i32 = OSC_W[ru] as i32;
+        let b: i32 = OSC_W[ru +% 1u32] as i32;
+        let c: i32 = OSC_W[ru +% 2u32] as i32;
+        let d: i32 = OSC_W[ru +% 3u32] as i32;
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r_ph = r_ph +% step +% carry;
+        if r_ph >= (p as u32) {
+            r_ph = r_ph -% (p as u32);
+        }
+        pos_lo = lo1;
+    }
+    *pos_hi_out = (ls as u32) +% r_ph;
+    *pos_lo_out = pos_lo;
+}
+
+// Every block render_osc_16bit_fast cannot take whole: 8-bit samples, loop seams, short loops,
+// lead-in, one-shot ends, FM carriers, noise and ended voices. Returns the active length.
+#[hot]
+#[inline(never)]
+fn osc_general(v: u8 in 0..=15, is_fm_carrier: bool) -> u32 {
+    let mut pos_hi: u32 = V_POS_HI[v];
+    let mut pos_lo: u32 = V_POS_LO[v];
+    let inc: u32 = V_INC[v];
+    let inc_lo: u32 = inc << 10u32;
+    let inc_hi: u32 = inc >> 22u32;
+
+    if V_ENDED[v] {
+        for n in 0u32..32u32 {
+            VOICE_OSC[n] = 0i16;
+        }
+        return 32u32;
+    }
+
+    if V_IS_NOISE[v] {
+        for n in 0u32..32u32 {
+            let lo1: u32 = pos_lo +% inc_lo;
+            let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+            let hi1: u32 = pos_hi +% inc_hi +% carry;
+            if hi1 != pos_hi {
+                V_NOISE_OSC[v] = next_noise(v);
+            }
+            pos_lo = lo1;
+            pos_hi = hi1;
+            VOICE_OSC[n] = V_NOISE_OSC[v];
+        }
+        V_POS_LO[v] = pos_lo;
+        V_POS_HI[v] = pos_hi;
+        return 32u32;
+    }
+
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_pp: bool = (fl & 2u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
+    let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
+    let l: i32 = le -% ls;
+    let p: u32 = (if is_pp { l *% 2i32 } else { l }) as u32;
+    let loop_limit: u32 = (ls as u32) +% p;
+    // Inside the loop the phase only matters modulo p.
+    let step: u32 = if !is_loop || inc_hi < p { inc_hi } else { inc_hi % p };
+    let small: bool = is_loop && p <= 64u32;
+    if small {
+        osc_build_w(ls, l, p, is_pp, is_16);
+    }
+
+    let mut ended: bool = false;
+    let mut n: u32 = 0u32;
+    if is_fm_carrier {
+        let fast_lo: i32 = if is_loop { ls } else { s };
+        while n < 32u32 && !ended {
+            if !is_loop {
+                let m1: i32 = le -% s;
+                if m1 >= 3i32 {
+                    if is_16 {
+                        n = osc_fm_r16(v, n, pos_hi, pos_lo, inc_hi, inc_lo, s, m1, m1, le as u32, &mut pos_hi, &mut pos_lo);
+                    } else {
+                        n = osc_fm_r8(v, n, pos_hi, pos_lo, inc_hi, inc_lo, s, m1, m1, le as u32, &mut pos_hi, &mut pos_lo);
+                    }
+                } else {
+                    n = osc_fm(v, n, pos_hi, pos_lo, inc_hi, inc_lo, 0xFFFF_FFFFu32, p, le as u32, fast_lo, fast_hi, false, &mut pos_hi, &mut pos_lo);
+                }
+                if pos_hi >= (le as u32) {
+                    ended = true;
+                }
+            } else if (pos_hi as i32) >= ls {
+                if small {
+                    osc_fm_w(v, n, pos_hi, pos_lo, step, inc_lo, ls, p as i32, &mut pos_hi, &mut pos_lo);
+                    n = 32u32;
+                } else {
+                    let lh: i32 = if is_pp { l } else { p as i32 };
+                    if is_16 {
+                        n = osc_fm_r16(v, n, pos_hi, pos_lo, step, inc_lo, ls, p as i32, lh, 0xFFFF_FFFFu32, &mut pos_hi, &mut pos_lo);
+                    } else {
+                        n = osc_fm_r8(v, n, pos_hi, pos_lo, step, inc_lo, ls, p as i32, lh, 0xFFFF_FFFFu32, &mut pos_hi, &mut pos_lo);
+                    }
+                }
+            } else {
+                n = osc_fm(v, n, pos_hi, pos_lo, inc_hi, inc_lo, loop_limit, p, ls as u32, fast_lo, fast_hi, false, &mut pos_hi, &mut pos_lo);
+            }
+        }
+    } else {
+        while n < 32u32 {
+            let j0: i32 = pos_hi as i32;
+            if is_loop && j0 >= ls {
+                let r0: u32 = (j0 -% ls) as u32;
+                if small {
+                    let mut r: u32 = 0u32;
+                    osc_run_w(n, r0, pos_lo, step, inc_lo, p, &mut r, &mut pos_lo);
+                    pos_hi = (ls as u32) +% r;
+                    n = 32u32;
+                } else {
+                    let m: u32 = osc_run_len(j0, pos_lo, inc, inc_hi, ls, fast_hi, 32u32 -% n);
+                    if m != 0u32 {
+                        if is_16 {
+                            osc_run16(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                        } else {
+                            osc_run8(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                        }
+                        n = n +% m;
+                    } else {
+                        // At the seam. With a step that is small against the period, contiguous
+                        // runs resume once the taps clear it.
+                        let clear: bool = (inc_hi +% 1u32) *% 4u32 < p;
+                        let mut r: u32 = 0u32;
+                        n = osc_run_wrap(n, clear, r0, pos_lo, step, inc_lo, ls, l, p, is_pp, is_16, &mut r, &mut pos_lo);
+                        pos_hi = (ls as u32) +% r;
+                    }
+                }
+            } else {
+                // Lead-in (before the loop) or one-shot.
+                let hi: i32 = if is_loop && ls < fast_hi { ls } else { fast_hi };
+                let m: u32 = osc_run_len(j0, pos_lo, inc, inc_hi, s, hi, 32u32 -% n);
+                if m != 0u32 {
+                    if is_16 {
+                        osc_run16(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                    } else {
+                        osc_run8(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                    }
+                    n = n +% m;
+                } else {
+                    let t: i32 = (pos_lo >> 17u32) as i32;
+                    let a: i32 = fetch_sample(v, j0 -% 1i32, j0, true);
+                    let b: i32 = fetch_sample(v, j0, j0, true);
+                    let c: i32 = fetch_sample(v, j0 +% 1i32, j0, true);
+                    let d: i32 = fetch_sample(v, j0 +% 2i32, j0, true);
+                    let c1: i32 = c -% a;
+                    let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+                    let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+                    let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+                    let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+                    VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+                    n = n +% 1u32;
+
+                    let lo1: u32 = pos_lo +% inc_lo;
+                    let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+                    let mut hi1: u32 = pos_hi +% inc_hi +% carry;
+                    if is_loop {
+                        if hi1 >= loop_limit {
+                            hi1 = hi1 -% p;
+                            if hi1 >= loop_limit {
+                                hi1 = (ls as u32) +% ((hi1 -% loop_limit) % p);
+                            }
+                        }
+                    } else if hi1 >= (le as u32) {
+                        ended = true;
+                    }
+                    pos_hi = hi1;
+                    pos_lo = lo1;
+                    if ended {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    V_POS_LO[v] = pos_lo;
+    V_POS_HI[v] = pos_hi;
+    if ended {
+        V_ENDED[v] = true;
+        if V_VOL_EG_MASK[v] == 0u8 {
+            V_ACTIVE[v] = false;
+            return n;
+        }
+        while n < 32u32 {
+            VOICE_OSC[n] = 0i16;
+            n = n +% 1u32;
+        }
+    }
+    32u32
+}
+
 #[hot]
 fn render_voice_block(
     v: u8 in 0..=15,
@@ -1481,22 +2335,19 @@ fn render_voice_block(
     let le: i32 = V_S_LEND[v];
     let fl: u8 = V_S_FLAGS[v];
     let is_loop: bool = (fl & 1u8) != 0u8;
-    let is_pp: bool = (fl & 2u8) != 0u8;
     let is_16: bool = (fl & 4u8) != 0u8;
     let fast_lo: i32 = if is_loop { ls } else { s };
     let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
     let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
-    let loop_l: u32 = (le -% ls) as u32;
-    let loop_period: u32 = if is_pp { loop_l << 1u32 } else { loop_l };
-    let loop_limit: u32 = (ls as u32) +% loop_period;
 
     let is_noise: bool = V_IS_NOISE[v];
     let is_sfx: bool = V_IS_SFX[v];
-    let mut ended: bool = V_ENDED[v];
+    let ended: bool = V_ENDED[v];
     let fmode: u8 = if is_sfx { 0u8 } else { V_PBUF[((v as u16) << 7u16) +% 4u16] };
 
-    // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len]
-    let mut active_len: u32 = 0u32;
+    // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len].
+    // Whole 16-bit blocks inside the sample take the contiguous kernel; osc_general covers the rest.
+    let mut active_len: u32 = 32u32;
     let max_adv: u32 = (inc >> 17u32) +% 2u32;
     // Before the loop, fetch_sample reads straight from the sample start.
     // Keep all four interpolation taps strictly inside that region.
@@ -1513,103 +2364,11 @@ fn render_voice_block(
             && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
     ) {
         render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
-        active_len = 32u32;
+        V_POS_LO[v] = pos_lo;
+        V_POS_HI[v] = pos_hi;
     } else {
-    for n in 0u32..32u32 {
-        if !V_ACTIVE[v] {
-            break;
-        }
-        let fm_i: i32 = if is_fm_carrier { PREV_Y[n] as i32 } else { 0i32 };
-
-        let osc: i16 = if ended {
-            0i16
-        } else if is_noise {
-            let lo1: u32 = pos_lo +% inc_lo;
-            let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
-            let hi1: u32 = pos_hi +% inc_hi +% carry;
-            if hi1 != pos_hi {
-                V_NOISE_OSC[v] = next_noise(v);
-            }
-            pos_lo = lo1;
-            pos_hi = hi1;
-            V_NOISE_OSC[v]
-        } else {
-            let mut j0: i32 = pos_hi as i32;
-            let mut m_lo: u32 = pos_lo;
-            if fm_i != 0i32 {
-                let fm_lo: u32 = (fm_i as u32) << 29u32;
-                let fm_hi: i32 = fm_i >> 3i32;
-                m_lo = pos_lo +% fm_lo;
-                let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
-                j0 = j0 +% fm_hi +% m_carry;
-            }
-            let t: i32 = (m_lo >> 17u32) as i32;
-
-            let mut a: i32 = 0i32;
-            let mut b: i32 = 0i32;
-            let mut c: i32 = 0i32;
-            let mut d: i32 = 0i32;
-            if j0 > fast_lo && (j0 +% 2i32) < fast_hi {
-                // Fast path (99.9% of samples): 4 contiguous PCM samples, guaranteed in-bounds
-                if is_16 {
-                    let b0: u32 = ((j0 -% 1i32) as u32) << 1u32;
-                    a = load_pcm_i16(b0);
-                    b = load_pcm_i16(b0 +% 2u32);
-                    c = load_pcm_i16(b0 +% 4u32);
-                    d = load_pcm_i16(b0 +% 6u32);
-                } else {
-                    let b0: u32 = (j0 -% 1i32) as u32;
-                    a = ((PCM[b0] as i8) as i32) << 8i32;
-                    b = ((PCM[b0 +% 1u32] as i8) as i32) << 8i32;
-                    c = ((PCM[b0 +% 2u32] as i8) as i32) << 8i32;
-                    d = ((PCM[b0 +% 3u32] as i8) as i32) << 8i32;
-                }
-            } else {
-                let fm_zero: bool = fm_i == 0i32;
-                a = fetch_sample(v, j0 -% 1i32, pos_hi as i32, fm_zero);
-                b = fetch_sample(v, j0, pos_hi as i32, fm_zero);
-                c = fetch_sample(v, j0 +% 1i32, pos_hi as i32, fm_zero);
-                d = fetch_sample(v, j0 +% 2i32, pos_hi as i32, fm_zero);
-            }
-
-            let c1: i32 = c -% a;
-            let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
-            let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
-            let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
-            let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
-            let out_osc: i16 = sat16(b +% mul_shr16_i32(u1 +% c1, t));
-
-            // Advance Q32.32 phase
-            let lo1: u32 = pos_lo +% inc_lo;
-            let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
-            let mut hi1: u32 = pos_hi +% inc_hi +% carry;
-            if is_loop {
-                if hi1 >= loop_limit {
-                    hi1 = hi1 -% loop_period;
-                    if hi1 >= loop_limit {
-                        // A short loop at high pitch may cross several periods per step.
-                        hi1 = (ls as u32) +% ((hi1 -% loop_limit) % loop_period);
-                    }
-                }
-            } else if hi1 >= (le as u32) {
-                ended = true;
-                if V_VOL_EG_MASK[v] == 0u8 {
-                    V_ACTIVE[v] = false;
-                }
-            }
-            pos_lo = lo1;
-            pos_hi = hi1;
-            out_osc
-        };
-
-        VOICE_OSC[n] = osc;
-        active_len = n +% 1u32;
+        active_len = osc_general(v, is_fm_carrier);
     }
-    }
-
-    V_POS_LO[v] = pos_lo;
-    V_POS_HI[v] = pos_hi;
-    V_ENDED[v] = ended;
 
     // Pass 2: TPT SVF (skipped entirely when bypassed)
     if fmode != 0u8 && active_len != 0u32 {

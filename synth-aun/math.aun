@@ -73,6 +73,7 @@ type Q16 = fixed<i32, 16>;
 type Q28 = fixed<i32, 28>;
 type UQ20 = fixed<u32, 20>;
 type UQ30 = fixed<u32, 30>;
+type UQ31 = fixed<u32, 31>;
 
 // Hardware 64-bit signed multiply + arithmetic right shift (SMULL on ARM32, SXTW+MUL+ASR on AArch64).
 pub fn mul_shr15_i32(a: i32, b: i32) -> i32 {
@@ -97,6 +98,13 @@ pub fn mul_shr28_i32(a: i32, b: i32) -> i32 {
 pub fn mul_shr30_u32(a: u32, b: u32) -> u32 {
     let fa: UQ30 = UQ30::from_raw(a);
     let fb: UQ30 = UQ30::from_raw(b);
+    (fa * fb).raw()
+}
+
+// Hardware 64-bit unsigned multiply + logical right shift by 31.
+pub fn mul_shr31_u32(a: u32, b: u32) -> u32 {
+    let fa: UQ31 = UQ31::from_raw(a);
+    let fb: UQ31 = UQ31::from_raw(b);
     (fa * fb).raw()
 }
 
