@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "tsc_fc")(type "KiCad")(uri "${KIPRJMOD}/footprints/tsc_fc.pretty")(options "")(descr "tsc Famicom cartridge footprints generated from datasheets"))
+)

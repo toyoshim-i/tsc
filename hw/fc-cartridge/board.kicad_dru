@@ -1,0 +1,10 @@
+(version 1)
+
+# --- tools/rules_post.py ---
+(rule "qspi_length"
+  (condition "A.NetClass == 'QSPI' && A.NetName != 'MCU.QSPI_SS'")
+  (constraint length (max 17mm)))
+
+(rule "qspi_data_skew"
+  (condition "A.NetName == 'MCU.QSPI_SD0' || A.NetName == 'MCU.QSPI_SD1' || A.NetName == 'MCU.QSPI_SD2' || A.NetName == 'MCU.QSPI_SD3'")
+  (constraint skew (max 1mm)))
