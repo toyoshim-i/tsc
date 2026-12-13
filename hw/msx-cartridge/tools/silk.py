@@ -24,8 +24,8 @@ SILK_GAP = 0.12           # text box to other silk
 REF_GAP = 0.4             # text box to another reference
 EDGE_GAP = 0.35           # text box to board outline
 SIZES = [(1.0, 0.15), (0.8, 0.12), (0.7, 0.1)]
-SKIP = {"J1"}
-STEP = 0.2               # candidate grid             # the edge connector is the board itself
+SKIP = {"J1"}             # the edge connector is the board itself
+STEP = 0.2                # candidate grid
 
 
 def char_w(size):

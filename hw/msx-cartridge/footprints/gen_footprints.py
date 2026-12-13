@@ -149,18 +149,20 @@ def abm8_crystal():
     fp.write()
 
 
-def aota_inductor():
-    # Abracon AOTA-B201610S3R3-101-T datasheet p.4 "Recommended Land Pattern":
-    # 1.00 x 1.60 lands, 1.00 gap. Pad 1 = white polarity dot ("+", current in);
-    # connect pad 1 to VREG_LX per Hardware design with RP2350 section 2.1.
+def vreg_inductor():
+    # Common land for two 2.0x1.6 molded parts with bottom terminals:
+    #   Fenghua PIM201610 (p.3): 0.70 terminals, 0.60 gap; land 0.85 x 1.80, 0.50 gap
+    #   Abracon AOTA-B201610 (p.4): 0.60 terminals, 0.80 gap; land 1.00 x 1.60, 1.00 gap
+    # Outer edges as Abracon, inner gap reduced to 0.70. Pad 1 = Abracon's white
+    # dot: connect to VREG_LX per Hardware design with RP2350 section 2.1.
     fp = Fp(
-        "L_Abracon_AOTA-B201610_2.0x1.6mm",
-        "Abracon AOTA-B201610 2.0x1.6mm molded inductor with polarity dot, pad 1 = dot = +, "
-        "land per datasheet rev A p.4 - 1.0x1.6 lands, 1.0 gap - LCSC C42411119",
-        "inductor 0806 2016 AOTA polarized",
+        "L_2.0x1.6mm_Molded_VREG",
+        "2.0x1.6mm molded inductor, common land for Fenghua PIM201610 and Abracon AOTA-B201610 "
+        "(pad 1 = polarity dot), 1.15x1.6 lands, 0.7 gap",
+        "inductor 0806 2016 RP2350 VREG",
     )
-    fp.smd("1", -1.0, 0, 1.0, 1.6)
-    fp.smd("2", 1.0, 0, 1.0, 1.6)
+    fp.smd("1", -0.925, 0, 1.15, 1.6)
+    fp.smd("2", 0.925, 0, 1.15, 1.6)
     fp.rect(-1.0, -0.8, 1.0, 0.8, "F.Fab", 0.1)
     fp.circle(-0.55, -0.35, 0.12, "F.Fab", 0.1, fill=True)
     fp.circle(-1.9, -1.1, 0.12, "F.SilkS", 0.24, fill=True)
@@ -235,7 +237,7 @@ if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     rp2350b_qfn80()
     abm8_crystal()
-    aota_inductor()
+    vreg_inductor()
     pj320d_jack()
     msx_edge()
     print("wrote", sorted(p.name for p in OUT.iterdir()))

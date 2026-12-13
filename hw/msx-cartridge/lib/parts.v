@@ -215,11 +215,13 @@ module ABM8_272_T3 (
 );
 endmodule
 
-// Abracon AOTA-B201610S3R3 3.3 uH polarized inductor; DOT (pad 1) goes to RP2350 VREG_LX
-(* footprint = "tsc_msx:L_Abracon_AOTA-B201610_2.0x1.6mm", mpn = "AOTA-B201610S3R3-101-T", prefix = "L", property = "LCSC PN=C42411119", value = "3.3uH" *)
-module AOTA_3U3 (
-    (* pad = "1", etype = "passive" *) inout DOT,
-    (* pad = "2", etype = "passive" *) inout END
+// Fenghua PIM201610-3R3MTS00 3.3 uH 2.0x1.6 molded inductor (Isat 2.0 A, Irms 1.5 A, 140 mOhm max),
+// unmarked. The land also takes the RP2350 reference part, Abracon AOTA-B201610S3R3-101-T (C42411119,
+// out of stock at LCSC/JLCPCB in 2026-12), whose polarity dot goes to pad 1 = RP2350 VREG_LX.
+(* footprint = "tsc_msx:L_2.0x1.6mm_Molded_VREG", mpn = "PIM201610-3R3MTS00", prefix = "L", property = "LCSC PN=C5137211", value = "3.3uH" *)
+module L2016_3U3 (
+    (* pad = "1", etype = "passive" *) inout LX,
+    (* pad = "2", etype = "passive" *) inout OUT
 );
 endmodule
 

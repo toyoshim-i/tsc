@@ -86,7 +86,7 @@ All parts are chosen from the JLCPCB/LCSC catalog for JLCPCB PCBA ("Basic" parts
 | MCU | Raspberry Pi `RP2350B` | C42415655 | Ext | `tsc_msx:RP2350B_QFN-80_10x10mm_P0.4mm_EP3.4mm` | RP2350 Datasheet Fig. 150 (0.78×0.22 lands, EP 3.40, 2×2 paste, 5 GND vias) |
 | Flash | Winbond `W25Q128JVSIQ` | C97521 | Basic | `Package_SO:SOIC-8_5.3x5.3mm_P1.27mm` | Matches datasheet §10.1 (E1 5.23, H 7.90, L 0.65) |
 | Crystal | Abracon `ABM8-272-T3` 12 MHz | C20625731 | Ext | `tsc_msx:Crystal_Abracon_ABM8_3.2x2.5mm` | Abracon drawing 456603 (1.4×1.1 lands, 1.6 pitch) |
-| Core inductor | Abracon `AOTA-B201610S3R3-101-T` | C42411119 | Ext | `tsc_msx:L_Abracon_AOTA-B201610_2.0x1.6mm` | Datasheet p.4 land pattern; pad 1 = polarity dot |
+| Core inductor | Fenghua `PIM201610-3R3MTS00` 3.3 µH | C5137211 | Ext | `tsc_msx:L_2.0x1.6mm_Molded_VREG` | Common land with the RP2350 reference part Abracon `AOTA-B201610S3R3-101-T` (C42411119, out of stock at LCSC/JLCPCB as of 2026-12). The Fenghua part has no polarity mark, so check the `1V1` ripple on prototypes |
 | Addr/ctrl buffers ×3 | Nexperia `74LVC245APW,118` | C6082 | Ext | `Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm` | SOT360-1 |
 | Data bus switch | TI `SN74CB3T3245PWR` | C15298 | Ext | `Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm` | TI PW |
 | `/WAIT` driver | TI `SN74LVC1G07DBVR` | C7829 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV |

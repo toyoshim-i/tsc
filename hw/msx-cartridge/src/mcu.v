@@ -1,5 +1,5 @@
 // RP2350B core: minimal design from 'Hardware design with RP2350'.
-// 12 MHz ABM8 crystal with 1 kOhm on XOUT, core SMPS with the AOTA inductor
+// 12 MHz ABM8 crystal with 1 kOhm on XOUT, core SMPS with a 3.3 uH inductor
 // (dot on VREG_LX), W25Q128 QSPI flash, BOOTSEL switch, SWD, RUN pull-up.
 // G[29:0] are GPIO 0..29 (MSX bus); PWM_L/R/M are GPIO 32/33/34.
 module mcu (
@@ -309,10 +309,10 @@ module mcu (
         .QSPI_SS(QSPI_SS),
         .GND(GND)
     );
-    // Core SMPS: inductor dot on VREG_LX, 4.7 uF output cap, VREG_FB senses V1_1
-    AOTA_3U3 L_VREG (
-        .DOT(VREG_LX),
-        .END(V1_1)
+    // Core SMPS: inductor pad 1 (dot, if marked) on VREG_LX, 4.7 uF output cap, VREG_FB senses V1_1
+    L2016_3U3 L_VREG (
+        .LX(VREG_LX),
+        .OUT(V1_1)
     );
     C0603_4U7 C_V1_1 (
         .A(V1_1),

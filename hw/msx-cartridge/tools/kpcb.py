@@ -11,6 +11,25 @@ def rot(x, y, deg):
     return x * math.cos(a) + y * math.sin(a), -x * math.sin(a) + y * math.cos(a)
 
 
+def pad_size(p):
+    """Width and height; a custom pad is its box about the anchor."""
+    size = find(p, "size")
+    w, h = float(size[1]), float(size[2])
+    for g in find(p, "primitives")[1:] if str(p[3]) == "custom" else []:
+        if g[0] == "gr_circle":
+            c, e = find(g, "center"), find(g, "end")
+            cx, cy = float(c[1]), float(c[2])
+            r = math.hypot(float(e[1]) - cx, float(e[2]) - cy)
+            pts = [(abs(cx) + r, abs(cy) + r)]
+        elif g[0] == "gr_poly":
+            pts = [(abs(float(q[1])), abs(float(q[2]))) for q in find(g, "pts")[1:]]
+        else:
+            raise ValueError(f"custom pad primitive {g[0]}")
+        w = max([w] + [2 * x for x, _ in pts])
+        h = max([h] + [2 * y for _, y in pts])
+    return w, h
+
+
 def footprints(board):
     for fp in find_all(board, "footprint"):
         at = find(fp, "at")
@@ -21,11 +40,11 @@ def footprints(board):
         for p in find_all(fp, "pad"):
             pat = find(p, "at")
             px, py = rot(float(pat[1]), float(pat[2]), fr)
-            size = find(p, "size")
+            w, h = pad_size(p)
             pa = float(pat[3]) if len(pat) > 3 else 0.0
             net = find(p, "net")
             layers = [str(x) for x in find(p, "layers")[1:]]
-            pads.append(dict(num=str(p[1]), x=fx + px, y=fy + py, w=float(size[1]), h=float(size[2]),
+            pads.append(dict(num=str(p[1]), x=fx + px, y=fy + py, w=w, h=h,
                              a=pa, net=str(net[-1]) if net else None, layers=layers, shape=str(p[3])))
         crt = []
         for g in fp:
