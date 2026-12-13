@@ -68,7 +68,7 @@ The percentage is the slowest `chip_render_block` call in a 2-second run, as a s
 | F0 | Bypass (mode 0) | best path | reference | measured |
 | F1 | LP (mode 1) | patch FMODE = 1 | all voices LP | fits alone 68 % (F1) |
 | F2 | BP (mode 2) | FMODE = 2 | all voices BP | fits alone 69 % (F2) |
-| F3 | HP/Notch/other (modes 3, 4, 5..255): extra `mul_shr28` + select | FMODE ≥ 3 | all voices HP | fits alone 71 % (F3) |
+| F3 | HP/Notch/other (modes 3, 4, 5..255): extra `mul_shr28` + select | FMODE ≥ 3 | all voices HP | fits alone 69 % (F3) |
 
 ## 3. Mix (`render_voice_mix`, Pass 3)
 
@@ -167,11 +167,11 @@ These are in `docs/chip-spec.md` but not implemented in `synth-aun/core.aun`. Th
 
 The "After osc rewrite" columns are the same scenarios after the oscillator rewrite (divide-free loop wrap, OSC_W for periods up to 64, contiguous runs between seams, dedicated FM kernels). E rows were not re-run.
 
-The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc_fm_r16` / `osc_fm_r8` (O14 had regressed to 82 %), EG and portamento ramps without a per-block divide (quotient and remainder carried from one divide at stage entry; the 64-bit software divide of long ramps is gone too), and `div_u64_u32` / `svf_a1_q28` on two hardware divides (Knuth D in base 2^16) instead of a bit-serial loop. Rows marked — were not re-run.
+The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc_fm_r16` / `osc_fm_r8` (O14 had regressed to 82 %), EG and portamento ramps without a per-block divide (quotient and remainder carried from one divide at stage entry; the 64-bit software divide of long ramps is gone too), and `div_u64_u32` / `svf_a1_q28` on two hardware divides (Knuth D in base 2^16) instead of a bit-serial loop. Key-on copies the 65-byte patch with u32 indices (16-bit wrapping indices cost a zero-extend per byte), and the SVF runs one loop per output mode (3, 4, other). Rows marked — were not re-run.
 
 | Scenario | What it forces (16 voices) | Max block µs | % of block | Mean app render µs | After osc rewrite: max µs | % | Round 3: max µs | % |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| O1 | best path: 16-bit long loop, steady | 357.4 | 49 % | 2867 | 353.1 | 49 % | 353.6 | 49 % |
+| O1 | best path: 16-bit long loop, steady | 357.4 | 49 % | 2867 | 353.1 | 49 % | 354.7 | 49 % |
 | O2 | 16-bit 16-sample loop: block crosses loop end | 820.2 | 113 % | 6039 | 431.3 | 59 % | — | — |
 | O2b | 8-bit 16-sample loop: block crosses loop end | 860.4 | 119 % | 6323 | 432.3 | 60 % | — | — |
 | O3 | 8-bit long loop | 590.7 | 81 % | 4752 | 384.0 | 53 % | — | — |
@@ -179,7 +179,7 @@ The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc
 | O4b | 8-bit 1-sample loop | 1633.4 | 225 % | 13062 | 419.5 | 58 % | — | — |
 | O5 | 16-bit 2-sample ping-pong | 1633.1 | 225 % | 13055 | 422.8 | 58 % | — | — |
 | O5b | 8-bit 2-sample ping-pong | 1686.7 | 232 % | 13514 | 423.5 | 58 % | — | — |
-| O6 | lead-in: key-on every block, 16-bit, loop starts at 3000 | 1423.0 | 196 % | 11462 | 689.2 | 95 % | 690.8 | 95 % |
+| O6 | lead-in: key-on every block, 16-bit, loop starts at 3000 | 1423.0 | 196 % | 11462 | 689.2 | 95 % | 671.6 | 93 % |
 | O10 | 1-sample loop at max rate and max pitch: multi-period modulo | 1589.6 | 219 % | 12741 | 418.5 | 58 % | — | — |
 | O12 | one-shot ended, volume EG held: ended voices | 327.0 | 45 % | 2607 | 260.9 | 36 % | — | — |
 | O13 | noise at max pitch | 445.4 | 61 % | 3566 | 321.5 | 44 % | — | — |
@@ -191,14 +191,14 @@ The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc
 | O15b | FM chain 0->15, carriers 2-sample ping-pong 8-bit | 1475.7 | 203 % | 11469 | 793.4 | 109 % | 611.2 | 84 % |
 | F1 | filter mode 1 | 496.8 | 68 % | 4007 | 493.7 | 68 % | — | — |
 | F2 | filter mode 2 | 500.0 | 69 % | 4034 | — | — | — | — |
-| F3 | filter mode 3 | 550.8 | 76 % | 4412 | 541.8 | 75 % | 518.4 | 71 % |
+| F3 | filter mode 3 | 550.8 | 76 % | 4412 | 541.8 | 75 % | 499.3 | 69 % |
 | F4 | filter mode 4 | 550.8 | 76 % | 4412 | — | — | — | — |
 | C12 | filter HP at max cutoff and resonance (svf_a1_q28 long path) | 548.2 | 76 % | 4389 | 539.0 | 74 % | — | — |
 | M2 | steady with send | 371.6 | 51 % | 2990 | 367.1 | 51 % | — | — |
 | M4 | LFO on amp and pan slot: ramps every block, with send | 450.5 | 62 % | 3608 | 446.0 | 61 % | — | — |
 | C1 | portamento, longest glide over full range | 365.5 | 50 % | 2938 | 361.0 | 50 % | — | — |
 | C2 | 3 EGs long ramps, full swing, all to pitch/cutoff | 564.0 | 78 % | 4506 | 559.8 | 77 % | 527.5 | 73 % |
-| C3 | key-on every block, EG chains, all slots | 1926.2 | 265 % | 15518 | 1132.2 | 156 % | 1117.6 | 154 % |
+| C3 | key-on every block, EG chains, all slots | 1926.2 | 265 % | 15518 | 1132.2 | 156 % | 1092.2 | 150 % |
 | C6 | 8 slots on LFO amplitude (slot_scale_32767 x8), LFO S&H fast on all targets | 698.2 | 96 % | 4928 | 693.5 | 96 % | 661.5 | 91 % |
 | C7.0 | LFO wf 0 fast on pitch/amp/cutoff | 594.1 | 82 % | 4741 | 590.5 | 81 % | — | — |
 | C7.1 | LFO wf 1 fast on pitch/amp/cutoff | 595.2 | 82 % | 4742 | — | — | — | — |
@@ -213,12 +213,12 @@ The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc
 | E4 | 1024 key-offs per block | 979.5 | 135 % | 15167 | — | — | — | — |
 | E5 | 1024 SFX triggers per block (overwrite, all voices) | 4681.3 | 645 % | 41268 | — | — | — | — |
 | E6 | 1020 DATA bytes per block into PCM | 875.8 | 121 % | 10832 | — | — | — | — |
-| C4 | key-on + key-off in the same block, every block, EG chains | 977.4 | 135 % | 8074 | 769.6 | 106 % | 761.3 | 105 % |
+| C4 | key-on + key-off in the same block, every block, EG chains | 977.4 | 135 % | 8074 | 769.6 | 106 % | 746.8 | 103 % |
 | C5 | 8 slots to pitch/cutoff/LFO rate (divides), long EGs | 629.9 | 87 % | 4561 | 581.2 | 80 % | 543.6 | 75 % |
 | O11 | one-shot 16-bit ending every block (key-on each block, no EG) | 540.2 | 74 % | 4431 | 547.1 | 75 % | — | — |
 | O16 | 16-bit long loop at max pitch (max_adv large) | 593.7 | 82 % | 2879 | 423.6 | 58 % | — | — |
 | O16b | 8-bit long loop at max pitch | 627.8 | 87 % | 4752 | 439.1 | 61 % | — | — |
-| X1 | combined: FM chain, 8-bit 2-sample ping-pong, HP max reso, LFO S&H, 8 slots, send | 1670.9 | 230 % | 12685 | 1105.8 | 152 % | 885.2 | 122 % |
+| X1 | combined: FM chain, 8-bit 2-sample ping-pong, HP max reso, LFO S&H, 8 slots, send | 1670.9 | 230 % | 12685 | 1105.8 | 152 % | 869.8 | 120 % |
 
 ### Realistic event scenarios (P1–P6)
 

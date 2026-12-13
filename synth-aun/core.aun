@@ -647,11 +647,12 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
 fn trigger_key_on_single(v: u8 in 0..=15) {
     V_IS_SFX[v] = false;
     V_ENDED[v] = false;
-    let pidx: u16 = (V_PATCH_IDX[v] as u16) *% 65u16;
-    let dst: u16 = (v as u16) << 7u16;
-    for k in 0u16..65u16 {
-        V_PBUF[dst +% k] = PATCH_TABLE[pidx +% k];
+    let pidx: u32 = (V_PATCH_IDX[v] as u32) *% 65u32;
+    let dst32: u32 = (v as u32) << 7u32;
+    for k in 0u32..65u32 {
+        V_PBUF[dst32 +% k] = PATCH_TABLE[pidx +% k];
     }
+    let dst: u16 = (v as u16) << 7u16;
 
     let snum: u8 = V_PBUF[dst];
     if snum == 255u8 {
@@ -1395,17 +1396,41 @@ fn render_voice_svf(
             VOICE_OSC[n] = sat16(v1 >> 8i32);
         }
     } else {
+        // One loop per mode: the output select is loop-invariant.
         let svf_k: i32 = V_SVF_K[v];
-        for n in 0u32..len {
-            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
-            let v3: i32 = x -% ic2;
-            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
-            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
-            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
-            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
-            let kv: i32 = mul_shr28_i32(svf_k, v1);
-            let sel: i32 = if fmode == 3u8 { x -% kv -% v2 } else if fmode == 4u8 { x -% kv } else { x };
-            VOICE_OSC[n] = sat16(sel >> 8i32);
+        if fmode == 3u8 {
+            for n in 0u32..len {
+                let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                let kv: i32 = mul_shr28_i32(svf_k, v1);
+                VOICE_OSC[n] = sat16((x -% kv -% v2) >> 8i32);
+            }
+        } else if fmode == 4u8 {
+            for n in 0u32..len {
+                let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                let kv: i32 = mul_shr28_i32(svf_k, v1);
+                VOICE_OSC[n] = sat16((x -% kv) >> 8i32);
+            }
+        } else {
+            // Modes 5..=255 run the filter state but pass the input through.
+            for n in 0u32..len {
+                let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                VOICE_OSC[n] = sat16(x >> 8i32);
+            }
         }
     }
 
