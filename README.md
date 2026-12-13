@@ -168,7 +168,7 @@ cargo test -p tsc-synth -p tsc-vst
 cargo test --release -p tsc-synth-aun
 ```
 
-The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's pi32v2 interpreter. On macOS Apple Silicon they also run the AArch64 core natively. The FM-1 core is compiled with its sample rate constants and tables switched to 48 kHz so that it can match the reference; the 44.1 kHz tables and FM-1 hardware behavior are not covered. CI runs all three targets.
+The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's pi32v2 interpreter. On macOS Apple Silicon they also run the AArch64 core natively. The FM-1 core is compiled with its sample rate constants and tables switched to 48 kHz so that it can match the reference; FM-1 hardware behavior is not covered. A separate test checks the 44.1 kHz variant in real time instead: the 48 kHz output, converted to 44.1 kHz, must match it, and reverb times and the noise clock must be the same. CI runs all of these.
 
 ---
 

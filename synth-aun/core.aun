@@ -23,6 +23,12 @@ const REV_PD_PER_MS: u16 = 24u16;
 // ---------------------------------------------------------------------------
 // Chip SRAM Buffers (256 KB user PCM + 15,008 B hidden built-in ROM waveforms 240..=254)
 // ---------------------------------------------------------------------------
+// Reverb line modulation rates (0.5 Hz and 0.7 Hz) per reverb tick (fs / 2).
+#[cfg(arch = "pi32v2")]
+const REV_PSI_INC: [u32; 2] = [97391u32, 136348u32];
+#[cfg(not(arch = "pi32v2"))]
+const REV_PSI_INC: [u32; 2] = [89478u32, 125270u32];
+
 static mut PCM: [u8; 277152];
 
 static mut SAMPLE_TABLE: [u8; 4096];
@@ -164,11 +170,18 @@ static mut REV_L_W: [u16; 8];
 
 const REV_AP_OFF: [u16; 4] = [0u16, 115u16, 202u16, 509u16];
 const REV_AP_CAP: [u16; 4] = [115u16, 87u16, 307u16, 224u16];
+// Reverb delays in reverb ticks (fs / 2): the same times at 44.1 kHz as at 48 kHz.
+#[cfg(arch = "pi32v2")]
+const REV_AP_M: [u16; 4] = [105u16, 79u16, 281u16, 205u16];
+#[cfg(not(arch = "pi32v2"))]
 const REV_AP_M: [u16; 4] = [114u16, 86u16, 306u16, 223u16];
 const REV_AP_G: [i32; 4] = [24576i32, 24576i32, 20480i32, 20480i32];
 
 const REV_L_OFF: [u16; 8] = [0u16, 617u16, 1310u16, 2109u16, 3030u16, 4109u16, 5312u16, 6675u16];
 const REV_L_CAP: [u16; 8] = [617u16, 693u16, 799u16, 921u16, 1079u16, 1203u16, 1363u16, 1501u16];
+#[cfg(arch = "pi32v2")]
+const REV_FDN_N: [u16; 8] = [552u16, 635u16, 732u16, 844u16, 977u16, 1103u16, 1250u16, 1377u16];
+#[cfg(not(arch = "pi32v2"))]
 const REV_FDN_N: [u16; 8] = [601u16, 691u16, 797u16, 919u16, 1063u16, 1201u16, 1361u16, 1499u16];
 
 static mut REV_LP: [i32; 8];
@@ -373,7 +386,7 @@ pub fn chip_reset() {
         V_PEND_ON[v] = false;
         V_PEND_OFF[v] = false;
         V_IS_NOISE[v] = false;
-        V_BASE_INC[v] = 1048576u32;
+        V_BASE_INC[v] = div_q20_u32(48000u32, SYNTH_FS);
         V_VOL_EG_MASK[v] = 0u8;
         V_IS_SFX[v] = false;
         V_SFX_VOL[v] = 0u8;
@@ -631,7 +644,7 @@ fn trigger_key_on_single(v: u8 in 0..=15) {
     let snum: u8 = V_PBUF[dst];
     if snum == 255u8 {
         V_IS_NOISE[v] = true;
-        V_BASE_INC[v] = 1048576u32;
+        V_BASE_INC[v] = div_q20_u32(48000u32, SYNTH_FS);
         V_POS_HI[v] = 0u32;
         V_POS_LO[v] = 0u32;
         V_ACTIVE[v] = true;
@@ -1674,10 +1687,10 @@ fn reverb_process_24k(bus_s0: i32, bus_s1: i32, rev_w: i32) {
     for j in 0u8..8u8 {
         let oj: i32 = if j == 0u8 || j == 4u8 {
             let psi: u32 = if j == 0u8 {
-                REV_PSI0 = REV_PSI0 +% 89478u32;
+                REV_PSI0 = REV_PSI0 +% REV_PSI_INC[0u8];
                 REV_PSI0
             } else {
-                REV_PSI4 = REV_PSI4 +% 125270u32;
+                REV_PSI4 = REV_PSI4 +% REV_PSI_INC[1u8];
                 REV_PSI4
             };
             let mod_q8: i32 = ((SINT[(psi >> 24u32) as u8] as i32) *% 8i32) >> 7i32;
