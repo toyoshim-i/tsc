@@ -49,14 +49,14 @@ pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
-// Floor division for b > 0. Branch-free (q + (r >> 31)), as JieLi's clang emits it: the
-// predicated `ifs` form Aun produced for the `if r < 0` select never fired on FM-1 hardware.
-// TODO(toyoshim-i/aun#528): do not rewrite this as `if r < 0 { q - 1 } else { q }` until the
-// root cause is fixed; every note above A4 lost its pitch on FM-1.
 pub fn floor_div_i32(a: i32, b: i32) -> i32 {
     let q: i32 = a / b;
-    let r: i32 = a -% q *% b;
-    q +% (r >> 31i32)
+    let r: i32 = a - q *% b;
+    if r < 0i32 {
+        q -% 1i32
+    } else {
+        q
+    }
 }
 
 pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
@@ -81,10 +81,6 @@ pub fn mul_shr15_i32(a: i32, b: i32) -> i32 {
     (fa * fb).raw()
 }
 
-// TODO(toyoshim-i/aun#529): on pi32v2 the fixed-point `*` below lowers to an inline 64-bit
-// multiply (`r1_r0 = rA * rB`), which the AC79 erratum (fm1-base bsp/docs/CPU.md) can corrupt
-// when a load is nearby. Aun only inserts a nop today; recheck FM-1 output once it schedules
-// these away from loads.
 pub fn mul_shr16_i32(a: i32, b: i32) -> i32 {
     let fa: Q16 = Q16::from_raw(a);
     let fb: Q16 = Q16::from_raw(b);

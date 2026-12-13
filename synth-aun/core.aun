@@ -226,13 +226,10 @@ fn pcm_read_sample(is_16bit: bool, idx: i32) -> i32 {
 
 #[cold]
 fn builtin_sine_1024(i: u32) -> i16 {
-    // TODO(toyoshim-i/aun#530): keep the wrap as a u32 mask. On pi32v2 `SINT[idx +% 1u8]` loses the
-    // u8 wrap and reads SINT[256], which put a wrong sample into the built-in sine waveforms.
-    let idx: u32 = (i >> 2u32) & 255u32;
-    let next: u32 = ((i >> 2u32) +% 1u32) & 255u32;
+    let idx: u8 = ((i >> 2u32) & 255u32) as u8;
     let frac: i32 = (i & 3u32) as i32;
     let s0: i32 = SINT[idx] as i32;
-    let s1: i32 = SINT[next] as i32;
+    let s1: i32 = SINT[idx +% 1u8] as i32;
     (s0 +% (((s1 -% s0) *% frac) >> 2i32)) as i16
 }
 
