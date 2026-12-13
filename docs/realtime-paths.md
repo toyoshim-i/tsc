@@ -44,40 +44,40 @@ The percentage is the slowest `chip_render_block` call in a 2-second run, as a s
 
 | ID | Path | Trigger | How to force (16 voices) | Status |
 | --- | --- | --- | --- | --- |
-| O1 | 16-bit fast block `render_osc_16bit_fast` | best path | reference | fits alone 49 % (O1) |
-| O2 | Per-sample loop, inner fast taps, 16-bit | block touches `block_lo`/`block_hi` (loop crossing, loop end, sample end, lead-in boundary) | short 16-bit loop (≤ 32 + max_adv samples) so every block crosses | **over** 119 % (O2b) |
-| O3 | Per-sample loop, inner fast taps, 8-bit | any 8-bit sample (never takes O1) | 8-bit looped sample, long loop | **over** 119 % (O2b) |
-| O4 | `fetch_sample` × 4 taps, forward loop: `rem_euclid_i32` × 4 (divide) | taps outside `(fast_lo, fast_hi)` | loop length 1–3 samples, so every tap wraps | **over** 225 % (O4b) |
-| O5 | `fetch_sample` × 4 taps, ping-pong: `rem_euclid_i32(·, 2l)` × 4 | ping-pong loop, taps outside the fast range | 8-bit/16-bit ping-pong loop of 1–3 samples | **over** 232 % (O5b) |
-| O6 | `fetch_sample` lead-in (`pos_int < ls && j < ls`) | looped sample with start < loop start, block before the loop | loop start far from start, voice keyed on each block | re-measure at a realistic key-on rate (196 % with a key-on every block) |
+| O1 | 16-bit fast block `render_osc_16bit_fast` | best path | reference | fits alone 47 % (O1) |
+| O2 | Per-sample loop, inner fast taps, 16-bit | block touches `block_lo`/`block_hi` (loop crossing, loop end, sample end, lead-in boundary) | short 16-bit loop (≤ 32 + max_adv samples) so every block crosses | fits alone 57 % (O2b) |
+| O3 | Per-sample loop, inner fast taps, 8-bit | any 8-bit sample (never takes O1) | 8-bit looped sample, long loop | fits alone 57 % (O2b) |
+| O4 | `fetch_sample` × 4 taps, forward loop: `rem_euclid_i32` × 4 (divide) | taps outside `(fast_lo, fast_hi)` | loop length 1–3 samples, so every tap wraps | fits alone 55 % (O4b) |
+| O5 | `fetch_sample` × 4 taps, ping-pong: `rem_euclid_i32(·, 2l)` × 4 | ping-pong loop, taps outside the fast range | 8-bit/16-bit ping-pong loop of 1–3 samples | fits alone 57 % (O5b) |
+| O6 | `fetch_sample` lead-in (`pos_int < ls && j < ls`) | looped sample with start < loop start, block before the loop | loop start far from start, voice keyed on each block | re-measure at a realistic key-on rate (86 % with a key-on every block) |
 | O7 | `fetch_sample` one-shot, `fm_zero` | one-shot near start or end | one-shot sample near end | open |
-| O8 | `fetch_sample` one-shot with FM: `rem_euclid_i32` × 4 | FM carrier on a one-shot sample, taps outside range | FM pairs, carrier one-shot, high mod level | fits alone 56 % (O14d) |
-| O9 | Phase advance loop wrap, one period (`hi1 -= loop_period`) | per sample past loop end | short loop at high pitch | **over** 119 % (O2b) |
-| O10 | Phase advance multi-period wrap (`%` loop_period, divide) | step > one loop period | 1-sample loop at max pitch (inc up to 2^10 samples/step) | **over** 219 % (O10) |
-| O11 | One-shot end (`ended`, `V_ACTIVE` cleared, EG-held voice keeps running with 0) | `hi1 >= le` | short one-shot with EG on volume | fits alone 74 % (O11) |
-| O12 | Ended voice still runs per-sample loop (32 × `ended` branch) + SVF + mix | one-shot ended but volume EG not idle | as O11, long release | fits alone 45 % (O12) |
-| O13 | Noise: per-sample phase + `next_noise` on each integer step | sample 255 | 16 noise voices at max pitch (one xorshift per sample) | fits alone 61 % (O13) |
-| O14 | FM carrier: per-sample loop, FM offset add, taps can leave the fast range | `V_LINK` bit 0 | 8 FM pairs, max mod level, so taps jump around | fits alone 68 % (O14; O14b/c 63 %) |
-| O15 | FM chain: modulator also FM carrier (LINK on consecutive voices) | LINK chain of up to 16 voices | voices 1..15 all LINK=1 | fits alone 85 % (O15; O15b 84 %) |
-| O16 | Max pitch: `max_adv` large → O1 fails, O2..O4 each sample | high pitch + bend + LFO + EG slot 2 | pitch 32767 with an 8-bit sample | fits alone 87 % (O16b) |
+| O8 | `fetch_sample` one-shot with FM: `rem_euclid_i32` × 4 | FM carrier on a one-shot sample, taps outside range | FM pairs, carrier one-shot, high mod level | fits alone 41 % (O14d) |
+| O9 | Phase advance loop wrap, one period (`hi1 -= loop_period`) | per sample past loop end | short loop at high pitch | fits alone 57 % (O2b) |
+| O10 | Phase advance multi-period wrap (`%` loop_period, divide) | step > one loop period | 1-sample loop at max pitch (inc up to 2^10 samples/step) | fits alone 55 % (O10) |
+| O11 | One-shot end (`ended`, `V_ACTIVE` cleared, EG-held voice keeps running with 0) | `hi1 >= le` | short one-shot with EG on volume | fits alone 67 % (O11) |
+| O12 | Ended voice still runs per-sample loop (32 × `ended` branch) + SVF + mix | one-shot ended but volume EG not idle | as O11, long release | fits alone 34 % (O12) |
+| O13 | Noise: per-sample phase + `next_noise` on each integer step | sample 255 | 16 noise voices at max pitch (one xorshift per sample) | fits alone 43 % (O13) |
+| O14 | FM carrier: per-sample loop, FM offset add, taps can leave the fast range | `V_LINK` bit 0 | 8 FM pairs, max mod level, so taps jump around | fits alone 57 % (O14; O14b/c 59 %) |
+| O15 | FM chain: modulator also FM carrier (LINK on consecutive voices) | LINK chain of up to 16 voices | voices 1..15 all LINK=1 | fits alone 66 % (O15; O15b 66 %) |
+| O16 | Max pitch: `max_adv` large → O1 fails, O2..O4 each sample | high pitch + bend + LFO + EG slot 2 | pitch 32767 with an 8-bit sample | fits alone 56 % (O16b) |
 
 ## 2. Filter (`render_voice_svf`, Pass 2)
 
 | ID | Path | Trigger | How to force | Status |
 | --- | --- | --- | --- | --- |
 | F0 | Bypass (mode 0) | best path | reference | measured |
-| F1 | LP (mode 1) | patch FMODE = 1 | all voices LP | fits alone 68 % (F1) |
-| F2 | BP (mode 2) | FMODE = 2 | all voices BP | fits alone 69 % (F2) |
-| F3 | HP/Notch/other (modes 3, 4, 5..255): extra `mul_shr28` + select | FMODE ≥ 3 | all voices HP | fits alone 69 % (F3) |
+| F1 | LP (mode 1) | patch FMODE = 1 | all voices LP | fits alone 63 % (F1) |
+| F2 | BP (mode 2) | FMODE = 2 | all voices BP | fits alone 63 % (F2) |
+| F3 | HP/Notch/other (modes 3, 4, 5..255): extra `mul_shr28` + select | FMODE ≥ 3 | all voices HP | fits alone 65 % (F3) |
 
 ## 3. Mix (`render_voice_mix`, Pass 3)
 
 | ID | Path | Trigger | How to force | Status |
 | --- | --- | --- | --- | --- |
 | M1 | Steady, no send | best path | reference | measured |
-| M2 | Steady, with send (4th bus) | send > 0 | all voices send 127 | fits alone 51 % (M2) |
+| M2 | Steady, with send (4th bus) | send > 0 | all voices send 127 | fits alone 49 % (M2) |
 | M3 | Steady modulator (PREV_Y only) | voice modulates the next | FM pairs | open |
-| M4 | Ramp, carrier (4 gain ramps per sample) | any gain change (volume, pan, EG, LFO amp, send) | LFO on amplitude on all voices: ramps every block | fits alone 62 % (M4) |
+| M4 | Ramp, carrier (4 gain ramps per sample) | any gain change (volume, pan, EG, LFO amp, send) | LFO on amplitude on all voices: ramps every block | fits alone 56 % (M4) |
 | M5 | Ramp, modulator | gain change on a modulator | FM pairs with mod EG | open |
 | M6 | Short block (`active_len < 32`) + PREV_Y zero fill | voice ends inside block | one-shot end | open |
 
@@ -85,19 +85,19 @@ The percentage is the slowest `chip_render_block` call in a 2-second run, as a s
 
 | ID | Path | Trigger | How to force | Status |
 | --- | --- | --- | --- | --- |
-| C1 | Portamento step: `mul_div_i32` (64-bit `div_u64_u32` loop when the product overflows 32 bits) | pitch change with PT > 0 | all voices gliding over the max interval with the longest time | fits alone 50 % (C1) |
-| C2 | EG advance: ramp step × 3 EGs (divide-free since round 3; one divide per stage entry) | EG in HOLD..RELEASE | 3 EGs all in long ramps with max level swing | fits alone 73 % (C2) |
-| C3 | EG transition: `eg_enter` chains, up to 5 stages in one call (zero times) with `eg_ks_time` divide each | stage end, key-on, key-off | key-on with all times 0 except release; key-on+off in the same block | re-measure at a realistic key-on rate (265 % with a key-on every block) |
-| C4 | Key-on and key-off in the same block (2 `eg_enter` per EG) | `V_PEND_ON && V_PEND_OFF` | note-on + note-off in one app render | re-measure as P2 (135 % with key-on + key-off every block) |
-| C5 | Slots: 8 slots, each with a divide (`/16129`, `/32512`, `/129032`) | patch slots used | all 8 slots to dst 2/3/7 | fits alone 75 % (C5) |
-| C6 | Slot dst 8: `slot_scale_32767` (2 divides) × 8 | dst 8 | all 8 slots dst 8 | fits alone 91 % (C6) |
-| C7 | LFO on, waveform 0–4 | any LFO depth > 0 | all voices LFO on all three targets | fits alone 82 % (C7.3) |
-| C8 | LFO S&H noise (`next_noise` on wrap) + key-sync reset | waveform 5 | as C7 with wf 5, fast rate | fits alone 96 % (C6) |
-| C9 | LFO with `has_s8` (amp multiply) | slot dst 8 | C6 + C7 | fits alone 96 % (C6) |
+| C1 | Portamento step: `mul_div_i32` (64-bit `div_u64_u32` loop when the product overflows 32 bits) | pitch change with PT > 0 | all voices gliding over the max interval with the longest time | fits alone 47 % (C1) |
+| C2 | EG advance: ramp step × 3 EGs (divide-free since round 3; one divide per stage entry) | EG in HOLD..RELEASE | 3 EGs all in long ramps with max level swing | fits alone 69 % (C2) |
+| C3 | EG transition: `eg_enter` chains, up to 5 stages in one call (zero times) with `eg_ks_time` divide each | stage end, key-on, key-off | key-on with all times 0 except release; key-on+off in the same block | re-measure at a realistic key-on rate (129 % with a key-on every block) |
+| C4 | Key-on and key-off in the same block (2 `eg_enter` per EG) | `V_PEND_ON && V_PEND_OFF` | note-on + note-off in one app render | re-measure as P2 (97 % with key-on + key-off every block) |
+| C5 | Slots: 8 slots, each with a divide (`/16129`, `/32512`, `/129032`) | patch slots used | all 8 slots to dst 2/3/7 | fits alone 71 % (C5) |
+| C6 | Slot dst 8: `slot_scale_32767` (2 divides) × 8 | dst 8 | all 8 slots dst 8 | fits alone 82 % (C6) |
+| C7 | LFO on, waveform 0–4 | any LFO depth > 0 | all voices LFO on all three targets | fits alone 73 % (C7.3) |
+| C8 | LFO S&H noise (`next_noise` on wrap) + key-sync reset | waveform 5 | as C7 with wf 5, fast rate | fits alone 82 % (C6) |
+| C9 | LFO with `has_s8` (amp multiply) | slot dst 8 | C6 + C7 | fits alone 82 % (C6) |
 | C10 | Increment: `floor_div_i32` + `mul_shr30` + `mul_shr_sat_u32` | always | reference | measured |
-| C11 | SVF coefficients: `svf_a1_q28` short divide | filter on | F1..F3 at low cutoff | fits alone 68 % (F1) |
-| C12 | SVF coefficients: `svf_a1_q28` 25-iteration path (d ≥ 2^32) | filter on, high cutoff + high resonance | max cutoff, max K | fits alone 76 % (C12) |
-| C13 | Gains: send gain path (EXPG + `mul_shr16`) | send > 0 | as M2 | fits alone 51 % (M2) |
+| C11 | SVF coefficients: `svf_a1_q28` short divide | filter on | F1..F3 at low cutoff | fits alone 63 % (F1) |
+| C12 | SVF coefficients: `svf_a1_q28` 25-iteration path (d ≥ 2^32) | filter on, high cutoff + high resonance | max cutoff, max K | fits alone 65 % (C12) |
+| C13 | Gains: send gain path (EXPG + `mul_shr16`) | send > 0 | as M2 | fits alone 49 % (M2) |
 | C14 | Voice release check, early return | vol EG all idle | — (faster) | — |
 
 ## 5. Events (`apply_event`, block start, and `chip_write_reg` queue)
@@ -106,12 +106,12 @@ All register writes are queued in `chip_write_reg` and applied at the start of t
 
 | ID | Path | Trigger | Cost driver | Status |
 | --- | --- | --- | --- | --- |
-| E1 | Plain register write (voice field, master, reverb) | any write | per-event dispatch | **over** 160 % (E1) |
-| E2 | Key-on: 65-byte patch copy + `load_sample_to_voice` (`div_q20_u32`) + 8-slot mask scan | KEY bit 7 | per key-on | **over** 1192 % (E2b) |
-| E3 | Key-on of a LINK chain: `trigger_key_on_single` for every linked voice below | KEY on a LINK carrier | chain length up to 16 | **over** 13024 % (E3) |
-| E4 | Key-off | KEY bit 7 = 0 | small | **over** 135 % (E4) |
-| E5 | `trigger_sfx`: group scan + round robin + `load_sample_to_voice` | write to $034 | per SFX | **over** 645 % (E5) |
-| E6 | DATA port byte (`write_data_port_byte`) | $054 | per byte; PCM uploads are up to 256 KB | **over** 121 % (E6) |
+| E1 | Plain register write (voice field, master, reverb) | any write | per-event dispatch | **over** 156 % (E1) |
+| E2 | Key-on: 65-byte patch copy + `load_sample_to_voice` (`div_q20_u32`) + 8-slot mask scan | KEY bit 7 | per key-on | **over** 869 % (E2b) |
+| E3 | Key-on of a LINK chain: `trigger_key_on_single` for every linked voice below | KEY on a LINK carrier | chain length up to 16 | **over** 10096 % (E3) |
+| E4 | Key-off | KEY bit 7 = 0 | small | **over** 133 % (E4) |
+| E5 | `trigger_sfx`: group scan + round robin + `load_sample_to_voice` | write to $034 | per SFX | **over** 589 % (E5) |
+| E6 | DATA port byte (`write_data_port_byte`) | $054 | per byte; PCM uploads are up to 256 KB | **over** 116 % (E6) |
 | E7 | Queue full: `chip_write_reg` applies up to 1024 events in the caller | > 1024 writes between two blocks | on FM-1 the caller holds `plat_lock`, so the audio interrupt waits | open |
 | E8 | Worst realistic event load per interrupt | P1–P6 below | Σ of the above | open |
 
@@ -169,56 +169,58 @@ The "After osc rewrite" columns are the same scenarios after the oscillator rewr
 
 The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc_fm_r16` / `osc_fm_r8` (O14 had regressed to 82 %), EG and portamento ramps without a per-block divide (quotient and remainder carried from one divide at stage entry; the 64-bit software divide of long ramps is gone too), and `div_u64_u32` / `svf_a1_q28` on two hardware divides (Knuth D in base 2^16) instead of a bit-serial loop. Key-on copies the 65-byte patch with u32 indices (16-bit wrapping indices cost a zero-extend per byte), and the SVF runs one loop per output mode (3, 4, other). Rows marked — were not re-run.
 
-| Scenario | What it forces (16 voices) | Max block µs | % of block | Mean app render µs | After osc rewrite: max µs | % | Round 3: max µs | % |
+The "Aun 1213225" columns are the same source as Round 3, built with Aun 1213225 instead of 8a57367 (2026-12-14). Aun now spills less in the interpolation loops and turns constant divisions into multiply-high (toyoshim-i/aun#537, #538, with the pi32v2 fixes #539 and #540). Every row is faster. O15 drops from 85 % to 66 %, X1 from 120 % to 97 %, and C3 from 150 % to 129 %. C3 is the only row still over (key-on every block, see P1–P3 for a realistic rate).
+
+| Scenario | What it forces (16 voices) | Max block µs | % of block | Mean app render µs | After osc rewrite: max µs | % | Round 3: max µs | % | Aun 1213225: max µs | % |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| O1 | best path: 16-bit long loop, steady | 357.4 | 49 % | 2867 | 353.1 | 49 % | 354.7 | 49 % |
-| O2 | 16-bit 16-sample loop: block crosses loop end | 820.2 | 113 % | 6039 | 431.3 | 59 % | — | — |
-| O2b | 8-bit 16-sample loop: block crosses loop end | 860.4 | 119 % | 6323 | 432.3 | 60 % | — | — |
-| O3 | 8-bit long loop | 590.7 | 81 % | 4752 | 384.0 | 53 % | — | — |
-| O4 | 16-bit 1-sample loop: rem_euclid x4 every sample | 1570.4 | 216 % | 12576 | 419.2 | 58 % | — | — |
-| O4b | 8-bit 1-sample loop | 1633.4 | 225 % | 13062 | 419.5 | 58 % | — | — |
-| O5 | 16-bit 2-sample ping-pong | 1633.1 | 225 % | 13055 | 422.8 | 58 % | — | — |
-| O5b | 8-bit 2-sample ping-pong | 1686.7 | 232 % | 13514 | 423.5 | 58 % | — | — |
-| O6 | lead-in: key-on every block, 16-bit, loop starts at 3000 | 1423.0 | 196 % | 11462 | 689.2 | 95 % | 671.6 | 93 % |
-| O10 | 1-sample loop at max rate and max pitch: multi-period modulo | 1589.6 | 219 % | 12741 | 418.5 | 58 % | — | — |
-| O12 | one-shot ended, volume EG held: ended voices | 327.0 | 45 % | 2607 | 260.9 | 36 % | — | — |
-| O13 | noise at max pitch | 445.4 | 61 % | 3566 | 321.5 | 44 % | — | — |
-| O14 | 8 FM pairs, carrier long 16-bit loop, full mod | 529.5 | 73 % | 3769 | 598.2 | 82 % | 492.1 | 68 % |
-| O14b | 8 FM pairs, carrier 1-sample loop (fetch_sample + FM) | 1048.5 | 144 % | 7937 | 457.8 | 63 % | 457.6 | 63 % |
-| O14c | 8 FM pairs, carrier 2-sample ping-pong 8-bit | 1096.7 | 151 % | 8344 | 458.7 | 63 % | 458.4 | 63 % |
-| O14d | 8 FM pairs, carrier one-shot 16-bit + vol EG (FM one-shot rem_euclid) | 406.7 | 56 % | 2811 | 321.0 | 44 % | 320.1 | 44 % |
-| O15 | FM chain 0->15, carriers long 16-bit | 1406.0 | 194 % | 10897 | 815.7 | 112 % | 615.2 | 85 % |
-| O15b | FM chain 0->15, carriers 2-sample ping-pong 8-bit | 1475.7 | 203 % | 11469 | 793.4 | 109 % | 611.2 | 84 % |
-| F1 | filter mode 1 | 496.8 | 68 % | 4007 | 493.7 | 68 % | — | — |
-| F2 | filter mode 2 | 500.0 | 69 % | 4034 | — | — | — | — |
-| F3 | filter mode 3 | 550.8 | 76 % | 4412 | 541.8 | 75 % | 499.3 | 69 % |
-| F4 | filter mode 4 | 550.8 | 76 % | 4412 | — | — | — | — |
-| C12 | filter HP at max cutoff and resonance (svf_a1_q28 long path) | 548.2 | 76 % | 4389 | 539.0 | 74 % | — | — |
-| M2 | steady with send | 371.6 | 51 % | 2990 | 367.1 | 51 % | — | — |
-| M4 | LFO on amp and pan slot: ramps every block, with send | 450.5 | 62 % | 3608 | 446.0 | 61 % | — | — |
-| C1 | portamento, longest glide over full range | 365.5 | 50 % | 2938 | 361.0 | 50 % | — | — |
-| C2 | 3 EGs long ramps, full swing, all to pitch/cutoff | 564.0 | 78 % | 4506 | 559.8 | 77 % | 527.5 | 73 % |
-| C3 | key-on every block, EG chains, all slots | 1926.2 | 265 % | 15518 | 1132.2 | 156 % | 1092.2 | 150 % |
-| C6 | 8 slots on LFO amplitude (slot_scale_32767 x8), LFO S&H fast on all targets | 698.2 | 96 % | 4928 | 693.5 | 96 % | 661.5 | 91 % |
-| C7.0 | LFO wf 0 fast on pitch/amp/cutoff | 594.1 | 82 % | 4741 | 590.5 | 81 % | — | — |
-| C7.1 | LFO wf 1 fast on pitch/amp/cutoff | 595.2 | 82 % | 4742 | — | — | — | — |
-| C7.2 | LFO wf 2 fast on pitch/amp/cutoff | 595.3 | 82 % | 4744 | — | — | — | — |
-| C7.3 | LFO wf 3 fast on pitch/amp/cutoff | 596.5 | 82 % | 4746 | — | — | — | — |
-| C7.4 | LFO wf 4 fast on pitch/amp/cutoff | 593.2 | 82 % | 4119 | — | — | — | — |
-| C7.5 | LFO wf 5 fast on pitch/amp/cutoff | 594.2 | 82 % | 4093 | 590.7 | 81 % | — | — |
-| E1 | 1024 volume writes per block | 1160.2 | 160 % | 15576 | — | — | — | — |
-| E2 | 1024 key-ons per block (64 per voice), plain voices | 7683.0 | 1059 % | 68795 | — | — | — | — |
-| E2b | 1024 key-ons per block, EG chains + slots (C3 patch) | 8649.5 | 1192 % | 76509 | — | — | — | — |
-| E3 | 1024 key-ons per block on the carrier of a 16-voice chain (16384 triggers) | 94503.2 | 13024 % | 763340 | — | — | — | — |
-| E4 | 1024 key-offs per block | 979.5 | 135 % | 15167 | — | — | — | — |
-| E5 | 1024 SFX triggers per block (overwrite, all voices) | 4681.3 | 645 % | 41268 | — | — | — | — |
-| E6 | 1020 DATA bytes per block into PCM | 875.8 | 121 % | 10832 | — | — | — | — |
-| C4 | key-on + key-off in the same block, every block, EG chains | 977.4 | 135 % | 8074 | 769.6 | 106 % | 746.8 | 103 % |
-| C5 | 8 slots to pitch/cutoff/LFO rate (divides), long EGs | 629.9 | 87 % | 4561 | 581.2 | 80 % | 543.6 | 75 % |
-| O11 | one-shot 16-bit ending every block (key-on each block, no EG) | 540.2 | 74 % | 4431 | 547.1 | 75 % | — | — |
-| O16 | 16-bit long loop at max pitch (max_adv large) | 593.7 | 82 % | 2879 | 423.6 | 58 % | — | — |
-| O16b | 8-bit long loop at max pitch | 627.8 | 87 % | 4752 | 439.1 | 61 % | — | — |
-| X1 | combined: FM chain, 8-bit 2-sample ping-pong, HP max reso, LFO S&H, 8 slots, send | 1670.9 | 230 % | 12685 | 1105.8 | 152 % | 869.8 | 120 % |
+| O1 | best path: 16-bit long loop, steady | 357.4 | 49 % | 2867 | 353.1 | 49 % | 354.7 | 49 % | 340.2 | 47 % |
+| O2 | 16-bit 16-sample loop: block crosses loop end | 820.2 | 113 % | 6039 | 431.3 | 59 % | — | — | 430.3 | 59 % |
+| O2b | 8-bit 16-sample loop: block crosses loop end | 860.4 | 119 % | 6323 | 432.3 | 60 % | — | — | 414.1 | 57 % |
+| O3 | 8-bit long loop | 590.7 | 81 % | 4752 | 384.0 | 53 % | — | — | 368.7 | 51 % |
+| O4 | 16-bit 1-sample loop: rem_euclid x4 every sample | 1570.4 | 216 % | 12576 | 419.2 | 58 % | — | — | 399.4 | 55 % |
+| O4b | 8-bit 1-sample loop | 1633.4 | 225 % | 13062 | 419.5 | 58 % | — | — | 396.2 | 55 % |
+| O5 | 16-bit 2-sample ping-pong | 1633.1 | 225 % | 13055 | 422.8 | 58 % | — | — | 409.6 | 56 % |
+| O5b | 8-bit 2-sample ping-pong | 1686.7 | 232 % | 13514 | 423.5 | 58 % | — | — | 413.6 | 57 % |
+| O6 | lead-in: key-on every block, 16-bit, loop starts at 3000 | 1423.0 | 196 % | 11462 | 689.2 | 95 % | 671.6 | 93 % | 621.9 | 86 % |
+| O10 | 1-sample loop at max rate and max pitch: multi-period modulo | 1589.6 | 219 % | 12741 | 418.5 | 58 % | — | — | 398.7 | 55 % |
+| O12 | one-shot ended, volume EG held: ended voices | 327.0 | 45 % | 2607 | 260.9 | 36 % | — | — | 247.7 | 34 % |
+| O13 | noise at max pitch | 445.4 | 61 % | 3566 | 321.5 | 44 % | — | — | 308.4 | 43 % |
+| O14 | 8 FM pairs, carrier long 16-bit loop, full mod | 529.5 | 73 % | 3769 | 598.2 | 82 % | 492.1 | 68 % | 416.0 | 57 % |
+| O14b | 8 FM pairs, carrier 1-sample loop (fetch_sample + FM) | 1048.5 | 144 % | 7937 | 457.8 | 63 % | 457.6 | 63 % | 422.3 | 58 % |
+| O14c | 8 FM pairs, carrier 2-sample ping-pong 8-bit | 1096.7 | 151 % | 8344 | 458.7 | 63 % | 458.4 | 63 % | 425.9 | 59 % |
+| O14d | 8 FM pairs, carrier one-shot 16-bit + vol EG (FM one-shot rem_euclid) | 406.7 | 56 % | 2811 | 321.0 | 44 % | 320.1 | 44 % | 299.1 | 41 % |
+| O15 | FM chain 0->15, carriers long 16-bit | 1406.0 | 194 % | 10897 | 815.7 | 112 % | 615.2 | 85 % | 481.4 | 66 % |
+| O15b | FM chain 0->15, carriers 2-sample ping-pong 8-bit | 1475.7 | 203 % | 11469 | 793.4 | 109 % | 611.2 | 84 % | 482.2 | 66 % |
+| F1 | filter mode 1 | 496.8 | 68 % | 4007 | 493.7 | 68 % | — | — | 457.3 | 63 % |
+| F2 | filter mode 2 | 500.0 | 69 % | 4034 | — | — | — | — | 457.6 | 63 % |
+| F3 | filter mode 3 | 550.8 | 76 % | 4412 | 541.8 | 75 % | 499.3 | 69 % | 469.8 | 65 % |
+| F4 | filter mode 4 | 550.8 | 76 % | 4412 | — | — | — | — | 468.8 | 65 % |
+| C12 | filter HP at max cutoff and resonance (svf_a1_q28 long path) | 548.2 | 76 % | 4389 | 539.0 | 74 % | — | — | 468.9 | 65 % |
+| M2 | steady with send | 371.6 | 51 % | 2990 | 367.1 | 51 % | — | — | 352.3 | 49 % |
+| M4 | LFO on amp and pan slot: ramps every block, with send | 450.5 | 62 % | 3608 | 446.0 | 61 % | — | — | 409.8 | 56 % |
+| C1 | portamento, longest glide over full range | 365.5 | 50 % | 2938 | 361.0 | 50 % | — | — | 341.6 | 47 % |
+| C2 | 3 EGs long ramps, full swing, all to pitch/cutoff | 564.0 | 78 % | 4506 | 559.8 | 77 % | 527.5 | 73 % | 499.3 | 69 % |
+| C3 | key-on every block, EG chains, all slots | 1926.2 | 265 % | 15518 | 1132.2 | 156 % | 1092.2 | 150 % | 939.0 | 129 % |
+| C6 | 8 slots on LFO amplitude (slot_scale_32767 x8), LFO S&H fast on all targets | 698.2 | 96 % | 4928 | 693.5 | 96 % | 661.5 | 91 % | 598.2 | 82 % |
+| C7.0 | LFO wf 0 fast on pitch/amp/cutoff | 594.1 | 82 % | 4741 | 590.5 | 81 % | — | — | 528.5 | 73 % |
+| C7.1 | LFO wf 1 fast on pitch/amp/cutoff | 595.2 | 82 % | 4742 | — | — | — | — | 529.9 | 73 % |
+| C7.2 | LFO wf 2 fast on pitch/amp/cutoff | 595.3 | 82 % | 4744 | — | — | — | — | 530.2 | 73 % |
+| C7.3 | LFO wf 3 fast on pitch/amp/cutoff | 596.5 | 82 % | 4746 | — | — | — | — | 529.9 | 73 % |
+| C7.4 | LFO wf 4 fast on pitch/amp/cutoff | 593.2 | 82 % | 4119 | — | — | — | — | 530.2 | 73 % |
+| C7.5 | LFO wf 5 fast on pitch/amp/cutoff | 594.2 | 82 % | 4093 | 590.7 | 81 % | — | — | 531.0 | 73 % |
+| E1 | 1024 volume writes per block | 1160.2 | 160 % | 15576 | — | — | — | — | 1133.1 | 156 % |
+| E2 | 1024 key-ons per block (64 per voice), plain voices | 7683.0 | 1059 % | 68795 | — | — | — | — | 6046.7 | 833 % |
+| E2b | 1024 key-ons per block, EG chains + slots (C3 patch) | 8649.5 | 1192 % | 76509 | — | — | — | — | 6306.8 | 869 % |
+| E3 | 1024 key-ons per block on the carrier of a 16-voice chain (16384 triggers) | 94503.2 | 13024 % | 763340 | — | — | — | — | 73255.5 | 10096 % |
+| E4 | 1024 key-offs per block | 979.5 | 135 % | 15167 | — | — | — | — | 963.0 | 133 % |
+| E5 | 1024 SFX triggers per block (overwrite, all voices) | 4681.3 | 645 % | 41268 | — | — | — | — | 4275.6 | 589 % |
+| E6 | 1020 DATA bytes per block into PCM | 875.8 | 121 % | 10832 | — | — | — | — | 838.8 | 116 % |
+| C4 | key-on + key-off in the same block, every block, EG chains | 977.4 | 135 % | 8074 | 769.6 | 106 % | 746.8 | 103 % | 700.7 | 97 % |
+| C5 | 8 slots to pitch/cutoff/LFO rate (divides), long EGs | 629.9 | 87 % | 4561 | 581.2 | 80 % | 543.6 | 75 % | 516.3 | 71 % |
+| O11 | one-shot 16-bit ending every block (key-on each block, no EG) | 540.2 | 74 % | 4431 | 547.1 | 75 % | — | — | 487.2 | 67 % |
+| O16 | 16-bit long loop at max pitch (max_adv large) | 593.7 | 82 % | 2879 | 423.6 | 58 % | — | — | 398.1 | 55 % |
+| O16b | 8-bit long loop at max pitch | 627.8 | 87 % | 4752 | 439.1 | 61 % | — | — | 407.9 | 56 % |
+| X1 | combined: FM chain, 8-bit 2-sample ping-pong, HP max reso, LFO S&H, 8 slots, send | 1670.9 | 230 % | 12685 | 1105.8 | 152 % | 869.8 | 120 % | 702.2 | 97 % |
 
 ### Realistic event scenarios (P1–P6)
 
@@ -226,23 +228,25 @@ The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc
 
 For P1–P3, the core-level scenarios replay the writes `app.c` makes for a note-on, about 15 per voice, once per interrupt. That is a 16-voice chord, re-struck every 5.8 ms. "Steady" is the same voices held with no events. The deadline is 5,804 µs per interrupt.
 
-| Scenario | Steady mean µs | Max µs | % of deadline | Event apply µs | Block after key-on µs | Round 3 max µs | % |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| P3 16-voice chord, plain patch | 2868 | 3762 | 65 % | 293 | 1067 | 3496 | 60 % |
-| P2 same, with key-off of the reused voice | 2868 | 3789 | 65 % | 314 | 1081 | 3530 | 61 % |
-| P3 16-voice chord, heavy patch (EG chain, 8 slots, HP max reso, LFO S&H, send) | 4854 | 5693 | 98 % | 293 | 1267 | 5105 | 88 % |
-| P2 same, with key-off | 4854 | 5727 | 99 % | 313 | 1281 | 5138 | 88 % |
-| P3 8 FM pairs, plain | 3728 | 5947 | **102 %** | 285 | 957 | 4351 | 75 % |
-| P3 8 FM pairs, heavy | 6420 | 6998 | **121 %** | 284 | 1213 | 6406 | **110 %** |
-| P3 16-voice FM chain, plain | 9411 | 9830 | **169 %** | 277 | 1268 | 5083 | 88 % |
-| P3 16-voice chord, heavy, 8-bit 2-sample ping-pong | 15652 | 16260 | **280 %** | 293 | 2379 | 5602 | 96 % |
-| P4 CCs and bend on 16 channels over 16 held notes, 1,000 msg/s | 5149 | 5593 | 96 % | 151 | 830 | 3795 | 65 % |
-| P4 same, 3,000 msg/s | 5106 | 6021 | **104 %** | 423 | 1052 | 3916 | 68 % |
-| P4 same, 11,000 msg/s (FM-1 ring limit) | 5160 | 5988 | **103 %** | 459 | 1055 | 4288 | 74 % |
-| P5 program change on 16 channels + 16 notes, every 100 ms | 3125 | 16155 | **278 %** | 751 | 2511 | 6309 | **109 %** |
-| P6 bank transfer (SysEx + flash commit) over 16 held notes | — | 5667 | 98 %, but 3 xruns | 446 | 709 | — | — |
+| Scenario | Steady mean µs | Max µs | % of deadline | Event apply µs | Block after key-on µs | Round 3 max µs | % | Aun 1213225 max µs | % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| P3 16-voice chord, plain patch | 2868 | 3762 | 65 % | 293 | 1067 | 3496 | 60 % | 3327 | 57 % |
+| P2 same, with key-off of the reused voice | 2868 | 3789 | 65 % | 314 | 1081 | 3530 | 61 % | 3354 | 58 % |
+| P3 16-voice chord, heavy patch (EG chain, 8 slots, HP max reso, LFO S&H, send) | 4854 | 5693 | 98 % | 293 | 1267 | 5105 | 88 % | 4754 | 82 % |
+| P2 same, with key-off | 4854 | 5727 | 99 % | 313 | 1281 | 5138 | 88 % | 4781 | 82 % |
+| P3 8 FM pairs, plain | 3728 | 5947 | **102 %** | 285 | 957 | 4351 | 75 % | 3714 | 64 % |
+| P3 8 FM pairs, heavy | 6420 | 6998 | **121 %** | 284 | 1213 | 6406 | **110 %** | 5500 | 95 % |
+| P3 16-voice FM chain, plain | 9411 | 9830 | **169 %** | 277 | 1268 | 5083 | 88 % | 4040 | 70 % |
+| P3 16-voice chord, heavy, 8-bit 2-sample ping-pong | 15652 | 16260 | **280 %** | 293 | 2379 | 5602 | 96 % | 5289 | 91 % |
+| P4 CCs and bend on 16 channels over 16 held notes, 1,000 msg/s | 5149 | 5593 | 96 % | 151 | 830 | 3795 | 65 % | 3534 | 61 % |
+| P4 same, 3,000 msg/s | 5106 | 6021 | **104 %** | 423 | 1052 | 3916 | 68 % | 3727 | 64 % |
+| P4 same, 11,000 msg/s (FM-1 ring limit) | 5160 | 5988 | **103 %** | 459 | 1055 | 4288 | 74 % | 4130 | 71 % |
+| P5 program change on 16 channels + 16 notes, every 100 ms | 3125 | 16155 | **278 %** | 751 | 2511 | 6309 | **109 %** | 5986 | **103 %**, 3 xruns |
+| P6 bank transfer (SysEx + flash commit) over 16 held notes | — | 5667 | 98 %, but 3 xruns | 446 | 709 | — | — | 3602 | 62 %, 5 xruns |
 
 The "Round 3" columns are the same scenarios on the round-3 core (docs above), app unchanged. Two rows not in the first run: 8 FM pairs, heavy, 8-bit ping-pong 5923 µs (**102 %**), and 16-voice FM chain, heavy 6769 µs (**117 %**). Their steady state alone (5378 / 6277 µs; 8 FM pairs heavy 5864 µs) is already over the deadline, with no events: the remaining overrun is sustained rendering, not event handling.
+
+The "Aun 1213225" columns are the same scenarios built with Aun 1213225, app unchanged. Every core scenario now fits: 8 FM pairs, heavy 95 %, 8-bit ping-pong 93 %; 16-voice FM chain, heavy 95 %, 8-bit ping-pong 95 %. P5 (**103 %**, `midi_max` 1,961 µs) is still over, from the app layer. P6 has 5 xruns while the measured interrupt peaks at 62 %, so its stall is outside the measured section.
 
 Findings:
 
