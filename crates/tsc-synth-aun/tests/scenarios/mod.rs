@@ -31,6 +31,7 @@ macro_rules! parity_tests {
             multiple_loop_wraps_per_sample,
             lfo_cutoff_and_delayed_amp,
             oscillator_paths_fuzz,
+            control_paths_fuzz,
         );
     };
     (@each $chip:ty: $($name:ident,)*) => {
@@ -617,6 +618,109 @@ pub fn oscillator_paths_fuzz<C: AunChip>() {
             (w.l, w.r, w.m),
             (r.l, r.r, r.m),
             "oscillator fuzz mismatch at block {b}"
+        );
+    }
+    assert!(any_nonzero);
+}
+
+/// Control-rate paths: EG stage chains (zero, short and long times, key scaling, key-off at any
+/// stage), portamento (legato and not) re-targeted mid-glide, every slot destination, LFO modes,
+/// and every filter mode across the cutoff and resonance ranges.
+pub fn control_paths_fuzz<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    let mut rng = Rng(std::env::var("TSC_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x8765_4321));
+    dual.load_sine(0, 0);
+
+    for n in 0..16u8 {
+        let mut p = basic_patch(0);
+        p.level = rng.below(128) as u8;
+        p.filter_mode = rng.below(4) as u8;
+        p.filter_cutoff = rng.below(0x10000) as u16;
+        p.filter_keytrack = rng.next() as i8;
+        p.filter_reso = rng.below(128) as u8;
+        p.pan = (rng.below(128) as i8) - 64;
+        p.send = rng.below(128) as u8;
+        p.porta_time = if rng.below(3) == 0 {
+            0
+        } else {
+            rng.below(128) as u8
+        };
+        p.porta_mode = rng.below(2) as u8;
+        p.lfo = LfoParams {
+            mode: rng.below(16) as u8,
+            rate: rng.below(128) as u8,
+            pitch_depth: rng.below(128) as u8,
+            amp_depth: rng.below(128) as u8,
+            cutoff_depth: rng.below(128) as u8,
+        };
+        for e in 0..3 {
+            let mut time = [0u8; 5];
+            for t in &mut time {
+                *t = match rng.below(4) {
+                    0 => 0,
+                    1 => 1 + rng.below(20) as u8,
+                    2 => 20 + rng.below(60) as u8,
+                    _ => rng.below(128) as u8,
+                };
+            }
+            let mut level = [0i8; 5];
+            for l in &mut level {
+                *l = rng.next() as i8;
+            }
+            p.eg[e] = EgParams {
+                time,
+                level,
+                ks: rng.below(4) as u8,
+            };
+        }
+        for slot in &mut p.slots {
+            slot.eg = rng.below(4) as u8;
+            slot.dest = rng.below(9) as u8;
+            slot.depth = rng.next() as i8;
+        }
+        // Keep a volume EG on most patches so voices also end by release.
+        if rng.below(4) != 0 {
+            p.slots[0].eg = rng.below(3) as u8;
+            p.slots[0].dest = 1;
+        }
+        dual.write_data(
+            DataTarget::Patch,
+            n as u32 * PATCH_SIZE as u32,
+            &p.to_bytes(),
+        );
+    }
+
+    let mut any_nonzero = false;
+    for b in 0..800 {
+        for _ in 0..rng.below(3) {
+            let v = rng.below(16) as usize;
+            match rng.below(10) {
+                0..=2 => {
+                    dual.write_reg(reg::voice_reg(v, reg::voice::PATCH), rng.below(16) as u8);
+                    dual.write_pitch(v, rng.below(0x8000) as u16 + 0x2000);
+                    dual.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x80);
+                }
+                3 | 4 => dual.write_reg(reg::voice_reg(v, reg::voice::KEY), 0),
+                // Pitch changes start (or re-target) portamento.
+                5 | 6 => dual.write_pitch(v, rng.below(0x8000) as u16 + 0x2000),
+                7 => {
+                    let bend = rng.next() as u16;
+                    dual.write_reg(reg::voice_reg(v, reg::voice::BEND_LO), bend as u8);
+                    dual.write_reg(reg::voice_reg(v, reg::voice::BEND_HI), (bend >> 8) as u8);
+                }
+                _ => dual.write_reg(reg::voice_reg(v, reg::voice::VOLUME), rng.below(128) as u8),
+            }
+        }
+        let r = dual.rust.render_block();
+        let w = dual.aun.render_block();
+        any_nonzero |= r.l.iter().any(|&s| s != 0);
+        assert_eq!(
+            (w.l, w.r, w.m),
+            (r.l, r.r, r.m),
+            "control fuzz mismatch at block {b}"
         );
     }
     assert!(any_nonzero);

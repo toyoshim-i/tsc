@@ -2,7 +2,7 @@
 // Compiled identically for RP2350 (ARM Cortex-M33) and macOS (Apple Silicon AArch64).
 
 use super::math::{
-    div_q20_u32, floor_div_i32, mac_shr28_i32, mul_div_i32, mul_shr15_i32,
+    div_q20_u32, floor_div_i32, mac_shr28_i32, mul_shr15_i32,
     mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr31_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
     soft_clip16,
     svf_a1_q28,
@@ -125,8 +125,6 @@ static mut V_NOISE_OSC: [i16; 16];
 // Portamento
 static mut V_PREV_PITCH: [u16; 16];
 static mut V_PG: [i32; 16];
-static mut V_P_START: [i32; 16];
-static mut V_P_TARGET: [i32; 16];
 static mut V_P_N: [u32; 16];
 static mut V_P_TOTAL: [u32; 16];
 
@@ -134,10 +132,17 @@ static mut V_P_TOTAL: [u32; 16];
 // Stage: 0=Idle, 1=Hold, 2=Attack, 3=Decay1, 4=Decay2, 5=Sustain, 6=Release
 static mut EG_STAGE: [u8; 48];
 static mut EG_V: [i32; 48];
-static mut EG_START: [i32; 48];
-static mut EG_TARGET: [i32; 48];
 static mut EG_N: [u32; 48];
 static mut EG_TOTAL: [u32; 48];
+
+// Divide-free linear ramps (EG stages 0..47, portamento 48..63). Step n of a
+// ramp over total steps is start + trunc(diff * n / total); with |diff| = dq *
+// total + dr, step n + 1 adds dq, plus one when the remainder r (|diff| * n mod
+// total) passes total, so the value advances exactly with one divide per stage.
+static mut RAMP_R: [u32; 64];
+static mut RAMP_DR: [u32; 64];
+static mut RAMP_DQ: [u16; 64];
+static mut RAMP_NEG: [bool; 64];
 
 // LFO
 static mut V_LFO_PHI: [u32; 16];
@@ -401,8 +406,6 @@ pub fn chip_reset() {
         V_NOISE_OSC[v] = 0i16;
         V_PREV_PITCH[v] = 0u16;
         V_PG[v] = 0i32;
-        V_P_START[v] = 0i32;
-        V_P_TARGET[v] = 0i32;
         V_P_N[v] = 0u32;
         V_P_TOTAL[v] = 0u32;
         V_LFO_PHI[v] = 0u32;
@@ -426,8 +429,6 @@ pub fn chip_reset() {
     for e in 0u8..48u8 {
         EG_STAGE[e] = 0u8;
         EG_V[e] = 0i32;
-        EG_START[e] = 0i32;
-        EG_TARGET[e] = 0i32;
         EG_N[e] = 0u32;
         EG_TOTAL[e] = 0u32;
     }
@@ -863,6 +864,34 @@ fn apply_event(offset: u16, val: u8) {
 // ---------------------------------------------------------------------------
 // EG Helpers (Step 2)
 // ---------------------------------------------------------------------------
+fn ramp_start(i: u8, diff: i32, total: u32) {
+    let neg: bool = diff < 0i32;
+    let ud: u32 = if neg { (0i32 -% diff) as u32 } else { diff as u32 };
+    let mut dq: u32 = 0u32;
+    let mut dr: u32 = 0u32;
+    if ud != 0u32 && total != 0u32 {
+        dq = ud / total;
+        dr = ud -% dq *% total;
+    }
+    RAMP_R[i] = 0u32;
+    RAMP_DR[i] = dr;
+    RAMP_DQ[i] = dq as u16;
+    RAMP_NEG[i] = neg;
+}
+
+// The change from step n to step n + 1 of ramp i.
+#[inline(always)]
+fn ramp_step(i: u8, total: u32) -> i32 {
+    let mut r: u32 = RAMP_R[i] +% RAMP_DR[i];
+    let mut dq: u32 = RAMP_DQ[i] as u32;
+    if r >= total {
+        r = r -% total;
+        dq = dq +% 1u32;
+    }
+    RAMP_R[i] = r;
+    if RAMP_NEG[i] { (0u32 -% dq) as i32 } else { dq as i32 }
+}
+
 fn eg_ks_time(c: u8, ks: u8, note: i32) -> u32 {
     if c == 0u8 {
         return 0u32;
@@ -883,8 +912,6 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
                 let t: u32 = eg_ks_time(V_PBUF[pbase], ks, note);
                 if t == 0u32 { stage = 2u8; continue; }
                 EG_STAGE[ei] = 1u8;
-                EG_START[ei] = EG_V[ei];
-                EG_TARGET[ei] = EG_V[ei];
                 EG_N[ei] = 0u32;
                 EG_TOTAL[ei] = t;
                 return;
@@ -895,10 +922,9 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
                 let tgt: i32 = ((V_PBUF[pbase +% 6u16] as i8) as i32) << 8i32;
                 if t == 0u32 { EG_V[ei] = tgt; stage = 3u8; continue; }
                 EG_STAGE[ei] = 2u8;
-                EG_START[ei] = EG_V[ei];
-                EG_TARGET[ei] = tgt;
                 EG_N[ei] = 0u32;
                 EG_TOTAL[ei] = t;
+                ramp_start(ei, tgt -% EG_V[ei], t);
                 return;
             },
             3u8 => {
@@ -907,10 +933,9 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
                 let tgt: i32 = ((V_PBUF[pbase +% 7u16] as i8) as i32) << 8i32;
                 if t == 0u32 { EG_V[ei] = tgt; stage = 4u8; continue; }
                 EG_STAGE[ei] = 3u8;
-                EG_START[ei] = EG_V[ei];
-                EG_TARGET[ei] = tgt;
                 EG_N[ei] = 0u32;
                 EG_TOTAL[ei] = t;
+                ramp_start(ei, tgt -% EG_V[ei], t);
                 return;
             },
             4u8 => {
@@ -920,17 +945,14 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
                 if t == 0u32 {
                     EG_V[ei] = tgt;
                     EG_STAGE[ei] = 5u8; // Sustain
-                    EG_START[ei] = tgt;
-                    EG_TARGET[ei] = tgt;
                     EG_N[ei] = 0u32;
                     EG_TOTAL[ei] = 0u32;
                     return;
                 }
                 EG_STAGE[ei] = 4u8;
-                EG_START[ei] = EG_V[ei];
-                EG_TARGET[ei] = tgt;
                 EG_N[ei] = 0u32;
                 EG_TOTAL[ei] = t;
+                ramp_start(ei, tgt -% EG_V[ei], t);
                 return;
             },
             5u8 => {
@@ -951,10 +973,9 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
                     return;
                 }
                 EG_STAGE[ei] = 6u8;
-                EG_START[ei] = EG_V[ei];
-                EG_TARGET[ei] = tgt;
                 EG_N[ei] = 0u32;
                 EG_TOTAL[ei] = t;
+                ramp_start(ei, tgt -% EG_V[ei], t);
                 return;
             },
             _ => {
@@ -975,6 +996,7 @@ fn slot_scale_32767(x: i32) -> i32 {
     if x < 0i32 { (0u32 -% m) as i32 } else { m as i32 }
 }
 
+#[inline(always)]
 fn eg_advance(ei: u8, pbase: u16, note: i32) {
     let st: u8 = EG_STAGE[ei];
     if st == 0u8 || st == 5u8 {
@@ -984,8 +1006,7 @@ fn eg_advance(ei: u8, pbase: u16, note: i32) {
     EG_N[ei] = n;
     let tot: u32 = EG_TOTAL[ei];
     if st != 1u8 {
-        let diff: i32 = EG_TARGET[ei] -% EG_START[ei];
-        EG_V[ei] = EG_START[ei] +% mul_div_i32(diff, n as i32, tot);
+        EG_V[ei] = EG_V[ei] +% ramp_step(ei, tot);
     }
     if n >= tot {
         let next: u8 = match st {
@@ -1022,10 +1043,9 @@ fn update_voice_control(v: u8) {
             let legato: bool = (pm & 1u8) != 0u8;
             let can: bool = V_WAS_ACTIVE[v] && pt > 0u8 && (!legato || V_WAS_HELD[v]);
             if can {
-                V_P_START[v] = V_PG[v];
-                V_P_TARGET[v] = V_PITCH[v] as i32;
                 V_P_TOTAL[v] = EGT[pt];
                 V_P_N[v] = 0u32;
+                ramp_start(48u8 +% v, (V_PITCH[v] as i32) -% V_PG[v], EGT[pt]);
             } else {
                 V_PG[v] = V_PITCH[v] as i32;
                 V_P_N[v] = 0u32;
@@ -1039,8 +1059,7 @@ fn update_voice_control(v: u8) {
         if V_P_N[v] < V_P_TOTAL[v] {
             let pn: u32 = V_P_N[v] +% 1u32;
             V_P_N[v] = pn;
-            let diff: i32 = V_P_TARGET[v] -% V_P_START[v];
-            V_PG[v] = V_P_START[v] +% mul_div_i32(diff, pn as i32, V_P_TOTAL[v]);
+            V_PG[v] = V_PG[v] +% ramp_step(48u8 +% v, V_P_TOTAL[v]);
         }
     }
     V_PREV_PITCH[v] = V_PITCH[v];
@@ -1936,20 +1955,29 @@ fn osc_fm_r16(
                 let rr: u32 = xp -% q *% (m as u32);
                 r = (if rr >= (m as u32) { rr -% (m as u32) } else { rr }) as i32;
             }
-            let ka0: i32 = r -% 1i32;
-            let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
-            let kc0: i32 = r +% 1i32;
-            let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
-            let kd0: i32 = r +% 2i32;
-            let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
-            let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
-            let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
-            let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
-            let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
-            a = load_pcm_i16(ia << 1u32);
-            b = load_pcm_i16(ib << 1u32);
-            c = load_pcm_i16(ic << 1u32);
-            d = load_pcm_i16(id << 1u32);
+            if r >= 1i32 && r +% 2i32 < l {
+                // All four taps inside the forward span: contiguous.
+                let ib: u32 = ((base +% r) as u32) << 1u32;
+                a = load_pcm_i16(ib -% 2u32);
+                b = load_pcm_i16(ib);
+                c = load_pcm_i16(ib +% 2u32);
+                d = load_pcm_i16(ib +% 4u32);
+            } else {
+                let ka0: i32 = r -% 1i32;
+                let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
+                let kc0: i32 = r +% 1i32;
+                let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
+                let kd0: i32 = r +% 2i32;
+                let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
+                let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
+                let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
+                let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
+                let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
+                a = load_pcm_i16(ia << 1u32);
+                b = load_pcm_i16(ib << 1u32);
+                c = load_pcm_i16(ic << 1u32);
+                d = load_pcm_i16(id << 1u32);
+            }
         }
 
         let c1: i32 = c -% a;
@@ -2034,20 +2062,29 @@ fn osc_fm_r8(
                 let rr: u32 = xp -% q *% (m as u32);
                 r = (if rr >= (m as u32) { rr -% (m as u32) } else { rr }) as i32;
             }
-            let ka0: i32 = r -% 1i32;
-            let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
-            let kc0: i32 = r +% 1i32;
-            let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
-            let kd0: i32 = r +% 2i32;
-            let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
-            let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
-            let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
-            let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
-            let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
-            a = ((PCM[ia] as i8) as i32) << 8i32;
-            b = ((PCM[ib] as i8) as i32) << 8i32;
-            c = ((PCM[ic] as i8) as i32) << 8i32;
-            d = ((PCM[id] as i8) as i32) << 8i32;
+            if r >= 1i32 && r +% 2i32 < l {
+                // All four taps inside the forward span: contiguous.
+                let ib: u32 = (base +% r) as u32;
+                a = ((PCM[ib -% 1u32] as i8) as i32) << 8i32;
+                b = ((PCM[ib] as i8) as i32) << 8i32;
+                c = ((PCM[ib +% 1u32] as i8) as i32) << 8i32;
+                d = ((PCM[ib +% 2u32] as i8) as i32) << 8i32;
+            } else {
+                let ka0: i32 = r -% 1i32;
+                let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
+                let kc0: i32 = r +% 1i32;
+                let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
+                let kd0: i32 = r +% 2i32;
+                let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
+                let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
+                let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
+                let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
+                let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
+                a = ((PCM[ia] as i8) as i32) << 8i32;
+                b = ((PCM[ib] as i8) as i32) << 8i32;
+                c = ((PCM[ic] as i8) as i32) << 8i32;
+                d = ((PCM[id] as i8) as i32) << 8i32;
+            }
         }
 
         let c1: i32 = c -% a;
