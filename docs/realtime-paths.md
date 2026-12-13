@@ -170,7 +170,7 @@ The "After osc rewrite" columns are the same scenarios after the oscillator rewr
 The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc_fm_r16` / `osc_fm_r8` (O14 had regressed to 82 %), EG and portamento ramps without a per-block divide (quotient and remainder carried from one divide at stage entry; the 64-bit software divide of long ramps is gone too), and `div_u64_u32` / `svf_a1_q28` on two hardware divides (Knuth D in base 2^16) instead of a bit-serial loop. Key-on copies the 65-byte patch with u32 indices (16-bit wrapping indices cost a zero-extend per byte), and the SVF runs one loop per output mode (3, 4, other). Rows marked — were not re-run.
 
 | Scenario | What it forces (16 voices) | Max block µs | % of block | Mean app render µs | After osc rewrite: max µs | % | Round 3: max µs | % |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | O1 | best path: 16-bit long loop, steady | 357.4 | 49 % | 2867 | 353.1 | 49 % | 354.7 | 49 % |
 | O2 | 16-bit 16-sample loop: block crosses loop end | 820.2 | 113 % | 6039 | 431.3 | 59 % | — | — |
 | O2b | 8-bit 16-sample loop: block crosses loop end | 860.4 | 119 % | 6323 | 432.3 | 60 % | — | — |
@@ -226,27 +226,29 @@ The "Round 3" columns add: a contiguous four-tap shortcut in the FM kernels `osc
 
 For P1–P3, the core-level scenarios replay the writes `app.c` makes for a note-on, about 15 per voice, once per interrupt. That is a 16-voice chord, re-struck every 5.8 ms. "Steady" is the same voices held with no events. The deadline is 5,804 µs per interrupt.
 
-| Scenario | Steady mean µs | Max µs | % of deadline | Event apply µs | Block after key-on µs |
-| --- | --- | --- | --- | --- | --- |
-| P3 16-voice chord, plain patch | 2868 | 3762 | 65 % | 293 | 1067 |
-| P2 same, with key-off of the reused voice | 2868 | 3789 | 65 % | 314 | 1081 |
-| P3 16-voice chord, heavy patch (EG chain, 8 slots, HP max reso, LFO S&H, send) | 4854 | 5693 | 98 % | 293 | 1267 |
-| P2 same, with key-off | 4854 | 5727 | 99 % | 313 | 1281 |
-| P3 8 FM pairs, plain | 3728 | 5947 | **102 %** | 285 | 957 |
-| P3 8 FM pairs, heavy | 6420 | 6998 | **121 %** | 284 | 1213 |
-| P3 16-voice FM chain, plain | 9411 | 9830 | **169 %** | 277 | 1268 |
-| P3 16-voice chord, heavy, 8-bit 2-sample ping-pong | 15652 | 16260 | **280 %** | 293 | 2379 |
-| P4 CCs and bend on 16 channels over 16 held notes, 1,000 msg/s | 5149 | 5593 | 96 % | 151 | 830 |
-| P4 same, 3,000 msg/s | 5106 | 6021 | **104 %** | 423 | 1052 |
-| P4 same, 11,000 msg/s (FM-1 ring limit) | 5160 | 5988 | **103 %** | 459 | 1055 |
-| P5 program change on 16 channels + 16 notes, every 100 ms | 3125 | 16155 | **278 %** | 751 | 2511 |
-| P6 bank transfer (SysEx + flash commit) over 16 held notes | — | 5667 | 98 %, but 3 xruns | 446 | 709 |
+| Scenario | Steady mean µs | Max µs | % of deadline | Event apply µs | Block after key-on µs | Round 3 max µs | % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| P3 16-voice chord, plain patch | 2868 | 3762 | 65 % | 293 | 1067 | 3496 | 60 % |
+| P2 same, with key-off of the reused voice | 2868 | 3789 | 65 % | 314 | 1081 | 3530 | 61 % |
+| P3 16-voice chord, heavy patch (EG chain, 8 slots, HP max reso, LFO S&H, send) | 4854 | 5693 | 98 % | 293 | 1267 | 5105 | 88 % |
+| P2 same, with key-off | 4854 | 5727 | 99 % | 313 | 1281 | 5138 | 88 % |
+| P3 8 FM pairs, plain | 3728 | 5947 | **102 %** | 285 | 957 | 4351 | 75 % |
+| P3 8 FM pairs, heavy | 6420 | 6998 | **121 %** | 284 | 1213 | 6406 | **110 %** |
+| P3 16-voice FM chain, plain | 9411 | 9830 | **169 %** | 277 | 1268 | 5083 | 88 % |
+| P3 16-voice chord, heavy, 8-bit 2-sample ping-pong | 15652 | 16260 | **280 %** | 293 | 2379 | 5602 | 96 % |
+| P4 CCs and bend on 16 channels over 16 held notes, 1,000 msg/s | 5149 | 5593 | 96 % | 151 | 830 | 3795 | 65 % |
+| P4 same, 3,000 msg/s | 5106 | 6021 | **104 %** | 423 | 1052 | 3916 | 68 % |
+| P4 same, 11,000 msg/s (FM-1 ring limit) | 5160 | 5988 | **103 %** | 459 | 1055 | 4288 | 74 % |
+| P5 program change on 16 channels + 16 notes, every 100 ms | 3125 | 16155 | **278 %** | 751 | 2511 | 6309 | **109 %** |
+| P6 bank transfer (SysEx + flash commit) over 16 held notes | — | 5667 | 98 %, but 3 xruns | 446 | 709 | — | — |
+
+The "Round 3" columns are the same scenarios on the round-3 core (docs above), app unchanged. Two rows not in the first run: 8 FM pairs, heavy, 8-bit ping-pong 5923 µs (**102 %**), and 16-voice FM chain, heavy 6769 µs (**117 %**). Their steady state alone (5378 / 6277 µs; 8 FM pairs heavy 5864 µs) is already over the deadline, with no events: the remaining overrun is sustained rendering, not event handling.
 
 Findings:
 
 - **First block after a key-on.** A key-on puts the voice at the sample start. The fast-path test is `pos_hi > block_lo`, so that block always takes the per-sample slow path. A 16-voice chord makes that block 957–2,379 µs. It is absorbed only when the other 7 blocks of the interrupt have room.
 - **FM key-on.** FM pairs add 2.2 ms to a re-struck chord against 0.9 ms for plain voices. The slow paths of the restarted modulator and carrier add up.
-- **App-layer writes (P4, P5).** Each register write costs about 0.77 µs through `PLAT_FAR(tsc_write_reg)` in the interrupt. `poll_midi_in` took up to 1,974 µs in P5. A program change writes 69–138 registers (`tsc_upload_hw_patch`), and on the keyboard channel it also copies four 65-byte patches.
+- **App-layer writes (P4, P5).** Each register write costs about 0.77 µs through `PLAT_FAR(tsc_write_reg)` in the interrupt. `poll_midi_in` took up to 1,974 µs in P5. A program change writes 69–138 registers (`tsc_upload_hw_patch`), and on the keyboard channel it also copies four 65-byte patches. In the core a register write is only about 32 instructions (VM count for a DATA write; about 80 for a voice register), so most of the 0.77 µs is outside the core. One outer `plat_lock` around the whole `poll_midi_in` batch did not change `midi_max` in P5 (1,975 µs), so the lock bookkeeping is not it. P4 spends about 10 µs per controller message, which points at the app code itself running from XIP flash inside the interrupt (not measured yet). Round 3: P5 is still **109 %**, and its `midi_max` did not move.
 - **P6.** It had 3 xruns while the measured interrupt stayed at 98 %. Something outside the measured section stalls audio, most likely the flash commit or a `plat_lock` section in the main loop (A12/A13).
 
 Still open:
