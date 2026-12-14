@@ -502,8 +502,10 @@ def build_fc_pio() -> Tuple[PioSM, PioSM, PioSM, PioSM]:
         mem[i] = v
     for i, v in enumerate(parse_u32_array(src, "PIO_SM1_PROG")):
         mem[8 + i] = v
+    mem[6:8] = parse_u32_array(src, "PIO_SM3_OUTPUT")
     mem[13:25] = parse_u32_array(src, "PIO_SM2_PROG")
     mem[25:32] = parse_u32_array(src, "PIO_SM3_PROG")
+    src = src.split("pub fn init_pio_fc_bus() {")[1].split("\n}")[0]
     assert len(mem) == 32 and parse_reg_writes(src, "PIO0_CTRL") == [0, 3]
     assert parse_reg_writes(src, "PIO0_SM3_CLKDIV") == [1 << 16]
     assert parse_reg_writes(src, "PIO0_SM2_CLKDIV") == [1 << 16]
@@ -596,8 +598,8 @@ def test_fc_counter() -> None:
 
 def check_fc_irq_latency():
     # Sweep M2 phase with a synchronized A12 rise after qualification.
-    # Measure both reload-to-zero and decrement-to-zero up to internal
-    # IRQ 1 only. GPIO 26 and input synchronizer delay are outside this path.
+    # Check internal IRQ 1 and GPIO 26 output enable for both zero paths.
+    # Input synchronization and electrical propagation are excluded.
     _, _, initial, idle = build_fc_pio()
     worst = 0
     for period in (83, 84):
@@ -608,6 +610,7 @@ def check_fc_irq_latency():
             for phase in range(period):
                 for count in (0, 1):
                     edge, counter = replace(ready), replace(idle, x=count)
+                    counter.exec_forced(0xA0CB)  # mov isr, !null
                     for delay in range(1, 10):
                         m2 = (phase + delay - 1) % period < width
                         edge.step((1 << 30) | (m2 << 25))
@@ -618,9 +621,11 @@ def check_fc_irq_latency():
                             break
                     assert counter.irq_flags == 2 and counter.x == 0
                     worst = max(worst, delay)
+                    counter.step(0)
+                    assert counter.out_pindirs == 1 and counter.out_pins == 0
                 ready.step(1 << 25 if phase < width else 0)
     assert worst <= 7, worst
-    print(f"[PASS] FC  qualified A12 to internal IRQ 1: {worst}c ({worst * NS_PER_CYC:.1f} ns)")
+    print(f"[PASS] FC  qualified A12 to IRQ 1: {worst}c, GPIO 26 OE: {worst+1}c ({(worst+1)*NS_PER_CYC:.1f} ns)")
 
 
 def fc_pins(addr=0, romsel=1, data=0, rw=1, m2=0) -> int:

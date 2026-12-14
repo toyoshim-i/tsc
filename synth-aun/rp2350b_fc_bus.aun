@@ -127,6 +127,14 @@ const PIO_SM2_PROG: [u32; 12] = [
     0xC000u32, // 24 irq set 0, wrap to 13
 ];
 
+// SM3 wraps from 31 into the two unused words between SM0 and SM1.
+// ISR holds the IRQ enable mask. The output latch stays low, and only
+// the pin direction changes. Enabling IRQ cannot assert a past event.
+const PIO_SM3_OUTPUT: [u32; 2] = [
+    0xA066u32, // 6 mov pindirs, isr
+    0x0019u32, // 7 jmp 25
+];
+
 // SM3: MMC3B-style counter. X is the count and Y the reload latch.
 // WAIT consumes IRQ 0 from SM2. IRQ 1 records zero after either operation.
 const PIO_SM3_PROG: [u32; 7] = [
@@ -136,7 +144,7 @@ const PIO_SM3_PROG: [u32; 7] = [
     0xA022u32, // 28 mov x, y
     0x003Fu32, // 29 jmp !x, 31
     0x0019u32, // 30 jmp 25
-    0xC001u32, // 31 irq set 1, wrap to 25
+    0xC001u32, // 31 irq set 1, wrap to 6
 ];
 
 // ---------------------------------------------------------------------------
@@ -184,6 +192,9 @@ pub fn init_pio_fc_bus() {
     for i in 0u32..6u32 {
         PIO0_INSTR_MEM[i] = PIO_SM0_PROG[i];
     }
+    for i in 0u32..2u32 {
+        PIO0_INSTR_MEM[6u32 +% i] = PIO_SM3_OUTPUT[i];
+    }
     for i in 0u32..5u32 {
         PIO0_INSTR_MEM[8u32 +% i] = PIO_SM1_PROG[i];
     }
@@ -218,9 +229,11 @@ pub fn init_pio_fc_bus() {
     PIO0_SM2_INSTR = 13u32;
 
     PIO0_SM3_CLKDIV = 0x0001_0000u32;
-    PIO0_SM3_EXECCTRL = (31u32 << 12u32) | (25u32 << 7u32);
+    PIO0_SM3_EXECCTRL = (31u32 << 12u32) | (6u32 << 7u32);
     PIO0_SM3_SHIFTCTRL = 0u32;
-    PIO0_SM3_PINCTRL = 0u32;
+    PIO0_SM3_PINCTRL = (1u32 << 20u32) | 26u32;
+    PIO0_SM3_INSTR = 0xA063u32; // mov pindirs, null
+    PIO0_SM3_INSTR = 0xA003u32; // mov pins, null
     PIO0_SM3_INSTR = 0xE020u32; // set x, 0
     PIO0_SM3_INSTR = 0xE040u32; // set y, 0
     PIO0_SM3_INSTR = 25u32;
@@ -256,6 +269,9 @@ pub fn load_initial_prg_rom() {
 // is performed by Core 1 only after the 6502 jumps into internal RAM.
 pub fn takeover() {
     LOADING = true;
+    // M2 can already be stopped, so Core 0 must release /IRQ itself.
+    PIO0_CTRL = 3u32;
+    PIO0_SM3_INSTR = 0xA063u32;
     PRG_CACHE[MAIL] = 0u8;
     SYS_STATUS = 0u8;
     for i in 0u32..5u32 { PRG_PAGE_SLOT[i] = 8u8; }
@@ -395,8 +411,43 @@ fn mmc1_loop() {
     }
 }
 
-// Mapper 4 development path. USB storage excludes mapper 4 until IRQ
-// register handling is ready. Keep the PRG map private during takeover.
+volatile static mut PIO0_IRQ_FLAGS: u32 @ 0x50200030;
+volatile static mut PIO0_TXF3: u32 @ 0x5020001C;
+
+#[inline(never)]
+#[space(SramCode)]
+fn mmc3_irq_start() {
+    // Restart only SM2/3, clearing ISR and any stalled WAIT. Restore the
+    // PCs and X/Y explicitly. SM0/1 continue serving the CPU throughout.
+    PIO0_CTRL = 0xC3u32;
+    PIO0_IRQ_FLAGS = 3u32;
+    PIO0_SM2_INSTR = 13u32;
+    PIO0_SM3_INSTR = 0xA063u32;
+    PIO0_SM3_INSTR = 0xE020u32;
+    PIO0_SM3_INSTR = 0xE040u32;
+    PIO0_SM3_INSTR = 25u32;
+    PIO0_CTRL = 15u32;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn mmc3_irq_write(bus: u32) {
+    if (bus & 0x2000u32) == 0u32 {
+        if (bus & 1u32) == 0u32 {
+            PIO0_TXF3 = (bus >> 16u32) & 255u32;
+            PIO0_SM3_INSTR = 0x80A0u32; // pull block
+            PIO0_SM3_INSTR = 0xA047u32; // mov y, osr
+        } else {
+            PIO0_SM3_INSTR = 0xE020u32; // set x, 0 (reload on next edge)
+        }
+    } else if (bus & 1u32) == 0u32 {
+        PIO0_SM3_INSTR = 0xA0C3u32; // mov isr, null
+        PIO0_SM3_INSTR = 0xA063u32; // mov pindirs, null (acknowledge)
+    } else {
+        PIO0_SM3_INSTR = 0xA0CBu32; // mov isr, !null
+    }
+}
+
 // Entries 0..3 map CPU windows, 4 retains R6 and 5 holds bank select.
 static mut MMC3_PRG: [u8; 6];
 
@@ -414,7 +465,11 @@ fn mmc3_loop() {
                 PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
             } else {
                 pending = 0u32;
-                let address: u32 = bus & 0x6001u32;
+                if (bus & 0x4000u32) != 0u32 {
+                    mmc3_irq_write(bus);
+                    continue;
+                }
+                let address: u32 = bus & 0x2001u32;
                 let data: u32 = bus >> 16u32;
                 if address == 0u32 {
                     let window: u32 = (data >> 5u32) & 2u32;
@@ -464,6 +519,21 @@ fn mmc3_loop() {
 #[space(SramCode)]
 fn loader_write(off: u8, val: u8) {
     if off == 0x25u8 && val == 0xA5u8 && PRG_CACHE[MAIL] != 0u8 {
+        if USB_GAME && MAPPER_ID == 4u8 {
+            // The dedicated loop uses its own map. Skip the native slot
+            // setup so the RAM handoff stays within two queued samples.
+            MMC3_PRG[0u32] = 0u8;
+            MMC3_PRG[1u32] = 1u8;
+            MMC3_PRG[2u32] = 2u8;
+            MMC3_PRG[3u32] = 3u8;
+            MMC3_PRG[4u32] = 0u8;
+            MMC3_PRG[5u32] = 0u8;
+            SYS_STATUS = 1u8;
+            LOADING = false;
+            mmc3_irq_start();
+            mmc3_loop();
+            return;
+        }
         let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
         PRG_PAGE_SLOT[0u8] = base;
         PRG_PAGE_SLOT[1u8] = base +% 1u8;
@@ -472,15 +542,7 @@ fn loader_write(off: u8, val: u8) {
         PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
         SYS_STATUS = 1u8;
         LOADING = false;
-        if USB_GAME {
-            if MAPPER_ID == 1u8 { mmc1_loop(); }
-            else if MAPPER_ID == 4u8 {
-                for i in 0u32..4u32 { MMC3_PRG[i] = i as u8; }
-                MMC3_PRG[5u32] = 0u8;
-                MMC3_PRG[4u32] = 0u8;
-                mmc3_loop();
-            }
-        }
+        if USB_GAME && MAPPER_ID == 1u8 { mmc1_loop(); }
     }
 }
 

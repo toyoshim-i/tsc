@@ -120,7 +120,7 @@ All pin constants are centralized in `synth-aun/rp2350b_hw.aun` for easy adjustm
 | — | `CHR-RAM` (512 KiB) | PPU `A0–A9`, `D0–D7`, `/RD`, `/WR`, `A13` | External 5V SRAM (`CY62148ELL`) | Direct to the PPU bus; address bits 10–18 from `GPIO 39–47` |
 | — | `+5V` / `GND` | Pins 30, 31 / Pins 1, 16 | Power | `+5V` → 3.3V LDO; common GND |
 
-> Active pads clear ISO during FC peripheral setup. GPIO 26 has its output disabled and relies on the board pull-up to release /IRQ. GPIO 27 and 33 are unused. PIO1 controls output enables on GPIO 38–47.
+> Active pads clear ISO during FC peripheral setup. GPIO 26 uses PIO0 SM3 to drive low during an MMC3 interrupt and relies on the board pull-up to release /IRQ. GPIO 27 and 33 are unused. PIO1 controls output enables on GPIO 38–47.
 
 ---
 
@@ -165,7 +165,7 @@ The host cannot specify a flash address.
 
 Install the FC firmware once. Open `http://127.0.0.1:8000/fc_upload.html`
 in a WebUSB-capable browser after starting the local server below, or use
-the CLI with PyUSB and libusb. Only iNES 1 mapper 1 or 3 with 16/32 KiB PRG,
+the CLI with PyUSB and libusb. Only iNES 1 mapper 1, 3 or 4 with 16/32 KiB PRG,
 8/16/32 KiB CHR and horizontal or vertical mirroring is supported.
 Trainer, battery and four-screen images are rejected.
 
@@ -189,7 +189,7 @@ The simulation substitutes ROM flash calls and USB registers.
 ### PIO0 State Machines (150 MHz)
 - **SM0 (Bus Capture, instructions `0..=5`)**: waits for `M2` rising (`GPIO 25`), samples reads immediately and delays writes by 36 extra clocks before sampling 26 bits (`A0..A14`, `/ROMSEL`, `D0..D7`, `R/W`, `M2`) with autopush, then waits for `M2` falling.
 - **SM1 (Data Drive, instructions `8..=12`)**: pulls 8-bit response byte from `TXF1`, switches `D0..D7` (`GPIO 16..=23`) to output, drives the byte until `M2` falls, then returns `D0..D7` to Hi-Z input.
-- **SM2 (A12 filter, instructions `13..=24`)** and **SM3 (IRQ counter, instructions `25..=31`)** are installed but disabled. See Phase 5.
+- **SM2 (A12 filter, instructions `13..=24`)** and **SM3 (IRQ counter and output, instructions `25..=31` and `6..=7`)** run only during a mapper 4 session. See Phase 5.
 
 ---
 
@@ -229,14 +229,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **26,616 B (26.0 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **26,888 B (26.3 KiB)** | Core 0 + Core 1 zero-wait runtime code |
 | `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,652 B (425.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **65,129 B (63.6 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **65,557 B (64.0 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 26.0 (code) − 425.4 (data) − 12.0 (LUT copy)` = **~48.6 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 26.3 (code) − 425.4 (data) − 12.0 (LUT copy)` = **~48.3 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -333,13 +333,14 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 | USB CHR source switching and RAM handoff | 219.3 ns | 220 ns |
 | CNROM read-modify-write | 219.3 ns | 220 ns |
 | MMC1 serial read-modify-write | 199.3 ns | 200 ns |
+| MMC3 bank switching, RMW and IRQ register stores | 219.3 ns | 220 ns |
 
 The 220 ns limit applies to the full sequence. The shorter static
 check keeps its original threshold.
 
-### Phase 5 — MMC3 banks and MMC3B IRQ pipeline (in progress)
+### Phase 5 — MMC3 banks and MMC3B IRQ pipeline
 
-The development mapper uses 32 KiB each of resident PRG and CHR. At
+Mapper 4 uses 32 KiB each of resident PRG and CHR. At
 handoff, PRG pages 0–3 and CHR slots 0–7 are mapped in order. Even
 writes in $8000–$9FFF select R0–R7, switch PRG mode with bit 6 and
 invert the two 4 KiB CHR halves with bit 7. Odd writes update the selected
@@ -351,37 +352,57 @@ horizontal (1) mirroring. The loader initializes mirroring from the header.
 CHR data and mirroring updates take three subsequent CPU reads, including
 two reads to publish the halves. Check mid-scanline effects on hardware.
 
-Run `python3 tools/test_fc_mmc3.py` after building FC. The test loads
-a synthetic mapper 3 image and selects mapper 4 only at the simulated
-loader handoff. It exercises consecutive stores and read-modify-write
-instructions with the same 220 ns limit as CNROM. The worst modeled
-PRG response is 219.3 ns. Normal USB uploads still reject mapper 4.
+Run `python3 tools/test_fc_mmc3.py` after building FC. The test uploads
+a synthetic mapper 4 image, exercises consecutive stores, read-modify-write
+instructions and IRQ register aliases, and feeds the compiled ARM firmware's
+MMIO writes into the PIO model. The loader and game paths both stay within
+the 220 ns regression limit in this model.
+
+For a board check, build the diagnostic with cc65 and upload it over USB.
+
+```bash
+ca65 tools/fc_mmc3_test.s -o target/fc_mmc3_test.o
+ld65 -t none -D __STACKSTART__=65535 target/fc_mmc3_test.o -o target/fc_mmc3_test.nes
+python3 tools/fc_upload.py --check target/fc_mmc3_test.nes
+```
+
+The diagnostic starts yellow, checks the two R6 positions and generates two
+A12 rises via $2006 with rendering off. With latch 1 it expects one IRQ on
+the second rise. Green indicates success and red indicates a mismatch.
+Also test IRQ delivery during active rendering on real hardware.
+PRG RAM and the $A001 RAM protection register remain unsupported.
 
 #### IRQ pipeline
 
 The two PIO0 programs implement the [MMC3 scanline counter](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics)
-in isolation. SM2 samples PPU A12 on GPIO 30 and M2 on GPIO 25. After
+in hardware. SM2 samples PPU A12 on GPIO 30 and M2 on GPIO 25. After
 three M2 falling edges with A12 low, the next A12 rise sets internal
 PIO0 flag 0. SM3 consumes the flag, loads Y into X when X is zero or
 decrements X otherwise, and sets flag 1 if the result is zero. This
-includes a reload of zero. Neither flag drives GPIO 26.
+includes a reload of zero. On the next PIO clock SM3 copies its enable
+mask from ISR to GPIO 26 direction. The data latch stays low. The external
+74LVC1G07 releases the console line when the GPIO becomes an input.
 
-Once qualified, the synchronized A12 rise takes at most seven modeled
-PIO clocks (46.7 ns) to set internal flag 1 on a zero event. The test
-sweeps M2 phase for both reload and decrement. Input synchronization
-and external IRQ delivery are excluded.
+| Register | Action |
+|---|---|
+| `$C000–$DFFE` even | Load Y from the low eight data bits via TXF3, preserving X. |
+| `$C001–$DFFF` odd | Clear X so the next qualified edge reloads Y. |
+| `$E000–$FFFE` even | Clear the enable mask and release GPIO 26 immediately. |
+| `$E001–$FFFF` odd | Set the enable mask for future zero events. |
 
-The bus model exercises both programs together, including short A12
-pulses, halted M2, latch changes and forced reload. The mapper test
-checks the compiled program memory and register setup. Only SM0 and
-SM1 run at boot. Before enabling SM2/3, wire the CPU register handlers,
-clear stale flags, and test the timing of forced instructions against
-A12 transitions. Verify the sampling boundary around the third M2
-falling edge and the external IRQ signal on hardware.
+The IRQ stays asserted across reloads until acknowledged. The CPU bus loop
+does not poll the IRQ flag. Core 0 stops SM2/3 and forces GPIO 26 to input
+on takeover, including when M2 has stopped. The next mapper 4 handoff
+restarts both state machines and clears stale flags, counts and enables.
+
+The phase sweep measures seven PIO clocks from a qualified synchronized
+A12 rise to internal flag 1 and eight (53.3 ns) to output enable. These
+figures exclude input synchronization and electrical delays. Verify the
+third M2 falling edge boundary, CPU writes coincident with counter events
+and the IRQ waveform on hardware.
 
 ### Remaining mapper work
 
 1. **Mapper emulation** (CPU side is already visible to PIO0):
-   - **MMC3**: connect the PIO counter to `$C000–$E001` register writes and `/IRQ` on `GPIO 26`, and enable mapper 4 transfers after integration.
    - **VRC6**: 8 × 1 KiB CHR banks, mirroring, CPU-cycle IRQ prescaler (M2 count, no PPU snooping), expansion audio (2 pulse + sawtooth) rendered by the synth core into the existing mix.
    - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.

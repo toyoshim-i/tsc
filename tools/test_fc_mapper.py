@@ -255,7 +255,7 @@ def check_pio_install(fc):
         clk, ctrl, shift, _, pc, pins = struct.unpack("<6I", cpu.mem_read(base + 0xC8 + i * 24, 24))
         assert clk == 1 << 16 and pc == sm.pc
         assert ctrl == (sm.jmp_pin << 24) | (sm.wrap_top << 12) | (sm.wrap_bottom << 7)
-        assert shift == sm.out_shiftdir_right << 19 and pins == sm.in_base << 15
+        assert shift == sm.out_shiftdir_right << 19 and pins == (sm.in_base << 15) | ((sm.out_count & 31) << 20) | sm.out_base
     print("[PASS] Compiled FC PIO installation and inactive MMC3 state machines")
 
 

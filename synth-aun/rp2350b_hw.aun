@@ -217,9 +217,10 @@ pub fn init_peripherals() {
         IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32; // PIO0
         PADS_BANK0_REGS[pin +% 1u32] = 0x61u32;
     }
-    // GPIO26 remains disconnected from all output drivers. No internal pull-down.
-    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 31u32;
-    PADS_BANK0_REGS[PIN_IRQ +% 1u32] = 0x80u32;
+    // PIO0 SM3 drives GPIO26 low only during MMC3 IRQ. The board pull-up
+    // releases the line while the PIO direction is input.
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 6u32;
+    PADS_BANK0_REGS[PIN_IRQ +% 1u32] = 0x20u32;
 
     for pin in PIN_PPU_A10..31u32 {
         IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 7u32; // PIO1
