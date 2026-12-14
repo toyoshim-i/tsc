@@ -198,3 +198,43 @@ pub fn mmc1_high() {
 pub fn mmc1_mirror(control: u32) {
     mirror(control ^ 2u32);
 }
+
+// MMC3 keeps BANKS in register order. The loader starts with page zero,
+// so R0/R1 already describe 0..3 and R2..R5 describe 4..7.
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc3_prepare(command: u32) {
+    let reg: u32 = command & 7u32;
+    let value: u32 = (command >> 16u32) & 31u32;
+    if reg < 2u32 {
+        let first: u32 = (value & 30u32) << 1u32;
+        BANKS[reg] = first | (first << 16u32) | 0x0002_0000u32;
+    } else {
+        let pair: u32 = (reg >> 1u32) +% 1u32;
+        if (reg & 1u32) == 0u32 {
+            BANKS[pair] = (BANKS[pair] & 0xFFFF_0000u32) | (value << 1u32);
+        } else {
+            BANKS[pair] = (BANKS[pair] & 0xFFFFu32) | (value << 17u32);
+        }
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc3_low(swap: u32) {
+    RXF0_PUTGET[0u32] = BANKS[swap] | EVEN_MASK;
+    RXF0_PUTGET[1u32] = BANKS[swap +% 1u32] | ODD_MASK;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc3_high(src: u32) {
+    RXF0_PUTGET[2u32] = BANKS[src] | EVEN_MASK;
+    RXF0_PUTGET[3u32] = BANKS[src +% 1u32] | ODD_MASK;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc3_mirror(data: u32) {
+    mirror(data & 1u32);
+}

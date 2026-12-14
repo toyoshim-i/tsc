@@ -229,14 +229,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **25,760 B (25.2 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,644 B (425.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **26,616 B (26.0 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,652 B (425.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **64,273 B (62.8 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **65,129 B (63.6 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 25.2 (code) − 425.4 (data) − 12.0 (LUT copy)` = **~49.4 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 26.0 (code) − 425.4 (data) − 12.0 (LUT copy)` = **~48.6 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -337,7 +337,27 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 The 220 ns limit applies to the full sequence. The shorter static
 check keeps its original threshold.
 
-### Phase 5 — MMC3B IRQ pipeline (in progress)
+### Phase 5 — MMC3 banks and MMC3B IRQ pipeline (in progress)
+
+The development mapper uses 32 KiB each of resident PRG and CHR. At
+handoff, PRG pages 0–3 and CHR slots 0–7 are mapped in order. Even
+writes in $8000–$9FFF select R0–R7, switch PRG mode with bit 6 and
+invert the two 4 KiB CHR halves with bit 7. Odd writes update the selected
+register. R6 controls $8000 or $C000, the other window uses page 2,
+R7 controls $A000 and page 3 stays at $E000. PRG changes are visible
+on the next read. R0 and R1 select even-aligned 2 KiB banks and R2–R5
+select 1 KiB banks. Even writes in $A000–$BFFF set vertical (0) or
+horizontal (1) mirroring. The loader initializes mirroring from the header.
+CHR data and mirroring updates take three subsequent CPU reads, including
+two reads to publish the halves. Check mid-scanline effects on hardware.
+
+Run `python3 tools/test_fc_mmc3.py` after building FC. The test loads
+a synthetic mapper 3 image and selects mapper 4 only at the simulated
+loader handoff. It exercises consecutive stores and read-modify-write
+instructions with the same 220 ns limit as CNROM. The worst modeled
+PRG response is 219.3 ns. Normal USB uploads still reject mapper 4.
+
+#### IRQ pipeline
 
 The two PIO0 programs implement the [MMC3 scanline counter](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics)
 in isolation. SM2 samples PPU A12 on GPIO 30 and M2 on GPIO 25. After
@@ -362,6 +382,6 @@ falling edge and the external IRQ signal on hardware.
 ### Remaining mapper work
 
 1. **Mapper emulation** (CPU side is already visible to PIO0):
-   - **MMC3**: `$8000–$E001` registers, 2 + 1 KiB CHR banks with the `$8000` bit 7 swap, connect the PIO counter to register writes and `/IRQ` on `GPIO 26`, and enable mapper 4 transfers after integration.
+   - **MMC3**: connect the PIO counter to `$C000–$E001` register writes and `/IRQ` on `GPIO 26`, and enable mapper 4 transfers after integration.
    - **VRC6**: 8 × 1 KiB CHR banks, mirroring, CPU-cycle IRQ prescaler (M2 count, no PPU snooping), expansion audio (2 pulse + sawtooth) rendered by the synth core into the existing mix.
    - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.

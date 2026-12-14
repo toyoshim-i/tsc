@@ -395,6 +395,71 @@ fn mmc1_loop() {
     }
 }
 
+// Mapper 4 development path. USB storage excludes mapper 4 until IRQ
+// register handling is ready. Keep the PRG map private during takeover.
+// Entries 0..3 map CPU windows, 4 retains R6 and 5 holds bank select.
+static mut MMC3_PRG: [u8; 6];
+
+#[inline(never)]
+#[space(SramCode)]
+fn mmc3_loop() {
+    let mut pending: u32 = 0u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+                let slot: u32 = MMC3_PRG[(bus >> 13u32) & 3u32] as u32;
+                let ofs: u32 = bus & 0x1FFFu32;
+                PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+            } else {
+                pending = 0u32;
+                let address: u32 = bus & 0x6001u32;
+                let data: u32 = bus >> 16u32;
+                if address == 0u32 {
+                    let window: u32 = (data >> 5u32) & 2u32;
+                    MMC3_PRG[window] = MMC3_PRG[4u32];
+                    MMC3_PRG[window ^ 2u32] = 2u8;
+                    MMC3_PRG[5u32] = data as u8;
+                    pending = 2u32;
+                } else if address == 1u32 {
+                    let reg: u32 = (MMC3_PRG[5u32] as u32) & 7u32;
+                    if reg == 6u32 {
+                        MMC3_PRG[4u32] = (data & 3u32) as u8;
+                        MMC3_PRG[((MMC3_PRG[5u32] as u32) >> 5u32) & 2u32] = MMC3_PRG[4u32];
+                    } else if reg == 7u32 {
+                        MMC3_PRG[1u32] = (data & 3u32) as u8;
+                    } else {
+                        pending = (bus & 0xFFFF_0000u32) | reg;
+                    }
+                } else if address == 0x2000u32 {
+                    pending = bus;
+                }
+                continue;
+            }
+        }
+        if LOADING { return; }
+        // Apply CHR writes after the next response, then publish one
+        // 4 KiB half per CPU cycle. A12 inversion swaps the source pairs.
+        if pending != 0u32 {
+            if pending > 2u32 {
+                if (pending & 0x2000u32) != 0u32 {
+                    rp2350b_fc_chr::mmc3_mirror(pending >> 16u32);
+                } else {
+                    rp2350b_fc_chr::mmc3_prepare(pending);
+                }
+                pending = 2u32;
+            } else if pending == 2u32 {
+                rp2350b_fc_chr::mmc3_high((((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32) ^ 2u32);
+                pending = 1u32;
+            } else {
+                rp2350b_fc_chr::mmc3_low(((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32);
+                pending = 0u32;
+            }
+        }
+    }
+}
+
 #[inline(never)]
 #[space(SramCode)]
 fn loader_write(off: u8, val: u8) {
@@ -407,7 +472,15 @@ fn loader_write(off: u8, val: u8) {
         PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
         SYS_STATUS = 1u8;
         LOADING = false;
-        if USB_GAME && MAPPER_ID == 1u8 { mmc1_loop(); }
+        if USB_GAME {
+            if MAPPER_ID == 1u8 { mmc1_loop(); }
+            else if MAPPER_ID == 4u8 {
+                for i in 0u32..4u32 { MMC3_PRG[i] = i as u8; }
+                MMC3_PRG[5u32] = 0u8;
+                MMC3_PRG[4u32] = 0u8;
+                mmc3_loop();
+            }
+        }
     }
 }
 
