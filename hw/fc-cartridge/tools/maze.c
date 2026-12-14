@@ -60,15 +60,20 @@ static const int DY[8] = {0, -1, -1, -1, 0, 1, 1, 1};
 int astar(int W, int H, int x0, int y0, int x1, int y1,
           const float *cost_t, const float *cost_v, const uint8_t *tgt,
           const int32_t *starts, int n_start, const int32_t *tb,
-          float hmin, float b45, float b90, int32_t *out, int max_out) {
+          float hmin, float b45, float b90, int32_t *out, int max_out, int fast) {
   int ww = x1 - x0, wh = y1 - y0;
   long ncell = (long)ww * wh;
   long nstate = 2 * ncell * 9;
-  float *g = malloc(sizeof(float) * nstate);
+  float *g = calloc(nstate, sizeof(float));
   int32_t *par = malloc(sizeof(int32_t) * nstate);
   uint8_t *closed = calloc(nstate, 1);
-  if (!g || !par || !closed) return -2;
-  for (long i = 0; i < nstate; i++) g[i] = INFINITY;
+  if (!g || !par || !closed) {
+    free(g);
+    free(par);
+    free(closed);
+    return -2;
+  }
+  /* Zero means unseen. A negative start sentinel keeps untouched pages lazy. */
   heap_n = 0;
   long plane = (long)W * H;
   int tx0 = tb[0], ty0 = tb[1], tx1 = tb[2], ty1 = tb[3];
@@ -84,7 +89,7 @@ int astar(int W, int H, int x0, int y0, int x1, int y1,
     int l = starts[3 * i], x = starts[3 * i + 1], y = starts[3 * i + 2];
     if (x < x0 || x >= x1 || y < y0 || y >= y1) continue;
     long s = SIDX(l, x, y, 8);
-    g[s] = 0;
+    g[s] = -1;
     par[s] = -1;
     push(HEUR(x, y), (int32_t)s);
   }
@@ -92,8 +97,10 @@ int astar(int W, int H, int x0, int y0, int x1, int y1,
   while (heap_n) {
     item_t it = pop();
     long s = it.s;
-    if (closed[s]) continue;
-    closed[s] = 1;
+    /* During repair, expand only the first arrival at each cell. */
+    long key = fast ? s / 9 : s;
+    if (closed[key]) continue;
+    closed[key] = 1;
     int d = s % 9;
     long c = s / 9;
     int x = c % ww + x0;
@@ -105,7 +112,7 @@ int astar(int W, int H, int x0, int y0, int x1, int y1,
       found = s;
       break;
     }
-    float gs = g[s];
+    float gs = g[s] < 0 ? 0 : g[s];
     for (int nd = 0; nd < 8; nd++) {
       float bend = 0;
       if (d < 8) {
@@ -121,7 +128,7 @@ int astar(int W, int H, int x0, int y0, int x1, int y1,
       float step = (nd & 1) ? 1.41421356f : 1.0f;
       float ng = gs + step * cm + bend;
       long ns = SIDX(l, nx, ny, nd);
-      if (ng < g[ns]) {
+      if (!g[ns] || ng < g[ns]) {
         g[ns] = ng;
         par[ns] = (int32_t)s;
         push(ng + HEUR(nx, ny), (int32_t)ns);
@@ -131,7 +138,7 @@ int astar(int W, int H, int x0, int y0, int x1, int y1,
     if (cv >= 0 && cost_t[(1 - l) * plane + gi] >= 0) {
       float ng = gs + cv;
       long ns = SIDX(1 - l, x, y, 8);
-      if (ng < g[ns]) {
+      if (!g[ns] || ng < g[ns]) {
         g[ns] = ng;
         par[ns] = (int32_t)s;
         push(ng + HEUR(x, y), (int32_t)ns);

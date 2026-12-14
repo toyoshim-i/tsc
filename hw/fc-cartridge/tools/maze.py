@@ -48,7 +48,7 @@ def _lib():
         subprocess.check_call(["cc", "-O2", "-shared", "-fPIC", "-o", str(so), str(src), "-lm"])
     lib = ctypes.CDLL(str(so))
     P = ctypes.c_void_p
-    lib.astar.argtypes = [ctypes.c_int] * 6 + [P, P, P, P, ctypes.c_int, P] + [ctypes.c_float] * 3 + [P, ctypes.c_int]
+    lib.astar.argtypes = [ctypes.c_int] * 6 + [P, P, P, P, ctypes.c_int, P] + [ctypes.c_float] * 3 + [P, ctypes.c_int, ctypes.c_int]
     lib.astar.restype = ctypes.c_int
     lib.flood.argtypes = [ctypes.c_int, ctypes.c_int, P, ctypes.c_int, ctypes.c_int, P]
     return lib
@@ -315,12 +315,6 @@ def disk(r):
     return dy[m], dx[m]
 
 
-R_TT = 0.2 + DEF_CLR + MARGIN          # centreline to centreline, 0.2 tracks
-R_TV = 0.1 + DEF_CLR + VIA_D / 2 + MARGIN
-R_VV = VIA_D + DEF_CLR + MARGIN
-D_TT, D_TV, D_VV = disk(R_TT), disk(R_TV), disk(R_VV)
-
-
 def dilate_idx(cells, d):
     """cells: (iy, ix) arrays -> unique flat indices of their dilation by disk d"""
     if len(cells[0]) == 0:
@@ -355,13 +349,16 @@ class Route:
         conv = lambda c: (np.array(c[0], np.int64), np.array(c[1], np.int64))  # noqa: E731
         return [conv(c) for c in t], conv(v)
 
-    def footprint(self):
-        """flat index sets: occT[l] and occV[l] contributions"""
+    def footprint(self, width=0.2, clearance=DEF_CLR):
+        """Occupancy seen by a 0.2 mm signal or a via on either layer."""
         t, v = self.cells()
-        vt = dilate_idx(v, D_TV)
-        vv = dilate_idx(v, D_VV)
-        occT = [np.union1d(dilate_idx(t[l], D_TT), vt) for l in range(2)]
-        occV = [np.union1d(dilate_idx(t[l], D_TV), vv) for l in range(2)]
+        gap = clearance + MARGIN
+        vt = dilate_idx(v, disk(VIA_D / 2 + gap + 0.1))
+        vv = dilate_idx(v, disk(VIA_D + gap))
+        tt = disk(width / 2 + gap + 0.1)
+        tv = disk(width / 2 + gap + VIA_D / 2)
+        occT = [np.union1d(dilate_idx(layer, tt), vt) for layer in t]
+        occV = [np.union1d(dilate_idx(layer, tv), vv) for layer in t]
         return occT, occV
 
     def segments(self):
@@ -415,6 +412,7 @@ class Router:
         self.fp = {}
         self.new_fixed = []
         self.committed = []
+        self.fast = False
 
     # fixed obstacles = every item of the board model + committed routes
     def get_maps(self, width, clr):
@@ -490,7 +488,7 @@ class Router:
         x1, y1 = min(GW, max(allx) + pad + 1), min(GH, max(ally) + pad + 1)
         out = np.zeros(3 * 40000, np.int32)
         n = LIB.astar(GW, GH, x0, y0, x1, y1, ptr(cost_t), ptr(cost_v), ptr(tgt), ptr(st), len(starts),
-                      ptr(tb), hmin, b45, b90, ptr(out), 40000)
+                      ptr(tb), hmin, b45, b90, ptr(out), 40000, self.fast)
         if n <= 0:
             return None
         o = out[:3 * n].reshape(-1, 3)
@@ -556,8 +554,8 @@ class Router:
         return r
 
     # ---- occupancy bookkeeping
-    def add(self, r):
-        occT, occV = r.footprint()
+    def add(self, r, width=0.2, clearance=DEF_CLR):
+        occT, occV = r.footprint(width, clearance)
         self.fp[r.net] = (occT, occV)
         for l in range(2):
             self.occT[l][occT[l]] += 1
@@ -640,10 +638,10 @@ class Router:
             self.committed.append((net, w, segs, vias))
         self.invalidate()
 
-    def write(self, path):
+    def write(self, path, preserve=()):
         tree = self.board.tree
         tree[:] = [c for c in tree if not (isinstance(c, list) and c and c[0] in ("segment", "via")
-                                           and str(find(c, "uuid")[1]).startswith(TAG))]
+                                           and str(find(c, "uuid")[1]).startswith(TAG) and str(find(c, "net")[1]) not in preserve)]
         for net, w, segs, vias in self.committed:
             for l, a, c in segs:
                 tree.append(["segment", ["start", f"{a[0]:.4f}", f"{a[1]:.4f}"], ["end", f"{c[0]:.4f}", f"{c[1]:.4f}"],

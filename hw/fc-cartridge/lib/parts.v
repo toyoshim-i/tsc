@@ -226,7 +226,7 @@ module L2016_3U3 (
 endmodule
 
 // HRO TYPE-C-31-M-12 USB 2.0 Type-C receptacle (KiCad footprint drawn from the same HRO drawing)
-(* footprint = "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12", mpn = "TYPE-C-31-M-12", prefix = "J", property = "LCSC PN=C165948" *)
+(* footprint = "tsc_fc:USB_C_Receptacle_HRO_TYPE-C-31-M-12_FC", mpn = "TYPE-C-31-M-12", prefix = "J", property = "LCSC PN=C165948" *)
 module USB_C_HRO_31M12 (
     (* pad = "A1", etype = "passive" *) inout GND_A1,
     (* pad = "A4", etype = "power_out" *) inout VBUS_A4,
@@ -345,37 +345,42 @@ module FC_EDGE (
 );
 endmodule
 
-// ISSI IS62C256AL 32K x 8 SRAM, 5 V, 45 ns, 28-pin 330-mil SOP (datasheet Rev. D p.12), CHR-RAM
-(* footprint = "Package_SO:SOP-28_8.4x18.16mm_P1.27mm", mpn = "IS62C256AL-45ULI-TR", prefix = "U", property = "LCSC PN=C14323" *)
-module IS62C256AL (
-    (* pad = "1", etype = "input" *) inout A14,
-    (* pad = "2", etype = "input" *) inout A12,
-    (* pad = "3", etype = "input" *) inout A7,
-    (* pad = "4", etype = "input" *) inout A6,
-    (* pad = "5", etype = "input" *) inout A5,
-    (* pad = "6", etype = "input" *) inout A4,
-    (* pad = "7", etype = "input" *) inout A3,
-    (* pad = "8", etype = "input" *) inout A2,
-    (* pad = "9", etype = "input" *) inout A1,
-    (* pad = "10", etype = "input" *) inout A0,
-    (* pad = "11", etype = "bidirectional" *) inout IO0,
-    (* pad = "12", etype = "bidirectional" *) inout IO1,
-    (* pad = "13", etype = "bidirectional" *) inout IO2,
-    (* pad = "14", etype = "power_in" *) inout GND,
-    (* pad = "15", etype = "bidirectional" *) inout IO3,
-    (* pad = "16", etype = "bidirectional" *) inout IO4,
-    (* pad = "17", etype = "bidirectional" *) inout IO5,
-    (* pad = "18", etype = "bidirectional" *) inout IO6,
-    (* pad = "19", etype = "bidirectional" *) inout IO7,
-    (* pad = "20", etype = "input" *) inout CE_N,
-    (* pad = "21", etype = "input" *) inout A10,
-    (* pad = "22", etype = "input" *) inout OE_N,
-    (* pad = "23", etype = "input" *) inout A11,
-    (* pad = "24", etype = "input" *) inout A9,
-    (* pad = "25", etype = "input" *) inout A8,
-    (* pad = "26", etype = "input" *) inout A13,
-    (* pad = "27", etype = "input" *) inout WE_N,
-    (* pad = "28", etype = "power_in", decouple = "required" *) inout VDD
+// Cypress (Infineon) CY62148ELL 512K x 8 SRAM, 4.5-5.5 V, 45 ns, VIH 2.2 V,
+// 32-pin TSOP II 400 mil (datasheet 38-05442 Rev. *S, Figure 1 and 51-85095), CHR-RAM
+(* footprint = "Package_SO:TSOP-II-32_21.0x10.2mm_P1.27mm", mpn = "CY62148ELL-45ZSXIT", prefix = "U", property = "LCSC PN=C2952831" *)
+module CY62148E (
+    (* pad = "1", etype = "input" *) inout A17,
+    (* pad = "2", etype = "input" *) inout A16,
+    (* pad = "3", etype = "input" *) inout A14,
+    (* pad = "4", etype = "input" *) inout A12,
+    (* pad = "5", etype = "input" *) inout A7,
+    (* pad = "6", etype = "input" *) inout A6,
+    (* pad = "7", etype = "input" *) inout A5,
+    (* pad = "8", etype = "input" *) inout A4,
+    (* pad = "9", etype = "input" *) inout A3,
+    (* pad = "10", etype = "input" *) inout A2,
+    (* pad = "11", etype = "input" *) inout A1,
+    (* pad = "12", etype = "input" *) inout A0,
+    (* pad = "13", etype = "bidirectional" *) inout IO0,
+    (* pad = "14", etype = "bidirectional" *) inout IO1,
+    (* pad = "15", etype = "bidirectional" *) inout IO2,
+    (* pad = "16", etype = "power_in" *) inout VSS,
+    (* pad = "17", etype = "bidirectional" *) inout IO3,
+    (* pad = "18", etype = "bidirectional" *) inout IO4,
+    (* pad = "19", etype = "bidirectional" *) inout IO5,
+    (* pad = "20", etype = "bidirectional" *) inout IO6,
+    (* pad = "21", etype = "bidirectional" *) inout IO7,
+    (* pad = "22", etype = "input" *) inout CE_N,
+    (* pad = "23", etype = "input" *) inout A10,
+    (* pad = "24", etype = "input" *) inout OE_N,
+    (* pad = "25", etype = "input" *) inout A11,
+    (* pad = "26", etype = "input" *) inout A9,
+    (* pad = "27", etype = "input" *) inout A8,
+    (* pad = "28", etype = "input" *) inout A13,
+    (* pad = "29", etype = "input" *) inout WE_N,
+    (* pad = "30", etype = "input" *) inout A18,
+    (* pad = "31", etype = "input" *) inout A15,
+    (* pad = "32", etype = "power_in", decouple = "required" *) inout VCC
 );
 endmodule
 
@@ -390,9 +395,9 @@ module TLV9061 (
 );
 endmodule
 
-// 3-pad solder jumper, pads 1-2 bridged in copper (no assembled part)
-(* footprint = "Jumper:SolderJumper-3_P1.3mm_Bridged12_RoundedPad1.0x1.5mm", prefix = "JP", value = "JP" *)
-module JUMPER3_B12 (
+// 3-pad solder jumper, open (no assembled part)
+(* footprint = "Jumper:SolderJumper-3_P1.3mm_Open_RoundedPad1.0x1.5mm", prefix = "JP", value = "JP" *)
+module JUMPER3_OPEN (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout C,
     (* pad = "3", etype = "passive" *) inout B
@@ -442,6 +447,42 @@ endmodule
 // UNI-ROYAL 220R 1% 0603, JLCPCB Basic
 (* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF2200T5E", prefix = "R", property = "LCSC PN=C22962", value = "220" *)
 module R0603_220R (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+// UNI-ROYAL 4D03 4 x 1k concave-terminal array (0603x4, 3.2 x 1.6), JLCPCB Basic
+(* footprint = "Resistor_SMD:R_Array_Concave_4x0603", mpn = "4D03WGJ0102T5E", prefix = "RN", property = "LCSC PN=C20197", value = "4x1k" *)
+module RN4_1K (
+    (* pad = "1", etype = "passive" *) inout A1,
+    (* pad = "2", etype = "passive" *) inout A2,
+    (* pad = "3", etype = "passive" *) inout A3,
+    (* pad = "4", etype = "passive" *) inout A4,
+    (* pad = "5", etype = "passive" *) inout B4,
+    (* pad = "6", etype = "passive" *) inout B3,
+    (* pad = "7", etype = "passive" *) inout B2,
+    (* pad = "8", etype = "passive" *) inout B1
+);
+endmodule
+
+// UNI-ROYAL 4D03 4 x 10k concave-terminal array (0603x4, 3.2 x 1.6), JLCPCB Basic
+(* footprint = "Resistor_SMD:R_Array_Concave_4x0603", mpn = "4D03WGJ0103T5E", prefix = "RN", property = "LCSC PN=C29718", value = "4x10k" *)
+module RN4_10K (
+    (* pad = "1", etype = "passive" *) inout A1,
+    (* pad = "2", etype = "passive" *) inout A2,
+    (* pad = "3", etype = "passive" *) inout A3,
+    (* pad = "4", etype = "passive" *) inout A4,
+    (* pad = "5", etype = "passive" *) inout B4,
+    (* pad = "6", etype = "passive" *) inout B3,
+    (* pad = "7", etype = "passive" *) inout B2,
+    (* pad = "8", etype = "passive" *) inout B1
+);
+endmodule
+
+// UNI-ROYAL 0R 0603, JLCPCB Basic
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF0000T5E", prefix = "R", property = "LCSC PN=C21189", value = "0" *)
+module R0603_0R (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
 );

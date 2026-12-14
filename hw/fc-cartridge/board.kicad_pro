@@ -112,6 +112,14 @@
       {
         "netclass": "Power5V",
         "pattern": "VBUS"
+      },
+      {
+        "netclass": "Ground",
+        "pattern": "AGND_J"
+      },
+      {
+        "netclass": "Power3V3",
+        "pattern": "V3_M"
       }
     ]
   }

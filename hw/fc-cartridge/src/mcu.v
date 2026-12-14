@@ -1,11 +1,16 @@
 // RP2350B core: minimal design from 'Hardware design with RP2350'.
 // 12 MHz ABM8 crystal with 1 kOhm on XOUT, core SMPS with a 3.3 uH inductor
 // (dot on VREG_LX), W25Q128 QSPI flash, BOOTSEL switch, SWD, RUN pull-up.
-// G[29:0] are GPIO 0..29 (Famicom bus, /IRQ); PWM_L/R/M are GPIO 32/33/34.
+// G[26:0] are GPIO 0..26 (Famicom bus, /IRQ); PWM_L/R/M are GPIO 32/31/34
+// (GPIO 31 and 32 leave on the right side towards the line-out corner).
+// H[2:0] are GPIO 28..30 (PPU A10-A12 in, right side), H[12:3] GPIO 38..47
+// (CIRAM A10, CHR address 10-18 out, top row); GPIO 27, 33 and 35..37 are
+// unused.
 module mcu (
     (* etype = "power_in" *) inout V3_D,
     (* etype = "power_in" *) inout GND,
     (* etype = "bidirectional" *) inout [29:0] G,
+    (* etype = "bidirectional" *) inout [12:0] H,
     (* etype = "output" *) inout PWM_L,
     (* etype = "output" *) inout PWM_R,
     (* etype = "output" *) inout PWM_M,
@@ -36,8 +41,6 @@ module mcu (
     wire RUN;
     wire SWCLK;
     wire SWDIO;
-    wire GPIO30;
-    wire GPIO31;
     (* diffpair = "RP_USB_D" *)
     wire RP_USB_D_P;
     (* diffpair = "RP_USB_D" *)
@@ -254,27 +257,27 @@ module mcu (
         .GPIO24(G[24]),
         .GPIO25(G[25]),
         .GPIO26(G[26]),
-        .GPIO27(G[27]),
-        .GPIO28(G[28]),
-        .GPIO29(G[29]),
-        .GPIO30(GPIO30),
-        .GPIO31(GPIO31),
+        .GPIO27(),
+        .GPIO28(H[0]),
+        .GPIO29(H[1]),
+        .GPIO30(H[2]),
+        .GPIO31(PWM_R),
         .GPIO32(PWM_L),
-        .GPIO33(PWM_R),
+        .GPIO33(),
         .GPIO34(PWM_M),
         .GPIO35(),
         .GPIO36(),
         .GPIO37(),
-        .GPIO38(),
-        .GPIO39(),
-        .GPIO40(),
-        .GPIO41(),
-        .GPIO42(),
-        .GPIO43(),
-        .GPIO44(),
-        .GPIO45(),
-        .GPIO46(),
-        .GPIO47(),
+        .GPIO38(H[3]),
+        .GPIO39(H[4]),
+        .GPIO40(H[5]),
+        .GPIO41(H[6]),
+        .GPIO42(H[7]),
+        .GPIO43(H[8]),
+        .GPIO44(H[9]),
+        .GPIO45(H[10]),
+        .GPIO46(H[11]),
+        .GPIO47(H[12]),
         .IOVDD_5(U_MCU_IOVDD_5),
         .IOVDD_15(U_MCU_IOVDD_15),
         .IOVDD_24(U_MCU_IOVDD_24),
@@ -395,11 +398,5 @@ module mcu (
     R0603_27R R_USB_DM (
         .A(RP_USB_D_N),
         .B(USB_D_N)
-    );
-    TESTPAD TP_GPIO30 (
-        .P(GPIO30)
-    );
-    TESTPAD TP_GPIO31 (
-        .P(GPIO31)
     );
 endmodule

@@ -2,7 +2,7 @@
 	(version 20241229)
 	(generator "tsc_gen_footprints")
 	(layer "F.Cu")
-	(descr "Famicom cartridge edge, 60 contacts, 30 per side, 2.54mm pitch, pins 31-60 on F.Cu (component side), 1-30 on B.Cu (label side), tongue 78.4x10.7mm, 1.2mm board. Order ENIG + gold fingers + bevel")
+	(descr "Famicom cartridge edge, 60 contacts, 30 per side, 2.54mm pitch, pins 31-60 on F.Cu (component side), 1-30 on B.Cu (label side), tongue 78.4x10.7mm, 1.2mm board. Order ENIG + gold fingers + 30 deg bevel")
 	(tags "Famicom cartridge edge card")
 	(attr allow_soldermask_bridges)
 	(pad "1" smd rect (at 37.33 6.35) (size 2.6 6.7) (layers "B.Cu" "B.Mask"))

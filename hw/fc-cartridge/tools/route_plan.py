@@ -7,7 +7,8 @@ layer preferences. Board-frame regions (u, v) in mm, see tools/shell.py.
   2. 3.3 V bus RP2350B -> buffers: A0-A7 and D0-D7 fan out on F.Cu in order;
      A8-A14 cross the data group and /ROMSEL, R/W, /IRQ the low addresses on
      B.Cu, inside the channel between the buffers and the MCU.
-  3. power, widest first, then all remaining signals.
+  3. CHR decode nets (RP2350B top row <-> arrays <-> CHR-RAM).
+  4. power, widest first, then all remaining signals.
 GND/AGND are poured (tools/pours.py).
 """
 
@@ -15,13 +16,18 @@ import maze
 
 CHANNEL = (43.0, 20.3, 82.0, 32.0)
 F_BUS = {f"G[{i}]" for i in [*range(0, 8), *range(16, 24), 25]}
-WIDTH = {"FC_5V": 0.5, "PWR.V5_IN": 0.6, "VBUS": 0.4, "V3_D": 0.3, "V3_A": 0.3, "MCU.V1_1": 0.3,
+WIDTH = {"FC_5V": 0.5, "PWR.V5_IN": 0.6, "VBUS": 0.4, "V3_D": 0.3, "V3_A": 0.3, "V3_M": 0.3, "MCU.V1_1": 0.3,
          "MIX.VAMP": 0.3}
-POURS = {"GND", "AGND"}
+POURS = {"GND", "AGND", "AGND_J"}
 SLOT = [f"CPU_A[{i}]" for i in range(15)] + [f"CPU_D[{i}]" for i in range(8)] \
     + [f"PPU_A[{i}]" for i in range(14)] + [f"PPU_D[{i}]" for i in range(8)] \
     + ["CPU_RW", "ROMSEL_N", "M2", "PPU_RD_N", "PPU_WR_N", "PPU_A13_N", "CIRAM_A10"]
 BUS = [f"G[{i}]" for i in range(27)]
+# CHR decode: PPU A10-A12 in on the RP2350B's right side (GPIO 28-30), CHR
+# address/CIRAM A10 out on its top pad row (GPIO 38-47), and the series
+# arrays to the CHR-RAM. They go
+# before power so the 0.4 mm pitch pads keep their escape.
+CHR = [f"H[{i}]" for i in range(13)] + [f"CHR.B[{i}]" for i in range(9)]
 
 
 def slot_job(n):
@@ -35,7 +41,7 @@ def bus_job(n):
 
 
 def rest_jobs(r):
-    done = set(SLOT + BUS)
+    done = set(SLOT + BUS + CHR)
     nets = sorted({it.net for it in r.board.items if it.net} - done - POURS)
     jobs = []
     for n in nets:
@@ -50,8 +56,9 @@ def rest_jobs(r):
 def run(r, path):
     b = r.board
     b.drop(lambda it: str(it.src).startswith(maze.TAG))
-    for name, jobs in (("slot", [slot_job(n) for n in SLOT]), ("bus", [bus_job(n) for n in BUS])):
-        left = r.negotiate(jobs, iters=30)
+    for name, jobs in (("slot", [slot_job(n) for n in SLOT]), ("bus", [bus_job(n) for n in BUS]),
+                       ("chr", [maze.Job(n, b_cost=1.5, via_cost=8.0, window=12.0) for n in CHR])):
+        left = r.negotiate(jobs, iters=80 if name == "chr" else 30)
         print(f"{name} unresolved:", left, flush=True)
         r.commit([j.net for j in jobs], lambda n: 0.2)
     jobs = rest_jobs(r)

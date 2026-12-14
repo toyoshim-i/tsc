@@ -3,6 +3,8 @@
 // U_DATA: 74CB3T3245 bus switch, always on. It needs no direction control: the
 // cartridge side only drives while PIO0 SM1 enables D0-D7, so GPIO 26/27 stay
 // free of transceiver duty.
+// U_CTRL also carries PPU A10-A12 (PPU_AH) to GPIO 28-30 (PPU_AH_G) for
+// mapper emulation: CHR bank decode and the MMC3 A12 scanline counter.
 // U_IRQ: 74LVC1G07 open drain, GPIO 26 low => /IRQ asserted.
 // Buffer channels follow the finger order left to right seen from the
 // component side; GPIO <-> signal is fixed (spec section 3).
@@ -15,7 +17,9 @@ module bus_if (
     (* etype = "input" *) inout CPU_RW,
     (* etype = "input" *) inout M2,
     (* etype = "open_collector" *) inout IRQ_N,
-    (* etype = "bidirectional" *) inout [29:0] G
+    (* etype = "bidirectional" *) inout [29:0] G,
+    (* etype = "input" *) inout [2:0] PPU_AH,
+    (* etype = "output" *) inout [2:0] PPU_AH_G
 );
     (* nearby *)
     wire v3_d_u_ctrl_vcc;
@@ -76,18 +80,18 @@ module bus_if (
     // Control inputs; unused A0..A5 tied to GND
     LVC245APW U_CTRL (
         .DIR(V3_D),
-        .A0(GND),
-        .A1(GND),
-        .A2(GND),
+        .A0(PPU_AH[0]),
+        .A1(PPU_AH[1]),
+        .A2(PPU_AH[2]),
         .A3(GND),
         .A4(GND),
         .A5(GND),
         .A6(CPU_RW),
         .A7(ROMSEL_N),
         .GND(GND),
-        .B0(),
-        .B1(),
-        .B2(),
+        .B0(PPU_AH_G[0]),
+        .B1(PPU_AH_G[1]),
+        .B2(PPU_AH_G[2]),
         .B3(),
         .B4(),
         .B5(),

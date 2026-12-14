@@ -216,7 +216,7 @@ def fc_edge():
         "Famicom_Cartridge_Edge_2x30_P2.54mm",
         "Famicom cartridge edge, 60 contacts, 30 per side, 2.54mm pitch, pins 31-60 on F.Cu "
         "(component side), 1-30 on B.Cu (label side), tongue 78.4x10.7mm, 1.2mm board. "
-        "Order ENIG + gold fingers + bevel",
+        "Order ENIG + gold fingers + 30 deg bevel",
         "Famicom cartridge edge card",
         attr="allow_soldermask_bridges",
     )

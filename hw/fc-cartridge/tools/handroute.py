@@ -204,13 +204,20 @@ def vdd_strip():
 
 
 def top_caps():
-    """Top-row supply pins straight up into the cap right above them (the
-    caps stand with their supply pad towards the MCU)."""
+    """Top-row supply pins: IOVDD 41 up into the cap right above it, 59/60
+    into the cap above 60. IOVDD 50 and DVDD 51 sit between the GPIO 38-47
+    pads, so they rise as a two-track chimney past the GPIO escape vias to
+    their caps above it."""
     T = 40.897
-    for net, pin_u, cap_u in (("V3_D", 39.8, 40.6), ("V3_D", 36.2, 37.2), ("MCU.V1_1", 35.8, 35.4),
-                              ("V3_D", 32.6, 32.2)):
-        ROUTES.append((net, "F.Cu", W, [(pin_u, T), (pin_u, 41.5), (cap_u, 41.95)]))
+    ROUTES.append(("V3_D", "F.Cu", W, [(39.8, T), (39.8, 41.5), (40.6, 41.95)]))
+    ROUTES.append(("V3_D", "F.Cu", W, [(32.6, T), (32.6, 41.5), (32.2, 41.95)]))
     ROUTES.append(("V3_D", "F.Cu", W, [(32.2, T), (32.2, 41.95)]))
+    for net, pin_u in (("V3_D", 36.2), ("MCU.V1_1", 35.8)):
+        cap = "MCU.C_IOVDD6" if net == "V3_D" else "MCU.C_DVDD3"
+        cu, cv, _ = placement.PLACE[cap]
+        cu -= placement.MCU_DU
+        pad_v = cv - 0.78
+        ROUTES.append((net, "F.Cu", W, [(pin_u, T), (pin_u, pad_v - 0.95), (cu, pad_v - 0.3), (cu, pad_v)]))
 
 
 def buffer_caps():
@@ -224,26 +231,14 @@ def buffer_caps():
 
 
 def swd():
-    """U3's right side above the crystal leaves as one nested F.Cu fan in
-    pin order: SWCLK (outermost) and SWDIO into the JST-SH, RUN, GPIO30 and
-    GPIO31 (innermost) up and right to their test pads, which therefore sit
-    in reverse pin order. PWM_L hops to B.Cu next to the caps."""
-    R = 41.6
+    """U3's right side above the crystal: SWCLK (outermost) and SWDIO leave as
+    a nested F.Cu fan into the JST-SH. PWM_L (pin 40) hops to B.Cu next to
+    the caps, right of the USB pair, on its way to the line-out corner; RUN,
+    GPIO30 and PWM_R (GPIO31) are left to the router."""
     ROUTES.append(("MCU.SWCLK", "F.Cu", W, [(40.897, 37.0), (44.8, 37.0), (44.8, 40.0), (48.6, 40.0)]))
     ROUTES.append(("MCU.SWDIO", "F.Cu", W, [(40.897, 37.4), (44.4, 37.4), (44.4, 42.0), (48.6, 42.0)]))
-    ROUTES.append(("MCU.RUN", "F.Cu", W, [(40.897, 37.8), (44.0, 37.8), (44.0, 44.0), (49.4, 44.0), (49.4, 45.6)]))
-    ROUTES.append(("MCU.RUN", "F.Cu", W, [(49.4, 45.6), (49.4, 47.43)]))
-    ROUTES.append(("MCU.GPIO30", "F.Cu", W, [(40.897, 39.0), (41.9, 39.0), (43.55, 40.65), (43.55, 44.4),
-                                              (47.2, 44.4), (47.2, 45.6)]))
-    ROUTES.append(("MCU.GPIO31", "F.Cu", W, [(40.897, 39.4), (R, 39.4), (43.15, 40.95), (43.15, 44.8),
-                                              (45.0, 44.8), (45.0, 45.6)]))
     ROUTES.append(("PWM_L", "F.Cu", W, [(40.897, 39.8), (41.45, 39.8), (41.45, 41.0)]))
     VIAS.append(("PWM_L", (41.45, 41.0)))
-    # PWM_R / PWM_M drop to B.Cu between C_IOVDD6 and C_IOVDD5
-    ROUTES.append(("PWM_R", "F.Cu", W, [(39.4, 40.897), (39.4, 42.6)]))
-    VIAS.append(("PWM_R", (39.4, 42.6)))
-    ROUTES.append(("PWM_M", "F.Cu", W, [(39.0, 40.897), (39.0, 41.4), (38.6, 41.8)]))
-    VIAS.append(("PWM_M", (38.6, 41.8)))
 
 
 def crystal():
@@ -259,24 +254,29 @@ def crystal():
 
 
 def usb():
-    """USB D+/D- leave pins 67/66 inward, drop to B.Cu under the package
-    (above the exposed-pad vias), turn up and surface below the 27R series
-    resistors of the USB-C on the top edge."""
+    """USB D+/D- leave pins 67/66 inward, drop to B.Cu under the package,
+    run right under it and turn up just inside the right pad column, so that
+    the top row (GPIO 38-47) keeps its escape. D+ surfaces at the top of its
+    column and runs on F.Cu to its 27R; D- stays on B.Cu one row higher and
+    surfaces beside its 27R. The USB-C sits on the top edge right of the
+    MCU."""
     dp, dm = "MCU.RP_USB_D_P", "MCU.RP_USB_D_N"
     ju = placement.PLACE["USB.J_USB"][0] - placement.MCU_DU
     rv0 = placement.PLACE["MCU.R_USB_DP"][1]
-    up, un, vv = ju - 0.75, ju + 0.75, 44.85
+    up, un = ju - 0.75, ju + 0.75
+    xp, xn = 40.2, 40.85          # B.Cu columns inside the right pad column
+    vp, vn = 45.3, 45.9           # D+ surfaces at vp, D- runs right at vn
     ROUTES.append((dp, "F.Cu", W, [(MCU_PAD, mv(67)), (32.5, 37.45)]))
     VIAS.append((dp, (32.5, 37.45)))
-    ROUTES.append((dp, "B.Cu", W, [(32.5, 37.45), (31.7, 37.45), (31.7, 38.95), (36.0, 38.95), (36.9, 39.85),
-                                   (36.9, vv - 0.35), (up, vv)]))
-    VIAS.append((dp, (up, vv)))
-    ROUTES.append((dp, "F.Cu", W, [(up, vv), (up, rv0 - 0.825)]))
+    ROUTES.append((dp, "B.Cu", W, [(32.5, 37.45), (31.7, 37.45), (31.7, 38.95), (xp, 38.95), (xp, vp)]))
+    VIAS.append((dp, (xp, vp)))
+    ROUTES.append((dp, "F.Cu", W, [(xp, vp), (up - 0.4, vp), (up, vp + 0.4), (up, rv0 - 0.825)]))
     ROUTES.append((dm, "F.Cu", W, [(MCU_PAD, mv(66)), (32.0, 37.8), (32.45, 38.25)]))
     VIAS.append((dm, (32.45, 38.25)))
-    ROUTES.append((dm, "B.Cu", W, [(32.45, 38.25), (36.3, 38.25), (37.35, 39.3), (37.35, 43.45), (un, vv)]))
-    VIAS.append((dm, (un, vv)))
-    ROUTES.append((dm, "F.Cu", W, [(un, vv), (un, rv0 - 0.825)]))
+    dv = (un + 0.95, vn)
+    ROUTES.append((dm, "B.Cu", W, [(32.45, 38.25), (xn, 38.25), (xn, vn), dv]))
+    VIAS.append((dm, dv))
+    ROUTES.append((dm, "F.Cu", W, [dv, (un + 0.475, rv0 - 0.82)]))
     # connector side: B6/B7 straight, A6 joins below the pads, A7 above
     jv = placement.PLACE["USB.J_USB"][1] - 4.04
     ROUTES.append(("USB_D_P", "F.Cu", W, [(up, rv0 + 0.825), (up, jv)]))

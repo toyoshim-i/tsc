@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """JLCPCB deliverables into target/fab/: Gerbers + drill (zipped), BOM and
 CPL in JLCPCB's column format. Parts come from footprint properties
-("LCSC PN", "mpn"); footprints flagged exclude_from_bom / exclude_from_pos
+("LCSC PN", "mpn"); footprints flagged dnp, exclude_from_bom / exclude_from_pos
 (net tie, test pads) and the card-edge fingers are left out.
 
-Run after `kinema check --strict` passes. The rotation column is KiCad's;
-check JLCPCB's placement preview, their footprints may be rotated.
+CPL positions are in the Gerber frame (KiCad X, -Y), so JLCPCB needs no
+offset. Footprints in BODY_CENTRE have their origin off the part body (the
+jack's is midway between its locating pegs); for them the CPL gives the
+body centre, which is what JLCPCB's models centre on. The rotation column is KiCad's; check JLCPCB's placement preview, their
+footprints may be rotated.
 
 Usage (from hw/fc-cartridge): python3 tools/fab.py [board.kicad_pcb]
 """
@@ -18,12 +21,14 @@ from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import shell  # noqa: E402
+from kpcb import rot as rotate  # noqa: E402
 from sexpr import find, find_all, parse  # noqa: E402
 
 OUT = Path("target/fab")
 LAYERS = "F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts"
 SKIP_REFS = {"J1"}   # card-edge fingers are PCB copper, not a part
+# footprint -> body centre in footprint coordinates (see gen_footprints.py)
+BODY_CENTRE = {"Jack_3.5mm_SHOUHAN_PJ-320D_Horizontal": (0.55, 0.0)}   # 11.4 mm body, pegs 1.65 / 8.65
 
 
 def run(*args):
@@ -53,7 +58,7 @@ def main(path="board.kicad_pcb"):
         props = {str(p[1]): str(p[2]) for p in find_all(g, "property")}
         attr = [str(a) for a in (find(g, "attr") or [])[1:]]
         ref = props.get("Reference", "")
-        if ref in SKIP_REFS or "exclude_from_bom" in attr:
+        if ref in SKIP_REFS or "dnp" in attr or "exclude_from_bom" in attr:
             continue
         lcsc = props.get("LCSC PN", "")
         if not lcsc:
@@ -65,10 +70,13 @@ def main(path="board.kicad_pcb"):
         if "exclude_from_pos_files" in attr:
             continue
         at = find(g, "at")
-        u, v = shell.from_kicad(float(at[1]), float(at[2]))
+        x, y = float(at[1]), float(at[2])
         rot = float(at[3]) if len(at) > 3 else 0.0
+        if fp in BODY_CENTRE:
+            dx, dy = rotate(*BODY_CENTRE[fp], rot)
+            x, y = x + dx, y + dy
         layer = "top" if str(find(g, "layer")[1]) == "F.Cu" else "bottom"
-        cpl.append((ref, f"{u:.4f}mm", f"{v:.4f}mm", layer, f"{rot % 360:.1f}"))
+        cpl.append((ref, f"{x:.4f}mm", f"{-y:.4f}mm", layer, f"{rot % 360:.1f}"))
 
     def refkey(r):
         i = len(r.rstrip("0123456789"))

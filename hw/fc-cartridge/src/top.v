@@ -5,6 +5,8 @@ module tsc_fc_cartridge (
     wire GND;
     (* netclass = "Ground" *)
     wire AGND;
+    (* netclass = "Ground" *)
+    wire AGND_J;
     (* netclass = "Power5V" *)
     wire FC_5V;
     (* netclass = "Power5V" *)
@@ -13,11 +15,14 @@ module tsc_fc_cartridge (
     wire V3_D;
     (* netclass = "Power3V3" *)
     wire V3_A;
+    (* netclass = "Power3V3" *)
+    wire V3_M;
     wire [14:0] CPU_A;
     wire [7:0] CPU_D;
     wire [13:0] PPU_A;
     wire [7:0] PPU_D;
     wire [29:0] G;
+    wire [12:0] H;
     wire CPU_RW;
     wire ROMSEL_N;
     wire M2;
@@ -109,8 +114,10 @@ module tsc_fc_cartridge (
         .VBUS(VBUS),
         .V3_D(V3_D),
         .V3_A(V3_A),
+        .V3_M(V3_M),
         .GND(GND),
-        .AGND(AGND)
+        .AGND(AGND),
+        .AGND_J(AGND_J)
     );
     usb USB (
         .VBUS(VBUS),
@@ -122,6 +129,7 @@ module tsc_fc_cartridge (
         .V3_D(V3_D),
         .GND(GND),
         .G(G),
+        .H(H),
         .PWM_L(PWM_L),
         .PWM_R(PWM_R),
         .PWM_M(PWM_M),
@@ -137,7 +145,9 @@ module tsc_fc_cartridge (
         .CPU_RW(CPU_RW),
         .M2(M2),
         .IRQ_N(IRQ_N),
-        .G(G)
+        .G(G),
+        .PPU_AH(PPU_A[12:10]),
+        .PPU_AH_G(H[2:0])
     );
     chr CHR (
         .FC_5V(FC_5V),
@@ -146,23 +156,25 @@ module tsc_fc_cartridge (
         .PPU_D(PPU_D),
         .PPU_RD_N(PPU_RD_N),
         .PPU_WR_N(PPU_WR_N),
-        .CIRAM_A10(CIRAM_A10)
+        .CIRAM_A10(CIRAM_A10),
+        .CHR_A_G(H[12:4]),
+        .MIR_G(H[3])
     );
     audio_ch AUD_L (
         .V3_A(V3_A),
-        .AGND(AGND),
+        .AGND(AGND_J),
         .PWM(PWM_L),
         .OUT(LINE_L)
     );
     audio_ch AUD_R (
         .V3_A(V3_A),
-        .AGND(AGND),
+        .AGND(AGND_J),
         .PWM(PWM_R),
         .OUT(LINE_R)
     );
     // Mono channel joins the console's APU audio
     audio_ch AUD_M (
-        .V3_A(V3_A),
+        .V3_A(V3_M),
         .AGND(AGND),
         .PWM(PWM_M),
         .OUT(LINE_M)
@@ -174,24 +186,32 @@ module tsc_fc_cartridge (
         .TSC_IN(LINE_M),
         .MIX_OUT(MIX_AUDIO)
     );
-    // Line out jack with 47 kOhm bleeders against plug-in pops
+    // Line out jack with 47 kOhm bleeders against plug-in pops. The jack and
+    // the L/R channels sit on their own analog ground (AGND_J, top right, next
+    // to the RP2350B's PWM pins); the mono channel and the mixer keep AGND
+    // next to the audio fingers. Each meets GND at one net tie only.
     R0603_47K R_BLEED_L (
         .A(LINE_L),
-        .B(AGND)
+        .B(AGND_J)
     );
     R0603_47K R_BLEED_R (
         .A(LINE_R),
-        .B(AGND)
+        .B(AGND_J)
     );
     PJ320D J_LINE (
-        .A(AGND),
+        .A(AGND_J),
         .TIP(LINE_L),
         .RING(LINE_R),
-        .D(AGND)
+        .D(AGND_J)
     );
     // Single-point AGND/GND tie, place next to slot GND pin 16
     NETTIE2 NT_AGND (
         .A(GND),
         .B(AGND)
+    );
+    // Single-point AGND_J/GND tie, place next to the line-out LDO
+    NETTIE2 NT_AGND_J (
+        .A(GND),
+        .B(AGND_J)
     );
 endmodule

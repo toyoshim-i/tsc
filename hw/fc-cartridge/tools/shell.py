@@ -116,5 +116,5 @@ def items(uid):
                                  ("notch_r", W - d - m, n0 - m, W, n1 + m)):
         out.append(_keepout(uid, f"shell_{name}", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))
     out.append(_text(uid, "t_h", "outline HVC-TGROM-01, 1.2 mm; check part height against the shell", 1, H + 2))
-    out.append(_text(uid, "t_edge", "finger edge: bevel, gold fingers", 6, -2))
+    out.append(_text(uid, "t_edge", "finger edge: bevel 30deg, gold fingers", 6, -2))
     return out

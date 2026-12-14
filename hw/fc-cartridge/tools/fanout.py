@@ -20,7 +20,7 @@ import shell  # noqa: E402
 from kpcb import footprints  # noqa: E402
 from sexpr import Q, dump, find, parse  # noqa: E402
 
-NETS = {"GND", "AGND"}
+NETS = {"GND", "AGND", "AGND_J"}
 VIA_D, VIA_DRILL = 0.6, 0.3
 STUB_W = 0.3
 CLEAR = 0.2          # via/stub to other copper
@@ -38,7 +38,7 @@ TAG = "fa00"   # uuid prefix marking copper written by this script
 # Crystal: pad 4 is boxed in by XIN/XOUT_R, so pads 4 and 2 share one via
 # under the crystal body.
 VIA_AT = {("MCU.C_VREG_VIN", "2"): (-0.4, 0.82), ("MCU.Y_XO", "4"): (1.1, -0.8),
-          ("MCU.C_IOVDD3", "2"): (0, 0.85), ("MCU.C_IOVDD6", "2"): (1.5, -0.2)}
+          ("MCU.C_IOVDD3", "2"): (0, 0.85), ("USB.R_CC2", "2"): (0.9, 0.6), ("NT_AGND_J", "1"): (0.0, -1.5)}
 
 
 def box(p):
