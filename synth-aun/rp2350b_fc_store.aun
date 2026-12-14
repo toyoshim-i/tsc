@@ -61,7 +61,7 @@ fn checksum(slot: u32, opts: u32) -> u32 {
 }
 
 fn valid_options(opts: u32) -> bool {
-    (opts & 0xFFFF_FEFFu32) == 3u32
+    (opts & 0xFFFF_FEFdu32) == 1u32
 }
 
 fn valid(slot: u32) -> bool {

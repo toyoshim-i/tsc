@@ -167,3 +167,34 @@ pub fn lost_m2() -> bool {
     IRQ_FLAGS = 1u32;
     true
 }
+
+use super::rp2350b_fc_bus::MMC1_REGS;
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc1_low() {
+    let mask: u32 = 6u32 | (((MMC1_REGS[0u32] as u32) >> 4u32) & 1u32);
+    let a: u32 = ((MMC1_REGS[1u32] as u32) & mask) << 3u32;
+    let base: u32 = a | (a << 16u32) | 0x0002_0000u32;
+    RXF0_PUTGET[0u32] = base | EVEN_MASK;
+    RXF0_PUTGET[1u32] = base | 0x0004_0004u32 | ODD_MASK;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc1_high() {
+    let a: u32 = if (MMC1_REGS[0u32] & 16u8) != 0u8 {
+        ((MMC1_REGS[2u32] as u32) & 7u32) << 3u32
+    } else {
+        (((MMC1_REGS[1u32] as u32) & 6u32) | 1u32) << 3u32
+    };
+    let base: u32 = a | (a << 16u32) | 0x0002_0000u32;
+    RXF0_PUTGET[2u32] = base | EVEN_MASK;
+    RXF0_PUTGET[3u32] = base | 0x0004_0004u32 | ODD_MASK;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc1_mirror(control: u32) {
+    mirror(control ^ 2u32);
+}
