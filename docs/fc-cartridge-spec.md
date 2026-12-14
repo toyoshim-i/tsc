@@ -189,6 +189,7 @@ The simulation substitutes ROM flash calls and USB registers.
 ### PIO0 State Machines (150 MHz)
 - **SM0 (Bus Capture, instructions `0..=5`)**: waits for `M2` rising (`GPIO 25`), samples reads immediately and delays writes by 36 extra clocks before sampling 26 bits (`A0..A14`, `/ROMSEL`, `D0..D7`, `R/W`, `M2`) with autopush, then waits for `M2` falling.
 - **SM1 (Data Drive, instructions `8..=12`)**: pulls 8-bit response byte from `TXF1`, switches `D0..D7` (`GPIO 16..=23`) to output, drives the byte until `M2` falls, then returns `D0..D7` to Hi-Z input.
+- **SM2 (A12 filter, instructions `13..=24`)** and **SM3 (IRQ counter, instructions `25..=31`)** are installed but disabled. See Phase 5.
 
 ---
 
@@ -220,7 +221,7 @@ synth-aun/
 ├── rp2350b_fc_loader.aun # Generated 6502 bootstrap
 ├── rp2350b_fc_store.aun  # Dual-slot flash storage and CRC
 ├── rp2350b_fc_usb.aun    # USB device and upload protocol
-├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0/SM1, 72 KiB PRG cache, SPSC, Core 1 boot
+├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, Cortex-M33 SSAT/SMULL/SMLAL asm!, main()
 ```
 
@@ -233,7 +234,7 @@ synth-aun/
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **63,973 B (62.5 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **64,273 B (62.8 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
 - **Main 512 KiB SRAM headroom**: `512.0 − 25.2 (code) − 425.4 (data) − 12.0 (LUT copy)` = **~49.4 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
@@ -313,11 +314,54 @@ models at 46/47 clocks for writes and 81/83 for reads including deferred
 work. The modeled worst PRG response is 199.3 ns of 350 ns (43.0% margin,
 17 response clocks plus up to four clocks of polling jitter). The MMC1
 test enforces 200 ns and checks for flash accesses during bank switches.
-The existing native/CNROM 210 ns guard remains separate. Neither model includes physical contention.
+The existing native/CNROM 210 ns guard checks the static RXF-to-TXF
+path plus polling jitter. Its 206 ns estimate excludes two instructions
+leaving the polling loop.
+
+### Continuous CPU bus timing checks
+
+Run `tools/test_fc_mapper.py` and `tools/test_fc_upload.py` after the FC
+release build. They replay bus samples at 83 and 84 clocks per M2 period
+over all five polling phases, delaying writes by 36 clocks. The model
+charges queued work and the polling loop exit to each PRG response.
+It checks the bytes returned, silence on RAM and PPU cycles, and a peak
+RX FIFO depth of two entries out of four. Physical contention is excluded.
+
+| Sequence | Worst modeled response | Regression limit |
+|---|---:|---:|
+| Native boot, consecutive CHR stores and PRG page boundary | 219.3 ns | 220 ns |
+| USB CHR source switching and RAM handoff | 219.3 ns | 220 ns |
+| CNROM read-modify-write | 219.3 ns | 220 ns |
+| MMC1 serial read-modify-write | 199.3 ns | 200 ns |
+
+The 220 ns limit applies to the full sequence. The shorter static
+check keeps its original threshold.
+
+### Phase 5 — MMC3B IRQ pipeline (in progress)
+
+The two PIO0 programs implement the [MMC3 scanline counter](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics)
+in isolation. SM2 samples PPU A12 on GPIO 30 and M2 on GPIO 25. After
+three M2 falling edges with A12 low, the next A12 rise sets internal
+PIO0 flag 0. SM3 consumes the flag, loads Y into X when X is zero or
+decrements X otherwise, and sets flag 1 if the result is zero. This
+includes a reload of zero. Neither flag drives GPIO 26.
+
+Once qualified, the synchronized A12 rise takes at most seven modeled
+PIO clocks (46.7 ns) to set internal flag 1 on a zero event. The test
+sweeps M2 phase for both reload and decrement. Input synchronization
+and external IRQ delivery are excluded.
+
+The bus model exercises both programs together, including short A12
+pulses, halted M2, latch changes and forced reload. The mapper test
+checks the compiled program memory and register setup. Only SM0 and
+SM1 run at boot. Before enabling SM2/3, wire the CPU register handlers,
+clear stale flags, and test the timing of forced instructions against
+A12 transitions. Verify the sampling boundary around the third M2
+falling edge and the external IRQ signal on hardware.
 
 ### Remaining mapper work
 
 1. **Mapper emulation** (CPU side is already visible to PIO0):
-   - **MMC3**: `$8000–$E001` registers, 2 + 1 KiB CHR banks with the `$8000` bit 7 swap, scanline counter clocked by `A12` rising edges on `GPIO 30` (filter edges closer than ~3 M2 cycles), `/IRQ` on `GPIO 26`.
+   - **MMC3**: `$8000–$E001` registers, 2 + 1 KiB CHR banks with the `$8000` bit 7 swap, connect the PIO counter to register writes and `/IRQ` on `GPIO 26`, and enable mapper 4 transfers after integration.
    - **VRC6**: 8 × 1 KiB CHR banks, mirroring, CPU-cycle IRQ prescaler (M2 count, no PPU snooping), expansion audio (2 pulse + sawtooth) rendered by the synth core into the existing mix.
    - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.

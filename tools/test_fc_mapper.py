@@ -90,6 +90,105 @@ class Cartridge:
             assert word == (banks[slot] << 1) | nt, (slot, word, banks, mode)
 
 
+def check_bus_stream(fc, mapper, cycles, game_start):
+    """Replay (address, write byte or None, expected reply or None) at M2 speed.
+
+    The FIFO can absorb a long RAM-only handoff. Charge any backlog to
+    the following PRG response, including jitter from the previous cycle.
+    """
+    from test_cartridge_bus import BUF_IN_NS, BUS_SW_NS, SYNC_CYC, NS_PER_CYC, test_fc_pio
+    name = f"USB mapper {mapper} loader + RMW" if mapper else "Native loader + CHR"
+    sm0, sm1, _ = test_fc_pio()
+    cpu = fc.cpu
+    context = cpu.context_save()
+    regions = [(a, bytes(cpu.mem_read(a, n))) for a, n in
+               ((0x20010000, 0x72000), (0x50200000, 4096), (0x50300000, 4096))]
+    decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
+    costs = {}
+    worst = [0, 0]
+    depth = 0
+
+    def count(cpu, pc, size, user):
+        nonlocal ticks, end
+        if pc not in costs:
+            ins = next(decoder.disasm(cpu.mem_read(pc, size), pc))
+            op = ins.mnemonic.split(".")[0]
+            costs[pc] = 1 + op.startswith(("ldr", "str"))
+            if op in ("push", "pop"):
+                costs[pc] += ins.op_str.count(",") + 1
+        ticks += costs[pc] + (pc != end)
+        end = pc + size
+
+    def poll(cpu, access, addr, size, val, user):
+        nonlocal index
+        if index == len(cycles):
+            cpu.emu_stop()
+            return
+        if ticks < arrivals[index]:
+            return
+        a, value, _ = cycles[index]
+        fc.put(RXF, (a ^ 0x8000) | ((0x100 if value is None else value) << 16) | (1 << 25))
+        fc.put(FSTAT, 0)
+        index += 1
+
+    def dequeue(cpu, access, addr, size, val, user):
+        nonlocal depth
+        pending = sum(t <= ticks for t in arrivals[index - 1:])
+        depth = max(depth, pending)
+        assert 1 <= pending <= 4, (name, index, pending)
+
+    def reply(cpu, access, addr, size, val, user):
+        i = index - 1
+        replies.append((i, val & 255))
+        latency = ticks - arrivals[i]
+        stage = int(i >= game_start)
+        worst[stage] = max(worst[stage], latency)
+        # Unlike the static RXF-to-TXF check, this includes the two
+        # instructions leaving the FSTAT spin loop and any queued work.
+        cap = 21 if stage and mapper == 1 else 24
+        assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
+
+    cpu.ctl_flush_tb()
+    hooks = [cpu.hook_add(UC_HOOK_CODE, count),
+             cpu.hook_add(UC_HOOK_MEM_READ, poll, begin=FSTAT, end=FSTAT),
+             cpu.hook_add(UC_HOOK_MEM_READ, dequeue, begin=RXF, end=RXF),
+             cpu.hook_add(UC_HOOK_MEM_WRITE, reply, begin=TXF, end=TXF)]
+    expected = [(i, value) for i, (_, _, value) in enumerate(cycles) if value is not None]
+    for period in (83, 84):
+        for phase in range(5):
+            cpu.context_restore(context)
+            for base, data in regions:
+                cpu.mem_write(base, data)
+            ticks = end = index = 0
+            replies = []
+            arrivals = [20 + phase + i * period + (36 if v is not None else 0)
+                        for i, (_, v, _) in enumerate(cycles)]
+            cpu.emu_start(cpu.reg_read(UC_ARM_REG_PC) | 1, STOP, count=100 * len(cycles) + 500)
+            assert index == len(cycles) and replies == expected, (name, replies, expected)
+            assert all(worst), "Each stage needs at least one PRG read"
+    for hook in hooks:
+        cpu.hook_del(hook)
+    ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
+    assert ns[0] <= 220 and ns[1] <= (200 if mapper == 1 else 220), ns
+    assert depth <= 2, (name, depth)
+    print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns, RX FIFO peak {depth}/4")
+
+
+def check_native_stream():
+    fc = Cartridge(legacy=False)
+    cycles = [(0xFFFC, None, 0), (0xFFFD, None, 0xE0), (0xE100, None, 1)]
+    cycles += [(0x5025, 0xA5, None)] + [(a, None, None) for a in
+              (0x205, 0x206, 0x206, 0x207, 0x207, 0x208, 0x209)]
+    game_start = len(cycles)
+    cycles += [(0xFFFC, None, 4), (0xFFFD, None, 4)]
+    # Back-to-back absolute stores fetched from PRG, including an
+    # opcode/operand fetch straddling the $9FFF/$A000 page boundary.
+    for addr, val in [(0x5020, 63), (0x5021, 3), (0x5022, 0x87),
+                      (0x5023, 0xFF), (0x5024, 3), (0x8000, 2), (0x5024, 0)]:
+        cycles += [(addr, val, None), (0x9FFF, None, 1), (0xA000, None, 2), (0xA001, None, 2)]
+    check_bus_stream(fc, 0, cycles, game_start)
+
+
 def check_write_timing():
     # Trace actual Thumb branches between FIFO polls. Model memory ops as
     # two clocks, push/pop as 1+n and nonsequential fetches as one extra.
@@ -137,8 +236,32 @@ def check_write_timing():
     print(f"[PASS] CHR latch/prepare/publish poll intervals (modeled clocks): {worst}")
 
 
+def check_pio_install(fc):
+    # Compare the compiled cold-start writes with the program exercised
+    # by the cycle model. SM2/3 must stay off for native and USB games.
+    from test_cartridge_bus import build_fc_pio
+    cpu = fc.cpu
+    saved = cpu.context_save()
+    cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
+    cpu.emu_start(fc.address("init_pio_fc_bus") | 1, STOP, count=2000)
+    assert cpu.reg_read(UC_ARM_REG_PC) == STOP
+    cpu.context_restore(saved)
+    base = 0x50200000
+    assert int.from_bytes(cpu.mem_read(base, 4), "little") == 3
+    mem = struct.unpack("<32I", cpu.mem_read(base + 0x48, 128))
+    _, _, edge, counter = build_fc_pio()
+    assert list(mem) == edge.mem
+    for i, sm in enumerate((edge, counter), start=2):
+        clk, ctrl, shift, _, pc, pins = struct.unpack("<6I", cpu.mem_read(base + 0xC8 + i * 24, 24))
+        assert clk == 1 << 16 and pc == sm.pc
+        assert ctrl == (sm.jmp_pin << 24) | (sm.wrap_top << 12) | (sm.wrap_bottom << 7)
+        assert shift == sm.out_shiftdir_right << 19 and pins == sm.in_base << 15
+    print("[PASS] Compiled FC PIO installation and inactive MMC3 state machines")
+
+
 def main():
     fc = Cartridge()
+    check_pio_install(fc)
     banks = list(range(8))
     fc.check(banks, 0)
     for page in range(5):
@@ -188,6 +311,7 @@ def main():
         fc.cycle(0x5011, 0x80)
         assert fc.cycle(page * 8192) == 7
         assert fc.cycle(0xFFFC) == 4
+    check_native_stream()
     check_write_timing()
     print("[PASS] Compiled FC mapper, PRG reads and atomic slot updates")
 

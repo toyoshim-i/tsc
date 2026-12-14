@@ -143,7 +143,43 @@ class Console:
         self.fc.check(list(range(24, 32)), 0)
 
 
+def check_loader_stream(mapper):
+    from test_fc_mapper import check_bus_stream
+    fc = Device()
+    rom = bytearray(image(42))
+    rom[6] = (mapper << 4) | 1
+    upload(fc, *encode(bytes(rom)))
+    cycles = []
+    for page in range(4):
+        # STX $5026 from RAM, NOP, RTS, STX $5020, then CHR copy.
+        cycles += [(0x5026, page, None)] + [(a, None, None) for a in
+                  (0x203, 0x204, 0x204, 0x205, 0x1FD, 0x1FE, 0x1FF, 0x205)]
+        cycles += [(0x5020, page, None), (0xE100, None, 2), (0xE102, None, mapper)]
+        for source in (0x8000, 0x9FFF):
+            cycles += [(source, None, page ^ 42), (0x2007, page ^ 42, None), (0xE100, None, 2)]
+    cycles += [(0x5021, 2 if mapper == 1 else 0, None), (0xE100, None, 2), (0xE102, None, mapper)]
+    cycles += [(0x5024, mapper, None), (0xE100, None, 2), (0xE102, None, mapper)]
+    # STA $5025, two NOPs and JMP ($FFFC) from RAM.
+    cycles += [(0x5025, 0xA5, None)] + [(a, None, None) for a in
+              (0x205, 0x206, 0x206, 0x207, 0x207, 0x208, 0x209)]
+    game_start = len(cycles)
+    cycles += [(0xFFFC, None, 0x34), (0xFFFD, None, 0x81), (0x8134, None, 42)]
+    if mapper == 3:
+        # RMW writes old and new values on consecutive cycles.
+        cycles += [(0xFFFF, None, 42), (0xFFFF, 42, None), (0xFFFF, 43, None),
+                   (0x8000, None, 42), (0x8001, None, 42), (0x8002, None, 42)]
+    else:
+        for _ in range(5):
+            cycles += [(0xA000, None, 42), (0xA000, 42, None), (0xA000, 43, None),
+                       (0x8000, None, 42), (0x8001, None, 42), (0x8002, None, 42)]
+    check_bus_stream(fc, mapper, cycles, game_start)
+    # CNROM accepts the last write. MMC1 clocks only the first write.
+    fc.check(list(range(24, 32)) if mapper == 3 else list(range(8)), 0 if mapper == 3 else 2)
+
+
 def test():
+    check_loader_stream(1)
+    check_loader_stream(3)
     fc = Device()
     assert fc.ctrl_transfer(0x80, 6, 0x100, 0, 18)[8:12] == b"\xc0\x16\x17\x16"
     assert fc.ctrl_transfer(0x80, 6, 0x200, 0, 25)[18:] == bytes([7,5,1,2,64,0,0])

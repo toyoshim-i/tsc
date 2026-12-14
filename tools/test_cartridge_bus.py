@@ -126,6 +126,9 @@ class PioSM:
                 level = (gpio_in >> idx) & 1
                 if level != pol:
                     stalled = True
+            elif src == 2 and pol and idx < 8:  # WAIT 1 IRQ consumes the flag
+                stalled = not (self.irq_flags & (1 << idx))
+                self.irq_flags &= ~(1 << idx)
             else:
                 raise NotImplementedError(f"WAIT src={src} not supported")
 
@@ -248,8 +251,8 @@ class PioSM:
                 self.osr = val
                 self.osr_bits = 0
 
-        elif instr == 0xC000:  # IRQ SET 0
-            self.irq_flags |= 1
+        elif 0xC000 <= instr <= 0xC007:  # IRQ SET
+            self.irq_flags |= 1 << (instr & 7)
 
         elif op == 7:  # SET
             dest = arg1
@@ -492,17 +495,132 @@ def test_msx_pio() -> Tuple[int, int]:
 # ---------------------------------------------------------------------------
 # Functional PIO Tests: Famicom Bus
 # ---------------------------------------------------------------------------
-def build_fc_pio() -> Tuple[PioSM, PioSM]:
+def build_fc_pio() -> Tuple[PioSM, PioSM, PioSM, PioSM]:
     src = open("synth-aun/rp2350b_fc_bus.aun").read()
     mem = [0] * 32
     for i, v in enumerate(parse_u32_array(src, "PIO_SM0_PROG")):
         mem[i] = v
     for i, v in enumerate(parse_u32_array(src, "PIO_SM1_PROG")):
         mem[8 + i] = v
+    mem[13:25] = parse_u32_array(src, "PIO_SM2_PROG")
+    mem[25:32] = parse_u32_array(src, "PIO_SM3_PROG")
+    assert len(mem) == 32 and parse_reg_writes(src, "PIO0_CTRL") == [0, 3]
+    assert parse_reg_writes(src, "PIO0_SM3_CLKDIV") == [1 << 16]
+    assert parse_reg_writes(src, "PIO0_SM2_CLKDIV") == [1 << 16]
     return (
         configure_sm(src, mem, 0, "FC_SM0_CAP"),
         configure_sm(src, mem, 1, "FC_SM1_OUT"),
+        configure_sm(src, mem, 2, "FC_SM2_A12"),
+        configure_sm(src, mem, 3, "FC_SM3_COUNTER"),
     )
+
+
+def test_fc_a12() -> None:
+    _, _, initial, _ = build_fc_pio()
+    assert (initial.pc, initial.jmp_pin, initial.in_base) == (13, 30, 25)
+    a12, m2 = 1 << 30, 1 << 25
+
+    def drive(sm, pins, clocks):
+        events = 0
+        for _ in range(clocks):
+            sm.step(pins)
+            if sm.irq_flags:
+                events += 1
+                sm.irq_flags = 0  # model an immediate consumer
+        assert not sm.out_pindirs and not sm.rx_fifo
+        return events
+
+    for width in (52, 53):
+        for period in (83, 84):
+            for phase in range(8):
+                sm = replace(initial)
+                assert drive(sm, a12, 16 + phase) == 0
+                for edges in (0, 1, 2, 3, 4, 2, 3):
+                    for _ in range(edges):
+                        assert drive(sm, m2, width) == 0
+                        assert drive(sm, 0, period - width) == 0
+                    assert drive(sm, a12, 2 * period) == int(edges >= 3)
+                # An A12 pulse within one M2 high phase must disarm
+                # the partially completed count, even between M2 samples.
+                for _ in range(2):
+                    drive(sm, m2, width)
+                    drive(sm, 0, period - width)
+                assert drive(sm, m2, 12 + phase) == 0
+                assert drive(sm, m2 | a12, 24) == 0
+                drive(sm, m2, width - 36 - phase)
+                drive(sm, 0, period - width)
+                assert drive(sm, a12, period) == 0
+    for level in (0, m2):
+        sm = replace(initial)
+        for _ in range(5):
+            assert drive(sm, level, 512) == drive(sm, level | a12, 32) == 0
+
+
+def test_fc_counter() -> None:
+    _, _, edge, counter = build_fc_pio()
+    assert (counter.pc, counter.x, counter.y) == (25, 0, 0)
+
+    def pulse(edges=3):
+        # Both state machines share the same IRQ register. Model one clock
+        # of propagation from SM2 to the WAIT instruction on SM3.
+        for tick in range(edges * 84 + 32):
+            pins = (1 << 30) if tick >= edges * 84 else (1 << 25 if tick % 84 < 52 else 0)
+            edge.step(pins)
+            counter.step(pins)
+            counter.irq_flags |= edge.irq_flags
+            edge.irq_flags = 0
+        assert counter.pc == 25 and not counter.out_pindirs
+        result = counter.x, counter.irq_flags
+        counter.irq_flags = 0
+        return result
+
+    def latch(value):
+        counter.tx_fifo.append(value)
+        counter.exec_forced(0x80A0)  # pull block
+        counter.exec_forced(0xA047)  # mov y, osr
+
+    for value in (0, 1, 2, 17, 255):
+        latch(value)
+        assert pulse() == (value, 0 if value else 2)
+        assert pulse(2) == (value, 0)
+        for count in reversed(range(value)):
+            assert pulse() == (count, 0 if count else 2)
+    latch(9)
+    assert pulse() == (9, 0)
+    latch(3)
+    assert pulse() == (8, 0)
+    counter.exec_forced(0xE020)  # reload request clears X immediately
+    assert pulse(1) == (0, 0)
+    assert pulse() == (3, 0)
+
+
+def check_fc_irq_latency():
+    # Sweep M2 phase with a synchronized A12 rise after qualification.
+    # Measure both reload-to-zero and decrement-to-zero up to internal
+    # IRQ 1 only. GPIO 26 and input synchronizer delay are outside this path.
+    _, _, initial, idle = build_fc_pio()
+    worst = 0
+    for period in (83, 84):
+        for width in (52, 53):
+            ready = replace(initial)
+            for tick in range(3 * period):
+                ready.step(1 << 25 if tick % period < width else 0)
+            for phase in range(period):
+                for count in (0, 1):
+                    edge, counter = replace(ready), replace(idle, x=count)
+                    for delay in range(1, 10):
+                        m2 = (phase + delay - 1) % period < width
+                        edge.step((1 << 30) | (m2 << 25))
+                        counter.step(0)
+                        counter.irq_flags |= edge.irq_flags
+                        edge.irq_flags = 0
+                        if counter.irq_flags & 2:
+                            break
+                    assert counter.irq_flags == 2 and counter.x == 0
+                    worst = max(worst, delay)
+                ready.step(1 << 25 if phase < width else 0)
+    assert worst <= 7, worst
+    print(f"[PASS] FC  qualified A12 to internal IRQ 1: {worst}c ({worst * NS_PER_CYC:.1f} ns)")
 
 
 def fc_pins(addr=0, romsel=1, data=0, rw=1, m2=0) -> int:
@@ -658,7 +776,7 @@ def test_fc_dma() -> None:
 
 
 def test_fc_pio() -> Tuple[int, int, float]:
-    sm0, sm1 = build_fc_pio()
+    sm0, sm1, _, _ = build_fc_pio()
     idle = fc_pins(m2=0)
 
     # 1. FC Read (R/W=1): immediate capture + zero-glitch SM1 + Hi-Z on M2 fall
@@ -789,6 +907,11 @@ def main() -> int:
     msx_sm0, msx_sm1 = test_msx_pio()
     print(f"[PASS] MSX PIO functional tests (skew, write, refresh, /RESET, zero-glitch SM1): SM0={msx_sm0}c, SM1={msx_sm1}c")
 
+    check_fc_irq_latency()
+    test_fc_counter()
+    print("[PASS] FC  filtered MMC3B counter, latch, reload and zero events")
+    test_fc_a12()
+    print("[PASS] FC  A12 qualification, pulse rejection and stopped M2")
     test_fc_dma()
     print("[PASS] FC  RP2350 audio and PRG DMA control words")
     test_fc_chr()
@@ -805,13 +928,13 @@ def main() -> int:
         fc_e2e_worst = fc_e2e_best + max(0, fc_spin - 1) * NS_PER_CYC
         fc_margin_pct = (1.0 - fc_e2e_worst / 350.0) * 100.0
         print(
-            f"[INFO] FC  E2E ROM read: Core1={fc_read}c (+0..{fc_spin-1}c jitter) | "
+            f"[INFO] FC  ROM read excluding poll exit: Core1={fc_read}c (+0..{fc_spin-1}c jitter) | "
             f"best={fc_e2e_best:.1f} ns, worst={fc_e2e_worst:.1f} ns / 350 ns ({fc_margin_pct:.1f}% margin)"
         )
         # Regression guard: >= 40% E2E margin (<= 210 ns), Core 1 body <= 24c (160 ns)
         assert fc_read <= 24, f"FC Core 1 ROM read regressed: {fc_read}c > 24c"
         assert fc_e2e_worst <= 210.0, f"FC E2E worst latency regressed: {fc_e2e_worst:.1f} ns > 210.0 ns"
-        print("[PASS] FC  E2E timing budget check")
+        print("[PASS] FC  static ROM body and jitter budget check")
 
     if os.path.exists(msx_asm):
         msx_spin, msx_read = measure_core1_rom_read(msx_asm, "core1_trampoline")

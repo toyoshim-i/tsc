@@ -20,6 +20,8 @@ use super::rp2350b_hw::{
     PIO0_CTRL, PIO0_FSTAT, PIO0_INSTR_MEM, PIO0_RXF0, PIO0_TXF1,
     PIO0_SM0_CLKDIV, PIO0_SM0_EXECCTRL, PIO0_SM0_INSTR, PIO0_SM0_PINCTRL, PIO0_SM0_SHIFTCTRL,
     PIO0_SM1_CLKDIV, PIO0_SM1_EXECCTRL, PIO0_SM1_INSTR, PIO0_SM1_PINCTRL, PIO0_SM1_SHIFTCTRL,
+    PIO0_SM2_CLKDIV, PIO0_SM2_EXECCTRL, PIO0_SM2_INSTR, PIO0_SM2_PINCTRL, PIO0_SM2_SHIFTCTRL,
+    PIO0_SM3_CLKDIV, PIO0_SM3_EXECCTRL, PIO0_SM3_INSTR, PIO0_SM3_PINCTRL, PIO0_SM3_SHIFTCTRL,
     SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR,
 };
 
@@ -106,6 +108,37 @@ const PIO_SM1_PROG: [u32; 5] = [
     0xA063u32,
 ];
 
+// SM2: qualify A12 rises after three M2 falling edges with A12 low.
+// JMP_PIN samples A12 while OUT X reads M2 from IN_BASE. Keep polling
+// both levels so an intervening A12 pulse restarts the count even if
+// M2 stalls. IRQ 0 is internal to PIO0 and does not drive the CPU /IRQ.
+const PIO_SM2_PROG: [u32; 12] = [
+    0xE042u32, // 13 set y, 2
+    0x00CDu32, // 14 jmp pin, 13
+    0xA0E0u32, // 15 mov osr, pins
+    0x6021u32, // 16 out x, 1
+    0x002Eu32, // 17 jmp !x, 14
+    0x00CDu32, // 18 jmp pin, 13
+    0xA0E0u32, // 19 mov osr, pins
+    0x6021u32, // 20 out x, 1
+    0x0052u32, // 21 jmp x--, 18
+    0x008Eu32, // 22 jmp y--, 14
+    0x209Eu32, // 23 wait 1 gpio 30
+    0xC000u32, // 24 irq set 0, wrap to 13
+];
+
+// SM3: MMC3B-style counter. X is the count and Y the reload latch.
+// WAIT consumes IRQ 0 from SM2. IRQ 1 records zero after either operation.
+const PIO_SM3_PROG: [u32; 7] = [
+    0x20C0u32, // 25 wait 1 irq 0
+    0x003Cu32, // 26 jmp !x, 28
+    0x005Du32, // 27 jmp x--, 29
+    0xA022u32, // 28 mov x, y
+    0x003Fu32, // 29 jmp !x, 31
+    0x0019u32, // 30 jmp 25
+    0xC001u32, // 31 irq set 1, wrap to 25
+];
+
 // ---------------------------------------------------------------------------
 // Stage-1 Minimal 6502 Boot Page ($E000..$FFFF -> PRG_CACHE slot 8)
 // ---------------------------------------------------------------------------
@@ -144,15 +177,23 @@ pub fn init_stage1_boot_stub() {
 
 #[cold]
 pub fn init_pio_fc_bus() {
-    // Disable SM0 and SM1 while configuring
+    // Disable all state machines while configuring
     PIO0_CTRL = 0u32;
 
-    // Load SM0 program at 0..=5 and SM1 program at 8..=12
+    // Load capture, drive and A12 filter programs into shared instruction memory.
     for i in 0u32..6u32 {
         PIO0_INSTR_MEM[i] = PIO_SM0_PROG[i];
     }
     for i in 0u32..5u32 {
         PIO0_INSTR_MEM[8u32 +% i] = PIO_SM1_PROG[i];
+    }
+
+    for i in 0u32..12u32 {
+        PIO0_INSTR_MEM[13u32 +% i] = PIO_SM2_PROG[i];
+    }
+
+    for i in 0u32..7u32 {
+        PIO0_INSTR_MEM[25u32 +% i] = PIO_SM3_PROG[i];
     }
 
     // SM0: full 150 MHz, wrap 0..5, JMP_PIN = GPIO 24 (R/W), IN base = GPIO 0, autopush threshold = 26
@@ -170,8 +211,22 @@ pub fn init_pio_fc_bus() {
     PIO0_SM1_INSTR = 0xA04Bu32; // mov y, !null (D0..D7 output-enable mask)
     PIO0_SM1_INSTR = 0x0008u32; // jmp 8
 
-    // Enable SM0 (bit 0) and SM1 (bit 1)
-    PIO0_CTRL = 0x0000_0003u32;
+    PIO0_SM2_CLKDIV = 0x0001_0000u32;
+    PIO0_SM2_EXECCTRL = (30u32 << 24u32) | (24u32 << 12u32) | (13u32 << 7u32);
+    PIO0_SM2_SHIFTCTRL = 1u32 << 19u32;
+    PIO0_SM2_PINCTRL = 25u32 << 15u32;
+    PIO0_SM2_INSTR = 13u32;
+
+    PIO0_SM3_CLKDIV = 0x0001_0000u32;
+    PIO0_SM3_EXECCTRL = (31u32 << 12u32) | (25u32 << 7u32);
+    PIO0_SM3_SHIFTCTRL = 0u32;
+    PIO0_SM3_PINCTRL = 0u32;
+    PIO0_SM3_INSTR = 0xE020u32; // set x, 0
+    PIO0_SM3_INSTR = 0xE040u32; // set y, 0
+    PIO0_SM3_INSTR = 25u32;
+
+    // Leave the IRQ pipeline disabled until a mapper 4 session owns it.
+    PIO0_CTRL = 3u32;
 }
 
 // ---------------------------------------------------------------------------
