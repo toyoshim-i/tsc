@@ -180,7 +180,7 @@ pub fn mmc1_low() {
     RXF0_PUTGET[1u32] = base | 0x0004_0004u32 | ODD_MASK;
 }
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn mmc1_high() {
     let a: u32 = if (MMC1_REGS[0u32] & 16u8) != 0u8 {
@@ -193,7 +193,7 @@ pub fn mmc1_high() {
     RXF0_PUTGET[3u32] = base | 0x0004_0004u32 | ODD_MASK;
 }
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn mmc1_mirror(control: u32) {
     mirror(control ^ 2u32);
@@ -219,14 +219,14 @@ pub fn mmc3_prepare(command: u32) {
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn publish_low(src: u32) {
     RXF0_PUTGET[0u32] = BANKS[src] | EVEN_MASK;
     RXF0_PUTGET[1u32] = BANKS[src +% 1u32] | ODD_MASK;
 }
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn publish_high(src: u32) {
     RXF0_PUTGET[2u32] = BANKS[src] | EVEN_MASK;
@@ -240,7 +240,7 @@ pub fn mmc3_mirror(data: u32) {
 }
 
 // $B003 bits 2..3 select CIRAM mirroring with independent 1 KiB banks.
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn vrc6_mirror(bus: u32) {
     mirror(bus >> 18u32);
@@ -248,7 +248,7 @@ pub fn vrc6_mirror(bus: u32) {
 
 pub static mut VRC6_SUB: [u8; 4];
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn vrc6_chr(bus: u32) {
     let sub: u32 = VRC6_SUB[bus & 3u32] as u32;

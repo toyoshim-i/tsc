@@ -67,7 +67,7 @@ CHR pattern data resides in PRG ROM banks and is uploaded by the host via `$2007
 | `$5000–$50FF` | **System Block** (bank switching & boot status, below) |
 | `$5100–$52FF` | **Sound Block** (`+$000..=+$1FF` of [chip-spec.md](chip-spec.md)) |
 | `$5300–$5FFF` | Reserved I/O space |
-| `$6000–$7FFF` | Switchable PRG ROM page (page 3, 8 KiB) — writes ignored |
+| `$6000–$7FFF` | Native switchable PRG ROM page 3 (writes ignored) or 8 KiB USB game RAM (Phase 7) |
 | `$8000–$DFFF` | Switchable PRG ROM pages (pages 4–6, 8 KiB each) — writes select CHR in CNROM mode only |
 | `$E000–$FFFF` | Fixed PRG ROM page (page 7, 8 KiB; vectors & common routines) — writes select CHR in CNROM mode only |
 
@@ -221,7 +221,7 @@ synth-aun/
 ├── rp2350b_fc_loader.aun # Generated 6502 bootstrap
 ├── rp2350b_fc_store.aun  # Dual-slot flash storage and CRC
 ├── rp2350b_fc_usb.aun    # USB device and upload protocol
-├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, SPSC, Core 1 boot
+├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0–3, 80 KiB PRG cache, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, Cortex-M33 SSAT/SMULL/SMLAL asm!, main()
 ```
 
@@ -229,14 +229,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,216 B (28.5 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **437,772 B (427.5 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,612 B (28.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **445,968 B (435.5 KiB)** | 256K PCM + 80K PRG cache + 32K Seq + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **68,465 B (66.9 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **68,985 B (67.4 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 28.5 (code) − 427.5 (data) − 12.0 (LUT copy)` = **~44.0 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 28.9 (code) − 435.5 (data) − 12.0 (LUT copy)` = **~35.6 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -306,11 +306,11 @@ the first dummy read on restart lets Core 1 exit before the reset vectors.
 
 Mirroring and both CHR halves
 are processed over three subsequent reads. Validate mid-frame changes on
-hardware. PRG RAM, battery saves, CHR-less images and larger ROMs remain
+hardware. Battery saves, CHR-less images and larger ROMs remain
 unsupported. Some iNES files do not declare their PRG RAM requirements.
 
 Run `python3 tools/test_fc_mmc1.py` after building. The compiled loop
-models at 46/47 clocks for writes and 81/83 for reads including deferred
+models at 45/47 clocks for writes and 77/83 for reads including deferred
 work. The modeled worst PRG response is 199.3 ns of 350 ns (43.0% margin,
 17 response clocks plus up to four clocks of polling jitter). The MMC1
 test enforces 200 ns and checks for flash accesses during bank switches.
@@ -371,7 +371,7 @@ The diagnostic starts yellow, checks the two R6 positions and generates two
 A12 rises via $2006 with rendering off. With latch 1 it expects one IRQ on
 the second rise. Green indicates success and red indicates a mismatch.
 Also test IRQ delivery during active rendering on real hardware.
-PRG RAM and the $A001 RAM protection register remain unsupported.
+See Phase 7 for RAM protection via `$A001`.
 
 #### IRQ pipeline
 
@@ -440,7 +440,22 @@ all three output buffers. The modeled renderer takes up to 23,514 clocks
 in this test including a burst of 299 writes, excluding SDM and USB.
 Real IRQ edge timing, audio levels and game compatibility need board tests.
 
-### Remaining mapper work
+### Phase 7 — Volatile PRG RAM
 
-1. **Mapper emulation** (CPU side is already visible to PIO0):
-   - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.
+USB games on mappers 1, 4, 24 and 26 use cache slot 9 for 8 KiB at
+`$6000–$7FFF`. Loading an image clears the slot. Re-entering the loader
+after M2 stops resets mapper control but preserves RAM. Disabled reads
+leave the bus undriven and disabled writes have no effect. Native page 3
+and USB CNROM retain their existing behavior.
+
+| Mapper | On handoff | RAM control |
+| --- | --- | --- |
+| [MMC1B](https://www.nesdev.org/wiki/MMC1) | Enabled | PRG bank bit 4 disables RAM when set |
+| [MMC3](https://www.nesdev.org/wiki/MMC3) | Disabled | Odd writes in `$A000–$BFFF` use bit 7 to enable and bit 6 to write-protect |
+| [VRC6](https://www.nesdev.org/wiki/VRC6) | Disabled | `$B003` bit 7 enables RAM independently of CHR mode |
+
+Run `python3 tools/test_fc_prg_ram.py` after the FC build. The compiled
+bus test checks boundaries, RMW, protection, loader restart, replacement
+and execution from RAM during mapper updates. RAM reads have a separate
+220 ns limit including polling jitter. The existing ROM limits still apply.
+Battery saves, banked RAM and MMC6 protection are outside this implementation.

@@ -107,7 +107,7 @@ def check_bus_stream(fc, mapper, cycles, game_start):
                ((0x20010000, 0x72000), (0x50200000, 4096), (0x50300000, 4096), (0x50400000, 4096))]
     decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
     costs = {}
-    worst = [0, 0]
+    worst = [0, 0, 0]
     depth = 0
 
     def count(cpu, pc, size, user):
@@ -144,10 +144,12 @@ def check_bus_stream(fc, mapper, cycles, game_start):
         replies.append((i, val & 255))
         latency = ticks - arrivals[i]
         stage = int(i >= game_start)
+        if stage and mapper in (1, 4, 24, 26) and 0x6000 <= cycles[i][0] < 0x8000:
+            stage = 2
         worst[stage] = max(worst[stage], latency)
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.
-        cap = game_cap if stage else 24
+        cap = game_cap if stage == 1 else 24
         assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
 
     cpu.ctl_flush_tb()
@@ -167,13 +169,14 @@ def check_bus_stream(fc, mapper, cycles, game_start):
                         for i, (_, v, _) in enumerate(cycles)]
             cpu.emu_start(cpu.reg_read(UC_ARM_REG_PC) | 1, STOP, count=100 * len(cycles) + 500)
             assert index == len(cycles) and replies == expected, (name, replies, expected)
-            assert all(worst), "Each stage needs at least one PRG read"
+            assert all(worst[:2]), "Each stage needs at least one PRG read"
     for hook in hooks:
         cpu.hook_del(hook)
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
-    assert ns[0] <= 220 and ns[1] <= game_ns, ns
+    assert ns[0] <= 220 and ns[1] <= game_ns and ns[2] <= 220, ns
     assert depth <= 2, (name, depth)
-    print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns, RX FIFO peak {depth}/4")
+    ram = f", RAM {ns[2]:.1f} ns" if worst[2] else ""
+    print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns{ram}, RX FIFO peak {depth}/4")
 
 
 def check_native_stream():
