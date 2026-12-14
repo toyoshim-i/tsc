@@ -727,16 +727,10 @@ static int tsc_try_load_bank_from_flash(void)
 
     if (pcm_len > 0u) {
         /* Upload User Sample Table entries 0..239 (preserving built-in ROM 240..255) */
-        TSC_WRITE_REG(0x050u, 0u); TSC_WRITE_REG(0x051u, 0u); TSC_WRITE_REG(0x052u, 0u);
-        TSC_WRITE_REG(0x053u, 1u);
-        for (uint32_t i = 0; i < 240u * 16u; i++)
-            TSC_WRITE_REG(0x054u, base[TSC_STBL_OFF + i]);
+        TSC_WRITE_DATA(1u, 0u, base + TSC_STBL_OFF, 240u * 16u);
 
         /* Upload PCM (target 0) */
-        TSC_WRITE_REG(0x050u, 0u); TSC_WRITE_REG(0x051u, 0u); TSC_WRITE_REG(0x052u, 0u);
-        TSC_WRITE_REG(0x053u, 0u);
-        for (uint32_t i = 0; i < pcm_len; i++)
-            TSC_WRITE_REG(0x054u, base[TSC_PCM_OFF + i]);
+        TSC_WRITE_DATA(0u, 0u, base + TSC_PCM_OFF, pcm_len);
     }
 
     g_bank.has_usb_bank = 1u;

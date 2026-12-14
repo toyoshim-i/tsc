@@ -35,7 +35,20 @@ static inline void tsc_write_reg_locked(uint16_t off, uint8_t val)
     PLAT_FAR(tsc_write_reg)(TSC_CTX, off, val);
     plat_unlock(f);
 }
+static inline void tsc_write_data_locked(uint8_t tgt, uint32_t addr, const uint8_t *data, uint32_t len)
+{
+    do {
+        uint16_t chunk = (len > 256u) ? 256u : (uint16_t)len;
+        uint32_t f = plat_lock();
+        PLAT_FAR(tsc_write_data)(TSC_CTX, tgt, addr, data, chunk);
+        plat_unlock(f);
+        addr += chunk;
+        data += chunk;
+        len -= chunk;
+    } while (len > 0u);
+}
 #define TSC_WRITE_REG(off, val) tsc_write_reg_locked((off), (val))
+#define TSC_WRITE_DATA(tgt, addr, data, len) tsc_write_data_locked((tgt), (addr), (data), (len))
 #else
 typedef struct {
     uint8_t regs[512];
@@ -94,9 +107,19 @@ static void tsc_render_block(void *ctx, int16_t *ol, int16_t *or_, int16_t *om)
         ol[i] = or_[i] = om[i] = (int16_t)s;
     }
 }
+static void tsc_write_data(void *ctx, uint8_t tgt, uint32_t addr, const uint8_t *data, uint32_t len)
+{
+    tsc_write_reg(ctx, 0x050u, (uint8_t)(addr & 0xFFu));
+    tsc_write_reg(ctx, 0x051u, (uint8_t)((addr >> 8) & 0xFFu));
+    tsc_write_reg(ctx, 0x052u, (uint8_t)((addr >> 16) & 0xFFu));
+    tsc_write_reg(ctx, 0x053u, tgt);
+    for (uint32_t i = 0; i < len; i++)
+        tsc_write_reg(ctx, 0x054u, data[i]);
+}
 static void *const tsc_ctx_ptr = &tsc_host;
 #define TSC_CTX (tsc_ctx_ptr)
 #define TSC_WRITE_REG(off, val) tsc_write_reg(TSC_CTX, (off), (val))
+#define TSC_WRITE_DATA(tgt, addr, data, len) tsc_write_data(TSC_CTX, (tgt), (addr), (data), (len))
 #endif
 
 /* =========================================================================
@@ -129,12 +152,7 @@ static uint32_t last_scope_ms;
 static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[65])
 {
     uint32_t addr = (uint32_t)(hw_slot & 63u) * 65u;
-    TSC_WRITE_REG(0x050u, (uint8_t)(addr & 0xFFu));
-    TSC_WRITE_REG(0x051u, (uint8_t)((addr >> 8) & 0xFFu));
-    TSC_WRITE_REG(0x052u, (uint8_t)((addr >> 16) & 0xFFu));
-    TSC_WRITE_REG(0x053u, 2u); /* Patch Table */
-    for (uint32_t i = 0; i < 65u; i++)
-        TSC_WRITE_REG(0x054u, p[i]);
+    TSC_WRITE_DATA(2u, addr, p, 65u); /* Patch Table */
 }
 
 static void tsc_apply_reverb_regs(void)

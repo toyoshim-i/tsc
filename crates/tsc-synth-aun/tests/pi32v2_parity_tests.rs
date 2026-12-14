@@ -100,6 +100,7 @@ struct Pi32v2Chip {
     vm: Pi32v2Vm,
     ctx: u32,
     out: u32,
+    data: u32,
 }
 
 impl Pi32v2Chip {
@@ -114,7 +115,8 @@ impl AunChip for Pi32v2Chip {
         let mut vm = Pi32v2Vm::load(&BUILD.asm);
         let ctx = vm.alloc_host_buf(&vec![0; BUILD.state_size]);
         let out = vm.alloc_host_buf(&[0; BLOCK_SIZE * 2 * 3]);
-        let mut chip = Self { vm, ctx, out };
+        let data = vm.alloc_host_buf(&[0; 256]);
+        let mut chip = Self { vm, ctx, out, data };
         chip.call("aun_state_init", &[]);
         chip.call("tsc_reset", &[]);
         chip
@@ -122,6 +124,15 @@ impl AunChip for Pi32v2Chip {
 
     fn write_reg(&mut self, offset: u16, value: u8) {
         self.call("tsc_write_reg", &[offset.into(), value.into()]);
+    }
+
+    fn write_data_burst(&mut self, tgt: u8, addr: u32, data: &[u8]) {
+        assert!(data.len() <= 256);
+        for (i, &b) in data.iter().enumerate() {
+            self.vm.write_u8(self.data + i as u32, b);
+        }
+        let (buf, len) = (self.data, data.len() as u32);
+        self.call("tsc_write_data", &[tgt.into(), addr, buf, len]);
     }
 
     fn read_reg(&mut self, offset: u16) -> u8 {

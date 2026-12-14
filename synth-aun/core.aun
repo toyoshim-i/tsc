@@ -40,6 +40,8 @@ static mut SEQ_DATA: [u8; 32768];
 // ---------------------------------------------------------------------------
 static mut SND_STATUS: u8 = 0u8;
 static mut SND_ERRCODE: u8 = 0u8;
+static mut PREV_SND_STATUS: u8 = 0u8;
+static mut PREV_SND_ERRCODE: u8 = 0u8;
 
 static mut MASTER_VOL: u8 = 127u8;
 static mut REV_LEVEL: u8 = 0u8;
@@ -67,6 +69,7 @@ const EV_CAP: u16 = 1024u16;
 static mut EV_OFF: [u16; 1024];
 static mut EV_VAL: [u8; 1024];
 static mut EV_LEN: u16 = 0u16;
+static mut EV_BLOCK_OPEN: bool = false;
 
 // ---------------------------------------------------------------------------
 // 16-Voice SoA State
@@ -342,6 +345,8 @@ pub fn chip_reset() {
     fill_builtin_pcm();
     SND_STATUS = 0u8;
     SND_ERRCODE = 0u8;
+    PREV_SND_STATUS = 0u8;
+    PREV_SND_ERRCODE = 0u8;
     MASTER_VOL = 127u8;
     REV_LEVEL = 0u8;
     REV_TIME = 0u8;
@@ -356,6 +361,7 @@ pub fn chip_reset() {
     DATA_ADDR_1 = 0u8;
     DATA_TGT = 0u8;
     EV_LEN = 0u16;
+    EV_BLOCK_OPEN = false;
 
     for g in 0u8..4u8 {
         SFX_GROUP[g] = 0u16;
@@ -472,6 +478,16 @@ fn update_voice_mirror(v: u8 in 0..=15, field: u8, value: u8) {
     V_MIRROR[idx] = m;
 }
 
+#[inline(always)]
+fn ev_push(offset: u16, value: u8) {
+    if EV_LEN >= EV_CAP {
+        ev_flush();
+    }
+    EV_OFF[EV_LEN] = offset;
+    EV_VAL[EV_LEN] = value;
+    EV_LEN = EV_LEN +% 1u16;
+}
+
 pub fn chip_write_reg(offset: u16, value: u8) {
     if offset >= 0x100u16 && offset <= 0x1FFu16 {
         let rel: u16 = offset -% 0x100u16;
@@ -479,25 +495,58 @@ pub fn chip_write_reg(offset: u16, value: u8) {
         let f: u8 = (rel & 0x0Fu16) as u8;
         update_voice_mirror(v, f, value);
     }
-    if EV_LEN >= EV_CAP {
-        // Flush pending writes when queue fills (e.g., during 256KB DATA port uploads)
-        let mut i: u16 = 0u16;
-        while i < EV_LEN {
-            apply_event(EV_OFF[i], EV_VAL[i]);
-            i = i +% 1u16;
+    ev_push(offset, value);
+}
+
+// The per-block snapshot taken before the first event of a block is applied: at the render, or
+// earlier when a full queue is flushed, so that events applied then are not reset by the render.
+fn ev_begin_block() {
+    if !EV_BLOCK_OPEN {
+        PREV_SND_STATUS = SND_STATUS;
+        PREV_SND_ERRCODE = SND_ERRCODE;
+        for v in 0u8..16u8 {
+            V_WAS_ACTIVE[v] = V_ACTIVE[v];
+            V_WAS_HELD[v] = V_KEY_HELD[v];
+            V_PEND_ON[v] = false;
+            V_PEND_OFF[v] = false;
         }
-        EV_LEN = 0u16;
+        EV_BLOCK_OPEN = true;
     }
-    EV_OFF[EV_LEN] = offset;
-    EV_VAL[EV_LEN] = value;
-    EV_LEN = EV_LEN +% 1u16;
+}
+
+// Flush pending writes when the queue fills (e.g., during 256KB DATA port uploads).
+fn ev_flush() {
+    ev_begin_block();
+    let mut i: u16 = 0u16;
+    while i < EV_LEN {
+        apply_event(EV_OFF[i], EV_VAL[i]);
+        i = i +% 1u16;
+    }
+    EV_LEN = 0u16;
+}
+
+// Burst DATA port write, for a host that calls in through one function call per register
+// write: exactly chip_write_reg(DATA_ADDR 0..2), chip_write_reg(DATA_TGT, tgt), then
+// chip_write_reg(DATA, data[i]) for i in 0..len, in that order (the queue, its flush when full,
+// and the result are the same). len is at most 256; only data[0..len] is read.
+pub fn chip_write_data(tgt: u8, addr: u32, data: &[u8; 256], len: u16) {
+    ev_push(0x050u16, addr as u8);
+    ev_push(0x051u16, (addr >> 8u32) as u8);
+    ev_push(0x052u16, (addr >> 16u32) as u8);
+    ev_push(0x053u16, tgt);
+    let n: u16 = if len < 256u16 { len } else { 256u16 };
+    let mut i: u16 = 0u16;
+    while i < n {
+        ev_push(0x054u16, data[i as u8]);
+        i = i +% 1u16;
+    }
 }
 
 pub fn chip_read_reg(offset: u16) -> u8 {
     if offset == 0x000u16 {
-        SND_STATUS
+        if EV_BLOCK_OPEN { PREV_SND_STATUS } else { SND_STATUS }
     } else if offset == 0x001u16 {
-        SND_ERRCODE
+        if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE }
     } else if offset >= 0x100u16 && offset <= 0x1FFu16 {
         V_MIRROR[offset -% 0x100u16]
     } else {
@@ -507,7 +556,7 @@ pub fn chip_read_reg(offset: u16) -> u8 {
 
 pub fn chip_is_voice_active(voice: u8) -> bool {
     if voice < 16u8 {
-        V_ACTIVE[voice]
+        if EV_BLOCK_OPEN { V_WAS_ACTIVE[voice] } else { V_ACTIVE[voice] }
     } else {
         false
     }
@@ -2574,19 +2623,15 @@ pub fn chip_render_block(
     out_r: &mut [i16; 32],
     out_m: &mut [i16; 32],
 ) {
-    // Step 1: Apply queued events in arrival order
-    for v in 0u8..16u8 {
-        V_WAS_ACTIVE[v] = V_ACTIVE[v];
-        V_WAS_HELD[v] = V_KEY_HELD[v];
-        V_PEND_ON[v] = false;
-        V_PEND_OFF[v] = false;
-    }
+    // Step 1: Apply queued events in arrival order (a full queue may have applied some already)
+    ev_begin_block();
     let mut ei: u16 = 0u16;
     while ei < EV_LEN {
         apply_event(EV_OFF[ei], EV_VAL[ei]);
         ei = ei +% 1u16;
     }
     EV_LEN = 0u16;
+    EV_BLOCK_OPEN = false;
 
     // Step 2: Control-rate processing for voices 0..15
     for v in 0u8..16u8 {

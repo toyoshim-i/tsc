@@ -19,9 +19,16 @@ pub fn tsc_reset() {
     core::chip_reset();
 }
 
-#[space(AppRam)]
+#[space(AppRam, recursive)]
 pub fn tsc_write_reg(offset: u16, value: u8) {
     core::chip_write_reg(offset, value);
+}
+
+// DATA port burst: the same as tsc_write_reg for DATA_ADDR ($050..$052), DATA_TGT ($053) and then
+// each of data[0..len] to DATA ($054), in one call. len <= 256; only data[0..len] is read.
+#[space(AppRam, recursive)]
+pub fn tsc_write_data(tgt: u8, addr: u32, data: &[u8; 256], len: u16) {
+    core::chip_write_data(tgt, addr, data, len);
 }
 
 pub fn tsc_read_reg(offset: u16) -> u8 {

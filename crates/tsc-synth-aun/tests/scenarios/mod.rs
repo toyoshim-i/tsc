@@ -14,6 +14,22 @@ pub trait AunChip {
     fn read_reg(&mut self, offset: u16) -> u8;
     fn is_voice_active(&mut self, voice: usize) -> bool;
     fn render_block(&mut self) -> BlockOutput;
+    /// A DATA port burst (`tsc_write_data` where the target exports it): the same as writing
+    /// DATA_ADDR 0..2, DATA_TGT and then each byte to DATA. `data.len()` is at most 256.
+    fn write_data_burst(&mut self, tgt: u8, addr: u32, data: &[u8]) {
+        burst_as_writes(|o, v| self.write_reg(o, v), tgt, addr, data);
+    }
+}
+
+/// The register writes a DATA port burst stands for, in order.
+pub fn burst_as_writes(mut write: impl FnMut(u16, u8), tgt: u8, addr: u32, data: &[u8]) {
+    write(reg::DATA_ADDR_0, addr as u8);
+    write(reg::DATA_ADDR_1, (addr >> 8) as u8);
+    write(reg::DATA_ADDR_2, (addr >> 16) as u8);
+    write(reg::DATA_TGT, tgt);
+    for &b in data {
+        write(reg::DATA, b);
+    }
 }
 
 /// Instantiates every scenario as a `#[test]` for the given chip.
@@ -32,6 +48,7 @@ macro_rules! parity_tests {
             lfo_cutoff_and_delayed_amp,
             oscillator_paths_fuzz,
             control_paths_fuzz,
+            data_burst_matches_register_writes,
         );
     };
     (@each $chip:ty: $($name:ident,)*) => {
@@ -724,4 +741,111 @@ pub fn control_paths_fuzz<C: AunChip>() {
         );
     }
     assert!(any_nonzero);
+}
+
+/// A DATA port burst on the Aun side against the same bytes written one register at a time on
+/// the reference: uploads in chunks, patch rewrites right before a key-on in the same block, bad
+/// targets and addresses (status and error code), and enough writes in one block to flush the
+/// event queue mid-burst.
+pub fn data_burst_matches_register_writes<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    let mut rng = Rng(std::env::var("TSC_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x1357_9BDF));
+    let burst = |dual: &mut Dual<C>, tgt: u8, addr: u32, data: &[u8]| {
+        burst_as_writes(|o, v| dual.rust.write_reg(o, v), tgt, addr, data);
+        dual.aun.write_data_burst(tgt, addr, data);
+        for r in [reg::SND_STATUS, reg::SND_ERRCODE] {
+            assert_eq!(dual.aun.read_reg(r), dual.rust.read_reg(r), "status {r:#x} after a burst");
+        }
+    };
+
+    // PCM: a sine, uploaded in random chunks of 1..=256 bytes.
+    let mut pcm = Vec::with_capacity(4096);
+    for i in 0..2048 {
+        let s = (30000.0 * (2.0 * std::f64::consts::PI * (i as f64) / 2048.0).sin()) as i16;
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut at = 0usize;
+    while at < pcm.len() {
+        let n = (1 + rng.below(256) as usize).min(pcm.len() - at);
+        burst(&mut dual, DataTarget::Pcm as u8, at as u32, &pcm[at..at + n]);
+        at += n;
+    }
+    let entry = SampleEntry {
+        start: 0,
+        loop_start: 0,
+        loop_end: 4096,
+        rate: 440 * 2048,
+        flags: SampleEntry::FLAG_LOOP | SampleEntry::FLAG_16BIT,
+    };
+    burst(&mut dual, DataTarget::SampleTable as u8, 0, &entry.to_bytes());
+
+    let mut any_nonzero = false;
+    for block in 0..400 {
+        for _ in 0..rng.below(4) {
+            match rng.below(10) {
+                // Rewrite a patch, then key on a voice with it in the same block.
+                0..=4 => {
+                    let n = rng.below(64) as u8;
+                    let mut p = basic_patch(0);
+                    p.level = rng.below(128) as u8;
+                    p.filter_mode = rng.below(4) as u8;
+                    p.filter_cutoff = rng.below(0x10000) as u16;
+                    p.filter_reso = rng.below(128) as u8;
+                    p.pan = (rng.below(128) as i8) - 64;
+                    p.send = rng.below(128) as u8;
+                    p.porta_time = rng.below(128) as u8;
+                    let bytes = p.to_bytes();
+                    burst(&mut dual, DataTarget::Patch as u8, n as u32 * PATCH_SIZE as u32, &bytes);
+                    let v = rng.below(16) as usize;
+                    dual.write_reg(reg::voice_reg(v, reg::voice::PATCH), n);
+                    dual.write_pitch(v, 12000 + rng.below(9000) as u16);
+                    dual.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x80);
+                }
+                // Part of a patch only, mid-table.
+                5 => {
+                    let len = 1 + rng.below(64) as usize;
+                    let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    let addr = rng.below((64 * PATCH_SIZE - len) as u32);
+                    burst(&mut dual, DataTarget::Patch as u8, addr, &data);
+                }
+                // Out of range or a bad target: the error bit and code.
+                6 => {
+                    let len = rng.below(9) as usize;
+                    let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    if rng.below(2) == 0 {
+                        burst(&mut dual, 4 + rng.below(252) as u8, rng.below(64), &data);
+                    } else {
+                        burst(&mut dual, DataTarget::Patch as u8, 64 * PATCH_SIZE as u32 - 3, &data);
+                    }
+                }
+                // An empty burst still sets the address and target.
+                7 => burst(&mut dual, DataTarget::Seq as u8, rng.below(32768), &[]),
+                // Enough bursts in one block to fill and flush the event queue (1024 events).
+                8 => {
+                    for k in 0..5u32 {
+                        let data: Vec<u8> = (0..256).map(|_| rng.next() as u8).collect();
+                        burst(&mut dual, DataTarget::Seq as u8, k * 256, &data);
+                    }
+                }
+                _ => {
+                    let v = rng.below(16) as usize;
+                    dual.write_reg(reg::voice_reg(v, reg::voice::KEY), 0x00);
+                }
+            }
+        }
+        let r = dual.rust.render_block();
+        let w = dual.aun.render_block();
+        any_nonzero |= r.l.iter().any(|&s| s != 0);
+        assert_eq!((w.l, w.r, w.m), (r.l, r.r, r.m), "burst parity mismatch at block {block}");
+        for v in 0..16 {
+            assert_eq!(dual.aun.is_voice_active(v), dual.rust.is_voice_active(v), "voice {v} at block {block}");
+        }
+        for r in [reg::SND_STATUS, reg::SND_ERRCODE] {
+            assert_eq!(dual.aun.read_reg(r), dual.rust.read_reg(r), "status {r:#x} at block {block}");
+        }
+    }
+    assert!(any_nonzero, "expected non-zero audio");
 }
