@@ -767,10 +767,11 @@ def measure_core1_rom_read(asm_path: str, fn_prefix: str) -> Tuple[int, int]:
             if op == "b":
                 break
             read_cyc += insn_cycles(ins, taken_branch=False)
-            if op == "str" and (", #16]" in ins or ", #0]" in ins) and found_txf1 is False:
-                # PIO0_TXF1 write is the final store before branching back to loop top
-                if insns[-1].startswith("b "):
-                    found_txf1 = True
+            # Stop at the FIFO write. The branch back can be conditional
+            # when a deferred CHR update runs after sending the response.
+            if op == "str" and re.search(r"\[r(?!9,)\d+, #(16|0)\]", ins) and insns[-1].startswith("b"):
+                found_txf1 = True
+                break
         if found_txf1:
             break
         pos += 1

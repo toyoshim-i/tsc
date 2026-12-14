@@ -80,6 +80,14 @@ CHR pattern data resides in PRG ROM banks and is uploaded by the host via `$2007
 | `+$10` | W | `BANK_LO` | Bank number low 8 bits |
 | `+$11` | R/W | `BANK_HI` | W: bit7=1 + upper 7 bits to issue; R: bit7=`BUSY` (mirrored immediately on write) |
 | `+$12` | W | `BANK_PAGE` | Target page number (`3..=6`) |
+| `+$20` | W | `CHR_PAGE` | Bits 0–5 select one of 64 consecutive 8 KiB pages. Replaces all eight slots, preserving mirroring. |
+| `+$21` | W | `CHR_MIRROR` | Bits 0–1 select vertical (0), horizontal (1), one-screen lower (2) or upper (3). Preserves CHR banks. |
+| `+$22` | W | `CHR_SELECT` | Bits 0–2 select the 1 KiB PPU slot. Bit 7 supplies bank bit 8. Latched until rewritten. |
+| `+$23` | W | `CHR_DATA` | Write bank bits 0–7 to commit the selected slot. Other slots remain unchanged. |
+
+The CHR registers ignore unused bits and read as zero. Reset selects page 0, vertical mirroring and slot 0 with the high bit clear. For example, writing `$83` to `$5022` then `$FF` to `$5023` maps bank 511 at PPU `$0C00–$0FFF`.
+
+Use ordinary 6502 stores. Core 1 latches the late write sample, prepares the shadow after the next CPU response and publishes it after the second. The selector alone does not publish. For consecutive writes from a read-modify-write instruction only the final write takes effect. Each 32-bit FIFO store updates two slots atomically. Schedule changes outside active fetches to avoid observing a partially updated table. No PRG DMA or BUSY polling is required.
 
 - **Immediate `BUSY` Readback**: Writes to `BANK_HI` (`$5011`) and `XFER_CTRL` (`$5123`) update their SRAM mirror immediately, so polling bit 7 right after issuing a command never sees stale `0`. `STATUS` / `SND_STATUS` bits are updated by Core 1.
 
@@ -129,7 +137,7 @@ Because the Famicom reads the 6502 reset vector (`$FFFC/$FFFD`) immediately afte
      and points NMI/RESET/IRQ vectors (`$FFFA–$FFFF`) to `$FFE0`.
    - Starts PIO0 and Core 1 immediately so the Famicom can read valid vectors and poll `$5000 STATUS`.
 2. **Stage 2 (`load_initial_prg_rom`)**:
-   - Copies the initial 5 PRG ROM pages (40 KiB from `FLASH_PRG_ROM_BASE = 0x1004_0000`) into `PRG_CACHE` slots `0..=4` via DMA Ch2, swaps `PRG_PAGE_SLOT[0..5]`, and asserts `STATUS.READY = 1`.
+   - Copies the initial 5 PRG ROM pages (40 KiB from `FLASH_PRG_ROM_BASE = 0x1004_0000`) into `PRG_CACHE` slots `0..=4` via DMA Ch2, maps CPU pages 4–7 to slot-table indices 0–3 and page 3 to index 4, and asserts `STATUS.READY = 1`.
    - The 6502 exits the spin loop and jumps via the now-swapped `$FFFC/$FFFD` vector into the real ROM.
 
 ### PIO0 State Machines (150 MHz)
@@ -162,7 +170,7 @@ synth-aun/
 ├── core.aun            # Shared with macOS (chip-spec.md sound engine)
 ├── rp2350b_hw.aun      # RP2350B MMIO, GPIO 0..=47 pinout, 150 MHz PLL_SYS
 ├── rp2350b_sdm.aun     # 1.2 MHz 2nd-order Sigma-Delta PWM + DMA Ch0/Ch1/Ch3
-├── rp2350b_fc_chr.aun  # PIO1 CHR decode and M2 output gating
+├── rp2350b_fc_chr.aun  # PIO1 CHR decode, mapper and M2 output gating
 ├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0/SM1, 72 KiB PRG cache, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, Cortex-M33 SSAT/SMULL/SMLAL asm!, main()
 ```
@@ -171,14 +179,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **22,456 B (21.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,184 B (425.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **22,924 B (22.4 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,224 B (425.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **220 B** (proven max) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **56,729 B (55.4 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **57,333 B (56.0 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 21.9 (code) − 425.0 (data) − 12.0 (LUT copy)` = **~53.1 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 22.4 (code) − 425.0 (data) − 12.0 (LUT copy)` = **~52.6 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -206,13 +214,26 @@ Run `python3 tools/test_cartridge_bus.py` after building. On the standard board 
 3. Measure PPU address change through GPIO 38–47 and SRAM (45 ns) or CIRAM to valid data at the PPU sampling edge within the ~372 ns fetch. The regression test limits modeled CHR SRAM read latency to 186 ns (50% margin). Board RC delay, PPU setup time and CIRAM access require hardware measurements.
 4. Play isolated L/R tones and verify the jack, mono mix, 1.2 MHz PWM alignment and uninterrupted playback under load.
 
+### Phase 2 — banked CHR diagnostic
+
+Run from the repository root after building the firmware above. The compiled mapper test uses Unicorn, Capstone and pyelftools. It checks the actual ARM code with simulated PIO and DMA registers, including PRG page switching and the two CPU reads following each CHR command.
+
+```bash
+python3 tools/test_cartridge_bus.py
+python3 tools/test_fc_mapper.py
+third_party/aun/target/release/aun build --release tools/fc_chr_test.aun -o target/fc-chr-test
+python3 tools/pack_fc_chr_test.py
+```
+
+The optional `target/fc-chr-test/fc_chr_test.uf2` replaces firmware and flash at `0x10042000–0x10049FFF` (PRG pages 1–4). It overwrites CHR-RAM and writes test bytes to CIRAM. Preserve any existing PRG first. The standalone firmware UF2 leaves PRG untouched.
+
+The 6502 program displays yellow while writing and reading all 512 KiB through `$2007`, reversing the top eight banks and checking all four mirroring modes. Green means success, red means a mismatch. The test runs with rendering disabled. On hardware also check active rendering, CPU read setup after mapper writes and PWM DMA contention.
+
 ### Remaining mapper work
 
-1. **Bank and mirroring registers**: Core 1 rewrites the table through `RXF0_PUTGETn` when the 6502 writes a bank or mirroring register; keep each update atomic per 32-bit word.
-2. **Mapper emulation** (CPU side is already visible to PIO0):
+1. **Mapper emulation** (CPU side is already visible to PIO0):
    - **MMC1**: 5-bit serial register on `$8000–$FFFF` writes (reset on bit 7, ignore consecutive-cycle writes), 4/8 KiB CHR, PRG modes, mirroring incl. one-screen.
    - **MMC3**: `$8000–$E001` registers, 2 + 1 KiB CHR banks with the `$8000` bit 7 swap, scanline counter clocked by `A12` rising edges on `GPIO 30` (filter edges closer than ~3 M2 cycles), `/IRQ` on `GPIO 26`.
    - **VRC6**: 8 × 1 KiB CHR banks, mirroring, CPU-cycle IRQ prescaler (M2 count, no PPU snooping), expansion audio (2 pulse + sawtooth) rendered by the synth core into the existing mix.
-   - **Original mapper**: free choice of the 8-entry table; 512 KiB of CHR.
    - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.
    - CHR-ROM images: upload through `$2007` bank by bank at boot.

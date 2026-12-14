@@ -3,7 +3,7 @@
 //
 // Spec (docs/chip-spec.md):
 // - CPU space:
-//     $5000..$50FF : System block (STATUS, ERRCODE, BANK_LO/HI/PAGE)
+//     $5000..$50FF : System block (STATUS, ERRCODE, BANK_LO/HI/PAGE, CHR)
 //     $5100..$52FF : Sound block  (SND_STATUS, XFER_*, SEQ_*, SFX_*, MASTER/REV, DATA, VOICE[16])
 //     $6000..$7FFF : Switchable PRG ROM page 3 (8 KiB)
 //     $8000..$DFFF : Switchable PRG ROM pages 4..=6 (8 KiB each)
@@ -12,6 +12,7 @@
 // - BANK_HI / XFER_CTRL mirror bit7=BUSY immediately on write.
 
 use super::core;
+use super::rp2350b_fc_chr;
 use super::rp2350b_hw::{
     DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
     FLASH_PRG_ROM_BASE, FLASH_XIP_BASE,
@@ -25,7 +26,7 @@ use super::rp2350b_hw::{
 // 72 KiB PRG Bank Cache (9 x 8 KiB slots: 5 active pages + spare slots)
 // ---------------------------------------------------------------------------
 static mut PRG_CACHE: [u8; 73728];
-// Page table for CPU $6000..$FFFF (index 0=page3 .. 4=page7) -> slot 0..=8
+// Index pages 4..7 directly by A14:A13. Page 3 uses the last entry.
 static mut PRG_PAGE_SLOT: [u8; 5];
 static mut PRG_SPARE_SLOT: u8 = 5u8;
 
@@ -61,7 +62,6 @@ volatile static mut SPSC_TAIL: u32 = 0u32;     // Written by Core 0
 // DMA Ch2: 8-bit Flash->SRAM copy (EN | SIZE=BYTE | INCR_READ | INCR_WRITE | TREQ=0x3F unpaced)
 const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 6u32) | (2u32 << 13u32) | (0x3Fu32 << 17u32);
 const DMA_BUSY_BIT: u32 = 1u32 << 26u32;
-const FC_PRG_READ_MASK: u32 = (1u32 << 24u32) | (1u32 << 15u32);
 const FC_PRG_READ_VAL: u32 = 1u32 << 24u32; // R/W=1 (read), /ROMSEL=0 ($8000..$FFFF)
 
 // ---------------------------------------------------------------------------
@@ -197,7 +197,7 @@ pub fn load_initial_prg_rom() {
         DMA_CH2_COUNT = 8192u32;
         DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
         while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
-        PRG_PAGE_SLOT[page] = page as u8;
+        PRG_PAGE_SLOT[if page == 0u32 { 4u32 } else { page -% 1u32 }] = page as u8;
     }
     // Swap complete: assert STATUS.READY (bit 0) so the 6502 exits the spin loop
     SYS_STATUS = 1u8;
@@ -237,7 +237,7 @@ fn spsc_push_reg(offset: u16, val: u8) {
 #[space(SramCode)]
 fn poll_dma_completions() {
     if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
-        let p_idx: u8 = (BANK_DMA_TARGET_PAGE -% 3u8) as| u8 in 0..=4;
+        let p_idx: u8 = if BANK_DMA_TARGET_PAGE == 3u8 { 4u8 } else { BANK_DMA_TARGET_PAGE & 3u8 };
         let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
         PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT;
         PRG_SPARE_SLOT = old_slot;
@@ -360,7 +360,7 @@ fn handle_fc_slow_cycle(bus: u32) {
     let hi3: u16 = a14_0 & 0xE000u16;
     if hi3 == 0x6000u16 {
         if is_read {
-            let slot: u32 = PRG_PAGE_SLOT[0u8] as u32;
+            let slot: u32 = PRG_PAGE_SLOT[4u8] as u32;
             let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
             PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
         }
@@ -389,6 +389,11 @@ fn handle_fc_slow_cycle(bus: u32) {
 // ---------------------------------------------------------------------------
 #[space(SramCode, recursive)]
 pub fn core1_bus_loop() {
+    // Late M2 sample: latch the write, prepare after the next CPU response,
+    // publish after the second. A 6502 store has at least two intervening
+    // reads before another mapper store. For RMW only the final write wins.
+    // 0 = idle, 1 = publish, otherwise a captured bus word (M2 bit set).
+    let mut pending_chr: u32 = 0u32;
     loop {
         if likely(!DMA_ANY_ACTIVE) {
             while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
@@ -400,15 +405,27 @@ pub fn core1_bus_loop() {
         }
 
         let bus: u32 = PIO0_RXF0;
-        if likely((bus & FC_PRG_READ_MASK) == FC_PRG_READ_VAL) {
+        if likely((bus & 0x8000u32) == 0u32 && (bus & FC_PRG_READ_VAL) != 0u32) {
             // Fast path: $8000..$FFFF PRG ROM read (/ROMSEL=0, R/W=1)
-            let a14_0: u32 = bus & 0x7FFFu32;
-            let page_idx: u32 = 1u32 +% (a14_0 >> 13u32);
+            let page_idx: u32 = (bus >> 13u32) & 3u32;
             let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
-            let ofs: u32 = a14_0 & 0x1FFFu32;
+            let ofs: u32 = bus & 0x1FFFu32;
             PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        } else if (bus & 0x0100_FFFCu32) == 0x0000_D020u32 {
+            // Writes to $5020..$5023: /ROMSEL high, R/W low. The next
+            // opcode fetch follows immediately after the late write sample.
+            pending_chr = bus;
+            continue;
         } else {
             handle_fc_slow_cycle(bus);
+        }
+        if unlikely(pending_chr != 0u32) {
+            if pending_chr == 1u32 {
+                rp2350b_fc_chr::publish();
+                pending_chr = 0u32;
+            } else {
+                pending_chr = rp2350b_fc_chr::prepare(pending_chr);
+            }
         }
     }
 }

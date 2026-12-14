@@ -1,0 +1,98 @@
+// Standalone Famicom PRG. Build as NROM, then place its 32 KiB PRG at
+// flash 0x10042000 (the cartridge maps page 0 at CPU $6000).
+target famicom : mos6502(rp2a03) {
+    space ZeroPage @ 0x0000..0x00FF;
+    stack HwStack @ 0x0100..0x01FF;
+    space Ram @ 0x0200..0x07FF;
+    space PrgRom @ 0x8000..0xFFFF;
+}
+
+volatile static mut PPUCTRL: u8 @ 0x2000;
+volatile static mut PPUMASK: u8 @ 0x2001;
+volatile static mut PPUSTATUS: u8 @ 0x2002;
+volatile static mut PPUADDR: u8 @ 0x2006;
+volatile static mut PPUDATA: u8 @ 0x2007;
+volatile static mut PAGE: u8 @ 0x5020;
+volatile static mut MIRROR: u8 @ 0x5021;
+volatile static mut SLOT: u8 @ 0x5022;
+volatile static mut BANK_LO: u8 @ 0x5023;
+
+fn seek(hi: u8) {
+    PPUADDR = hi;
+    PPUADDR = 0u8;
+}
+
+fn color(value: u8) {
+    seek(0x3Fu8);
+    PPUDATA = value;
+    seek(0u8);
+}
+
+fn verify() -> bool {
+    // Fill all 512 KiB before reading any back so aliases are visible.
+    for page in 0u8..64u8 {
+        PAGE = page;
+        seek(0u8);
+        for block in 0u8..32u8 {
+            for i in 0u8..128u8 {
+                PPUDATA = page ^ i;
+                PPUDATA = block ^ i;
+            }
+        }
+    }
+    for page in 0u8..64u8 {
+        PAGE = page;
+        seek(0u8);
+        let _dummy: u8 = PPUDATA;
+        for block in 0u8..32u8 {
+            for i in 0u8..128u8 {
+                if PPUDATA != (page ^ i) { return false; }
+                if PPUDATA != (block ^ i) { return false; }
+            }
+        }
+    }
+    // Reverse the slots in the top page, then check all eight together.
+    for slot in 0u8..8u8 {
+        SLOT = 0x80u8 | slot;
+        BANK_LO = 255u8 -% slot;
+    }
+    for slot in 0u8..8u8 {
+        seek(slot << 2u8);
+        let _dummy: u8 = PPUDATA;
+        if PPUDATA != 63u8 { return false; }
+        if PPUDATA != ((7u8 -% slot) << 2u8) { return false; }
+    }
+    MIRROR = 0u8;
+    seek(0x20u8);
+    PPUDATA = 1u8;
+    seek(0x24u8);
+    PPUDATA = 2u8;
+    for mode in 0u8..4u8 {
+        MIRROR = mode;
+        for nt in 0u8..4u8 {
+            seek(0x20u8 | (nt << 2u8));
+            let _dummy: u8 = PPUDATA;
+            let expected: u8 = match mode {
+                0u8 => nt & 1u8,
+                1u8 => nt >> 1u8,
+                _ => mode & 1u8,
+            };
+            if PPUDATA != (1u8 +% expected) { return false; }
+        }
+    }
+    true
+}
+
+pub fn main() {
+    PPUCTRL = 0u8;
+    PPUMASK = 0u8;
+    let _reset: u8 = PPUSTATUS;
+    while (PPUSTATUS & 0x80u8) == 0u8 {}
+    while (PPUSTATUS & 0x80u8) == 0u8 {}
+    color(0x28u8); // yellow while running
+    let ok: bool = verify();
+    PAGE = 0u8;
+    MIRROR = 0u8;
+    color(if ok { 0x2Au8 } else { 0x16u8 }); // green / red
+    loop {}
+}
