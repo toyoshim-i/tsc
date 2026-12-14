@@ -13,7 +13,7 @@ static mut GENERATION: u32 = 0u32;
 static mut EXPECTED: u32 = 0u32;
 static mut OPTIONS: u32 = 0u32;
 pub static mut RECEIVED: u32 = 0u32;
-pub static mut STATUS: u8 = 0u8; // idle, receiving, committed, error
+pub static mut STATUS: u8 = 0u8; // idle, receiving, committed, error, saves full
 static mut FLASH_FN: u32 = 0u32;
 
 // RP2350 secure Arm ROM lookup at 0x16, code 'FO'. Both calls obey AAPCS.
@@ -33,8 +33,15 @@ fn rom_call(entry: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
 
 #[space(SramCode)]
 fn flash(offset: u32, erase: bool) -> bool {
-    if FLASH_FN == 0u32 || offset > 65536u32 { return false; }
-    let addr: u32 = BASE +% ((ACTIVE ^ STRIDE) << 2u32) +% offset;
+    if offset > 65536u32 { return false; }
+    flash_at(((ACTIVE ^ STRIDE) << 2u32) +% offset, erase)
+}
+
+#[space(SramCode)]
+#[inline(never)]
+fn flash_at(offset: u32, erase: bool) -> bool {
+    if FLASH_FN == 0u32 || offset >= 262144u32 { return false; }
+    let addr: u32 = BASE +% offset;
     let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
     let len: u32 = if erase { 4096u32 } else { 256u32 };
     if FLASH_LOCK == 0u32 { return false; }
@@ -61,7 +68,8 @@ fn checksum(slot: u32, opts: u32) -> u32 {
 }
 
 fn valid_options(opts: u32) -> bool {
-    let mapper: u32 = opts & 0xFFFF_FEFFu32;
+    let mapper: u32 = opts & 0xFFFF_FCFFu32;
+    if mapper == 3u32 && (opts & BATTERY) != 0u32 { return false; }
     mapper == 1u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
 }
 
@@ -75,12 +83,145 @@ fn valid(slot: u32) -> bool {
     checksum(slot, opts) == STORE[slot +% 3u32]
 }
 
+// The last 15 sectors of each image slot hold five 12 KiB records.
+// Store offsets are words. A record starts with one commit page.
+const SAVE_MAGIC: u32 = 0x3156_4153u32; // SAV1
+const BATTERY: u32 = 512u32;
+static mut SAVE_KEY: u32 = 0u32;
+static mut SAVE_ACTIVE: bool = false;
+static mut SAVED_CRC: u32 = 0u32;
+static mut CURRENT: u32 = 0u32;
+static mut SEQUENCE: u32 = 0u32;
+
+fn record(index: u32) -> u32 {
+    if index < 5u32 { 17408u32 +% index *% 3072u32 }
+    else { STRIDE +% 17408u32 +% (index -% 5u32) *% 3072u32 }
+}
+
+fn save_crc(pos: u32) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..2048u32 {
+        crc = crc_word(crc, STORE[pos +% 64u32 +% i]);
+    }
+    crc
+}
+
+fn ram_crc() -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..2048u32 {
+        crc = crc_word(crc, rp2350b_fc_bus::ram_word(i));
+    }
+    crc
+}
+
+fn generation(pos: u32) -> u32 {
+    if STORE[pos] != SAVE_MAGIC { return 0u32; }
+    let seq: u32 = STORE[pos +% 1u32];
+    let key: u32 = STORE[pos +% 2u32];
+    let crc: u32 = STORE[pos +% 3u32];
+    if crc_word(crc_word(crc, key), seq) != STORE[pos +% 4u32] { return 0u32; }
+    seq
+}
+
+fn find_save() -> u32 {
+    CURRENT = 0u32;
+    SEQUENCE = 0u32;
+    let mut best: u32 = 0u32;
+    for i in 0u32..10u32 {
+        let pos: u32 = record(i);
+        let seq: u32 = generation(pos);
+        if seq > SEQUENCE { SEQUENCE = seq; }
+        if seq > best && STORE[pos +% 2u32] == SAVE_KEY {
+            if save_crc(pos) == STORE[pos +% 3u32] {
+                CURRENT = pos;
+                best = seq;
+            }
+        }
+    }
+    if CURRENT == 0u32 { return 0u32; }
+    0x143C_0100u32 +% (CURRENT << 2u32)
+}
+
+// Reuse a spare or an old revision first. Never erase the last copy
+// of any game. Keep one spare so the next save is always atomic.
+fn destination(current: u32) -> u32 {
+    let mut spare: u32 = 0u32;
+    let mut free: u32 = 0u32;
+    for i in 0u32..10u32 {
+        let pos: u32 = record(i);
+        let seq: u32 = generation(pos);
+        if seq == 0u32 || (pos != current && save_crc(pos) != STORE[pos +% 3u32]) {
+            free = free +% 1u32;
+            spare = pos;
+        } else if pos != current {
+            for j in 0u32..10u32 {
+                let other: u32 = record(j);
+                if STORE[pos +% 2u32] == STORE[other +% 2u32] && generation(other) > seq {
+                    if save_crc(other) == STORE[other +% 3u32] {
+                        free = free +% 1u32;
+                        if spare == 0u32 { spare = pos; }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if current == 0u32 && free < 2u32 { return 0u32; }
+    spare
+}
+
+#[inline(never)]
+fn save_ram() -> bool {
+    let crc: u32 = ram_crc();
+    if crc == SAVED_CRC { return true; }
+    let pos: u32 = destination(CURRENT);
+    if pos == 0u32 || SEQUENCE == 0xFFFF_FFFFu32 { return false; }
+    let base: u32 = pos << 2u32;
+    for i in 0u32..3u32 {
+        if !flash_at(base +% (i << 12u32), true) { return false; }
+    }
+    for page in 0u32..32u32 {
+        for i in 0u32..64u32 {
+            PAGE[i] = rp2350b_fc_bus::ram_word((page << 6u32) +% i);
+        }
+        if !flash_at(base +% 256u32 +% (page << 8u32), false) { return false; }
+    }
+    if save_crc(pos) != crc { return false; }
+    for i in 0u32..64u32 { PAGE[i] = 0xFFFF_FFFFu32; }
+    let seq: u32 = SEQUENCE +% 1u32;
+    PAGE[0u32] = SAVE_MAGIC;
+    PAGE[1u32] = seq;
+    PAGE[2u32] = SAVE_KEY;
+    PAGE[3u32] = crc;
+    PAGE[4u32] = crc_word(crc_word(crc, SAVE_KEY), seq);
+    if !flash_at(base, false) || generation(pos) != seq { return false; }
+    SEQUENCE = seq;
+    CURRENT = pos;
+    SAVED_CRC = crc;
+    true
+}
+
+#[inline(never)]
+pub fn power_down() {
+    if SAVE_ACTIVE {
+        rp2350b_fc_bus::takeover();
+        if !save_ram() { STATUS = 3u8; }
+        rp2350b_fc_bus::resume_game();
+    } else {
+        rp2350b_fc_bus::rearm_game();
+    }
+}
+
 fn activate() {
     if GENERATION == 0u32 {
         rp2350b_fc_bus::load_initial_prg_rom();
     } else {
         let opts: u32 = STORE[ACTIVE +% 2u32];
-        rp2350b_fc_bus::load_game(0x143C_0100u32 +% (ACTIVE << 2u32), (opts >> 8u32) as u8, opts as u8);
+        SAVE_ACTIVE = (opts & BATTERY) != 0u32;
+        SAVE_KEY = STORE[ACTIVE +% 3u32];
+        let save: u32 = if SAVE_ACTIVE { find_save() } else { 0u32 };
+        rp2350b_fc_bus::load_game(0x143C_0100u32 +% (ACTIVE << 2u32), ((opts >> 8u32) & 1u32) as u8, opts as u8, save);
+        if SAVE_ACTIVE { SAVED_CRC = ram_crc(); }
     }
 }
 
@@ -101,12 +242,33 @@ pub fn cancel() {
     RECEIVED = 0u32;
 }
 
+fn has_capacity(key: u32) -> bool {
+    if destination(0u32) != 0u32 { return true; }
+    for i in 0u32..10u32 {
+        let pos: u32 = record(i);
+        if generation(pos) != 0u32 && STORE[pos +% 2u32] == key {
+            if save_crc(pos) == STORE[pos +% 3u32] { return true; }
+        }
+    }
+    false
+}
+
 pub fn begin(opts: u32, crc: u32) {
     if !valid_options(opts) || GENERATION == 0xFFFF_FFFFu32 || FLASH_FN == 0u32 {
         STATUS = 3u8;
         return;
     }
     rp2350b_fc_bus::takeover();
+    if SAVE_ACTIVE && !save_ram() {
+        rp2350b_fc_bus::resume_game();
+        STATUS = 3u8;
+        return;
+    }
+    if (opts & BATTERY) != 0u32 && !has_capacity(crc) {
+        activate();
+        STATUS = 4u8;
+        return;
+    }
     EXPECTED = crc;
     OPTIONS = opts;
     RECEIVED = 0u32;

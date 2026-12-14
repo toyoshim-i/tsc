@@ -155,9 +155,9 @@ or diagnostic UF2 leaves these slots intact. There is no USB erase command.
 Development VID/PID `16c0:1617` is provisional. Interface 0 accepts a
 64-byte bulk OUT header on EP1 (TSC1, little-endian u32 options and CRC32,
 52 reserved bytes), followed by 1024 packets of 64 bytes. Options are
-`mapper | (horizontal << 8)`. CRC32 covers the four option bytes followed by
+`mapper | (horizontal << 8) | (battery << 9)`. CRC32 covers the four option bytes followed by
 32 KiB PRG and 32 KiB CHR, repeating smaller images. Vendor control IN
-`0xC1/0x51` returns TSC1, state (idle 0, receiving 1, committed 2, error 3)
+`0xC1/0x51` returns TSC1, state (idle 0, receiving 1, committed 2, error 3, save area full 4)
 and received bytes as little-endian u32 fields. OUT `0x41/0x52` cancels.
 The host cannot specify a flash address.
 
@@ -167,7 +167,10 @@ Install the FC firmware once. Open `http://127.0.0.1:8000/fc_upload.html`
 in a WebUSB-capable browser after starting the local server below, or use
 the CLI with PyUSB and libusb. Only iNES 1 mapper 1, 3, 4, 24 or 26 with 16/32 KiB PRG,
 8/16/32 KiB CHR and horizontal or vertical mirroring is supported.
-Trainer, battery and four-screen images are rejected.
+Trainer and four-screen images are rejected. A battery flag selects
+Flash-backed RAM for MMC1, MMC3 and VRC6. CNROM rejects this flag.
+Keep USB power connected while switching off the console for a save.
+See Phase 8 for the limits.
 
 ```bash
 ca65 tools/fc_usb_test.s -o target/fc_usb_test.o
@@ -229,14 +232,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,612 B (28.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **445,968 B (435.5 KiB)** | 256K PCM + 80K PRG cache + 32K Seq + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,292 B (28.6 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **445,988 B (435.5 KiB)** | 256K PCM + 80K PRG cache + 32K Seq + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **68,985 B (67.4 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **71,545 B (69.9 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 28.9 (code) − 435.5 (data) − 12.0 (LUT copy)` = **~35.6 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 28.6 (code) − 435.5 (data) − 12.0 (LUT copy)` = **~35.9 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -306,7 +309,7 @@ the first dummy read on restart lets Core 1 exit before the reset vectors.
 
 Mirroring and both CHR halves
 are processed over three subsequent reads. Validate mid-frame changes on
-hardware. Battery saves, CHR-less images and larger ROMs remain
+hardware. CHR-less images and larger ROMs remain
 unsupported. Some iNES files do not declare their PRG RAM requirements.
 
 Run `python3 tools/test_fc_mmc1.py` after building. The compiled loop
@@ -443,7 +446,7 @@ Real IRQ edge timing, audio levels and game compatibility need board tests.
 ### Phase 7 — Volatile PRG RAM
 
 USB games on mappers 1, 4, 24 and 26 use cache slot 9 for 8 KiB at
-`$6000–$7FFF`. Loading an image clears the slot. Re-entering the loader
+`$6000–$7FFF`. Loading an image restores a matching battery save or clears the slot. Re-entering the loader
 after M2 stops resets mapper control but preserves RAM. Disabled reads
 leave the bus undriven and disabled writes have no effect. Native page 3
 and USB CNROM retain their existing behavior.
@@ -458,4 +461,36 @@ Run `python3 tools/test_fc_prg_ram.py` after the FC build. The compiled
 bus test checks boundaries, RMW, protection, loader restart, replacement
 and execution from RAM during mapper updates. RAM reads have a separate
 220 ns limit including polling jitter. The existing ROM limits still apply.
-Battery saves, banked RAM and MMC6 protection are outside this implementation.
+Banked RAM and MMC6 protection are outside this implementation.
+
+### Phase 8 — Flash-backed game saves
+
+For an iNES battery image, Core 0 takes over the bus on M2 loss or
+before accepting a replacement ROM. It writes the 8 KiB RAM contents
+only when the CRC has changed. Keep USB power connected until the write
+completes. Cutting both supplies at once loses unsaved changes. With the
+console running, starting an upload can capture a game in the middle of
+a multi-byte save. Finish the in-game save first.
+
+The image CRC32, including mapper, mirroring and battery options, is the
+save key. Each ROM slot reserves offsets `0x11000–0x1FFFF` for five
+12 KiB records. The ten records form one pool independent of ROM slot
+selection. A record contains a 256-byte commit page followed by 8192
+bytes of RAM. The page starts with five little-endian words.
+
+- `SAV1`, sequence number, image key, raw RAM CRC and raw combined CRC.
+- Raw CRC uses the image CRC algorithm without the final complement.
+  The combined CRC covers RAM followed by the key and sequence number.
+
+The firmware erases three sectors, writes and checks the payload, then
+programs the commit page. Boot selects the newest matching record with
+valid checksums. A failed save blocks replacement and retains RAM for
+retry. Older revisions can be reclaimed after a newer copy verifies.
+One spare is reserved for atomic updates, leaving capacity for nine
+distinct saved images. A tenth new key returns state 4. There is no
+USB save deletion or export command yet.
+
+Run `python3 tools/test_fc_save.py` after building. The modeled NOR tests
+cover reboot, unchanged RAM, per-image isolation, damaged records,
+failed programming, retry, capacity and recycling. Verify M2 loss,
+power retention and program timing on the physical board.

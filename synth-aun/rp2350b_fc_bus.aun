@@ -304,9 +304,23 @@ fn reset_game_maps() {
     VRC6_RAM_PAGE = 0u32;
 }
 
-pub fn load_game(src: u32, mirror: u8, mapper: u8) {
+pub fn ram_word(index: u32) -> u32 {
+    let p: u32 = RAM_BASE +% (index << 2u32);
+    (PRG_CACHE[p] as u32) | ((PRG_CACHE[p +% 1u32] as u32) << 8u32)
+        | ((PRG_CACHE[p +% 2u32] as u32) << 16u32) | ((PRG_CACHE[p +% 3u32] as u32) << 24u32)
+}
+
+pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32) {
     // Slots 0..3 hold PRG, 4..7 hold CHR data for CPU-driven $2007 upload.
-    for i in 0u32..8192u32 { PRG_CACHE[RAM_BASE +% i] = 0u8; }
+    if save == 0u32 {
+        for i in 0u32..8192u32 { PRG_CACHE[RAM_BASE +% i] = 0u8; }
+    } else {
+        DMA_CH2_READ = save;
+        DMA_CH2_WRITE = addr_of(PRG_CACHE) +% RAM_BASE;
+        DMA_CH2_COUNT = 8192u32;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    }
     DMA_CH2_READ = src;
     DMA_CH2_WRITE = addr_of(PRG_CACHE);
     DMA_CH2_COUNT = 65536u32;
@@ -332,11 +346,15 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8) {
 pub fn rearm_game() {
     if USB_GAME && PRG_CACHE[MAIL] == 2u8 {
         takeover();
-        reset_game_maps();
-        let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
-        if mapper == 24u8 || mapper == 26u8 { rp2350b_fc_vrc6::start(mapper); }
-        PRG_CACHE[MAIL] = 2u8;
+        resume_game();
     }
+}
+
+pub fn resume_game() {
+    reset_game_maps();
+    let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
+    if mapper == 24u8 || mapper == 26u8 { rp2350b_fc_vrc6::start(mapper); }
+    PRG_CACHE[MAIL] = 2u8;
 }
 
 // Low 16 bits mask the CPU address. High 16 bits supply fixed address bits.

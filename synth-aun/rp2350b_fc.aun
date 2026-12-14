@@ -40,7 +40,7 @@ static mut OUT_M: [i16; 32];
 fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
     loop {
-        if rp2350b_fc_chr::lost_m2() { rp2350b_fc_bus::rearm_game(); }
+        if rp2350b_fc_chr::lost_m2() { rp2350b_fc_store::power_down(); }
         rp2350b_fc_usb::poll();
         if rp2350b_fc_store::STATUS == 1u8 {
             rp2350b_sdm::mute_fc();
