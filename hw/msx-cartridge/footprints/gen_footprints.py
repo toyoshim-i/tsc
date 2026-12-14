@@ -213,15 +213,18 @@ def msx_edge():
         "MSX_Cartridge_Edge_2x25_P2.54mm",
         "MSX standard cartridge edge connector, 50 contacts, 25 per side, 2.54mm pitch, "
         "1.7x8.0 fingers, odd pins on B.Cu, even on F.Cu, board edge at y=+5. "
-        "Order ENIG + hard gold fingers + bevel; 1.6mm board",
+        "Order ENIG + hard gold fingers + 30 deg bevel; 1.6mm board",
         "MSX cartridge edge card",
-        attr=None,
+        attr="allow_soldermask_bridges",
     )
     for k in range(25):
         x = -k * 2.54
         fp.smd(str(2 * k + 1), x, 0, 1.7, 8.0, shape="rect", layers='"B.Cu" "B.Mask"')
         fp.smd(str(2 * k + 2), x, 0, 1.7, 8.0, shape="rect", layers='"F.Cu" "F.Mask"')
     left, right = -60.96 - 2.24, 2.24
+    for side in "FB":                           # no solder mask between the fingers and on the bevel
+        fp.items.append(f'\t(fp_rect (start {f(left)} -2) (end {f(right)} 5) (stroke (width 0) (type solid)) '
+                        f'(fill yes) (layer "{side}.Mask"))')
     fp.line(left, 5.0, right, 5.0, "Dwgs.User", 0.1)
     fp.text("user", "board edge (bevel)", -30.48, 6.2, "Dwgs.User")
     fp.rect(left, -4.5, right, 5.0, "F.CrtYd", 0.05)

@@ -64,5 +64,5 @@ $K check --strict
 python3 tools/fab.py             # target/fab: gerber.zip, bom.csv, cpl.csv (JLCPCB)
 ```
 
-At JLCPCB, order 1.6 mm with gold fingers and a 45° bevel, and check part
+At JLCPCB, order 1.6 mm with gold fingers and a 30° bevel (JLCPCB default), and check part
 rotations in the CPL preview before paying.
