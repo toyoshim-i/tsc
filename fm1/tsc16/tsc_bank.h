@@ -359,7 +359,7 @@ PLAT_SPARE static uint8_t msc_rmw[4096];       /* scratch sector; in disk mode t
 #define msc_cache msc_rmw
 static int32_t msc_cache_blk = -1;            /* the cached sector's index (offset >> 12), -1: none */
 static uint8_t msc_cache_dirty;
-static uint8_t msc_active;
+static volatile uint8_t msc_active;
 static uint8_t msc_wrote_any;
 static uint16_t msc_write_secs;
 static uint8_t msc_load_status; /* 0=default, 1=loaded, 2=bad magic, 3=bad size, 4=bad crc, 5=no bank file */
@@ -745,7 +745,7 @@ static int tsc_try_load_bank_from_flash(void)
  *   cmd 0x02: DATA  <seq_lo> <seq_hi> <7-bit packed <=512B> -> ACK [7F 02 status seq_lo seq_hi]
  *   cmd 0x03: COMMIT -> flush + tsc_try_load_bank_from_flash() -> ACK [7F 03 status]
  * ========================================================================= */
-static uint8_t  syx_rx_active = 0u;
+static volatile uint8_t syx_rx_active = 0u;
 static uint32_t syx_rx_total  = 0u;
 static uint32_t syx_rx_off    = 0u;
 static int32_t  syx_sec_blk   = -1;
@@ -848,8 +848,8 @@ static int tsc_syx_handle(const uint8_t *p, uint32_t n, uint8_t *out_reloaded)
             return 1;
         }
         tsc_syx_flush_sector();
-        syx_rx_active = 0u;
         int ok = tsc_try_load_bank_from_flash();
+        syx_rx_active = 0u;
         if (ok) {
             if (out_reloaded) *out_reloaded = 1u;
             tsc_syx_send_ack(0x03u, 0u, 0u, 0u);

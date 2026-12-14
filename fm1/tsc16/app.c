@@ -542,7 +542,7 @@ static void poll_midi_in(void)
 {
     uint32_t pkt;
     int port;
-    if (mt_pending && !fw_safe_mode) {
+    if (mt_pending && !fw_safe_mode && !msc_active && !syx_rx_active) {
         mt_pending = 0u;
         mt_apply_reserve(mt_pending_res);
     }
@@ -550,7 +550,7 @@ static void poll_midi_in(void)
         uint8_t st = (uint8_t)((pkt >> 8) & 0xFFu);
         uint8_t d1 = (uint8_t)((pkt >> 16) & 0x7Fu);
         uint8_t d2 = (uint8_t)((pkt >> 24) & 0x7Fu);
-        if (fw_safe_mode) continue;
+        if (fw_safe_mode || msc_active || syx_rx_active) continue;
         uint8_t c = (uint8_t)(st & 0x0Fu);
         uint8_t kind = (uint8_t)(st & 0xF0u);
         if (kind == 0x90u && d2 > 0u) { synth_note_on_ch(c, d1, d2); midi_led_set(c, d1, 1); }
@@ -661,7 +661,7 @@ static PLAT_RAM_CODE void render_audio_ram(int32_t *lr, uint32_t n, int32_t gain
 void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 {
     poll_midi_in();
-    if (fw_safe_mode || msc_active) {
+    if (fw_safe_mode || msc_active || syx_rx_active) {
         for (uint32_t i = 0; i < n * 2u; i++) lr[i] = 0;
         return;
     }
@@ -808,7 +808,7 @@ void app_ui_init(void)
 
 void app_input_only(void)
 {
-    if (fw_safe_mode || msc_active) return;
+    if (fw_safe_mode || msc_active || syx_rx_active) return;
     uint32_t keys = plat_keys();
     uint32_t diff = keys ^ prev_keys;
     if (diff) {
