@@ -24,7 +24,8 @@ class Cartridge:
     def __init__(self, legacy=True):
         self.cpu = cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         for base, length in [(0x10000000, 0x100000), (0x20000000, 0x82000),
-                             (0x50000000, 0x1000), (0x50200000, 0x1000), (0x50300000, 0x1000)]:
+                             (0x50000000, 0x1000), (0x50200000, 0x1000), (0x50300000, 0x1000),
+                             (0x50400000, 0x1000), (0x40028000, 0x1000)]:
             cpu.mem_map(base, length)
         with FW.with_suffix(".elf").open("rb") as f:
             for segment in ELFFile(f).iter_segments():
@@ -43,7 +44,7 @@ class Cartridge:
         self.stores = []
         for page in range(8):
             cpu.mem_write(0x10040000 + page * 8192, bytes([page]) * 8192)
-        for fn in ("init_chr", "init_stage1_boot_stub", "load_initial_prg_rom"):
+        for fn in ("init_vrc6", "init_chr", "init_stage1_boot_stub", "load_initial_prg_rom"):
             cpu.emu_start(address(fn) | 1, STOP, count=2000)
             assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn
         self.put(FSTAT, 256)
@@ -98,11 +99,12 @@ def check_bus_stream(fc, mapper, cycles, game_start):
     """
     from test_cartridge_bus import BUF_IN_NS, BUS_SW_NS, SYNC_CYC, NS_PER_CYC, test_fc_pio
     name = f"USB mapper {mapper} loader + RMW" if mapper else "Native loader + CHR"
+    game_cap, game_ns = {1: (21, 200), 24: (22, 210), 26: (22, 210)}.get(mapper, (24, 220))
     sm0, sm1, _ = test_fc_pio()
     cpu = fc.cpu
     context = cpu.context_save()
     regions = [(a, bytes(cpu.mem_read(a, n))) for a, n in
-               ((0x20010000, 0x72000), (0x50200000, 4096), (0x50300000, 4096))]
+               ((0x20010000, 0x72000), (0x50200000, 4096), (0x50300000, 4096), (0x50400000, 4096))]
     decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
     costs = {}
     worst = [0, 0]
@@ -145,7 +147,7 @@ def check_bus_stream(fc, mapper, cycles, game_start):
         worst[stage] = max(worst[stage], latency)
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.
-        cap = 21 if stage and mapper == 1 else 24
+        cap = game_cap if stage else 24
         assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
 
     cpu.ctl_flush_tb()
@@ -169,7 +171,7 @@ def check_bus_stream(fc, mapper, cycles, game_start):
     for hook in hooks:
         cpu.hook_del(hook)
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
-    assert ns[0] <= 220 and ns[1] <= (200 if mapper == 1 else 220), ns
+    assert ns[0] <= 220 and ns[1] <= game_ns, ns
     assert depth <= 2, (name, depth)
     print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns, RX FIFO peak {depth}/4")
 

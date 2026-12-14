@@ -62,7 +62,7 @@ fn checksum(slot: u32, opts: u32) -> u32 {
 
 fn valid_options(opts: u32) -> bool {
     let mapper: u32 = opts & 0xFFFF_FEFFu32;
-    mapper == 1u32 || mapper == 3u32 || mapper == 4u32
+    mapper == 1u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
 }
 
 fn valid(slot: u32) -> bool {

@@ -165,7 +165,7 @@ The host cannot specify a flash address.
 
 Install the FC firmware once. Open `http://127.0.0.1:8000/fc_upload.html`
 in a WebUSB-capable browser after starting the local server below, or use
-the CLI with PyUSB and libusb. Only iNES 1 mapper 1, 3 or 4 with 16/32 KiB PRG,
+the CLI with PyUSB and libusb. Only iNES 1 mapper 1, 3, 4, 24 or 26 with 16/32 KiB PRG,
 8/16/32 KiB CHR and horizontal or vertical mirroring is supported.
 Trainer, battery and four-screen images are rejected.
 
@@ -196,7 +196,7 @@ The simulation substitutes ROM flash calls and USB registers.
 ## 5. Audio Sigma-Delta PWM Pipeline (`synth-aun/rp2350b_sdm.aun`)
 
 - **Clocks**: 12 MHz `XOSC` → `PLL_SYS` (`150 MHz`), `CLK_PERI = 150 MHz`.
-- **Modulator**: 48 kHz 32-sample blocks from `core::chip_render_block` ([chip-spec.md](chip-spec.md)) oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
+- **Modulator**: 48 kHz 32-sample blocks from `render_vrc6` for VRC6 games or `core::chip_render_block` ([chip-spec.md](chip-spec.md)) oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
 - **PWM**: `DIV = 1.0`, `TOP = 124` (`150 MHz / 125 = 1.2 MHz`), active duty clamped to `1..=123` (center `62`).
 - **Noise Shaping**: 2nd-order Q16 error feedback $u[k] = x[k] + 2 e[k-1] - e[k-2]$.
 - **DMA**:
@@ -229,14 +229,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **26,888 B (26.3 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,652 B (425.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,216 B (28.5 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **437,772 B (427.5 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **65,557 B (64.0 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **68,465 B (66.9 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 26.3 (code) − 425.4 (data) − 12.0 (LUT copy)` = **~48.3 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 28.5 (code) − 427.5 (data) − 12.0 (LUT copy)` = **~44.0 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -334,8 +334,9 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 | CNROM read-modify-write | 219.3 ns | 220 ns |
 | MMC1 serial read-modify-write | 199.3 ns | 200 ns |
 | MMC3 bank switching, RMW and IRQ register stores | 219.3 ns | 220 ns |
+| VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 206.0 ns | 210 ns |
 
-The 220 ns limit applies to the full sequence. The shorter static
+The loader has a 220 ns limit for every mapper. The shorter static
 check keeps its original threshold.
 
 ### Phase 5 — MMC3 banks and MMC3B IRQ pipeline
@@ -401,8 +402,45 @@ figures exclude input synchronization and electrical delays. Verify the
 third M2 falling edge boundary, CPU writes coincident with counter events
 and the IRQ waveform on hardware.
 
+### Phase 6 — VRC6 (mappers 24 and 26)
+
+The [VRC6 register map](https://www.nesdev.org/wiki/VRC6) has two wiring
+variants. Mapper 24 uses A0 and A1 directly. Mapper 26 exchanges them.
+Core 0 builds a four-entry register index table when loading the game.
+It uses the same 32 KiB resident PRG and 32 KiB CHR layout as mapper 4.
+
+- Writes in `$8000–$8FFF` select the 16 KiB window at `$8000`. Writes in
+  `$C000–$CFFF` select the 8 KiB window at `$C000`. The last page remains
+  fixed at `$E000`. Changes take effect on the next PRG read.
+- Writes in `$D000–$EFFF` select eight independent 1 KiB CHR banks.
+  The two low address bits select one of four registers in each range.
+- `$B003` and its aliases accept mode 0 with bit 5 set and bit 4 clear.
+  Bits 2–3 choose vertical, horizontal, single-screen lower or upper.
+  Other banking styles are ignored. CHR and mirroring updates use the
+  next three CPU reads to prepare the map and publish both halves.
+
+- [VRC IRQ](https://www.nesdev.org/wiki/VRC_IRQ) registers at logical
+  `$F000–$F002` set the latch, control counting and acknowledge interrupts.
+  PIO2 SM0 clocks SM1 on each rising M2 edge or every 114, 114, 113 edges.
+  SM1 holds the inverted counter and latch, pulling GPIO26 low on overflow.
+  Core 0 releases IRQ on USB takeover even if M2 has stopped.
+  Core 1 applies IRQ writes after servicing the following read, so the
+  first count and acknowledge can lag by a CPU cycle.
+- [VRC6 audio](https://www.nesdev.org/wiki/VRC6_audio) uses two pulses
+  and a sawtooth. Core 1 queues writes to `$9000–$B002` in a 512-entry
+  FIFO. Core 0 applies them at the next 32-sample boundary (48 kHz),
+  removes DC and sends identical samples to L, R and mono. Writes are
+  dropped if the FIFO fills. Adjacent writes without a read between them
+  (6502 RMW) retain only the last deferred update.
+
+Run `python3 tools/test_fc_vrc6.py` after building the FC firmware.
+Synthetic iNES images exercise both USB mapper IDs, register aliases,
+RMW timing, PIO IRQ cadence and restart. A CPU-clock reference checks
+all three output buffers. The modeled renderer takes up to 23,514 clocks
+in this test including a burst of 299 writes, excluding SDM and USB.
+Real IRQ edge timing, audio levels and game compatibility need board tests.
+
 ### Remaining mapper work
 
 1. **Mapper emulation** (CPU side is already visible to PIO0):
-   - **VRC6**: 8 × 1 KiB CHR banks, mirroring, CPU-cycle IRQ prescaler (M2 count, no PPU snooping), expansion audio (2 pulse + sawtooth) rendered by the synth core into the existing mix.
    - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.

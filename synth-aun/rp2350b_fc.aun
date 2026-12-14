@@ -29,6 +29,7 @@ mod rp2350b_fc_loader;
 mod rp2350b_fc_store;
 mod rp2350b_fc_usb;
 mod rp2350b_fc_chr;
+mod rp2350b_fc_vrc6;
 
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
@@ -46,8 +47,12 @@ fn core0_audio_loop() {
             while rp2350b_fc_store::STATUS == 1u8 { rp2350b_fc_usb::poll(); }
             core::chip_reset();
         }
-        rp2350b_fc_bus::spsc_drain_to_core();
-        core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+        if rp2350b_fc_vrc6::ACTIVE {
+            rp2350b_fc_vrc6::render_vrc6(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+        } else {
+            rp2350b_fc_bus::spsc_drain_to_core();
+            core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+        }
         rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
     }
 }
@@ -59,6 +64,7 @@ pub fn main() {
 
     // 2. Start the 6502 loader before validating cartridge data.
     rp2350b_fc_chr::init_chr();
+    rp2350b_fc_vrc6::init_vrc6();
     rp2350b_fc_bus::init_stage1_boot_stub();
     rp2350b_fc_bus::init_pio_fc_bus();
     rp2350b_fc_bus::launch_core1();

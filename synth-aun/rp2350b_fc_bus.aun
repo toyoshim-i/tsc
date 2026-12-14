@@ -14,6 +14,7 @@
 use super::core;
 use super::rp2350b_fc_loader;
 use super::rp2350b_fc_chr;
+use super::rp2350b_fc_vrc6;
 use super::rp2350b_hw::{
     DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
     FLASH_PRG_ROM_BASE, FLASH_XIP_BASE,
@@ -269,6 +270,7 @@ pub fn load_initial_prg_rom() {
 // is performed by Core 1 only after the 6502 jumps into internal RAM.
 pub fn takeover() {
     LOADING = true;
+    if rp2350b_fc_vrc6::ACTIVE { rp2350b_fc_vrc6::stop(); }
     // M2 can already be stopped, so Core 0 must release /IRQ itself.
     PIO0_CTRL = 3u32;
     PIO0_SM3_INSTR = 0xA063u32;
@@ -293,6 +295,7 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8) {
         MMC1_MAP[6u32] = LINEAR;
         MMC1_MAP[7u32] = BOTH_HIGH;
     }
+    if mapper == 24u8 || mapper == 26u8 { rp2350b_fc_vrc6::start(mapper); }
     USB_GAME = true;
     PRG_CACHE[MAIL +% 1u32] = if mapper == 1u8 { 2u8 } else { mirror };
     PRG_CACHE[MAIL +% 2u32] = mapper;
@@ -304,6 +307,8 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8) {
 pub fn rearm_game() {
     if USB_GAME && PRG_CACHE[MAIL] == 2u8 {
         takeover();
+        let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
+        if mapper == 24u8 || mapper == 26u8 { rp2350b_fc_vrc6::start(mapper); }
         PRG_CACHE[MAIL] = 2u8;
     }
 }
@@ -505,10 +510,77 @@ fn mmc3_loop() {
                 }
                 pending = 2u32;
             } else if pending == 2u32 {
-                rp2350b_fc_chr::mmc3_high((((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32) ^ 2u32);
+                rp2350b_fc_chr::publish_high((((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32) ^ 2u32);
                 pending = 1u32;
             } else {
-                rp2350b_fc_chr::mmc3_low(((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32);
+                rp2350b_fc_chr::publish_low(((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32);
+                pending = 0u32;
+            }
+        }
+    }
+}
+
+// VRC6 mode 0. Slots 0..3 are the resident 8 KiB PRG map. The two
+// variants differ only in the wiring of register address bits A0/A1.
+static mut VRC6_PRG: [u8; 4];
+
+#[inline(never)]
+#[space(SramCode)]
+fn vrc6_loop() {
+    let mut pending: u32 = 0u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+                let slot: u32 = VRC6_PRG[(bus >> 13u32) & 3u32] as u32;
+                let ofs: u32 = bus & 0x1FFFu32;
+                PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+            } else {
+                pending = 0u32;
+                let page: u32 = bus & 0x7000u32;
+                if page == 0u32 {
+                    let first: u8 = ((bus >> 15u32) & 2u32) as u8;
+                    VRC6_PRG[0u32] = first;
+                    VRC6_PRG[1u32] = first | 1u8;
+                } else if page == 0x4000u32 {
+                    VRC6_PRG[2u32] = ((bus >> 16u32) & 3u32) as u8;
+                } else if page == 0x7000u32 {
+                    pending = (bus & 0xFFFF_FFFCu32) | (rp2350b_fc_chr::VRC6_SUB[bus & 3u32] as u32);
+                    if (pending & 3u32) == 1u32 { rp2350b_fc_vrc6::AFTER_ACK = bus; }
+                } else {
+                    pending = bus;
+                }
+                continue;
+            }
+        }
+        if LOADING { return; }
+        if pending != 0u32 {
+            if pending > 2u32 {
+                if (pending & 0x4000u32) == 0u32 {
+                    if (pending & 0x7003u32) != 0x3003u32 {
+                        rp2350b_fc_vrc6::audio_write(pending);
+                        pending = 0u32;
+                        continue;
+                    }
+                    if (pending & 0x0033_0000u32) != 0x0020_0000u32 {
+                        pending = 0u32;
+                        continue;
+                    }
+                    rp2350b_fc_chr::vrc6_mirror(pending);
+                } else if (pending & 0x7000u32) == 0x7000u32 {
+                    rp2350b_fc_vrc6::irq_write(pending);
+                    pending = 0u32;
+                    continue;
+                } else {
+                    rp2350b_fc_chr::vrc6_chr(pending);
+                }
+                pending = 2u32;
+            } else if pending == 2u32 {
+                rp2350b_fc_chr::publish_high(2u32);
+                pending = 1u32;
+            } else {
+                rp2350b_fc_chr::publish_low(0u32);
                 pending = 0u32;
             }
         }
@@ -519,6 +591,14 @@ fn mmc3_loop() {
 #[space(SramCode)]
 fn loader_write(off: u8, val: u8) {
     if off == 0x25u8 && val == 0xA5u8 && PRG_CACHE[MAIL] != 0u8 {
+        // MMC1 computes its own PRG addresses. Avoid preparing the native
+        // table during its time-critical handoff from the RAM stub.
+        if USB_GAME && MAPPER_ID == 1u8 {
+            SYS_STATUS = 1u8;
+            LOADING = false;
+            mmc1_loop();
+            return;
+        }
         if USB_GAME && MAPPER_ID == 4u8 {
             // The dedicated loop uses its own map. Skip the native slot
             // setup so the RAM handoff stays within two queued samples.
@@ -534,6 +614,16 @@ fn loader_write(off: u8, val: u8) {
             mmc3_loop();
             return;
         }
+        if USB_GAME && (MAPPER_ID == 24u8 || MAPPER_ID == 26u8) {
+            VRC6_PRG[0u32] = 0u8;
+            VRC6_PRG[1u32] = 1u8;
+            VRC6_PRG[2u32] = 2u8;
+            VRC6_PRG[3u32] = 3u8;
+            SYS_STATUS = 1u8;
+            LOADING = false;
+            vrc6_loop();
+            return;
+        }
         let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
         PRG_PAGE_SLOT[0u8] = base;
         PRG_PAGE_SLOT[1u8] = base +% 1u8;
@@ -542,7 +632,6 @@ fn loader_write(off: u8, val: u8) {
         PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
         SYS_STATUS = 1u8;
         LOADING = false;
-        if USB_GAME && MAPPER_ID == 1u8 { mmc1_loop(); }
     }
 }
 

@@ -161,6 +161,7 @@ pub volatile static mut PIO0_SM3_PINCTRL: u32  @ 0x50200124;
 const RESET_DMA_BIT: u32        = 1u32 << 2u32;
 const RESET_IO_BANK0_BIT: u32   = 1u32 << 6u32;
 const RESET_PADS_BANK0_BIT: u32 = 1u32 << 9u32;
+const RESET_PIO2_BIT: u32       = 1u32 << 13u32;
 const RESET_PIO1_BIT: u32       = 1u32 << 12u32;
 const RESET_PIO0_BIT: u32       = 1u32 << 11u32;
 const RESET_PLL_SYS_BIT: u32    = 1u32 << 14u32;
@@ -209,7 +210,7 @@ pub fn init_clocks_150mhz() {
 // ---------------------------------------------------------------------------
 #[cold]
 pub fn init_peripherals() {
-    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PIO1_BIT | RESET_PWM_BIT;
+    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PIO1_BIT | RESET_PIO2_BIT | RESET_PWM_BIT;
     RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
     while (RESETS_RESET_DONE & mask) != mask {}
 
