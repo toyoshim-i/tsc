@@ -8,10 +8,11 @@
 //     $6000..$7FFF : Switchable PRG ROM page 3 (8 KiB)
 //     $8000..$DFFF : Switchable PRG ROM pages 4..=6 (8 KiB each)
 //     $E000..$FFFF : Fixed PRG ROM page 7 (8 KiB; 2-stage boot stub -> real ROM)
-// - Writes to $6000..$FFFF are ignored (PRG is ROM).
+// - PRG writes are ignored unless CNROM bank selection is enabled.
 // - BANK_HI / XFER_CTRL mirror bit7=BUSY immediately on write.
 
 use super::core;
+use super::rp2350b_fc_loader;
 use super::rp2350b_fc_chr;
 use super::rp2350b_hw::{
     DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
@@ -25,9 +26,10 @@ use super::rp2350b_hw::{
 // ---------------------------------------------------------------------------
 // 72 KiB PRG Bank Cache (9 x 8 KiB slots: 5 active pages + spare slots)
 // ---------------------------------------------------------------------------
+static mut MAPPER_ID: u8 = 0u8;
 static mut PRG_CACHE: [u8; 73728];
 // Index pages 4..7 directly by A14:A13. Page 3 uses the last entry.
-static mut PRG_PAGE_SLOT: [u8; 5];
+volatile static mut PRG_PAGE_SLOT: [u8; 5];
 static mut PRG_SPARE_SLOT: u8 = 5u8;
 
 // ---------------------------------------------------------------------------
@@ -107,13 +109,15 @@ const PIO_SM1_PROG: [u32; 5] = [
 // ---------------------------------------------------------------------------
 // Stage-1 Minimal 6502 Boot Page ($E000..$FFFF -> PRG_CACHE slot 8)
 // ---------------------------------------------------------------------------
-// Places a minimal 6502 reset/NMI/IRQ stub at $FFE0:
-//   $FFE0: AD 00 50   LDA $5000     ; Read System STATUS
-//   $FFE3: 4A         LSR A         ; bit0 (READY) -> Carry
-//   $FFE4: 90 FA      BCC $FFE0     ; Spin until READY == 1
-//   $FFE6: 6C FC FF   JMP ($FFFC)   ; Jump to real ROM reset vector (now swapped in!)
+// Slot 8 is zero-filled (BRK) by startup. It is never a DMA destination.
+const BOOT: u32 = 65536u32;
+const MAIL: u32 = 65792u32;
+volatile static mut LOADING: bool = true;
+volatile static mut USB_GAME: bool = false;
+
 #[cold]
 pub fn init_stage1_boot_stub() {
+    MAPPER_ID = 0u8;
     SYS_STATUS = 0u8;
     SYS_ERRCODE = 0u8;
     SND_STATUS_BUS = 0u8;
@@ -128,26 +132,14 @@ pub fn init_stage1_boot_stub() {
     }
     PRG_SPARE_SLOT = 5u8;
 
-    // Slot 8 starts at byte offset 8 * 8192 = 65536
-    let base: u32 = 65536u32;
-    // $FFE0 is offset 0x1FE0 within the 8 KiB page ($E000..$FFFF)
-    PRG_CACHE[base +% 0x1FE0u32] = 0xADu8; // LDA $5000
-    PRG_CACHE[base +% 0x1FE1u32] = 0x00u8;
-    PRG_CACHE[base +% 0x1FE2u32] = 0x50u8;
-    PRG_CACHE[base +% 0x1FE3u32] = 0x4Au8; // LSR A
-    PRG_CACHE[base +% 0x1FE4u32] = 0x90u8; // BCC -6 ($FFE0)
-    PRG_CACHE[base +% 0x1FE5u32] = 0xFAu8;
-    PRG_CACHE[base +% 0x1FE6u32] = 0x6Cu8; // JMP ($FFFC)
-    PRG_CACHE[base +% 0x1FE7u32] = 0xFCu8;
-    PRG_CACHE[base +% 0x1FE8u32] = 0xFFu8;
-
-    // Vectors: NMI ($FFFA), RESET ($FFFC), IRQ ($FFFE) -> $FFE0
-    PRG_CACHE[base +% 0x1FFAu32] = 0xE0u8;
-    PRG_CACHE[base +% 0x1FFBu32] = 0xFFu8;
-    PRG_CACHE[base +% 0x1FFCu32] = 0xE0u8;
-    PRG_CACHE[base +% 0x1FFDu32] = 0xFFu8;
-    PRG_CACHE[base +% 0x1FFEu32] = 0xE0u8;
-    PRG_CACHE[base +% 0x1FFFu32] = 0xFFu8;
+    LOADING = true;
+    USB_GAME = false;
+    for i in 0u32..rp2350b_fc_loader::LENGTH {
+        PRG_CACHE[BOOT +% i] = rp2350b_fc_loader::LOADER[i];
+    }
+    PRG_CACHE[BOOT +% 0x1FFBu32] = 0xE0u8;
+    PRG_CACHE[BOOT +% 0x1FFDu32] = 0xE0u8;
+    PRG_CACHE[BOOT +% 0x1FFFu32] = 0xE0u8;
 }
 
 #[cold]
@@ -197,10 +189,60 @@ pub fn load_initial_prg_rom() {
         DMA_CH2_COUNT = 8192u32;
         DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
         while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
-        PRG_PAGE_SLOT[if page == 0u32 { 4u32 } else { page -% 1u32 }] = page as u8;
     }
-    // Swap complete: assert STATUS.READY (bit 0) so the 6502 exits the spin loop
-    SYS_STATUS = 1u8;
+    PRG_SPARE_SLOT = 5u8;
+    MAPPER_ID = 0u8;
+    USB_GAME = false;
+    PRG_CACHE[MAIL] = 1u8;
+}
+
+// ---------------------------------------------------------------------------
+// Core 0 enters the loader before touching flash. The final PRG swap
+// is performed by Core 1 only after the 6502 jumps into internal RAM.
+pub fn takeover() {
+    LOADING = true;
+    PRG_CACHE[MAIL] = 0u8;
+    SYS_STATUS = 0u8;
+    for i in 0u32..5u32 { PRG_PAGE_SLOT[i] = 8u8; }
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    SPSC_TAIL = SPSC_HEAD;
+}
+
+pub fn load_game(src: u32, mirror: u8, mapper: u8) {
+    // Slots 0..3 hold PRG, 4..7 hold CHR data for CPU-driven $2007 upload.
+    DMA_CH2_READ = src;
+    DMA_CH2_WRITE = addr_of(PRG_CACHE);
+    DMA_CH2_COUNT = 65536u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    USB_GAME = true;
+    PRG_CACHE[MAIL +% 1u32] = mirror;
+    PRG_CACHE[MAIL +% 2u32] = mapper;
+    PRG_CACHE[MAIL] = 2u8;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn rearm_game() {
+    if USB_GAME && PRG_CACHE[MAIL] == 2u8 {
+        takeover();
+        PRG_CACHE[MAIL] = 2u8;
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn loader_write(off: u8, val: u8) {
+    if off == 0x25u8 && val == 0xA5u8 && PRG_CACHE[MAIL] != 0u8 {
+        let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
+        PRG_PAGE_SLOT[0u8] = base;
+        PRG_PAGE_SLOT[1u8] = base +% 1u8;
+        PRG_PAGE_SLOT[2u8] = base +% 2u8;
+        PRG_PAGE_SLOT[3u8] = base +% 3u8;
+        PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
+        SYS_STATUS = 1u8;
+        LOADING = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +281,7 @@ fn poll_dma_completions() {
     if BANK_DMA_ACTIVE && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
         let p_idx: u8 = if BANK_DMA_TARGET_PAGE == 3u8 { 4u8 } else { BANK_DMA_TARGET_PAGE & 3u8 };
         let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
-        PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT;
+        if !LOADING { PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT; }
         PRG_SPARE_SLOT = old_slot;
         BANK_DMA_ACTIVE = false;
         REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
@@ -351,10 +393,14 @@ fn handle_snd_write(off: u16, val: u8) {
 #[inline(never)]
 #[space(SramCode)]
 fn handle_fc_slow_cycle(bus: u32) {
-    // Handles writes to $8000..$FFFF (ignored), $6000..$7FFF (PRG page 3), and $5000..$52FF (I/O)
-    if (bus & (1u32 << 15u32)) == 0u32 {
-        return; // /ROMSEL=0 write: ignored per spec
+    // /ROMSEL high: $6000..$7FFF (PRG page 3) or $5000..$52FF (I/O).
+    if LOADING {
+        if (bus & 0x0100_FF00u32) == 0x0000_D000u32 {
+            loader_write(bus as u8, (bus >> 16u32) as u8);
+        }
+        return;
     }
+    if USB_GAME { return; }
     let a14_0: u16 = (bus & 0x7FFFu32) as u16;
     let is_read: bool = (bus & (1u32 << 24u32)) != 0u32;
     let hi3: u16 = a14_0 & 0xE000u16;
@@ -381,6 +427,28 @@ fn handle_fc_slow_cycle(bus: u32) {
                 handle_snd_write(snd_off, data);
             }
         }
+    }
+}
+
+// Keep mode state off the PRG read path. Translate a CNROM write to
+// the same deferred command as $5020, independent of CPU address bits.
+#[inline(never)]
+#[space(SramCode)]
+fn prg_write(bus: u32) -> u32 {
+    if MAPPER_ID == 3u8 {
+        0x0200_D020u32 | (bus & 0x0003_0000u32)
+    } else {
+        0u32
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn set_mapper(bus: u32) {
+    if (bus & 2u32) == 0u32 {
+        MAPPER_ID = (bus >> 16u32) as u8;
+    } else if LOADING && USB_GAME {
+        PRG_PAGE_SLOT[0u8] = 4u8 +% (((bus >> 16u32) as u8) & 3u8);
     }
 }
 
@@ -411,12 +479,19 @@ pub fn core1_bus_loop() {
             let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
             let ofs: u32 = bus & 0x1FFFu32;
             PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        } else if (bus & 0x0100_8000u32) == 0u32 {
+            pending_chr = prg_write(bus);
+            continue;
+        } else if (bus & 0x0100_FFFDu32) == 0x0000_D024u32 {
+            // $5024 mapper select or $5026 loader source window.
+            set_mapper(bus);
+            continue;
         } else if (bus & 0x0100_FFFCu32) == 0x0000_D020u32 {
             // Writes to $5020..$5023: /ROMSEL high, R/W low. The next
             // opcode fetch follows immediately after the late write sample.
             pending_chr = bus;
             continue;
-        } else {
+        } else if (bus & 0x7000u32) >= 0x5000u32 {
             handle_fc_slow_cycle(bus);
         }
         if unlikely(pending_chr != 0u32) {

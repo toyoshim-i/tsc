@@ -55,6 +55,7 @@ class PioSM:
     rx_fifo: List[int] = field(default_factory=list)
     out_pins: int = 0
     out_pindirs: int = 0
+    irq_flags: int = 0
 
     def exec_forced(self, instr: int, gpio_in: int = 0) -> None:
         """Execute a single forced instruction (written to SMx_INSTR)."""
@@ -246,6 +247,9 @@ class PioSM:
             elif dest == 7:
                 self.osr = val
                 self.osr_bits = 0
+
+        elif instr == 0xC000:  # IRQ SET 0
+            self.irq_flags |= 1
 
         elif op == 7:  # SET
             dest = arg1
@@ -562,7 +566,7 @@ def check_m2_timeout(gate: PioSM) -> None:
                     assert live.out_pindirs == 0, "OE before first falling edge"
                 if tick < 2 * period:
                     continue
-                assert live.out_pindirs == 0x3FF
+                assert live.out_pindirs == 0x3FF and not live.irq_flags
                 for level in (0, high):
                     probe = replace(live)
                     released = None
@@ -571,6 +575,7 @@ def check_m2_timeout(gate: PioSM) -> None:
                         if probe.out_pindirs == 0 and released is None:
                             released = elapsed
                         assert probe.out_pindirs == (0x3FF if released is None else 0)
+                    assert probe.irq_flags == 1
                     assert released is not None and released <= 170, (period, width, tick, level, released)
                     worst = max(worst, released)
     print(f"[INFO] FC  M2 loss to Hi-Z from synchronized input: worst={worst}c "
@@ -582,6 +587,7 @@ def test_fc_chr() -> None:
     hw = open("synth-aun/rp2350b_hw.aun").read()
     mem = [0] * 32
     mem[:7] = parse_u32_array(src, "DECODE")
+    mem[7] = parse_reg_writes(src, r"PROGRAM\[7u32\]")[0]
     mem[8:21] = parse_u32_array(src, "M2_GATE")
     table = parse_u32_array(src, "IDENTITY_VERTICAL")
     assert len(mem) == 32 and len(table) == 4
@@ -769,7 +775,7 @@ def measure_core1_rom_read(asm_path: str, fn_prefix: str) -> Tuple[int, int]:
             read_cyc += insn_cycles(ins, taken_branch=False)
             # Stop at the FIFO write. The branch back can be conditional
             # when a deferred CHR update runs after sending the response.
-            if op == "str" and re.search(r"\[r(?!9,)\d+, #(16|0)\]", ins) and insns[-1].startswith("b"):
+            if op == "str" and re.search(r"\[r(?!9,)\d+, #(16|0)\]", ins) and (ins == insns[-1] or insns[-1].startswith("b")):
                 found_txf1 = True
                 break
         if found_txf1:

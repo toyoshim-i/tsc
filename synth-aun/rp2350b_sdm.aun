@@ -307,3 +307,13 @@ fn start_audio_dma(lr_addr: u32) {
     DMA_CH0_CTRL_TRIG = SDM_DMA_CTRL_LR;
     DMA_CH1_CTRL_TRIG = SDM_DMA_CTRL_M;
 }
+
+#[cfg(target = "rp2350b_fc")]
+pub fn mute_fc() {
+    while (DMA_CH0_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    while (DMA_CH1_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    while (DMA_CH3_AL1_CTRL & DMA_BUSY_BIT) != 0u32 {}
+    PWM_SLICE7_CC = 62u32 << 16u32;
+    PWM_SLICE8_CC = 62u32;
+    PWM_SLICE9_CC = 62u32;
+}

@@ -53,8 +53,8 @@ pub volatile static mut CLK_SYS_CTRL: u32      @ 0x4001003C;
 pub volatile static mut CLK_SYS_DIV: u32       @ 0x40010040;
 pub volatile static mut CLK_SYS_SELECTED: u32  @ 0x40010044;
 pub volatile static mut CLK_PERI_CTRL: u32     @ 0x40010048;
-pub volatile static mut CLK_USB_CTRL: u32      @ 0x40010054;
-pub volatile static mut CLK_USB_DIV: u32       @ 0x40010058;
+pub volatile static mut CLK_USB_CTRL: u32      @ 0x40010060;
+pub volatile static mut CLK_USB_DIV: u32       @ 0x40010064;
 
 // IO_BANK0 (0x4002_8000): GPIO n CTRL is at 0x4002_8004 + n * 8
 pub volatile static mut IO_BANK0_REGS: [u32; 96]  @ 0x40028000;

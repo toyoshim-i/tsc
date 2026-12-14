@@ -1,0 +1,145 @@
+// Vendor interface. EP1 OUT receives a 64-byte header and 1024 payload
+// packets. Single buffering gives hardware NAK backpressure during erase.
+use super::rp2350b_fc_store;
+use super::rp2350b_hw::{RESETS_RESET, RESETS_RESET_DONE};
+
+volatile static mut ADDR: u32 @ 0x50110000;
+volatile static mut MAIN_CTRL: u32 @ 0x50110040;
+volatile static mut SIE_CTRL: u32 @ 0x5011004C;
+volatile static mut SIE_STATUS: u32 @ 0x50110050;
+volatile static mut BUFF_STATUS: u32 @ 0x50110058;
+volatile static mut STALL_ARM: u32 @ 0x50110068;
+volatile static mut MUXING: u32 @ 0x50110074;
+volatile static mut USB_PWR: u32 @ 0x50110078;
+volatile static mut DPRAM: [u32; 128] @ 0x50100000;
+volatile static mut BYTES: [u8; 512] @ 0x50100000;
+
+const DEVICE: [u8; 18] = [
+    18u8,1u8,0u8,2u8,0u8,0u8,0u8,64u8,0xC0u8,0x16u8,0x17u8,0x16u8,
+    0u8,1u8,0u8,0u8,0u8,1u8,
+];
+const CONFIG: [u8; 25] = [
+    9u8,2u8,25u8,0u8,1u8,1u8,0u8,0x80u8,100u8,
+    9u8,4u8,0u8,0u8,1u8,255u8,0u8,0u8,0u8,
+    7u8,5u8,1u8,2u8,64u8,0u8,0u8,
+];
+
+static mut CONFIGURED: u8 = 0u8;
+static mut NEXT_ADDR: u8 = 0u8;
+static mut PID: u32 = 0u32;
+static mut PACKET: [u32; 16];
+static mut IDLE: u32 = 0u32;
+
+#[cold]
+pub fn init() {
+    RESETS_RESET = RESETS_RESET & 0xEFFF_FFFFu32;
+    while (RESETS_RESET_DONE & 0x1000_0000u32) == 0u32 {}
+    for i in 0u32..128u32 { DPRAM[i] = 0u32; }
+    MUXING = 9u32;
+    USB_PWR = 12u32;
+    MAIN_CTRL = 1u32;
+    SIE_CTRL = 0x2001_0000u32;
+}
+
+// Set AVAIL only after the other buffer fields cross to clk_usb.
+fn arm(idx: u32, ctrl: u32) {
+    DPRAM[idx] = ctrl;
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop"); }
+    DPRAM[idx] = ctrl | 0x400u32;
+}
+
+fn arm_out() {
+    arm(35u32, PID | 64u32);
+    PID = PID ^ 0x2000u32;
+}
+
+fn setup() {
+    let req: u32 = DPRAM[0u32];
+    let kind: u32 = req & 0xFFFFu32;
+    let val: u32 = req >> 16u32;
+    let length: u32 = DPRAM[1u32] >> 16u32;
+    let mut n: u32 = 0u32;
+    DPRAM[32u32] = 0u32;
+    DPRAM[33u32] = 0u32;
+    DPRAM[64u32] = 0u32;
+    if kind == 0x0680u32 && val == 0x100u32 {
+        for i in 0u32..18u32 { BYTES[256u32 +% i] = DEVICE[i]; }
+        n = 18u32;
+    } else if kind == 0x0680u32 && val == 0x200u32 {
+        for i in 0u32..25u32 { BYTES[256u32 +% i] = CONFIG[i]; }
+        n = 25u32;
+    } else if kind == 0x0500u32 {
+        NEXT_ADDR = (val & 127u32) as u8;
+    } else if kind == 0x0900u32 && val <= 1u32 {
+        CONFIGURED = val as u8;
+        PID = 0u32;
+        DPRAM[3u32] = 0u32;
+        if val == 1u32 {
+            DPRAM[3u32] = 0xA800_0180u32; // enable, per-buffer IRQ, bulk, offset 384
+            arm_out();
+        }
+    } else if kind == 0x0880u32 {
+        DPRAM[64u32] = CONFIGURED as u32;
+        n = 1u32;
+    } else if kind == 0x0080u32 || kind == 0x0081u32 || kind == 0x0082u32 {
+        n = 2u32;
+    } else if kind == 0x51C1u32 {
+        DPRAM[64u32] = 0x3143_5354u32;
+        DPRAM[65u32] = rp2350b_fc_store::STATUS as u32;
+        DPRAM[66u32] = rp2350b_fc_store::RECEIVED;
+        n = 12u32;
+    } else if kind == 0x5241u32 {
+        rp2350b_fc_store::cancel();
+    } else {
+        STALL_ARM = 3u32;
+        DPRAM[32u32] = 0x800u32;
+        DPRAM[33u32] = 0x800u32;
+        return;
+    }
+    if n > length { n = length; }
+    if n != 0u32 { arm(33u32, 0x2000u32); }
+    arm(32u32, 0xA000u32 | n);
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn poll() {
+    let sie: u32 = SIE_STATUS;
+    if (sie & 0x80000u32) != 0u32 {
+        SIE_STATUS = 0x80000u32;
+        ADDR = 0u32;
+        NEXT_ADDR = 0u8;
+        CONFIGURED = 0u8;
+        DPRAM[3u32] = 0u32;
+        BUFF_STATUS = 0xFFFF_FFFFu32;
+        rp2350b_fc_store::cancel();
+        return;
+    }
+    let bs: u32 = BUFF_STATUS;
+    if bs != 0u32 { BUFF_STATUS = bs; }
+    if (bs & 1u32) != 0u32 && NEXT_ADDR != 0u8 {
+        ADDR = NEXT_ADDR as u32;
+        NEXT_ADDR = 0u8;
+    }
+    if (sie & 0x20000u32) != 0u32 {
+        SIE_STATUS = 0x20000u32;
+        setup();
+    }
+    if (bs & 8u32) != 0u32 && CONFIGURED != 0u8 {
+        IDLE = 0u32;
+        if (DPRAM[35u32] & 1023u32) != 64u32 {
+            rp2350b_fc_store::cancel();
+        } else {
+            for i in 0u32..16u32 { PACKET[i] = DPRAM[96u32 +% i]; }
+            if rp2350b_fc_store::STATUS == 1u8 {
+                rp2350b_fc_store::receive(&PACKET);
+            } else if rp2350b_fc_store::STATUS == 0u8 && PACKET[0u32] == 0x3143_5354u32 {
+                rp2350b_fc_store::begin(PACKET[1u32], PACKET[2u32]);
+            }
+        }
+        arm_out();
+    } else if rp2350b_fc_store::STATUS == 1u8 {
+        IDLE = IDLE +% 1u32;
+        if IDLE >= 10000000u32 { rp2350b_fc_store::cancel(); }
+    }
+}

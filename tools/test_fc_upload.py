@@ -1,0 +1,181 @@
+"""Run the actual USB polling, slot storage and CPU loader against modeled hardware."""
+import struct
+from unicorn import UC_HOOK_CODE
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
+from py65.devices.mpu6502 import MPU
+from test_fc_mapper import Cartridge, STOP, TABLE, UC_ARM_REG_LR, UC_ARM_REG_SP, UC_ARM_REG_R9, UC_ARM_REG_PC
+from fc_upload import encode, upload
+
+USB = 0x50110000
+RAM = 0x50100000
+STORE = 0x143C0000
+
+
+class Device(Cartridge):
+    def __init__(self, flash=None):
+        super().__init__(legacy=False)
+        u = self.cpu
+        for addr, size in [(0, 4096), (STORE, 0x40000), (0x400E0000, 4096), (RAM, 0x11000)]:
+            u.mem_map(addr, size)
+        u.mem_write(STORE, flash or b"\xff" * 0x40000)
+        self.put(0x400E0810, 2)
+        self.put(0x14, 0x01010000)
+        u.mem_write(0x100, b"\x70\x47\x70\x47")  # lookup and flash_op return via BX LR
+        u.hook_add(UC_HOOK_CODE, self.rom, begin=0x100, end=0x102)
+        self.call("boot")
+        if flash is None:
+            self.cycle(0x5025, 0xA5)
+        self.ctrl_transfer(0, 9, 1, 0, 0)
+
+    def call(self, name):
+        u = self.cpu
+        saved = u.context_save()
+        u.reg_write(UC_ARM_REG_R9, 0x20080000)
+        u.reg_write(UC_ARM_REG_SP, 0x20081000)
+        u.reg_write(UC_ARM_REG_LR, STOP | 1)
+        u.emu_start(self.address(name) | 1, STOP, count=30000000)
+        assert u.reg_read(UC_ARM_REG_PC) == STOP
+        u.context_restore(saved)
+        self.put(USB + 0x50, 0)
+        self.put(USB + 0x58, 0)
+
+    def rom(self, cpu, pc, size, user):
+        assert cpu.reg_read(UC_ARM_REG_SP) % 8 == 0
+        flags, addr, n, buf = [cpu.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)]
+        if pc == 0x100:
+            assert (flags, addr) == (0x4F46, 4)
+            cpu.reg_write(UC_ARM_REG_R0, 0x103)
+            return
+        assert 0x103C0000 <= addr <= 0x10400000 - n and addr % n == 0
+        addr += 0x4000000
+        if flags == 256:
+            assert n == 4096
+            cpu.mem_write(addr, b"\xff" * n)
+        else:
+            assert flags == 0x10100 and n == 256
+            assert cpu.mem_read(addr, n) == b"\xff" * n
+            cpu.mem_write(addr, bytes(cpu.mem_read(buf, n)))
+        cpu.reg_write(UC_ARM_REG_R0, 0)
+
+    def ctrl_transfer(self, kind, req, val, idx, data, timeout=0):
+        n = data if isinstance(data, int) else len(data)
+        self.cpu.mem_write(RAM, struct.pack("<BBHHH", kind, req, val, idx, n))
+        self.put(USB + 0x50, 1 << 17)
+        self.call("poll")
+        assert int.from_bytes(self.cpu.mem_read(RAM + 128, 4), "little") == 0xA400 | n
+        return bytes(self.cpu.mem_read(RAM + 256, n))
+
+    def write(self, ep, data, timeout=0):
+        assert ep == 1
+        for off in range(0, len(data), 64):
+            assert self.cpu.mem_read(RAM + 141, 1)[0] & 4
+            self.cpu.mem_write(RAM + 384, data[off:off + 64])
+            self.put(RAM + 140, 0x8040)
+            self.put(USB + 0x58, 8)
+            self.call("poll")
+        return len(data)
+
+
+def image(seed):
+    prg = bytearray([seed] * 16384)
+    prg[-4:-2] = b"\x34\x81"
+    return b"NES\x1a" + bytes([1, 4, 0x31]) + bytes(9) + prg + b"".join(bytes([i ^ seed]) * 8192 for i in range(4))
+
+
+class Console:
+    """Exercise BRK, vectors, the upload loop and RAM handoff on a 6502."""
+    def __init__(self, fc):
+        self.fc = fc
+        self.ram = bytearray(65536)
+        self.chr = bytearray(32768)
+        self.addr = 0
+        self.high = True
+        self.page = 0
+        self.ram[0xE000:0xE103] = bytes(fc.cycle(a) for a in range(0xE000, 0xE103))
+        assert self.ram[0xE100] == 2
+        for a in range(0xFFFA, 0x10000):
+            self.ram[a] = fc.cycle(a)
+        assert self.ram[0xFFFA:] == b"\x00\xe0" * 3
+        assert fc.cycle(0x9000) == 0
+
+    def __getitem__(self, a):
+        if a == 0x2002:
+            self.high = True
+            return 128
+        return self.ram[a]
+
+    def __setitem__(self, a, value):
+        if 0x5020 <= a <= 0x5026:
+            assert self.fc.cycle(a, value) is None
+            self.fc.cycle(0xE000)
+            self.fc.cycle(0xE001)
+            if a == 0x5026:
+                v = self.fc.cycle(0x8000)
+                assert v == self.fc.cycle(0x9FFF)
+                self.ram[0x8000:0xA000] = bytes([v]) * 8192
+            if a == 0x5020:
+                self.page = value
+                self.fc.check(list(range(value * 8, value * 8 + 8)), 0)
+            if a == 0x5025:
+                for vec in (0xFFFC, 0xFFFD):
+                    self.ram[vec] = self.fc.cycle(vec)
+        elif a == 0x2006:
+            self.addr = value << 8 if self.high else self.addr | value
+            self.high = not self.high
+        elif a == 0x2007:
+            assert self.addr < 8192
+            self.chr[self.page * 8192 + self.addr] = value
+            self.addr += 1
+        else:
+            self.ram[a] = value
+
+    def run(self, expected):
+        cpu = MPU(memory=self, pc=0x9000)
+        for _ in range(200000):
+            cpu.step()
+            if cpu.pc == 0x8134:
+                break
+        assert cpu.pc == 0x8134 and self.chr == expected[32768:]
+        assert self.fc.cycle(0x8000) == self.fc.cycle(0xC000) == expected[0]
+        self.fc.cycle(0xFFFF, 3)
+        self.fc.cycle(0x8000)
+        self.fc.cycle(0x8001)
+        self.fc.check(list(range(24, 32)), 0)
+
+
+def test():
+    fc = Device()
+    assert fc.ctrl_transfer(0x80, 6, 0x100, 0, 18)[8:12] == b"\xc0\x16\x17\x16"
+    assert fc.ctrl_transfer(0x80, 6, 0x200, 0, 25)[18:] == bytes([7,5,1,2,64,0,0])
+    header, payload = encode(image(42))
+    upload(fc, header, payload)
+    Console(fc).run(payload)
+    fc.call("rearm_game")  # console reset or M2 loss with USB power retained
+    Console(fc).run(payload)
+    second, replacement = encode(image(17))
+    fc.ctrl_transfer(0x41, 0x52, 0, 0, b"")
+    fc.write(1, second)
+    assert fc.cycle(0xE100) == 0
+    fc.write(1, replacement[:4096])
+    reboot = Device(bytes(fc.cpu.mem_read(STORE, 0x40000)))
+    Console(reboot).run(payload)
+    try:
+        upload(fc, header, replacement)
+    except RuntimeError as exc:
+        assert "CRC" in str(exc)
+    else:
+        raise AssertionError("Corrupt image accepted")
+    Console(fc).run(payload)
+    upload(fc, second, replacement)
+    Console(fc).run(replacement)
+    reboot = Device(bytes(fc.cpu.mem_read(STORE, 0x40000)))
+    Console(reboot).run(replacement)
+    # A corrupted newest slot must not mask the previous committed image.
+    corrupted = bytearray(fc.cpu.mem_read(STORE, 0x40000))
+    corrupted[256] ^= 1
+    Console(Device(bytes(corrupted))).run(payload)
+    print("[PASS] USB, dual-slot Flash, interruption, CRC rollback, BRK, CHR upload and game reset")
+
+
+if __name__ == "__main__":
+    test()

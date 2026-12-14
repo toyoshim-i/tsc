@@ -21,7 +21,7 @@ STOP = 0x2000FF00
 
 
 class Cartridge:
-    def __init__(self):
+    def __init__(self, legacy=True):
         self.cpu = cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         for base, length in [(0x10000000, 0x100000), (0x20000000, 0x82000),
                              (0x50000000, 0x1000), (0x50200000, 0x1000), (0x50300000, 0x1000)]:
@@ -34,6 +34,7 @@ class Cartridge:
         def address(fn):
             return int(re.search(rf"^([0-9A-Fa-f]+) .*__{fn}_\d+$", symbols, re.M)[1], 16)
 
+        self.address = address
         cpu.reg_write(UC_ARM_REG_SP, 0x20081FFC)
         cpu.reg_write(UC_ARM_REG_R9, 0x20080000)
         cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
@@ -47,6 +48,10 @@ class Cartridge:
             assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn
         self.put(FSTAT, 256)
         cpu.emu_start(address("core1_trampoline") | 1, STOP, count=100)
+        assert self.cycle(0xFFFC) == 0 and self.cycle(0xFFFD) == 0xE0
+        assert self.cycle(0xE100) == 1
+        if legacy:
+            self.cycle(0x5025, 0xA5)  # loader exits from internal RAM
 
     def put(self, addr, val):
         self.cpu.mem_write(addr, struct.pack("<I", val))
@@ -118,9 +123,10 @@ def check_write_timing():
     cpu.hook_add(UC_HOOK_CODE, instruction)
     cpu.hook_add(UC_HOOK_MEM_READ, poll, begin=FSTAT, end=FSTAT)
     worst = [0, 0, 0]
-    for reg in range(4):
-        for data in (0, 1, 2, 3, 0xFF):
-            write = 0x0200D020 | reg | (data << 16)
+    # Enable CNROM before timing both ends of the PRG write window.
+    for reg in (0x5020, 0x5021, 0x5022, 0x5023, 0x5024, 0x8000, 0xFFFF):
+        for data in (0, 1, 2, 0xFF, 3):
+            write = 0x02000000 | (reg ^ 0x8000) | (data << 16)
             spans.clear()
             cpu.emu_start(cpu.reg_read(UC_ARM_REG_PC) | 1, STOP, count=400)
             assert len(spans) == 4
@@ -153,6 +159,29 @@ def main():
                 assert fc.stores == list(range(TABLE, TABLE + 16, 4))
                 banks[slot] = bank
                 fc.check(banks, mode)
+    # Native PRG writes must not disturb a custom layout. Mode changes
+    # alone also preserve the current mapping and CIRAM configuration.
+    fc.write(0x8000, 1)
+    assert not fc.stores
+    fc.check(banks, mode)
+    fc.write(0x5024, 3)
+    fc.check(banks, mode)
+    for mode in range(4):
+        fc.write(0x5021, mode)
+        for addr in (0x8000, 0x8001, 0x9FFF, 0xA002, 0xC003, 0xE000, 0xFFFF):
+            for data in (0xFC, 1, 0x82, 0xFF):
+                fc.write(addr, data)
+                first = (data & 3) * 8
+                banks = list(range(first, first + 8))
+                fc.check(banks, mode)
+                assert fc.cycle(addr) == (addr >> 13) - 3
+    fc.write(0x7FFF, 0)
+    fc.check(banks, mode)
+    for disabled in (0, 0x83):
+        fc.write(0x5024, disabled)
+        fc.write(0xFFFF, 0)
+        assert not fc.stores
+        fc.check(banks, mode)
     for page in range(3, 7):
         fc.cycle(0x5012, page)
         fc.cycle(0x5010, 7)

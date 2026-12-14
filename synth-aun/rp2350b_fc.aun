@@ -25,6 +25,9 @@ mod core;
 mod rp2350b_hw;
 mod rp2350b_sdm;
 mod rp2350b_fc_bus;
+mod rp2350b_fc_loader;
+mod rp2350b_fc_store;
+mod rp2350b_fc_usb;
 mod rp2350b_fc_chr;
 
 static mut OUT_L: [i16; 32];
@@ -36,6 +39,13 @@ static mut OUT_M: [i16; 32];
 fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
     loop {
+        if rp2350b_fc_chr::lost_m2() { rp2350b_fc_bus::rearm_game(); }
+        rp2350b_fc_usb::poll();
+        if rp2350b_fc_store::STATUS == 1u8 {
+            rp2350b_sdm::mute_fc();
+            while rp2350b_fc_store::STATUS == 1u8 { rp2350b_fc_usb::poll(); }
+            core::chip_reset();
+        }
         rp2350b_fc_bus::spsc_drain_to_core();
         core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
         rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
@@ -47,18 +57,21 @@ pub fn main() {
     rp2350b_hw::init_clocks_150mhz();
     rp2350b_hw::init_peripherals();
 
-    // 2. Stage-1 Famicom boot: serve minimal $E000..$FFFF spin-loop immediately
+    // 2. Start the 6502 loader before validating cartridge data.
     rp2350b_fc_chr::init_chr();
     rp2350b_fc_bus::init_stage1_boot_stub();
     rp2350b_fc_bus::init_pio_fc_bus();
     rp2350b_fc_bus::launch_core1();
 
-    // 3. Stage-2 boot: load initial PRG ROM banks from QSPI Flash into SRAM & assert READY
-    rp2350b_fc_bus::load_initial_prg_rom();
+    // 3. Load the newest valid USB image or the legacy PRG pages.
+    rp2350b_fc_store::boot();
 
     // 4. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM
     core::chip_reset();
     rp2350b_sdm::init_pwm_sdm();
+
+    rp2350b_hw::init_usb_clock_48mhz();
+    rp2350b_fc_usb::init();
 
     // 5. Enter zero-XIP Core 0 real-time audio loop (never returns)
     core0_audio_loop();

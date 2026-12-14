@@ -17,6 +17,10 @@ volatile static mut MIRROR: u8 @ 0x5021;
 volatile static mut SLOT: u8 @ 0x5022;
 volatile static mut BANK_LO: u8 @ 0x5023;
 
+volatile static mut MAPPER: u8 @ 0x5024;
+volatile static mut CNROM_FIRST: u8 @ 0x8000;
+volatile static mut CNROM_LAST: u8 @ 0xFFFF;
+
 fn seek(hi: u8) {
     PPUADDR = hi;
     PPUADDR = 0u8;
@@ -62,6 +66,23 @@ fn verify() -> bool {
         if PPUDATA != 63u8 { return false; }
         if PPUDATA != ((7u8 -% slot) << 2u8) { return false; }
     }
+    // Use the signatures already uploaded to pages 0..3.
+    MAPPER = 3u8;
+    for page in 0u8..4u8 {
+        if (page & 1u8) == 0u8 {
+            CNROM_FIRST = 0xFCu8 | page;
+        } else {
+            CNROM_LAST = page;
+        }
+        seek(0u8);
+        let _dummy: u8 = PPUDATA;
+        if PPUDATA != page { return false; }
+    }
+    MAPPER = 0u8;
+    CNROM_FIRST = 0u8;
+    seek(0u8);
+    let _discard: u8 = PPUDATA;
+    if PPUDATA != 3u8 { return false; }
     MIRROR = 0u8;
     seek(0x20u8);
     PPUDATA = 1u8;
@@ -91,6 +112,7 @@ pub fn main() {
     while (PPUSTATUS & 0x80u8) == 0u8 {}
     color(0x28u8); // yellow while running
     let ok: bool = verify();
+    MAPPER = 0u8;
     PAGE = 0u8;
     MIRROR = 0u8;
     color(if ok { 0x2Au8 } else { 0x16u8 }); // green / red

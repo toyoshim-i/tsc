@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSC-16 | ファミコン ROM 転送</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3efe5;color:#292622;font:16px/1.65 system-ui,sans-serif}
+main{max-width:640px;margin:9vh auto;padding:0 20px}
+header{border-top:8px solid #912932;padding-top:12px;display:flex;justify-content:space-between;align-items:center}
+strong{color:#912932;font:bold 24px monospace;letter-spacing:-1px}
+small{font:13px monospace;letter-spacing:1px}
+h1{font-size:clamp(24px,5vw,34px);margin:30px 0 6px}
+p{margin:0 0 22px}
+section{border:1px solid #cfc8bc;border-radius:12px;padding:24px;background:#fffdf7}
+input{width:100%;font:inherit}
+input::file-selector-button,button{font:inherit;font-weight:600;border:none;border-radius:6px;cursor:pointer;padding:11px 16px}
+input::file-selector-button{background:#eee8da;margin-right:14px}
+button{width:100%;color:white;background:#912932}
+button:disabled{opacity:.45;cursor:default}
+button:enabled:hover{background:#721b24}
+progress{width:100%;accent-color:#912932;height:14px;margin:22px 0 8px}
+output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}
+footer{font-size:14px;color:#625d53;margin:18px 0}
+</style>
+<main>
+<header><strong>TSC-16</strong><small>FC / USB</small></header>
+<h1>ファミコン ROM 転送</h1>
+<p>Mapper 3（CNROM）の iNES ファイルを選択してください。</p>
+<section>
+<input id="file" type="file" accept=".nes" aria-label="ROM ファイル">
+<progress id="progress" max="65536" value="0" aria-label="転送済みバイト数"></progress>
+<output id="message" aria-live="polite">PRG 16 / 32 KiB ・ CHR 8 / 16 / 32 KiB</output>
+<button id="send" disabled>カートリッジに接続して転送</button>
+</section>
+<footer>4 MiB 以上の Flash が必要です。0x3C0000〜0x3FFFFF の既存データは上書きされます。<br>転送開始時に実行中のゲームを停止します。保存が完了するまで USB ケーブルを抜かないでください。自動起動しない場合は本体の RESET を押してください。</footer>
+</main>
+<script>
+"use strict";
+const file = document.querySelector("#file"), send = document.querySelector("#send");
+const progress = document.querySelector("#progress"), message = document.querySelector("#message");
+let image;
+function encode(rom) {
+  const [prg, chr, flags, extra] = rom.slice(4, 8);
+  if (rom.length < 16 || rom[0] !== 78 || rom[1] !== 69 || rom[2] !== 83 || rom[3] !== 26 ||
+      (flags & 254) !== 48 || extra !== 0 || ![1,2].includes(prg) || ![1,2,4].includes(chr))
+    throw Error("標準の iNES Mapper 3 のみ対応しています。");
+  const split = 16 + prg * 16384;
+  if (rom.length !== split + chr * 8192) throw Error("ヘッダーとファイルサイズが一致しません。");
+  const data = new Uint8Array(65536), header = new Uint8Array(64);
+  for (let i = 0; i < 32768; i += split - 16) data.set(rom.subarray(16, split), i);
+  for (let i = 32768; i < 65536; i += chr * 8192) data.set(rom.subarray(split), i);
+  header.set([84,83,67,49,3,1-(flags & 1)]);
+  let crc = -1;
+  for (const bytes of [header.subarray(4,8), data]) {
+    for (const byte of bytes) {
+      crc ^= byte;
+      for (let i = 0; i < 8; ++i) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+  }
+  new DataView(header.buffer).setUint32(8, ~crc, true);
+  return {data, header};
+}
+async function transfer(device, image) {
+  const request = {requestType:"vendor", recipient:"interface", value:0, index:0};
+  async function status() {
+    const result = await device.controlTransferIn({...request, request:0x51}, 12);
+    if (result.status !== "ok" || result.data.byteLength !== 12 || result.data.getUint32(0,true) !== 0x31435354)
+      throw Error("TSC-16 の転送プロトコルを確認できません。");
+    const state = result.data.getUint32(4,true), count = result.data.getUint32(8,true);
+    return {state, count};
+  }
+  async function waitFor(expected, bytes) {
+    const deadline = Date.now() + 5000;
+    do {
+      const {state,count} = await status();
+      if (state === expected && count === bytes) return;
+      if (state === 3) throw Error("Flash 書き込みまたは CRC 検証に失敗しました。");
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < deadline);
+    throw Error("カートリッジの応答がタイムアウトしました。");
+  }
+  async function write(bytes) {
+    const result = await device.transferOut(1, bytes);
+    if (result.status !== "ok" || result.bytesWritten !== bytes.length) throw Error("USB 転送が中断されました。");
+  }
+  await status();
+  if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
+  await write(image.header);
+  await waitFor(1,0);
+  for (let i = 0; i < image.data.length; i += 4096) {
+    await write(image.data.subarray(i,i+4096));
+    const {state,count} = await status();
+    if (state === 3) throw Error("Flash 書き込みまたは CRC 検証に失敗しました。");
+    progress.value = count;
+    message.textContent = "転送中 " + Math.floor(count / 1024) + " / 64 KiB";
+  }
+  await waitFor(2,65536);
+  progress.value = 65536;
+}
+if (!navigator.usb) {
+  message.textContent = "WebUSB 対応の Chrome または Edge で開いてください。";
+  file.disabled = true;
+}
+file.onchange = async () => {
+  send.disabled = true;
+  progress.value = 0;
+  const selected = file.files[0];
+  if (!selected) return;
+  try {
+    if (selected.size > 65552) throw Error("ファイルが大きすぎます。");
+    const bytes = new Uint8Array(await selected.arrayBuffer());
+    if (selected !== file.files[0]) return;
+    image = encode(bytes);
+    message.textContent = "PRG " + bytes[4]*16 + " KiB ・ CHR " + bytes[5]*8 + " KiB ・ " +
+      (bytes[6]&1 ? "垂直" : "水平") + "ミラーリング";
+    send.disabled = false;
+  } catch (err) { message.textContent = err.message; }
+};
+send.onclick = async () => {
+  send.disabled = file.disabled = true;
+  progress.value = 0;
+  let device;
+  try {
+    device = await navigator.usb.requestDevice({filters:[{vendorId:0x16c0,productId:0x1617}]});
+    await device.open();
+    if (!device.configuration) await device.selectConfiguration(1);
+    await device.claimInterface(0);
+    await transfer(device, image);
+    message.textContent = "CRC 検証と保存が完了しました。";
+  } catch (err) { message.textContent = err.message; }
+  finally {
+    if (device?.opened) await device.close().catch(() => {});
+    send.disabled = file.disabled = false;
+  }
+};
+</script>
+</html>

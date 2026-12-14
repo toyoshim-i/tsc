@@ -2,6 +2,7 @@
 use super::rp2350b_hw::{PIN_CIRAM_A10, PIN_M2, PIN_PPU_A10};
 
 volatile static mut CTRL: u32 @ 0x50300000;
+volatile static mut IRQ_FLAGS: u32 @ 0x50300030;
 volatile static mut PROGRAM: [u32; 32] @ 0x50300048;
 volatile static mut SM0_CLKDIV: u32 @ 0x503000C8;
 volatile static mut SM0_EXECCTRL: u32 @ 0x503000CC;
@@ -47,11 +48,11 @@ const M2_GATE: [u32; 13] = [
     0xE03Fu32, // 13 set x, 31
     0x00D1u32, // 14 jmp pin, 17
     0x034Eu32, // 15 jmp x--, 14 [3]
-    0x0008u32, // 16 jmp 8
+    0x0007u32, // 16 jmp 7
     0xE03Fu32, // 17 set x, 31
     0x00D4u32, // 18 jmp pin, 20
     0x000Du32, // 19 jmp 13
-    0x0352u32, // 20 jmp x--, 18 [3], wrap to 8 on expiry
+    0x0352u32, // 20 jmp x--, 18 [3], wrap to 7 on expiry
 ];
 
 #[cold]
@@ -61,6 +62,7 @@ pub fn init_chr() {
     for i in 0u32..7u32 {
         PROGRAM[i] = DECODE[i];
     }
+    PROGRAM[7u32] = 0xC000u32; // irq set 0 on M2 loss, then release OE
     for i in 0u32..13u32 {
         PROGRAM[8u32 +% i] = M2_GATE[i];
     }
@@ -81,7 +83,7 @@ pub fn init_chr() {
     SM1_CLKDIV = 0x0001_0000u32;
     SM1_SHIFTCTRL = 0u32;
     SM1_PINCTRL = OUTPUTS;
-    SM1_EXECCTRL = ((PIN_M2 -% BASE) << 24u32) | (20u32 << 12u32) | (8u32 << 7u32);
+    SM1_EXECCTRL = ((PIN_M2 -% BASE) << 24u32) | (20u32 << 12u32) | (7u32 << 7u32);
     SM1_INSTR = 8u32;
     CTRL = 3u32;
 }
@@ -157,4 +159,11 @@ pub fn prepare(bus: u32) -> u32 {
         _ => { map_page(val); },
     }
     1u32
+}
+
+// A console power cycle loses external CHR even when USB keeps the MCU on.
+pub fn lost_m2() -> bool {
+    if (IRQ_FLAGS & 1u32) == 0u32 { return false; }
+    IRQ_FLAGS = 1u32;
+    true
 }

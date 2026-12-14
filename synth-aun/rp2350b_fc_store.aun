@@ -1,0 +1,147 @@
+// Two independent 128 KiB slots in the last 256 KiB of the first 4 MiB.
+// Program the header last. Read back through the uncached XIP alias.
+use super::rp2350b_fc_bus;
+volatile static mut LOOKUP: u16 @ 0x00000016;
+volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
+volatile static mut STORE: [u32; 65536] @ 0x143C0000;
+const BASE: u32 = 0x103C_0000u32;
+const STRIDE: u32 = 32768u32; // words
+const MAGIC: u32 = 0x3143_5354u32; // TSC1
+static mut PAGE: [u32; 64];
+static mut ACTIVE: u32 = 0u32;
+static mut GENERATION: u32 = 0u32;
+static mut EXPECTED: u32 = 0u32;
+static mut OPTIONS: u32 = 0u32;
+pub static mut RECEIVED: u32 = 0u32;
+pub static mut STATUS: u8 = 0u8; // idle, receiving, committed, error
+static mut FLASH_FN: u32 = 0u32;
+
+// RP2350 secure Arm ROM lookup at 0x16, code 'FO'. Both calls obey AAPCS.
+#[space(SramCode)]
+#[inline(never)]
+fn rom_call(entry: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let mut res: u32 = 0u32;
+    unsafe {
+        // Aun can push an odd number of registers in callers. Align the
+        // external call boundary and keep the original SP in callee-saved r4.
+        asm!("push {{r4, lr}}\nmov r4, sp\nlsr lr, r4, #3\nlsl lr, lr, #3\nmov sp, lr\nblx r12\nmov sp, r4\npop {{r4, lr}}",
+            in("r0") a, in("r1") b, in("r2") c, in("r3") d, in("r12") entry,
+            out("r0") res, clobbers(r0, r1, r2, r3, r12));
+    }
+    res
+}
+
+#[space(SramCode)]
+fn flash(offset: u32, erase: bool) -> bool {
+    if FLASH_FN == 0u32 || offset > 65536u32 { return false; }
+    let addr: u32 = BASE +% ((ACTIVE ^ STRIDE) << 2u32) +% offset;
+    let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
+    let len: u32 = if erase { 4096u32 } else { 256u32 };
+    if FLASH_LOCK == 0u32 { return false; }
+    let result: u32 = rom_call(FLASH_FN, flags, addr, len, addr_of(PAGE));
+    FLASH_LOCK = 1u32;
+    result == 0u32
+}
+
+fn crc_word(seed: u32, word: u32) -> u32 {
+    let mut crc: u32 = seed ^ word;
+    for bit in 0u32..32u32 {
+        let mask: u32 = 0u32 -% (crc & 1u32);
+        crc = (crc >> 1u32) ^ (mask & 0xEDB8_8320u32);
+    }
+    crc
+}
+
+fn checksum(slot: u32, opts: u32) -> u32 {
+    let mut crc: u32 = crc_word(0xFFFF_FFFFu32, opts);
+    for i in 0u32..16384u32 {
+        crc = crc_word(crc, STORE[slot +% 64u32 +% i]);
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+fn valid_options(opts: u32) -> bool {
+    (opts & 0xFFFF_FEFFu32) == 3u32
+}
+
+fn valid(slot: u32) -> bool {
+    if STORE[slot] != MAGIC { return false; }
+    let opts: u32 = STORE[slot +% 2u32];
+    let gen: u32 = STORE[slot +% 1u32];
+    if !valid_options(opts) || gen == 0u32 || STORE[slot +% 4u32] != (gen ^ 0xFFFF_FFFFu32) {
+        return false;
+    }
+    checksum(slot, opts) == STORE[slot +% 3u32]
+}
+
+fn activate() {
+    if GENERATION == 0u32 {
+        rp2350b_fc_bus::load_initial_prg_rom();
+    } else {
+        let opts: u32 = STORE[ACTIVE +% 2u32];
+        rp2350b_fc_bus::load_game(0x143C_0100u32 +% (ACTIVE << 2u32), (opts >> 8u32) as u8, opts as u8);
+    }
+}
+
+#[inline(never)]
+pub fn boot() {
+    FLASH_FN = rom_call(LOOKUP as u32, 0x4F46u32, 4u32, 0u32, 0u32);
+    if valid(0u32) { GENERATION = STORE[1u32]; }
+    if valid(STRIDE) && STORE[STRIDE +% 1u32] > GENERATION {
+        ACTIVE = STRIDE;
+        GENERATION = STORE[STRIDE +% 1u32];
+    }
+    activate();
+}
+
+pub fn cancel() {
+    if STATUS == 1u8 { activate(); }
+    STATUS = 0u8;
+    RECEIVED = 0u32;
+}
+
+pub fn begin(opts: u32, crc: u32) {
+    if !valid_options(opts) || GENERATION == 0xFFFF_FFFFu32 || FLASH_FN == 0u32 {
+        STATUS = 3u8;
+        return;
+    }
+    rp2350b_fc_bus::takeover();
+    EXPECTED = crc;
+    OPTIONS = opts;
+    RECEIVED = 0u32;
+    STATUS = 1u8;
+}
+
+fn commit() -> bool {
+    let dest: u32 = ACTIVE ^ STRIDE;
+    if checksum(dest, OPTIONS) != EXPECTED { return false; }
+    for i in 0u32..64u32 { PAGE[i] = 0xFFFF_FFFFu32; }
+    PAGE[0u32] = MAGIC;
+    PAGE[1u32] = GENERATION +% 1u32;
+    PAGE[2u32] = OPTIONS;
+    PAGE[3u32] = EXPECTED;
+    PAGE[4u32] = PAGE[1u32] ^ 0xFFFF_FFFFu32;
+    if !flash(0u32, false) || !valid(dest) { return false; }
+    GENERATION = PAGE[1u32];
+    ACTIVE = dest;
+    true
+}
+
+pub fn receive(packet: &[u32; 16]) {
+    if STATUS != 1u8 { return; }
+    let start: u32 = (RECEIVED & 255u32) >> 2u32;
+    for i in 0u32..16u32 { PAGE[start +% i] = packet[i]; }
+    RECEIVED = RECEIVED +% 64u32;
+    if (RECEIVED & 255u32) != 0u32 { return; }
+    // Page 0 is the commit record. Payload starts at page 1.
+    let off: u32 = RECEIVED;
+    let sector: u32 = off & 0xFFFF_F000u32;
+    if (off == 256u32 || off == sector) && !flash(sector, true) {
+        STATUS = 3u8;
+    } else if !flash(off, false) {
+        STATUS = 3u8;
+    } else if off == 65536u32 {
+        STATUS = if commit() { 2u8 } else { 3u8 };
+    }
+    if STATUS != 1u8 { activate(); }
+}
