@@ -1,0 +1,83 @@
+// PIO1 sees GPIO16..47. SM0 owns the data latch, SM1 owns output enables.
+use super::rp2350b_hw::{PIN_CIRAM_A10, PIN_M2, PIN_PPU_A10};
+
+volatile static mut CTRL: u32 @ 0x50300000;
+volatile static mut PROGRAM: [u32; 32] @ 0x50300048;
+volatile static mut SM0_CLKDIV: u32 @ 0x503000C8;
+volatile static mut SM0_EXECCTRL: u32 @ 0x503000CC;
+volatile static mut SM0_SHIFTCTRL: u32 @ 0x503000D0;
+volatile static mut SM0_INSTR: u32 @ 0x503000D8;
+volatile static mut SM0_PINCTRL: u32 @ 0x503000DC;
+volatile static mut SM1_CLKDIV: u32 @ 0x503000E0;
+volatile static mut SM1_EXECCTRL: u32 @ 0x503000E4;
+volatile static mut SM1_SHIFTCTRL: u32 @ 0x503000E8;
+volatile static mut SM1_INSTR: u32 @ 0x503000F0;
+volatile static mut SM1_PINCTRL: u32 @ 0x503000F4;
+volatile static mut RXF0_PUTGET: [u32; 4] @ 0x50300128;
+volatile static mut GPIOBASE: u32 @ 0x50300168;
+
+const BASE: u32 = 16u32;
+const OUTPUTS: u32 = (10u32 << 20u32) | (PIN_CIRAM_A10 -% BASE);
+
+// Two entries per word, each (1 KiB bank << 1) | CIRAM A10.
+const IDENTITY_VERTICAL: [u32; 4] = [
+    0x0003_0000u32, 0x0007_0004u32, 0x000B_0008u32, 0x000F_000Cu32,
+];
+
+// Sample all three address bits together. A10 chooses a halfword,
+// A12:A11 choose one of four RX FIFO words. Wrap after 6 or 7 clocks.
+const DECODE: [u32; 7] = [
+    0xA0E0u32, // 0 mov osr, pins
+    0x6021u32, // 1 out x, 1
+    0x6042u32, // 2 out y, 2
+    0x8090u32, // 3 mov osr, rxfifo[y]
+    0x0026u32, // 4 jmp !x, 6
+    0x6070u32, // 5 out null, 16
+    0x600Au32, // 6 out pins, 10
+];
+
+// Require a low-high-low M2 sequence. While driving, time out either
+// stuck level after ~1 us (32 polls x 5 clocks), even if Core 1 stalls.
+const M2_GATE: [u32; 13] = [
+    0xA063u32, //  8 mov pindirs, null
+    0x2009u32, //  9 wait 0 gpio 9 (GPIO25)
+    0x2089u32, // 10 wait 1 gpio 9
+    0x2009u32, // 11 wait 0 gpio 9
+    0xA06Bu32, // 12 mov pindirs, !null
+    0xE03Fu32, // 13 set x, 31
+    0x00D1u32, // 14 jmp pin, 17
+    0x034Eu32, // 15 jmp x--, 14 [3]
+    0x0008u32, // 16 jmp 8
+    0xE03Fu32, // 17 set x, 31
+    0x00D4u32, // 18 jmp pin, 20
+    0x000Du32, // 19 jmp 13
+    0x0352u32, // 20 jmp x--, 18 [3], wrap to 8 on expiry
+];
+
+#[cold]
+pub fn init_chr() {
+    CTRL = 0u32;
+    GPIOBASE = BASE;
+    for i in 0u32..7u32 {
+        PROGRAM[i] = DECODE[i];
+    }
+    for i in 0u32..13u32 {
+        PROGRAM[8u32 +% i] = M2_GATE[i];
+    }
+    SM0_CLKDIV = 0x0001_0000u32;
+    SM0_EXECCTRL = 6u32 << 12u32;
+    SM0_PINCTRL = OUTPUTS | ((PIN_PPU_A10 -% BASE) << 15u32);
+    SM0_SHIFTCTRL = (1u32 << 19u32) | (1u32 << 14u32); // shift right, FJOIN_RX_GET
+    // Bank = slot, CIRAM A10 = PPU A10 (vertical mirroring).
+    for i in 0u32..4u32 {
+        RXF0_PUTGET[i] = IDENTITY_VERTICAL[i];
+    }
+    SM0_INSTR = 0u32;
+
+    SM1_CLKDIV = 0x0001_0000u32;
+    SM1_SHIFTCTRL = 0u32;
+    SM1_PINCTRL = OUTPUTS;
+    SM1_EXECCTRL = ((PIN_M2 -% BASE) << 24u32) | (20u32 << 12u32) | (8u32 << 7u32);
+    SM1_INSTR = 8u32;
+    CTRL = 3u32;
+}

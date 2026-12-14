@@ -109,7 +109,7 @@ All pin constants are centralized in `synth-aun/rp2350b_hw.aun` for easy adjustm
 | — | `CHR-RAM` (512 KiB) | PPU `A0–A9`, `D0–D7`, `/RD`, `/WR`, `A13` | External 5V SRAM (`CY62148ELL`) | Direct to the PPU bus; address bits 10–18 from `GPIO 39–47` |
 | — | `+5V` / `GND` | Pins 30, 31 / Pins 1, 16 | Power | `+5V` → 3.3V LDO; common GND |
 
-> All active pads clear RP2350's pad isolation bit (`ISO`, bit 8) during `init_peripherals()`. Pin numbers follow the NESdev [cartridge connector](https://www.nesdev.org/wiki/Cartridge_connector) page. `synth-aun/rp2350b_hw.aun` still names `GPIO 26`/`27` `PIN_BUS_DIR`/`PIN_BUS_OE`; neither is driven by firmware, so it runs on this board unchanged (CHR bank 0).
+> Active pads clear ISO during FC peripheral setup. GPIO 26 has its output disabled and relies on the board pull-up to release /IRQ. GPIO 27 and 33 are unused. PIO1 controls output enables on GPIO 38–47.
 
 ---
 
@@ -117,7 +117,8 @@ All pin constants are centralized in `synth-aun/rp2350b_hw.aun` for easy adjustm
 
 Because the Famicom reads the 6502 reset vector (`$FFFC/$FFFD`) immediately after power-on, boot is split into two stages:
 
-1. **Stage 1 (`init_stage1_boot_stub` + `init_pio_fc_bus` + `launch_core1`)**:
+1. **Stage 1 (`init_chr` + `init_stage1_boot_stub` + `init_pio_fc_bus` + `launch_core1`)**:
+   - Starts PIO1 with the lowest 8 KiB mapped and vertical mirroring. M2 detection runs independently of the CPU boot handshake.
    - Populates `PRG_CACHE` slot 8 (`$E000–$FFFF`) with a minimal 6502 stub at `$FFE0`:
      ```asm
      $FFE0: LDA $5000      ; AD 00 50 (System STATUS)
@@ -132,8 +133,8 @@ Because the Famicom reads the 6502 reset vector (`$FFFC/$FFFD`) immediately afte
    - The 6502 exits the spin loop and jumps via the now-swapped `$FFFC/$FFFD` vector into the real ROM.
 
 ### PIO0 State Machines (150 MHz)
-- **SM0 (Bus Capture, instructions `0..=2`)**: waits for `M2` rising (`GPIO 25`), samples 26 bits (`A0..A14`, `/ROMSEL`, `D0..D7`, `R/W`, `M2`) with autopush, then waits for `M2` falling.
-- **SM1 (Data Drive, instructions `4..=10`)**: pulls 8-bit response byte from `TXF1`, switches `D0..D7` (`GPIO 16..=23`) to output, drives the byte until `M2` falls, then returns `D0..D7` to Hi-Z input.
+- **SM0 (Bus Capture, instructions `0..=5`)**: waits for `M2` rising (`GPIO 25`), samples reads immediately and delays writes by 36 extra clocks before sampling 26 bits (`A0..A14`, `/ROMSEL`, `D0..D7`, `R/W`, `M2`) with autopush, then waits for `M2` falling.
+- **SM1 (Data Drive, instructions `8..=12`)**: pulls 8-bit response byte from `TXF1`, switches `D0..D7` (`GPIO 16..=23`) to output, drives the byte until `M2` falls, then returns `D0..D7` to Hi-Z input.
 
 ---
 
@@ -144,8 +145,9 @@ Because the Famicom reads the 6502 reset vector (`$FFFC/$FFFD`) immediately afte
 - **PWM**: `DIV = 1.0`, `TOP = 124` (`150 MHz / 125 = 1.2 MHz`), active duty clamped to `1..=123` (center `62`).
 - **Noise Shaping**: 2nd-order Q16 error feedback $u[k] = x[k] + 2 e[k-1] - e[k-2]$.
 - **DMA**:
-  - **DMA Ch0** (`DREQ_PWM_WRAP8 = 32`): 800 packed `u32` words `(R << 16) | L` → `PWM_SLICE8_CC`.
-  - **DMA Ch1** (`DREQ_PWM_WRAP9 = 33`): 800 `u16` words (`Mono`) → `PWM_SLICE9_CC`.
+  - **DMA Ch0** (`DREQ_PWM_WRAP8 = 40`): 800 packed `u32` words `(R << 16) | L` → `PWM_SLICE8_CC`.
+  - **DMA Ch1** (`DREQ_PWM_WRAP9 = 41`): 800 `u16` words (`Mono`) → `PWM_SLICE9_CC`.
+  - **DMA Ch3** (`DREQ_PWM_WRAP7 = 39`): same packed buffer as Ch0 → `PWM_SLICE7_CC`. Only 8A (left) and 7B (right) are routed. Slices 7–9 start together. A single multi-channel trigger starts channels 0, 1 and 3 per block.
   - Double-buffered (`SDM_LR_BUF0/1`, `SDM_M_BUF0/1`); Core 0 polls `DMA_BUSY` with interrupts disabled (`cpsid i`).
 
 ---
@@ -158,8 +160,9 @@ synth-aun/
 ├── tables.aun          # Shared with macOS (chip-spec.md LUTs)
 ├── math.aun            # Shared with macOS
 ├── core.aun            # Shared with macOS (chip-spec.md sound engine)
-├── rp2350b_hw.aun      # RP2350B MMIO, GPIO 0..=34 pinout, 150 MHz PLL_SYS
-├── rp2350b_sdm.aun     # 1.2 MHz 2nd-order Sigma-Delta PWM + DMA Ch0/Ch1
+├── rp2350b_hw.aun      # RP2350B MMIO, GPIO 0..=47 pinout, 150 MHz PLL_SYS
+├── rp2350b_sdm.aun     # 1.2 MHz 2nd-order Sigma-Delta PWM + DMA Ch0/Ch1/Ch3
+├── rp2350b_fc_chr.aun  # PIO1 CHR decode and M2 output gating
 ├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0/SM1, 72 KiB PRG cache, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, Cortex-M33 SSAT/SMULL/SMLAL asm!, main()
 ```
@@ -168,14 +171,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **30,612 B (29.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **418,972 B (409.2 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
-| `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.5 KiB** | Core 0 Uchiguri static frame (`r9`) |
-| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **188 B** (proven max) | Core 0 hardware stack |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **22,456 B (21.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **435,184 B (425.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + synth + SDM |
+| `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
+| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **220 B** (proven max) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **48,993 B (47.8 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **56,729 B (55.4 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 29.9 (code) − 409.2 (data) − 12.0 (LUT copy)` = **~60.9 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 21.9 (code) − 425.0 (data) − 12.0 (LUT copy)` = **~53.1 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -188,23 +191,28 @@ third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o t
 Outputs `target/aun-rp2350b-fc/rp2350b_fc.uf2` (plus `.elf`, `.bin`, `.asm`, `.sym`), ready to flash onto an RP2350B in BOOTSEL mode.
 
 ### Open Items
-1. **Aun Dual-Core Boot ([toyoshim-i/aun#271](https://github.com/toyoshim-i/aun/issues/271))**: restore `addr_of(core1_trampoline) | 1u32` (`IrInst::AddrFn`) and `sev`/`wfe` in `launch_core1()`.
-2. **LUT SRAM Copy**: copy the 12 KiB `tables.aun` arrays into SRAM at startup to guarantee zero XIP accesses during synthesis.
-3. **`XFER` DMA Target Dispatch & Sequencer**: wire `XFER_CTRL` target regions (`0=PCM`, `1=Sample`, `2=Patch`, `3=Seq`) to DMA Ch2 and implement Core 1 sequencer playback.
-4. **Hardware Verification**: confirm final PCB pinout, Famicom power-on reset timing, PIO0 bus read setup/hold margins, and ΣΔ analog LPF / APU mixing level.
+1. **LUT SRAM Copy**: copy the 12 KiB `tables.aun` arrays into SRAM at startup to guarantee zero XIP accesses during synthesis.
+2. **`XFER` DMA Target Dispatch & Sequencer**: wire `XFER_CTRL` target regions (`0=PCM`, `1=Sample`, `2=Patch`, `3=Seq`) to DMA Ch2 and implement Core 1 sequencer playback.
+3. **Hardware Verification**: confirm final PCB pinout, Famicom power-on reset timing, PIO0 bus read setup/hold margins, and ΣΔ analog LPF / APU mixing level.
 
-### Firmware TODO (CHR decode and mapper hardware)
-The board revision with CHR address decode needs these before CHR-RAM works; the firmware does none of it yet.
-1. **Pin definitions**: in `synth-aun/rp2350b_hw.aun`, drop `PIN_BUS_DIR`/`PIN_BUS_OE` (GPIO 26/27; this board has no transceiver control, GPIO 26 is `/IRQ`) and add PPU `A10–A12` = `GPIO 28–30`, CIRAM `A10` = `GPIO 38`, CHR `B10–B18` = `GPIO 39–47`. Clear `ISO` on these pads.
-2. **PIO1 CHR decode state machine**: `GPIOBASE = 16` (PIO0 stays at base 0 for the CPU bus). Loop: `in pins, 3` with `IN_BASE` at `GPIO 28` (PPU `A10–A12`), select the RX FIFO word with `A11`/`A12` (`FJOIN_RX_GET`, `mov osr, rxfifo[y]`) and the 16-bit half with `A10`, then `out pins, 10` to `GPIO 38–47` (bit 0 = CIRAM `A10`, bits 1–9 = `B10–B18`). Start it in Stage 1 of the boot, before the 6502 can touch the PPU, with the identity table and vertical mirroring.
-3. **Timing check**: PPU address change → `GPIO 38–47` valid → SRAM (45 ns) / console VRAM must fit a PPU fetch (2 PPU cycles ≈ 372 ns). Measure on hardware; raise the PIO clock or shorten the loop if needed.
-4. **Bank and mirroring registers**: Core 1 rewrites the table through `RXF0_PUTGETn` when the 6502 writes a bank or mirroring register; keep each update atomic per 32-bit word.
-5. **Mapper emulation** (CPU side is already visible to PIO0):
+### Phase 1 — fixed CHR mapping and hardware checks
+
+PIO1 uses `GPIOBASE = 16`. SM0 samples PPU A10–A12 with `mov osr, pins`. A12:A11 select one of four `FJOIN_RX_GET` words and A10 selects the halfword. Each 10-bit output has CIRAM A10 in bit 0 and the 1 KiB bank number in bits 1–9. The loop takes 6–7 clocks. SM1 waits for low–high–low on M2 before driving GPIO 38–47 and releases them after about 1.1 µs at either constant level.
+
+Run `python3 tools/test_cartridge_bus.py` after building. On the standard board with the PRG image at `0x1004_0000`, verify:
+
+1. USB alone leaves GPIO 38–47 high impedance. With USB connected, cycle console power and check release and re-enable on M2 loss and return.
+2. Write distinct patterns to all eight 1 KiB slots via `$2007`, read back and display them. Check nametable aliases `$2000/$2800` and `$2400/$2C00`.
+3. Measure PPU address change through GPIO 38–47 and SRAM (45 ns) or CIRAM to valid data at the PPU sampling edge within the ~372 ns fetch. The regression test limits modeled CHR SRAM read latency to 186 ns (50% margin). Board RC delay, PPU setup time and CIRAM access require hardware measurements.
+4. Play isolated L/R tones and verify the jack, mono mix, 1.2 MHz PWM alignment and uninterrupted playback under load.
+
+### Remaining mapper work
+
+1. **Bank and mirroring registers**: Core 1 rewrites the table through `RXF0_PUTGETn` when the 6502 writes a bank or mirroring register; keep each update atomic per 32-bit word.
+2. **Mapper emulation** (CPU side is already visible to PIO0):
    - **MMC1**: 5-bit serial register on `$8000–$FFFF` writes (reset on bit 7, ignore consecutive-cycle writes), 4/8 KiB CHR, PRG modes, mirroring incl. one-screen.
    - **MMC3**: `$8000–$E001` registers, 2 + 1 KiB CHR banks with the `$8000` bit 7 swap, scanline counter clocked by `A12` rising edges on `GPIO 30` (filter edges closer than ~3 M2 cycles), `/IRQ` on `GPIO 26`.
    - **VRC6**: 8 × 1 KiB CHR banks, mirroring, CPU-cycle IRQ prescaler (M2 count, no PPU snooping), expansion audio (2 pulse + sawtooth) rendered by the synth core into the existing mix.
    - **Original mapper**: free choice of the 8-entry table; 512 KiB of CHR.
    - PRG RAM `$6000–$7FFF` in RP2350 SRAM (optionally saved to flash). The Famicom has no wait line, so a switched PRG bank must already be in SRAM: PRG size is bounded by the SRAM left after synthesis.
    - CHR-ROM images: upload through `$2007` bank by bank at boot.
-6. **USB-only power**: the SRAM and console are unpowered when only USB powers the board; drive `GPIO 38–47` only after M2 activity shows the console is on.
-7. **Right channel pin**: `PWM_R` moved from `GPIO 33` to `GPIO 31` (`PWM7 B`) so that L and R leave the RP2350B towards the line-out corner. Configure slice 7 like slice 8 (same `TOP`, divider and phase) and update the pin in `synth-aun/rp2350b_hw.aun`.

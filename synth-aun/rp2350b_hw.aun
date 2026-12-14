@@ -1,27 +1,19 @@
 // RP2350B (A4 stepping) hardware register definitions, pin assignments,
 // 150 MHz clock bring-up (12 MHz XOSC -> PLL_SYS), and GPIO/peripheral init.
 //
-// Pin assignments follow docs/chip-spec.md:
-// - Famicom bus signals mapped contiguously on GPIO 0..=31
-// - 3-channel Sigma-Delta PWM audio (L, R, Mono) on RP2350B GPIO 32..=34
-// Adjust pin constants below to match final PCB routing.
-
-// ---------------------------------------------------------------------------
-// Famicom Bus Pinout (GPIO 0..=31)
-// ---------------------------------------------------------------------------
+// Famicom pinout: docs/fc-cartridge-spec.md §3
 pub const PIN_A0: u32 = 0u32;        // GPIO 0..=14 : CPU A0..A14
 pub const PIN_ROMSEL: u32 = 15u32;   // GPIO 15     : /ROMSEL (active low)
 pub const PIN_D0: u32 = 16u32;       // GPIO 16..=23: CPU D0..D7
 pub const PIN_RW: u32 = 24u32;       // GPIO 24     : CPU R/W (1=Read, 0=Write)
 pub const PIN_M2: u32 = 25u32;       // GPIO 25     : CPU M2 clock
-pub const PIN_BUS_DIR: u32 = 26u32;  // GPIO 26     : External transceiver DIR (optional)
-pub const PIN_BUS_OE: u32 = 27u32;   // GPIO 27     : External transceiver /OE (optional)
+pub const PIN_IRQ: u32 = 26u32;      // External pull-up releases /IRQ
+pub const PIN_PPU_A10: u32 = 28u32;  // GPIO 28..30: PPU A10..A12
+pub const PIN_CIRAM_A10: u32 = 38u32;
+pub const PIN_CHR_B10: u32 = 39u32;  // GPIO 39..47: CHR B10..B18
 
-// ---------------------------------------------------------------------------
-// Audio Sigma-Delta PWM Outputs (RP2350B GPIO 32..=34 -> PWM Slice 8 & 9)
-// ---------------------------------------------------------------------------
 pub const PIN_PWM_L: u32 = 32u32;    // PWM8 A
-pub const PIN_PWM_R: u32 = 33u32;    // PWM8 B
+pub const PIN_PWM_R: u32 = 31u32;    // PWM7 B
 pub const PIN_PWM_M: u32 = 34u32;    // PWM9 A
 
 // ---------------------------------------------------------------------------
@@ -169,6 +161,7 @@ pub volatile static mut PIO0_SM3_PINCTRL: u32  @ 0x50200124;
 const RESET_DMA_BIT: u32        = 1u32 << 2u32;
 const RESET_IO_BANK0_BIT: u32   = 1u32 << 6u32;
 const RESET_PADS_BANK0_BIT: u32 = 1u32 << 9u32;
+const RESET_PIO1_BIT: u32       = 1u32 << 12u32;
 const RESET_PIO0_BIT: u32       = 1u32 << 11u32;
 const RESET_PLL_SYS_BIT: u32    = 1u32 << 14u32;
 const RESET_PLL_USB_BIT: u32    = 1u32 << 15u32;
@@ -216,22 +209,35 @@ pub fn init_clocks_150mhz() {
 // ---------------------------------------------------------------------------
 #[cold]
 pub fn init_peripherals() {
-    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PWM_BIT;
+    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PIO1_BIT | RESET_PWM_BIT;
     RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
     while (RESETS_RESET_DONE & mask) != mask {}
 
-    // Configure Famicom bus pins (GPIO 0..=27) -> FUNCSEL = 6 (PIO0)
-    // Clear RP2350 pad isolation bit (ISO, bit 8), enable IE (bit 6), fast slew (bit 0), 8mA drive (bits 4..5)
-    for pin in 0u32..28u32 {
-        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0061u32; // IE=1, DRIVE=8mA, SLEWFAST=1, ISO=0
-        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32;   // FUNCSEL = 6 (PIO0)
+    for pin in 0u32..26u32 {
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32; // PIO0
+        PADS_BANK0_REGS[pin +% 1u32] = 0x61u32;
     }
+    // GPIO26 remains disconnected from all output drivers. No internal pull-down.
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 31u32;
+    PADS_BANK0_REGS[PIN_IRQ +% 1u32] = 0x80u32;
 
-    // Configure 3-ch Sigma-Delta PWM audio pins (GPIO 32..=34) -> FUNCSEL = 4 (PWM)
-    for pin in 32u32..35u32 {
-        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0021u32; // Output, 8mA drive, fast slew, ISO=0
-        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;   // FUNCSEL = 4 (PWM)
+    for pin in PIN_PPU_A10..31u32 {
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 7u32; // PIO1
+        PADS_BANK0_REGS[pin +% 1u32] = 0x40u32;
     }
+    for pin in PIN_CIRAM_A10..48u32 {
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 7u32;
+        PADS_BANK0_REGS[pin +% 1u32] = 0x21u32; // PIO1 SM1 controls OE
+    }
+    init_fc_pwm_pin(PIN_PWM_L);
+    init_fc_pwm_pin(PIN_PWM_R);
+    init_fc_pwm_pin(PIN_PWM_M);
+}
+
+#[cold]
+fn init_fc_pwm_pin(pin: u32) {
+    IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 4u32;
+    PADS_BANK0_REGS[pin +% 1u32] = 0x21u32;
 }
 
 #[cold]

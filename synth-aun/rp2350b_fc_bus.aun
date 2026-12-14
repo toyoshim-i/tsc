@@ -59,8 +59,8 @@ volatile static mut SPSC_HEAD: u32 = 0u32;     // Written by Core 1
 volatile static mut SPSC_TAIL: u32 = 0u32;     // Written by Core 0
 
 // DMA Ch2: 8-bit Flash->SRAM copy (EN | SIZE=BYTE | INCR_READ | INCR_WRITE | TREQ=0x3F unpaced)
-const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 5u32) | (0x3Fu32 << 15u32);
-const DMA_BUSY_BIT: u32 = 1u32 << 24u32;
+const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 6u32) | (2u32 << 13u32) | (0x3Fu32 << 17u32);
+const DMA_BUSY_BIT: u32 = 1u32 << 26u32;
 const FC_PRG_READ_MASK: u32 = (1u32 << 24u32) | (1u32 << 15u32);
 const FC_PRG_READ_VAL: u32 = 1u32 << 24u32; // R/W=1 (read), /ROMSEL=0 ($8000..$FFFF)
 

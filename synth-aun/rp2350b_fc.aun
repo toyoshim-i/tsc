@@ -25,6 +25,7 @@ mod core;
 mod rp2350b_hw;
 mod rp2350b_sdm;
 mod rp2350b_fc_bus;
+mod rp2350b_fc_chr;
 
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
@@ -47,6 +48,7 @@ pub fn main() {
     rp2350b_hw::init_peripherals();
 
     // 2. Stage-1 Famicom boot: serve minimal $E000..$FFFF spin-loop immediately
+    rp2350b_fc_chr::init_chr();
     rp2350b_fc_bus::init_stage1_boot_stub();
     rp2350b_fc_bus::init_pio_fc_bus();
     rp2350b_fc_bus::launch_core1();

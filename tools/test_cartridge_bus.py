@@ -4,6 +4,7 @@
 Parses the actual PIO machine code and register configs directly from:
   - synth-aun/rp2350b_msx_bus.aun
   - synth-aun/rp2350b_fc_bus.aun
+  - synth-aun/rp2350b_fc_chr.aun
 and verifies both functional correctness (skew, writes, refresh, /RESET,
 zero-glitch SM1 output, Hi-Z release) and end-to-end timing budgets against
 the compiled ARM Thumb-2 assembly (if present in target/).
@@ -14,7 +15,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 CLK_MHZ = 150.0
@@ -177,6 +178,10 @@ class PioSM:
             else:
                 raise NotImplementedError(f"OUT dest={dest} not supported")
 
+        elif instr == 0x8090:  # PIO v1 MOV OSR, RXFIFO[Y]
+            self.osr = self.rx_fifo[self.y]
+            self.osr_bits = 0
+
         elif op == 4:  # PUSH / PULL
             is_pull = (arg1 >> 2) & 1
             if_cond = (arg1 >> 1) & 1
@@ -272,25 +277,26 @@ def parse_u32_array(src: str, name: str) -> List[int]:
     m = re.search(rf"const\s+{name}\s*:\s*\[u32;\s*\d+\]\s*=\s*\[(.*?)\];", src, re.S)
     if not m:
         raise ValueError(f"Array {name} not found")
-    vals = re.findall(r"(?<![A-Za-z0-9_])(0x[0-9A-Fa-f_]+|\d+)(?:u32)?", m.group(1))
+    body = re.sub(r"//.*", "", m.group(1))
+    vals = re.findall(r"(?<![A-Za-z0-9_])(0x[0-9A-Fa-f_]+|\d+)(?:u32)?", body)
     return [int(v.replace("_", ""), 0) for v in vals]
 
 
 def eval_u32_expr(expr: str) -> int:
     clean = re.sub(r"//.*", "", expr)
     clean = re.sub(r"u32\b", "", clean).replace("_", "").strip()
-    return int(eval(clean, {"__builtins__": {}}, {}))
+    return int(eval(f"({clean})", {"__builtins__": {}}, {}))
 
 
 def parse_reg_writes(src: str, reg: str) -> List[int]:
     return [eval_u32_expr(m.group(1)) for m in re.finditer(rf"{reg}\s*=\s*([^;]+);", src)]
 
 
-def configure_sm(src: str, mem: List[int], sm_idx: int, name: str) -> PioSM:
-    execctrl = parse_reg_writes(src, f"PIO0_SM{sm_idx}_EXECCTRL")[-1]
-    shiftctrl = parse_reg_writes(src, f"PIO0_SM{sm_idx}_SHIFTCTRL")[-1]
-    pinctrl = parse_reg_writes(src, f"PIO0_SM{sm_idx}_PINCTRL")[-1]
-    instrs = parse_reg_writes(src, f"PIO0_SM{sm_idx}_INSTR")
+def configure_sm(src: str, mem: List[int], sm_idx: int, name: str, prefix: str = "PIO0_") -> PioSM:
+    execctrl = parse_reg_writes(src, f"{prefix}SM{sm_idx}_EXECCTRL")[-1]
+    shiftctrl = parse_reg_writes(src, f"{prefix}SM{sm_idx}_SHIFTCTRL")[-1]
+    pinctrl = parse_reg_writes(src, f"{prefix}SM{sm_idx}_PINCTRL")[-1]
+    instrs = parse_reg_writes(src, f"{prefix}SM{sm_idx}_INSTR")
 
     sm = PioSM(
         name=name,
@@ -505,6 +511,146 @@ def fc_pins(addr=0, romsel=1, data=0, rw=1, m2=0) -> int:
     )
 
 
+def check_chr_latency(dec: PioSM) -> None:
+    # Change the synchronized address at every phase of each 6/7-clock loop.
+    # The old result may still be in flight, but no mixed address is valid.
+    worst = 0
+    for old in range(8):
+        state = replace(dec)
+        previous = (old << 1) | (old & 1)
+        for _ in range(6 + (old & 1)):
+            state.step(old << 12)
+        assert state.pc == 0 and state.out_pins == previous
+        for phase in range(6 + (old & 1)):
+            for new in range(8):
+                probe = replace(state)
+                expected = (new << 1) | (new & 1)
+                first = None
+                for cycle in range(1, 22):
+                    probe.step(new << 12)
+                    context = (old, new, phase, cycle, probe.out_pins)
+                    if first is None and probe.out_pins == expected:
+                        first = cycle
+                    assert probe.out_pins == (previous if first is None else expected), context
+                assert first is not None and first <= 13, (old, new, phase, first)
+                worst = max(worst, first)
+            state.step(old << 12)
+
+    # Allow a clock for asynchronous arrival, plus input synchronization.
+    # Board RC, PPU setup and CIRAM access still need scope measurements.
+    addr_ns = BUF_IN_NS + (1 + SYNC_CYC + worst) * NS_PER_CYC
+    data_ns = addr_ns + 45.0
+    fetch_ns = 372.0
+    limit_ns = fetch_ns * 0.5  # Reserve half the PPU fetch for unmodeled delays.
+    margin_pct = (1.0 - data_ns / fetch_ns) * 100.0
+    assert data_ns <= limit_ns, f"FC CHR latency regressed: {data_ns:.2f} ns > {limit_ns:g} ns"
+    print(f"[INFO] FC  CHR worst decode={worst}c, address={addr_ns:.1f} ns, "
+          f"with SRAM={data_ns:.1f} ns / {fetch_ns:g} ns "
+          f"({margin_pct:.1f}% margin, model limit {limit_ns:g} ns)")
+
+
+def check_m2_timeout(gate: PioSM) -> None:
+    # Sweep both roundings of the M2 period and high width at 150 MHz.
+    high = 1 << 9
+    worst = 0
+    for period in (83, 84):
+        for width in (52, 53):
+            live = replace(gate)
+            for tick in range(3 * period):
+                live.step(high if tick % period >= period - width else 0)
+                if tick < period:
+                    assert live.out_pindirs == 0, "OE before first falling edge"
+                if tick < 2 * period:
+                    continue
+                assert live.out_pindirs == 0x3FF
+                for level in (0, high):
+                    probe = replace(live)
+                    released = None
+                    for elapsed in range(1, 2 * period + 16):
+                        probe.step(level)
+                        if probe.out_pindirs == 0 and released is None:
+                            released = elapsed
+                        assert probe.out_pindirs == (0x3FF if released is None else 0)
+                    assert released is not None and released <= 170, (period, width, tick, level, released)
+                    worst = max(worst, released)
+    print(f"[INFO] FC  M2 loss to Hi-Z from synchronized input: worst={worst}c "
+          f"({worst * NS_PER_CYC:.1f} ns)")
+
+
+def test_fc_chr() -> None:
+    src = open("synth-aun/rp2350b_fc_chr.aun").read()
+    hw = open("synth-aun/rp2350b_hw.aun").read()
+    mem = [0] * 32
+    mem[:7] = parse_u32_array(src, "DECODE")
+    mem[8:21] = parse_u32_array(src, "M2_GATE")
+    table = parse_u32_array(src, "IDENTITY_VERTICAL")
+    assert len(mem) == 32 and len(table) == 4
+
+    # Resolve the pin constants before using the shared register parser.
+    src = src.replace("-%", "-")
+    for key in ("PIN_M2", "PIN_CIRAM_A10", "PIN_PPU_A10", "BASE", "OUTPUTS"):
+        expr = re.search(rf"const {key}: u32 = ([^;]+);", hw + src)[1]
+        src = re.sub(rf"\b{key}\b", str(eval_u32_expr(expr)), src)
+    assert parse_reg_writes(src, "GPIOBASE") == [16]
+    assert parse_reg_writes(src, "SM0_SHIFTCTRL")[0] & (1 << 14)
+    dec = configure_sm(src, mem, 0, "CHR", prefix="")
+    for sm in (0, 1):
+        assert parse_reg_writes(src, f"SM{sm}_CLKDIV") == [1 << 16]
+    dec.rx_fifo = table
+    assert dec.in_base == 12 and dec.out_base == 22 and dec.out_count == 10
+    check_chr_latency(dec)
+    for slot in range(8):
+        for _ in range(14):
+            dec.step((slot << 12) | 0xFFFF8000)
+        assert dec.out_pins == (slot << 1) | (slot & 1)
+
+    # Exercise the high address bits too. The boot map alone uses only B10..B12.
+    dec.rx_fifo = [0x03FF0000, 0x020001FF, 0x000103FE, 0x015502AA]
+    for slot, expected in enumerate((0, 1023, 511, 512, 1022, 1, 682, 341)):
+        for _ in range(14):
+            dec.step(slot << 12)
+        assert dec.out_pins == expected
+
+    initial = configure_sm(src, mem, 1, "M2", prefix="")
+    check_m2_timeout(initial)
+    for stopped in (0, 1 << 9):
+        gate = replace(initial)
+        assert gate.out_base == 22 and gate.out_count == 10
+        for _ in range(300):
+            gate.step(stopped)
+            assert gate.out_pindirs == 0
+        for tick in range(1000):
+            gate.step((1 << 9) if tick % 84 >= 32 else 0)
+            if tick >= 90:
+                assert gate.out_pindirs == 0x3FF
+        for tick in range(400):
+            gate.step(stopped)
+            if tick >= 170:
+                assert gate.out_pindirs == 0
+        for tick in range(168):
+            gate.step((1 << 9) if tick % 84 >= 32 else 0)
+        assert gate.out_pindirs == 0x3FF
+
+
+def test_fc_dma() -> None:
+    audio = open("synth-aun/rp2350b_sdm.aun").read()
+    bus = open("synth-aun/rp2350b_fc_bus.aun").read()
+    for src in (audio, bus):
+        assert parse_reg_writes(src, "DMA_BUSY_BIT: u32") == [1 << 26]
+    # Resolve the firmware's control words, then decode RP2350 field positions.
+    for name, expr in re.findall(r"const (DREQ_PWM_WRAP[789]): u32 = ([^;]+);", audio):
+        audio = audio.replace(name, str(eval_u32_expr(expr)))
+    for name in ("DMA_CTRL_LR_S8", "DMA_CTRL_M_S9"):
+        value = parse_reg_writes(audio, name + ": u32")[0]
+        audio = audio.replace(name, str(value))
+    assert parse_reg_writes(audio, "DMA_MULTI_CHAN_TRIGGER") == [0b1011]
+    for channel, pwm, size in [(0, 8, 2), (1, 9, 1), (3, 7, 2)]:
+        ctrl = parse_reg_writes(audio, f"DMA_CH{channel}_AL1_CTRL")[0]
+        assert ctrl == ((32 + pwm) << 17) | (channel << 13) | (size << 2) | 0x11
+    copy = parse_reg_writes(bus, "DMA_CTRL_MEMCPY_U8: u32")[0]
+    assert copy == (63 << 17) | (2 << 13) | 0x51
+
+
 def test_fc_pio() -> Tuple[int, int, float]:
     sm0, sm1 = build_fc_pio()
     idle = fc_pins(m2=0)
@@ -636,6 +782,10 @@ def main() -> int:
     msx_sm0, msx_sm1 = test_msx_pio()
     print(f"[PASS] MSX PIO functional tests (skew, write, refresh, /RESET, zero-glitch SM1): SM0={msx_sm0}c, SM1={msx_sm1}c")
 
+    test_fc_dma()
+    print("[PASS] FC  RP2350 audio and PRG DMA control words")
+    test_fc_chr()
+    print("[PASS] FC  CHR identity, vertical mirroring, M2 gate and timeout")
     fc_sm0, fc_sm1, fc_wr_ns = test_fc_pio()
     print(f"[PASS] FC  PIO functional tests (read, delayed write, zero-glitch SM1): SM0={fc_sm0}c, SM1={fc_sm1}c, WR sample={fc_wr_ns:.1f} ns")
 
@@ -651,9 +801,9 @@ def main() -> int:
             f"[INFO] FC  E2E ROM read: Core1={fc_read}c (+0..{fc_spin-1}c jitter) | "
             f"best={fc_e2e_best:.1f} ns, worst={fc_e2e_worst:.1f} ns / 350 ns ({fc_margin_pct:.1f}% margin)"
         )
-        # Regression guard: >= 35% E2E margin (<= 227 ns), Core 1 body <= 24c (160 ns)
+        # Regression guard: >= 40% E2E margin (<= 210 ns), Core 1 body <= 24c (160 ns)
         assert fc_read <= 24, f"FC Core 1 ROM read regressed: {fc_read}c > 24c"
-        assert fc_e2e_worst <= 227.5, f"FC E2E worst latency regressed: {fc_e2e_worst:.1f} ns > 227.5 ns"
+        assert fc_e2e_worst <= 210.0, f"FC E2E worst latency regressed: {fc_e2e_worst:.1f} ns > 210.0 ns"
         print("[PASS] FC  E2E timing budget check")
 
     if os.path.exists(msx_asm):
@@ -668,10 +818,10 @@ def main() -> int:
             f"best={msx_e2e_best:.1f} ns, worst={msx_e2e_worst:.1f} ns "
             f"(M1+1W 560ns: {msx_m1w_margin:.1f}% margin | 3T 450ns: {msx_3t_margin:.1f}% margin)"
         )
-        # Regression guard: Core 1 body <= 34c, spin <= 6c, E2E worst <= 315 ns
+        # Regression guard: Core 1 body <= 34c, spin <= 6c, >= 45% M1+1W margin (<= 308 ns)
         assert msx_spin <= 6, f"MSX Core 1 spin jitter regressed: {msx_spin}c > 6c"
         assert msx_read <= 34, f"MSX Core 1 ROM read regressed: {msx_read}c > 34c"
-        assert msx_e2e_worst <= 315.0, f"MSX E2E worst latency regressed: {msx_e2e_worst:.1f} ns > 315 ns"
+        assert msx_e2e_worst <= 308.0, f"MSX E2E worst latency regressed: {msx_e2e_worst:.1f} ns > 308 ns"
         print("[PASS] MSX E2E timing budget check")
 
     print("\nALL CARTRIDGE BUS TESTS PASSED.")
