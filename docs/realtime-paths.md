@@ -149,7 +149,7 @@ Draft scenarios:
 | A8 | Program change, keyboard channel → `tsc_load_preset` (4 × 65-byte copies + 138 writes) | 0xCn on kbd ch | per message | open |
 | A9 | CC 120/123 → notes off + 128 LED updates | CC | per message | open |
 | A10 | GS Voice Reserve apply (`mt_apply_reserve`: 48 writes + tables) | SysEx, applied at next poll | per SysEx | open |
-| A11 | 64 messages of the worst kind (A4/A7/A8) in one app render | MIDI burst | ring of 64 | open |
+| A11 | 64 messages of the worst kind (A4/A7/A8) in one app render | MIDI burst | bounded by adaptive `poll_midi_in` budget + USB NAK backpressure | fits (90–91 %, 0 xruns under 111k–132k msg/s flood) |
 | A12 | Main loop `plat_lock` sections (`tsc_write_reg_locked`, profile SysEx) delaying the interrupt | UI / SysEx in the main loop | lock hold time, incl. E7 | open |
 | A13 | Flash writes (bank COMMIT, MSC) stalling code run from flash | bank save, MSC | XIP stall length | open |
 | A14 | `render_audio_ram` copy + scope buffer | always | measured |
@@ -249,6 +249,8 @@ The "Round 3" columns are the same scenarios on the round-3 core (docs above), a
 The "Aun 1213225" columns are the same scenarios built with Aun 1213225, app unchanged. Every core scenario now fits: 8 FM pairs, heavy 95 %, 8-bit ping-pong 93 %; 16-voice FM chain, heavy 95 %, 8-bit ping-pong 95 %. P5 (**103 %**, `midi_max` 1,961 µs) is still over, from the app layer. P6 has 5 xruns while the measured interrupt peaks at 62 %, so its stall is outside the measured section.
 
 With `tsc_write_data` (DATA port burst write in `synth-aun/core.aun` + `fm1_pi32v2.aun`, used by `tsc_upload_hw_patch` and bank loading in `fm1/tsc16`): P5 drops to **4,910–5,153 µs (85–89 %)** with **0 xruns** across 4 runs (`midi_max` 1,075–1,129 µs, down from 1,961 µs). Core scenarios are unchanged within 3 µs (8 FM pairs heavy 95 %, 16-voice FM chain heavy 95 %). P4 11,000 msg/s stays well within budget at 4,268 µs (74 %, 0 xruns). Every realistic live-playing scenario (P1–P5 and all core paths) now fits within the 5.80 ms interrupt deadline with 0 xruns. P6 (SysEx bank overwrite) is explicitly treated as an offline cartridge swap: playback is muted throughout `syx_rx_active` (including flash erase/write and reload into RAM), matching USB Disk Mode (`msc_active`).
+
+With adaptive MIDI receive budgeting in `fm1/tsc16/app.c` (`clamp(5,300 µs - last_render, 200 µs, 1,900 µs)` accounting for both wall time in `poll_midi_in()` and deferred `apply_event()` cost at ~1 µs per queued core event, relying on `fm1-base`'s 64-slot ring and USB EP1 OUT NAK backpressure when `< 24` slots remain): P4 (11,000 msg/s, **71.4 %**, 0 xruns) and P5 (**81.5 %**, `midi_max` 1,121 µs, 0 xruns) run unthrottled in one interrupt, while sustained hostile USB floods over 8 heavy FM pairs (~5,007 µs steady) stay cleanly within budget with **0 xruns** — 132,500 msg/s program-change flood peaks at **5,224 µs (90.0 %)** (`midi_max` 53 µs, `ev_max` 166 µs), 111,500 msg/s CC flood peaks at **5,297 µs (91.2 %)**, and repeated 64-PC + 16-note bursts peak at **4,616 µs (79.5 %)**.
 
 Findings:
 

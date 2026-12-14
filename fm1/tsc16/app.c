@@ -29,11 +29,14 @@ static void tsc_zero(void *dst, uint32_t n)
 #ifndef PLAT_HOST
 PLAT_POOL static AunState tsc_ctx;
 #define TSC_CTX (&tsc_ctx)
+static uint32_t midi_ev_count;
+
 static inline void tsc_write_reg_locked(uint16_t off, uint8_t val)
 {
     uint32_t f = plat_lock();
     PLAT_FAR(tsc_write_reg)(TSC_CTX, off, val);
     plat_unlock(f);
+    midi_ev_count++;
 }
 static inline void tsc_write_data_locked(uint8_t tgt, uint32_t addr, const uint8_t *data, uint32_t len)
 {
@@ -42,6 +45,7 @@ static inline void tsc_write_data_locked(uint8_t tgt, uint32_t addr, const uint8
         uint32_t f = plat_lock();
         PLAT_FAR(tsc_write_data)(TSC_CTX, tgt, addr, data, chunk);
         plat_unlock(f);
+        midi_ev_count += 4u + (uint32_t)chunk;
         addr += chunk;
         data += chunk;
         len -= chunk;
@@ -538,19 +542,48 @@ static void synth_note_off(uint8_t note) { synth_note_off_ch(kbd_ch, note); }
 /* =========================================================================
  * MIDI IN (all 16 channels) + GS Voice Reserve SysEx
  * ========================================================================= */
+/* Adaptive per-interrupt MIDI receive budget (5,804 us audio deadline @ 44.1 kHz / 256 frames).
+ * Cost accounts for both wall time in poll_midi_in() and deferred apply_event() work queued into
+ * the core (~1 us per queued register/DATA event). Unprocessed messages stay in fm1-base's
+ * 64-slot ring; once fewer than EP1_ROOM (24) slots remain, ep1_take() leaves the USB EP1 OUT
+ * packet pending so the SIE NAKs the host while keeping 8 slots reserved for TRS MIDI (31250
+ * baud, <= ~6 msgs/interrupt). */
+#define MIDI_TARGET_TICKS     (5300u * PLAT_TICKS_PER_US)  /* 5,804 us deadline minus ~500 us headroom */
+#define MIDI_BUDGET_MIN_TICKS (200u * PLAT_TICKS_PER_US)   /* floor: covers TRS max rate + forward progress */
+#define MIDI_BUDGET_MAX_TICKS (1900u * PLAT_TICKS_PER_US)  /* ceiling (wall + apply): fits P5 in 1 IRQ */
+
+static uint32_t last_render_ticks;
+
+#ifndef PLAT_HOST
+static uint32_t midi_budget_ticks(void)
+{
+    uint32_t avail = (last_render_ticks < MIDI_TARGET_TICKS)
+        ? (MIDI_TARGET_TICKS - last_render_ticks) : 0u;
+    if (avail < MIDI_BUDGET_MIN_TICKS) return MIDI_BUDGET_MIN_TICKS;
+    if (avail > MIDI_BUDGET_MAX_TICKS) return MIDI_BUDGET_MAX_TICKS;
+    return avail;
+}
+#endif
+
 static void poll_midi_in(void)
 {
     uint32_t pkt;
     int port;
-    if (mt_pending && !fw_safe_mode && !msc_active && !syx_rx_active) {
+    int muted = fw_safe_mode || msc_active || syx_rx_active;
+    if (mt_pending && !muted) {
         mt_pending = 0u;
         mt_apply_reserve(mt_pending_res);
     }
+#ifndef PLAT_HOST
+    uint32_t t0 = plat_ticks24();
+    uint32_t budget = midi_budget_ticks();
+    midi_ev_count = 0u;
+#endif
     while (plat_midi_in(&pkt, &port)) {
         uint8_t st = (uint8_t)((pkt >> 8) & 0xFFu);
         uint8_t d1 = (uint8_t)((pkt >> 16) & 0x7Fu);
         uint8_t d2 = (uint8_t)((pkt >> 24) & 0x7Fu);
-        if (fw_safe_mode || msc_active || syx_rx_active) continue;
+        if (muted) continue;
         uint8_t c = (uint8_t)(st & 0x0Fu);
         uint8_t kind = (uint8_t)(st & 0xF0u);
         if (kind == 0x90u && d2 > 0u) { synth_note_on_ch(c, d1, d2); midi_led_set(c, d1, 1); }
@@ -606,6 +639,10 @@ static void poll_midi_in(void)
             ch_bend[c] = (int16_t)(((int32_t)d1 | ((int32_t)d2 << 7)) - 8192);
             ch_apply_bend(c);
         }
+#ifndef PLAT_HOST
+        uint32_t cost = (uint32_t)(plat_ticks24() - t0) + midi_ev_count * PLAT_TICKS_PER_US;
+        if (cost >= budget) break;
+#endif
     }
 }
 
@@ -662,11 +699,14 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 {
     poll_midi_in();
     if (fw_safe_mode || msc_active || syx_rx_active) {
+        last_render_ticks = 0u;
         for (uint32_t i = 0; i < n * 2u; i++) lr[i] = 0;
         return;
     }
 
+    uint32_t r0 = plat_ticks24();
     PLAT_FAR(render_audio_ram)(lr, n, (int32_t)master_q12);
+    last_render_ticks = plat_ticks24() - r0;
     uint8_t cnt = 0u;
     for (uint32_t v = 0; v < MAX_VOICES; v++) if (voice_note[v] >= 0) cnt++;
     active_voice_count = cnt;
