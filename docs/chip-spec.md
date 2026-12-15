@@ -179,3 +179,29 @@ All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`
 ## Open Items (TBD)
 
 - Sequencer data format, `SEQ_CMD` pause/resume/fadeout/stop details, and `SND_ERRCODE` definitions
+
+### SMF loop proposal (not implemented)
+
+A candidate for the 32 KiB sequence buffer is one Standard MIDI File
+(format 0, PPQN timing). A host converter could merge format 1 tracks in
+tick order, preserving tempo changes and the position of note-offs at
+loop boundaries. This keeps one playback cursor on the cartridge.
+
+In an opt-in loop mode, interpret two standard Marker meta events as in
+[SmfPlayer.js](https://github.com/toyoshim/tss/blob/f377899593c9f2b11082dcb5fc0a981cbca253d5/js/tss/SmfPlayer.js#L267-L289).
+The bytes below exclude each event's delta time.
+
+| Marker | Bytes | Proposed action |
+| --- | --- | --- |
+| A | `FF 06 01 41` | Save the cursor after A and the current tempo. |
+| B | `FF 06 01 42` | Restore that cursor and tempo. Continue without replaying the delay before A. |
+
+Play the intro once. Repeat the events between A and B until Stop.
+Place final note-offs before B, even when they share its tick. Ignore
+unpaired markers and zero-tick loops so malformed data cannot lock the
+audio thread. With loop mode off, treat A and B as ordinary rehearsal
+marks. The playback command encoding and event budget remain open.
+
+The [Japanese SMF reference](https://github.com/yyagi8864/smfspec/blob/main/README.md#marker)
+mentions marker loops in Ys II Eternal. The exact A/B behavior above
+comes from TSS. Its source keeps a separate cursor per track.
