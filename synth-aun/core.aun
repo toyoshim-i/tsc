@@ -192,6 +192,17 @@ static mut REV_RL2: i32 = 0i32;
 static mut REV_RR1: i32 = 0i32;
 static mut REV_RR2: i32 = 0i32;
 
+// Per-block scratch for the 16 reverb ticks of a 32-sample block. Every delay is longer than a
+// block (all-pass >= 79 ticks, FDN line reads >= 16 slots behind the write pointer), so each
+// stage runs over the whole block before the next one, with identical results.
+static mut RV_X: [i32; 16];
+static mut RV_H: [i32; 128];
+// Tap sums per tick: left (even lines) at [0..16), right (odd lines) at [16..32).
+static mut RV_S: [i32; 32];
+// RV_OL/RV_OR[t + 2] = output of tick t; [0] and [1] carry the last two ticks of the previous block.
+static mut RV_OL: [i32; 18];
+static mut RV_OR: [i32; 18];
+
 // ---------------------------------------------------------------------------
 // PCM Access Helpers (256 KB contiguous)
 // ---------------------------------------------------------------------------
@@ -2495,121 +2506,176 @@ fn dl_idx(w: u16, cap: u16, delay: u16) -> u16 {
     if w >= delay { w -% delay } else { w +% cap -% delay }
 }
 
-fn ap_read(i: u8, delay: u16) -> i32 {
-    let d: u16 = delay -% 1u16;
-    REV_AP[REV_AP_OFF[i] +% dl_idx(REV_AP_W[i], REV_AP_CAP[i], d)] as i32
+// Each reverb stage is its own small function so the per-tick loop keeps its state in registers.
+#[hot]
+#[inline(never)]
+fn rv_predelay() {
+    let dp: u16 = (REV_PREDLY as u16) *% REV_PD_PER_MS;
+    let mut pw: u32 = REV_PD_W as u32;
+    let mut pr: u32 = dl_idx(REV_PD_W, 2401u16, dp) as u32;
+    for k in 0u32..16u32 {
+        let n: u32 = k << 1u32;
+        let x: i32 = soft_clip16((BUS_S[n] +% BUS_S[n +% 1u32]) >> 1i32) as i32;
+        pw = pw +% 1u32;
+        if pw >= 2401u32 { pw = 0u32; }
+        pr = pr +% 1u32;
+        if pr >= 2401u32 { pr = 0u32; }
+        REV_PD[pw] = x as i16;
+        RV_X[k] = REV_PD[pr] as i32;
+    }
+    REV_PD_W = pw as u16;
 }
 
-fn ap_write(i: u8, v: i16) {
+// All-pass i over the block (g <= 22938, x/y in i16 => 32-bit mul is 100% bit-exact)
+#[hot]
+#[inline(never)]
+fn rv_allpass(i: u8 in 0..=3) {
+    let off: u32 = REV_AP_OFF[i] as u32;
     let cap: u16 = REV_AP_CAP[i];
-    let mut w: u16 = REV_AP_W[i] +% 1u16;
-    if w >= cap { w = 0u16; }
-    REV_AP_W[i] = w;
-    REV_AP[REV_AP_OFF[i] +% w] = v;
+    let end: u32 = off +% (cap as u32);
+    let g: i32 = REV_AP_G[i];
+    let w0: u16 = REV_AP_W[i];
+    let mut w: u32 = off +% (w0 as u32);
+    let mut r: u32 = off +% (dl_idx(w0, cap, REV_AP_M[i] -% 1u16) as u32);
+    for k in 0u32..16u32 {
+        let x: i32 = RV_X[k];
+        let y: i32 = (REV_AP[r] as i32) -% ((g *% x) >> 15i32);
+        w = w +% 1u32;
+        if w >= end { w = off; }
+        r = r +% 1u32;
+        if r >= end { r = off; }
+        REV_AP[w] = sat16(x +% ((g *% y) >> 15i32));
+        RV_X[k] = y;
+    }
+    REV_AP_W[i] = (w -% off) as u16;
 }
 
-fn line_read(j: u8, delay: u16) -> i32 {
-    let d: u16 = delay -% 1u16;
-    REV_L[REV_L_OFF[j] +% dl_idx(REV_L_W[j], REV_L_CAP[j], d)] as i32
-}
-
-fn line_write(j: u8, v: i16) {
+// Unmodulated FDN line j: read, damp, decay -> RV_H[j * 16 + k]; add the tap to its side's sum.
+#[hot]
+#[inline(never)]
+fn rv_line_read(j: u8 in 0..=7, damp_c: i32, decay: i32) {
+    let off: u32 = REV_L_OFF[j] as u32;
     let cap: u16 = REV_L_CAP[j];
-    let mut w: u16 = REV_L_W[j] +% 1u16;
-    if w >= cap { w = 0u16; }
-    REV_L_W[j] = w;
-    REV_L[REV_L_OFF[j] +% w] = v;
+    let end: u32 = off +% (cap as u32);
+    let mut r: u32 = off +% (dl_idx(REV_L_W[j], cap, REV_FDN_N[j] -% 1u16) as u32);
+    let hb: u32 = (j as u32) << 4u32;
+    let sb: u32 = ((j as u32) & 1u32) << 4u32;
+    let mut lp: i32 = REV_LP[j];
+    for k in 0u32..16u32 {
+        let oj: i32 = REV_L[r] as i32;
+        r = r +% 1u32;
+        if r >= end { r = off; }
+        RV_S[sb +% k] = RV_S[sb +% k] +% oj;
+        // damp_c <= 32767, (oj - lp) in [-65535, 65535], DECAYT <= 32767 => 32-bit mul is 100% bit-exact
+        lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+        RV_H[hb +% k] = (lp *% decay) >> 15i32;
+    }
+    REV_LP[j] = lp;
+}
+
+// Modulated FDN line j (0 or 4) with linear interpolation; both feed the left sum.
+#[hot]
+#[inline(never)]
+fn rv_line_read_mod(j: u8 in 0..=7, damp_c: i32, decay: i32) {
+    let m: u8 = j >> 2u8;
+    let inc: u32 = REV_PSI_INC[m];
+    let mut psi: u32 = if m == 0u8 { REV_PSI0 } else { REV_PSI4 };
+    let nq8: i32 = (REV_FDN_N[j] as i32) << 8i32;
+    let off: u32 = REV_L_OFF[j] as u32;
+    let cap: u16 = REV_L_CAP[j];
+    let mut w: u16 = REV_L_W[j];
+    let hb: u32 = (j as u32) << 4u32;
+    let mut lp: i32 = REV_LP[j];
+    for k in 0u32..16u32 {
+        psi = psi +% inc;
+        let mod_q8: i32 = ((SINT[(psi >> 24u32) as u8] as i32) *% 8i32) >> 7i32;
+        let pos: i32 = nq8 +% mod_q8;
+        let pint: u16 = (pos >> 8i32) as u16;
+        let frac: i32 = pos & 255i32;
+        let idx0: u16 = dl_idx(w, cap, pint -% 1u16);
+        let idx1: u16 = if idx0 == 0u16 { cap -% 1u16 } else { idx0 -% 1u16 };
+        let a: i32 = REV_L[off +% (idx0 as u32)] as i32;
+        let b: i32 = REV_L[off +% (idx1 as u32)] as i32;
+        let oj: i32 = ((a *% (256i32 -% frac)) +% (b *% frac)) >> 8i32;
+        w = w +% 1u16;
+        if w >= cap { w = 0u16; }
+        RV_S[k] = RV_S[k] +% oj;
+        lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+        RV_H[hb +% k] = (lp *% decay) >> 15i32;
+    }
+    if m == 0u8 { REV_PSI0 = psi; } else { REV_PSI4 = psi; }
+    REV_LP[j] = lp;
+}
+
+// Fast Hadamard 8 per tick + input injection; RV_H then holds the values to write.
+#[hot]
+#[inline(never)]
+fn rv_mix(rev_w: i32) {
+    for k in 0u32..16u32 {
+        let t0: i32 = RV_H[k] +% RV_H[k +% 16u32]; let t1: i32 = RV_H[k] -% RV_H[k +% 16u32];
+        let t2: i32 = RV_H[k +% 32u32] +% RV_H[k +% 48u32]; let t3: i32 = RV_H[k +% 32u32] -% RV_H[k +% 48u32];
+        let t4: i32 = RV_H[k +% 64u32] +% RV_H[k +% 80u32]; let t5: i32 = RV_H[k +% 64u32] -% RV_H[k +% 80u32];
+        let t6: i32 = RV_H[k +% 96u32] +% RV_H[k +% 112u32]; let t7: i32 = RV_H[k +% 96u32] -% RV_H[k +% 112u32];
+
+        let u0: i32 = t0 +% t2; let u2: i32 = t0 -% t2;
+        let u1: i32 = t1 +% t3; let u3: i32 = t1 -% t3;
+        let u4: i32 = t4 +% t6; let u6: i32 = t4 -% t6;
+        let u5: i32 = t5 +% t7; let u7: i32 = t5 -% t7;
+
+        let x: i32 = RV_X[k];
+        let nx: i32 = 0i32 -% x;
+        RV_H[k] = sat16(mul_shr15_i32(u0 +% u4, 11585i32) +% x) as i32;
+        RV_H[k +% 64u32] = sat16(mul_shr15_i32(u0 -% u4, 11585i32) +% x) as i32;
+        RV_H[k +% 16u32] = sat16(mul_shr15_i32(u1 +% u5, 11585i32) +% nx) as i32;
+        RV_H[k +% 80u32] = sat16(mul_shr15_i32(u1 -% u5, 11585i32) +% nx) as i32;
+        RV_H[k +% 32u32] = sat16(mul_shr15_i32(u2 +% u6, 11585i32) +% x) as i32;
+        RV_H[k +% 96u32] = sat16(mul_shr15_i32(u2 -% u6, 11585i32) +% x) as i32;
+        RV_H[k +% 48u32] = sat16(mul_shr15_i32(u3 +% u7, 11585i32) +% nx) as i32;
+        RV_H[k +% 112u32] = sat16(mul_shr15_i32(u3 -% u7, 11585i32) +% nx) as i32;
+
+        RV_OL[k +% 2u32] = mul_shr16_i32(RV_S[k], rev_w);
+        RV_OR[k +% 2u32] = mul_shr16_i32(RV_S[k +% 16u32], rev_w);
+    }
 }
 
 #[hot]
-fn reverb_process_24k(bus_s0: i32, bus_s1: i32, rev_w: i32) {
-    let mut x: i32 = soft_clip16((bus_s0 +% bus_s1) >> 1i32) as i32;
-
-    // Predelay
-    let mut pw: u16 = REV_PD_W +% 1u16;
-    if pw >= 2401u16 { pw = 0u16; }
-    REV_PD_W = pw;
-    REV_PD[pw] = x as i16;
-    let dp: u16 = (REV_PREDLY as u16) *% REV_PD_PER_MS;
-    x = REV_PD[dl_idx(pw, 2401u16, dp)] as i32;
-
-    // 4 series allpass filters (g <= 22938, x/y in i16 => 32-bit mul is 100% bit-exact)
-    for i in 0u8..4u8 {
-        let z: i32 = ap_read(i, REV_AP_M[i]);
-        let g: i32 = REV_AP_G[i];
-        let y: i32 = z -% ((g *% x) >> 15i32);
-        ap_write(i, sat16(x +% ((g *% y) >> 15i32)));
-        x = y;
+#[inline(never)]
+fn rv_line_write(j: u8 in 0..=7) {
+    let off: u32 = REV_L_OFF[j] as u32;
+    let end: u32 = off +% (REV_L_CAP[j] as u32);
+    let hb: u32 = (j as u32) << 4u32;
+    let mut w: u32 = off +% (REV_L_W[j] as u32);
+    for k in 0u32..16u32 {
+        w = w +% 1u32;
+        if w >= end { w = off; }
+        REV_L[w] = RV_H[hb +% k] as i16;
     }
+    REV_L_W[j] = (w -% off) as u16;
+}
 
-    // FDN 8 lines
+#[hot]
+fn reverb_block_24k(rev_w: i32) {
+    rv_predelay();
+    for i in 0u8..4u8 {
+        rv_allpass(i);
+    }
     let damp_c: i32 = DAMPT[REV_DAMP];
     let tbase: u16 = (REV_TIME as u16) << 3u16;
-    let mut sum_l: i32 = 0i32;
-    let mut sum_r: i32 = 0i32;
-    let mut h: [i32; 8] = [0i32; 8];
-
+    for k in 0u32..32u32 {
+        RV_S[k] = 0i32;
+    }
     for j in 0u8..8u8 {
-        let oj: i32 = if j == 0u8 || j == 4u8 {
-            let psi: u32 = if j == 0u8 {
-                REV_PSI0 = REV_PSI0 +% REV_PSI_INC[0u8];
-                REV_PSI0
-            } else {
-                REV_PSI4 = REV_PSI4 +% REV_PSI_INC[1u8];
-                REV_PSI4
-            };
-            let mod_q8: i32 = ((SINT[(psi >> 24u32) as u8] as i32) *% 8i32) >> 7i32;
-            let pos: i32 = ((REV_FDN_N[j] as i32) << 8i32) +% mod_q8;
-            let pint: u16 = (pos >> 8i32) as u16;
-            let frac: i32 = pos & 255i32;
-            let off: u16 = REV_L_OFF[j];
-            let cap: u16 = REV_L_CAP[j];
-            let idx0: u16 = dl_idx(REV_L_W[j], cap, pint -% 1u16);
-            let idx1: u16 = if idx0 == 0u16 { cap -% 1u16 } else { idx0 -% 1u16 };
-            let a: i32 = REV_L[off +% idx0] as i32;
-            let b: i32 = REV_L[off +% idx1] as i32;
-            ((a *% (256i32 -% frac)) +% (b *% frac)) >> 8i32
+        let decay: i32 = DECAYT[tbase +% (j as u16)];
+        if (j & 3u8) == 0u8 {
+            rv_line_read_mod(j, damp_c, decay);
         } else {
-            line_read(j, REV_FDN_N[j])
-        };
-        if (j & 1u8) == 0u8 {
-            sum_l = sum_l +% oj;
-        } else {
-            sum_r = sum_r +% oj;
+            rv_line_read(j, damp_c, decay);
         }
-        // damp_c <= 32767, (oj - lp) in [-65535, 65535], DECAYT <= 32767 => 32-bit mul is 100% bit-exact
-        let lp: i32 = REV_LP[j] +% (((oj -% REV_LP[j]) *% damp_c) >> 15i32);
-        REV_LP[j] = lp;
-        h[j] = (lp *% DECAYT[tbase +% (j as u16)]) >> 15i32;
     }
-
-    // Fast Hadamard 8 (fully unrolled 3 stages x 4 butterflies = 24 add/sub, zero loop overhead)
-    let t0: i32 = h[0u8] +% h[1u8]; let t1: i32 = h[0u8] -% h[1u8];
-    let t2: i32 = h[2u8] +% h[3u8]; let t3: i32 = h[2u8] -% h[3u8];
-    let t4: i32 = h[4u8] +% h[5u8]; let t5: i32 = h[4u8] -% h[5u8];
-    let t6: i32 = h[6u8] +% h[7u8]; let t7: i32 = h[6u8] -% h[7u8];
-
-    let u0: i32 = t0 +% t2; let u2: i32 = t0 -% t2;
-    let u1: i32 = t1 +% t3; let u3: i32 = t1 -% t3;
-    let u4: i32 = t4 +% t6; let u6: i32 = t4 -% t6;
-    let u5: i32 = t5 +% t7; let u7: i32 = t5 -% t7;
-
-    h[0u8] = u0 +% u4; h[4u8] = u0 -% u4;
-    h[1u8] = u1 +% u5; h[5u8] = u1 -% u5;
-    h[2u8] = u2 +% u6; h[6u8] = u2 -% u6;
-    h[3u8] = u3 +% u7; h[7u8] = u3 -% u7;
-
+    rv_mix(rev_w);
     for j in 0u8..8u8 {
-        let inj: i32 = if (j & 1u8) != 0u8 { 0i32 -% x } else { x };
-        line_write(j, sat16(mul_shr15_i32(h[j], 11585i32) +% inj));
+        rv_line_write(j);
     }
-
-    let new_rl: i32 = mul_shr16_i32(sum_l, rev_w);
-    let new_rr: i32 = mul_shr16_i32(sum_r, rev_w);
-    REV_RL2 = REV_RL1;
-    REV_RL1 = new_rl;
-    REV_RR2 = REV_RR1;
-    REV_RR1 = new_rr;
 }
 
 // ---------------------------------------------------------------------------
@@ -2675,18 +2741,23 @@ pub fn chip_render_block(
     } else {
         (EXPG[(watt & 255u16) as u8] >> ((watt >> 8u16) as u32)) as i32
     };
-    let mut bus_s_even: i32 = 0i32;
+    RV_OL[0u8] = REV_RL2;
+    RV_OL[1u8] = REV_RL1;
+    RV_OR[0u8] = REV_RR2;
+    RV_OR[1u8] = REV_RR1;
+    reverb_block_24k(rev_w);
+    REV_RL2 = RV_OL[16u8];
+    REV_RL1 = RV_OL[17u8];
+    REV_RR2 = RV_OR[16u8];
+    REV_RR1 = RV_OR[17u8];
     for n in 0u8..32u8 {
-        let mut rev_l: i32 = 0i32;
-        let mut rev_r: i32 = 0i32;
+        // Sample 2t + 1 hears tick t - 1; sample 2t averages ticks t - 1 and t - 2.
+        let t: u8 = n >> 1u8;
+        let mut rev_l: i32 = RV_OL[t +% 1u8];
+        let mut rev_r: i32 = RV_OR[t +% 1u8];
         if (n & 1u8) == 0u8 {
-            bus_s_even = BUS_S[n];
-            rev_l = (REV_RL1 +% REV_RL2) >> 1i32;
-            rev_r = (REV_RR1 +% REV_RR2) >> 1i32;
-        } else {
-            rev_l = REV_RL1;
-            rev_r = REV_RR1;
-            reverb_process_24k(bus_s_even, BUS_S[n], rev_w);
+            rev_l = (rev_l +% RV_OL[t]) >> 1i32;
+            rev_r = (rev_r +% RV_OR[t]) >> 1i32;
         }
 
         out_l[n] = soft_clip16(mul_shr16_i32(BUS_L[n] +% rev_l, mg));
