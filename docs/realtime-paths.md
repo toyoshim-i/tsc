@@ -299,6 +299,104 @@ Still open on FM-1 (individual isolation measurements; all combined realistic sc
 
 ---
 
-## Appendix B: RP2350B Cartridge Targets (Cortex-M33, 48 kHz) — Planned
+## Appendix B: RP2350 firmware instruction counts
 
-Hardware measurements for the Famicom (`rp2350b_fc.aun`) and MSX (`rp2350b_msx.aun`) cartridge targets (32-sample block budget **666.7 µs** at 48 kHz, Core 0 synthesis + Core 1 parallel cartridge bus / SDM audio) will be recorded here once the cartridge boards are brought up.
+### B.1 Reproduction and limits
+
+Build the three release images from the repository root, then run the
+[profiler](../tools/profile_rp2350.py) with Unicorn and pyelftools.
+
+```bash
+for name in rp2350b_fc pico2_eval rp2350b_msx; do
+    third_party/aun/target/release/aun build --release "synth-aun/$name.aun" -o "target/aun-${name//_/-}"
+done
+python3 tools/profile_rp2350.py fc pico msx
+```
+
+The 150 MHz clock supplies **100,000 cycles per 32 samples**. The table
+counts Thumb instructions executed in Unicorn for a single block per
+scenario with Aun `354ae9d`. The profiler marks blocks requiring more
+than one instruction per cycle with `IPC>1`. Cortex-M33 supports limited
+dual issue for some 16-bit pairs. Branches, memory latency, contention,
+DMA stalls and division can reduce throughput. Counts on either side of
+100,000 need hardware timing to establish whether a block fits.
+
+The input stage includes register writes and sequencer processing on FC
+and Pico 2. MSX inlines its queue, so the harness calls its event handler
+directly after opening the block snapshot. Each run includes the DSP,
+reverb and all three ΣΔ channels with the previous PWM transfer already
+complete. USB polling, Core 1, the inter-core queue and the outer loop
+are excluded. The XIP columns in the tool count instruction executions
+and data reads separately. The harness also checks that releasing
+alternating voices clears the corresponding held flags. The FC test
+compares 512 blocks of three-channel PCM against a reference digest from
+Aun `1213225`. Four voices release after 64 blocks so the comparison
+includes the reverb tail.
+
+### B.2 Instructions per block
+
+The oscillator rows use a 48 kHz sample at A4 unless otherwise indicated.
+O10 and O13 use note 127. O14 uses eight pairs and O15 a 16-voice chain.
+X1 combines a two-sample 8-bit ping-pong loop, chain, HP, three EGs,
+eight slots, S&H LFO and send. Rows without a voice count use 16 voices.
+These are reproducible examples of the catalog paths. Other combinations,
+isolated control paths and sustained floods still need coverage.
+
+| Case | FC | Pico 2 | MSX |
+| --- | ---: | ---: | ---: |
+| idle | 42,589 | 42,576 | 39,944 |
+| O1/1 | 45,203 | 45,190 | 42,548 |
+| O1/4 | 53,054 | 53,041 | 50,369 |
+| O1/8 | 63,502 | 63,489 | 60,777 |
+| O1/12 | 73,957 | 73,944 | 71,192 |
+| O1/16 | 84,433 | 84,420 | 81,628 |
+| O2 | 98,854 | 98,841 | 96,049 |
+| O3 | 91,546 | 91,533 | 88,741 |
+| O4 | 94,634 | 94,621 | 91,829 |
+| O5 | 95,882 | 95,869 | 93,077 |
+| O10 | 94,154 | 94,141 | 91,349 |
+| O13 | 83,532 | 83,519 | 80,727 |
+| O14 | 95,802 | 95,789 | 92,997 |
+| O15 | 106,467 | 106,454 | 103,662 |
+| F1 | 99,749 | 99,736 | 96,944 |
+| F2 | 99,777 | 99,764 | 96,972 |
+| F3 | 104,035 | 104,022 | 101,230 |
+| Notch | 103,536 | 103,523 | 100,731 |
+| M2 | 86,382 | 86,369 | 83,577 |
+| M4 | 79,738 | 79,725 | 75,701 |
+| X1 | 132,782 | 132,769 | 129,977 |
+| P1 | 164,270 | 164,257 | 143,833 |
+| P2 | 167,477 | 167,464 | 145,680 |
+| P3 | 141,959 | 141,946 | 121,522 |
+| P4 | 88,954 | 88,941 | 80,837 |
+| P5 | 108,616 | 108,603 | 103,283 |
+| P6 | 88,346 | 88,333 | 83,885 |
+| SMF-wait | 84,538 | 84,525 | — |
+| SMF-8 | 120,725 | 120,712 | — |
+| SMF-return | 86,153 | 86,140 | — |
+
+P1 starts a heavy HP chord. P2 releases and rekeys that chord. P3
+retriggers a plain chord. Each note uses 12 parameter writes plus key-on.
+P4 issues four control writes per voice. P5 writes patch and key-on.
+P6 writes a 42-byte PCM burst through the DATA port. These are
+register-level loads, separate from the MIDI parser and bank CRC cost.
+
+SMF-wait holds 16 voices while waiting for a delta. SMF-8 starts eight
+notes on channel 16 over eight held voices. SMF-return jumps from B to A
+across a page boundary after both original pages have been evicted.
+The model completes each prefetch before the next block. The jump takes
+1,902 instructions in the sequencer versus 287 for waiting, with no new
+DMA request on the jump.
+
+### B.3 Findings
+
+- FC steady O1 takes 200 instructions for input, 63,388 for synthesis
+  and 20,845 for ΣΔ. The filters and long FM chain require an average
+  IPC above one even with no note events.
+- The FC and Pico 2 cases run without observed XIP instruction fetches.
+  MSX still accesses Flash. The ARM backend lowers the key-on rate
+  division to two UDIVs, the signed 16-bit saturating cast to SSAT and
+  the FDN feedback multiply-add to SMMLA.
+- Check bursts and steady state separately on hardware. Measure the Core 0
+  interval up to the PWM wait, late DMA restarts, USB traffic and concurrent
+  Flash transfers. No hardware timing or underrun result is implied here.

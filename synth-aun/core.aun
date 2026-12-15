@@ -948,6 +948,7 @@ fn eg_ks_time(c: u8, ks: u8, note: i32) -> u32 {
     EGT[adj]
 }
 
+#[hot]
 fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
     let mut stage: u8 = stage_in;
     let ks: u8 = V_PBUF[pbase +% 10u16];
@@ -1069,6 +1070,7 @@ fn eg_advance(ei: u8, pbase: u16, note: i32) {
 // ---------------------------------------------------------------------------
 // Control-Rate Update (Step 2, per voice)
 // ---------------------------------------------------------------------------
+#[hot]
 fn update_voice_control(v: u8) {
     if !V_ACTIVE[v] {
         V_PREV_PITCH[v] = V_PITCH[v];

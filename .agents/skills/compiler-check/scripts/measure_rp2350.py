@@ -89,9 +89,15 @@ def main():
             print(f"  {lbl:12s}: max [r9, #off] = {mx:4d} / 2048 B ({100*mx/2048:4.1f}%)")
 
     print("\n=== 2. Cortex-M33 DSP & Bit-Op Mnemonics (rp2350b_fc.asm) ===")
-    mns = ["smulwb", "smlawb", "smulwt", "smlawt", "pkhbt", "ssat", "usat", "rsb", "tst", "ubfx", "ldrsh"]
+    mns = ["smulwb", "smlawb", "smulwt", "smlawt", "smmla", "smull", "smlal", "pkhbt", "ssat", "usat", "rsb", "tst", "ubfx", "ldrsh"]
     counts = [f"{m}={len(re.findall(rf'^\s+{m}\b', fc_text, re.M))}" for m in mns]
     print("  " + "  ".join(counts))
+    for name, blocks in fc.items():
+        insns = [ins for block in blocks.values() for ins in block]
+        sat16 = sum(bool(re.match(r"ssat \w+, #16\b", ins)) for ins in insns)
+        smmla = sum(ins.startswith("smmla ") for ins in insns)
+        if sat16 or smmla:
+            print(f"  {name:34s}: ssat #16={sat16:2d}  smmla={smmla:2d}")
 
     print("\n=== 3. Hot Function Totals (rp2350b_fc.asm) ===")
     for name in [
@@ -113,7 +119,7 @@ def main():
     import sys as _sys
     _sys.path.insert(0, str(Path("tools").resolve()))
     import test_cartridge_bus as _bus
-    fc_spin, fc_read = _bus.measure_core1_rom_read(str(fc_path), "core1_trampoline")
+    fc_spin, fc_read = _bus.measure_core1_rom_read(str(fc_path), "core1_bus_loop")
     print(f"  Famicom (<=52c / 350ns): Core1={fc_read:2d}c (+0..{fc_spin-1}c jitter) -> ~{fc_read*1000/150:3.0f} ns (body)")
     if msx_path.exists():
         msx_spin, msx_read = _bus.measure_core1_rom_read(str(msx_path), "core1_trampoline")

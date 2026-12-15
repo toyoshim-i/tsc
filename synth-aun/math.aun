@@ -2,23 +2,6 @@
 // Uses Aun's hardware-accelerated `fixed<i32/u32, F>` (SMULL/UMULL and 64/32 fixed div
 // on both ARM32 & AArch64).
 
-// Hardware 16-bit signed saturation on Cortex-M33 (single SSAT instruction).
-#[cfg(cpu = "cortex_m33")]
-#[hot]
-pub fn sat16(x: i32) -> i16 {
-    let mut res: i32 = 0i32;
-    unsafe {
-        asm!(
-            "ssat r0, #16, r0",
-            in("r0") x,
-            out("r0") res,
-            clobbers(r0)
-        );
-    }
-    res as i16
-}
-
-#[cfg(not(cpu = "cortex_m33"))]
 #[hot]
 pub fn sat16(x: i32) -> i16 {
     x as| i16
@@ -248,6 +231,7 @@ fn nlz_u32(x: u32) -> u32 {
 // Exact 64-bit unsigned division (hi:lo) / d, assuming hi < d and d > 0.
 // Knuth's algorithm D in base 2^16 on the hardware 32/32 divide (Hacker's
 // Delight divlu): two divides and at most two corrections per digit.
+#[hot]
 pub fn div_u64_u32(hi: u32, lo: u32, d: u32) -> u32 {
     let s: u32 = nlz_u32(d);
     let v: u32 = d << s;
@@ -299,6 +283,7 @@ fn div_u64_u32_bitwise(hi_in: u32, lo_in: u32, d: u32) -> u32 {
 
 // Exact TPT SVF coefficient a1 = (1 << 56) / ((1 << 28) + ((g * (g + k)) >> 28)).
 // Handles full GT[0..544] range where denom can exceed i32::MAX (up to ~1.03e10 < 2^34).
+#[hot]
 pub fn svf_a1_q28(g: i32, k: i32) -> i32 {
     let ug: u32 = g as u32;
     let ugk: u32 = (g +% k) as u32;
