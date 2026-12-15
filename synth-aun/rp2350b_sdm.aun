@@ -186,6 +186,9 @@ pub fn init_pwm_sdm() {
 // 2nd-order error feedback (2*e1 - e2 in [-1.5, +1.5]), round(u) is strictly in
 // [0, 124] (<= TOP = 124). Clamping with `as| i32 in 0..=127` lowers to a single
 // Thumb-2 `usat rD, #7, rN, asr #16` instruction while preserving full safety.
+// The loops keep the error state biased by +0.5 LSB (E = e + 32768). Then
+// u' = x + 2*E1 - E2 = u + 32768 rounds by truncation and E1' = u' - (q << 16),
+// which drops the rounding add from every tick with bit-identical output.
 #[hot]
 fn modulate_ch_u16_strided(
     src: &[i16; 32],
@@ -196,22 +199,22 @@ fn modulate_ch_u16_strided(
     e1_out: &mut i32,
     e2_out: &mut i32,
 ) {
-    let mut e1: i32 = e1_in;
-    let mut e2: i32 = e2_in;
+    let mut e1: i32 = e1_in +% 32768i32;
+    let mut e2: i32 = e2_in +% 32768i32;
     let mut pos: u32 = start_pos;
     for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
         for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
+            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u16;
             pos = pos +% 2u32;
         }
     }
-    *e1_out = e1;
-    *e2_out = e2;
+    *e1_out = e1 -% 32768i32;
+    *e2_out = e2 -% 32768i32;
 }
 
 #[hot]
@@ -223,22 +226,22 @@ fn modulate_ch_u16(
     e1_out: &mut i32,
     e2_out: &mut i32,
 ) {
-    let mut e1: i32 = e1_in;
-    let mut e2: i32 = e2_in;
+    let mut e1: i32 = e1_in +% 32768i32;
+    let mut e2: i32 = e2_in +% 32768i32;
     let mut pos: u32 = 0u32;
     for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
         for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
+            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u16;
             pos = pos +% 1u32;
         }
     }
-    *e1_out = e1;
-    *e2_out = e2;
+    *e1_out = e1 -% 32768i32;
+    *e2_out = e2 -% 32768i32;
 }
 
 // Modulate a 32-sample 48 kHz block into the back buffer, wait for active DMA, and swap.
