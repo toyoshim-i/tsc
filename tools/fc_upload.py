@@ -1,4 +1,4 @@
-"""Load a mapper 1, 3, 4, 24 or 26 iNES cartridge over USB. Requires PyUSB and libusb."""
+"""Upload an iNES cartridge or manage Flash saves over USB. Keep USB powered and switch the console off before managing saves."""
 import argparse
 from pathlib import Path
 import struct
@@ -57,27 +57,130 @@ def upload(dev, header, image):
         state, count = status()
 
 
+def saves(dev):
+    entries = {}
+    for slot in range(10):
+        raw = dev.ctrl_transfer(0xC1, 0x53, slot, 0, 16, 5000)
+        magic, seq, key, crc = struct.unpack("<4sIII", raw)
+        if magic != b"SAV1":
+            raise RuntimeError("Save management requires newer FC firmware")
+        if seq and (key not in entries or seq > entries[key][0]):
+            entries[key] = (seq, slot, crc)
+    return entries
+
+
+def checked_header(prefix):
+    return prefix + struct.pack("<I", zlib.crc32(prefix))
+
+
+def backup(dev, key):
+    entry = saves(dev).get(key)
+    if not entry:
+        raise ValueError("No committed save for this image")
+    _, slot, crc = entry
+    data = b"".join(bytes(dev.ctrl_transfer(0xC1, 0x54, slot * 128 + i, 0, 64, 5000))
+                    for i in range(128))
+    if len(data) != 8192 or zlib.crc32(data) != crc or saves(dev).get(key) != entry:
+        raise RuntimeError("Save changed or failed CRC during backup")
+    return checked_header(struct.pack("<4sII", b"TSB1", key, crc)) + data
+
+
+def save_command(key, seq, archive):
+    if archive is None:
+        if not seq:
+            raise ValueError("No committed save for this image")
+        op, crc = b"TSD1", 0
+    else:
+        op = b"TSR1"
+        crc = zlib.crc32(archive[16:])
+        if len(archive) != 8208 or archive[:16] != checked_header(struct.pack("<4sII", b"TSB1", key, crc)):
+            raise ValueError("Backup has the wrong image key, length or checksum")
+    return checked_header(struct.pack("<4sIII", op, key, seq, crc)).ljust(64, b"\0")
+
+
+def change_save(dev, key, archive):
+    seq = saves(dev).get(key, (0,))[0]
+    command = save_command(key, seq, archive)
+    dev.ctrl_transfer(0x41, 0x52, 0, 0, b"", 5000)
+    try:
+        if dev.write(1, command, 5000) != 64:
+            raise RuntimeError("Short save command")
+        for count in ([0] if archive is None else [0, 4096, 8192]):
+            if count and dev.write(1, archive[16 + count - 4096:16 + count], 5000) != 4096:
+                raise RuntimeError("Short save write")
+            expected = 2 if archive is None or count == 8192 else 1
+            deadline = time.monotonic() + 5
+            while True:
+                magic, state, received = struct.unpack("<4sII", dev.ctrl_transfer(0xC1, 0x51, 0, 0, 12, 5000))
+                if magic == b"TSC1" and (state, received) == (expected, count):
+                    break
+                if state == 4:
+                    raise RuntimeError("Save storage full")
+                if state == 3 or time.monotonic() > deadline:
+                    raise RuntimeError("Save command failed or revision changed")
+    except Exception:
+        dev.ctrl_transfer(0x41, 0x52, 0, 0, b"", 5000)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("rom", type=Path)
-    parser.add_argument("--check", action="store_true", help="validate without connecting")
+    parser.add_argument("rom", type=Path, nargs="?")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--check", action="store_true", help="validate without connecting")
+    actions.add_argument("--list-saves", action="store_true")
+    actions.add_argument("--backup", type=Path, metavar="FILE")
+    actions.add_argument("--restore", type=Path, metavar="FILE")
+    actions.add_argument("--delete-save", action="store_true")
+    parser.add_argument("--key", type=lambda s: int(s, 16), help="image CRC32 instead of ROM for save commands")
+    parser.add_argument("--yes", action="store_true", help="confirm restore or deletion")
     args = parser.parse_args()
-    header, image = encode(args.rom.read_bytes())
-    if not args.check:
-        import usb.core
-        import usb.util
-        devices = list(usb.core.find(find_all=True, idVendor=0x16C0, idProduct=0x1617))
-        if len(devices) != 1:
-            raise SystemExit(f"Expected one TSC FC cartridge, found {len(devices)}")
-        dev = devices[0]
-        dev.set_configuration()
-        usb.util.claim_interface(dev, 0)
-        try:
+    manage = args.backup or args.restore or args.delete_save
+    key = args.key
+    if args.list_saves:
+        if args.rom or key is not None:
+            parser.error("--list-saves takes no image")
+    elif args.rom and key is None:
+        header, image = encode(args.rom.read_bytes())
+        key = int.from_bytes(header[8:12], "little")
+        if manage and not header[5] & 2:
+            parser.error("Select a battery image")
+    elif not manage or args.rom or key is None or not 0 <= key <= 0xFFFFFFFF:
+        parser.error("Provide a ROM or select one save with --key")
+    if args.check:
+        print("Validated", args.rom, f"CRC32 {key:08x}")
+        return
+    if (args.restore or args.delete_save) and not args.yes:
+        parser.error(f"Add --yes to replace or delete the save for {key:08x}")
+    import usb.core
+    import usb.util
+    devices = list(usb.core.find(find_all=True, idVendor=0x16C0, idProduct=0x1617))
+    if len(devices) != 1:
+        raise SystemExit(f"Expected one TSC FC cartridge, found {len(devices)}")
+    dev = devices[0]
+    dev.set_configuration()
+    usb.util.claim_interface(dev, 0)
+    try:
+        if args.list_saves:
+            for k, (seq, _, crc) in saves(dev).items():
+                print(f"{k:08x}  revision {seq}  RAM CRC32 {crc:08x}")
+        elif args.backup:
+            data = backup(dev, key)
+            with args.backup.open("xb") as out:
+                out.write(data)
+            print("Backed up", f"{key:08x}", args.backup)
+        elif manage:
+            change_save(dev, key, args.restore.read_bytes() if args.restore else None)
+            print("Restored" if args.restore else "Deleted", f"{key:08x}")
+        else:
             upload(dev, header, image)
-        finally:
-            usb.util.release_interface(dev, 0)
-    print("Validated" if args.check else "Committed", args.rom, f"CRC32 {int.from_bytes(header[8:12], 'little'):08x}")
+            print("Committed", args.rom, f"CRC32 {key:08x}")
+    finally:
+        usb.util.release_interface(dev, 0)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc

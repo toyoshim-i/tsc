@@ -88,6 +88,14 @@ fn setup() {
         DPRAM[65u32] = rp2350b_fc_store::STATUS as u32;
         DPRAM[66u32] = rp2350b_fc_store::RECEIVED;
         n = 12u32;
+    } else if kind == 0x53C1u32 && val < 10u32 {
+        rp2350b_fc_store::save_info(val, &mut PACKET);
+        for i in 0u32..4u32 { DPRAM[64u32 +% i] = PACKET[i]; }
+        n = 16u32;
+    } else if kind == 0x54C1u32 && val < 1280u32 {
+        rp2350b_fc_store::save_read(val, &mut PACKET);
+        for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
+        n = 64u32;
     } else if kind == 0x5241u32 {
         rp2350b_fc_store::cancel();
     } else {
@@ -135,6 +143,8 @@ pub fn poll() {
                 rp2350b_fc_store::receive(&PACKET);
             } else if rp2350b_fc_store::STATUS == 0u8 && PACKET[0u32] == 0x3143_5354u32 {
                 rp2350b_fc_store::begin(PACKET[1u32], PACKET[2u32]);
+            } else if rp2350b_fc_store::STATUS == 0u8 {
+                rp2350b_fc_store::save_command(&PACKET);
             }
         }
         arm_out();

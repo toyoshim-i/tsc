@@ -124,27 +124,14 @@ fn generation(pos: u32) -> u32 {
 }
 
 fn find_save() -> u32 {
-    CURRENT = 0u32;
-    SEQUENCE = 0u32;
-    let mut best: u32 = 0u32;
-    for i in 0u32..10u32 {
-        let pos: u32 = record(i);
-        let seq: u32 = generation(pos);
-        if seq > SEQUENCE { SEQUENCE = seq; }
-        if seq > best && STORE[pos +% 2u32] == SAVE_KEY {
-            if save_crc(pos) == STORE[pos +% 3u32] {
-                CURRENT = pos;
-                best = seq;
-            }
-        }
-    }
+    CURRENT = latest(SAVE_KEY);
     if CURRENT == 0u32 { return 0u32; }
     0x143C_0100u32 +% (CURRENT << 2u32)
 }
 
 // Reuse a spare or an old revision first. Never erase the last copy
 // of any game. Keep one spare so the next save is always atomic.
-fn destination(current: u32) -> u32 {
+fn destination(current: u32, reserve: u32) -> u32 {
     let mut spare: u32 = 0u32;
     let mut free: u32 = 0u32;
     for i in 0u32..10u32 {
@@ -166,7 +153,7 @@ fn destination(current: u32) -> u32 {
             }
         }
     }
-    if current == 0u32 && free < 2u32 { return 0u32; }
+    if current == 0u32 && free < reserve { return 0u32; }
     spare
 }
 
@@ -174,7 +161,14 @@ fn destination(current: u32) -> u32 {
 fn save_ram() -> bool {
     let crc: u32 = ram_crc();
     if crc == SAVED_CRC { return true; }
-    let pos: u32 = destination(CURRENT);
+    if !write_record(CURRENT, SAVE_KEY, crc, false) { return false; }
+    SAVED_CRC = crc;
+    true
+}
+
+#[inline(never)]
+fn write_record(current: u32, key: u32, crc: u32, importing: bool) -> bool {
+    let pos: u32 = destination(current, 2u32);
     if pos == 0u32 || SEQUENCE == 0xFFFF_FFFFu32 { return false; }
     let base: u32 = pos << 2u32;
     for i in 0u32..3u32 {
@@ -182,7 +176,8 @@ fn save_ram() -> bool {
     }
     for page in 0u32..32u32 {
         for i in 0u32..64u32 {
-            PAGE[i] = rp2350b_fc_bus::ram_word((page << 6u32) +% i);
+            let index: u32 = (page << 6u32) +% i;
+            PAGE[i] = if importing { IMPORT[index] } else { rp2350b_fc_bus::ram_word(index) };
         }
         if !flash_at(base +% 256u32 +% (page << 8u32), false) { return false; }
     }
@@ -191,13 +186,12 @@ fn save_ram() -> bool {
     let seq: u32 = SEQUENCE +% 1u32;
     PAGE[0u32] = SAVE_MAGIC;
     PAGE[1u32] = seq;
-    PAGE[2u32] = SAVE_KEY;
+    PAGE[2u32] = key;
     PAGE[3u32] = crc;
-    PAGE[4u32] = crc_word(crc_word(crc, SAVE_KEY), seq);
+    PAGE[4u32] = crc_word(crc_word(crc, key), seq);
     if !flash_at(base, false) || generation(pos) != seq { return false; }
     SEQUENCE = seq;
-    CURRENT = pos;
-    SAVED_CRC = crc;
+    if !importing { CURRENT = pos; }
     true
 }
 
@@ -237,13 +231,14 @@ pub fn boot() {
 }
 
 pub fn cancel() {
-    if STATUS == 1u8 { activate(); }
+    if STATUS == 1u8 && !RESTORING { activate(); }
+    RESTORING = false;
     STATUS = 0u8;
     RECEIVED = 0u32;
 }
 
 fn has_capacity(key: u32) -> bool {
-    if destination(0u32) != 0u32 { return true; }
+    if destination(0u32, 2u32) != 0u32 { return true; }
     for i in 0u32..10u32 {
         let pos: u32 = record(i);
         if generation(pos) != 0u32 && STORE[pos +% 2u32] == key {
@@ -292,6 +287,7 @@ fn commit() -> bool {
 
 pub fn receive(packet: &[u32; 16]) {
     if STATUS != 1u8 { return; }
+    if RESTORING { import_packet(packet); return; }
     let start: u32 = (RECEIVED & 255u32) >> 2u32;
     for i in 0u32..16u32 { PAGE[start +% i] = packet[i]; }
     RECEIVED = RECEIVED +% 64u32;
@@ -307,4 +303,111 @@ pub fn receive(packet: &[u32; 16]) {
         STATUS = if commit() { 2u8 } else { 3u8 };
     }
     if STATUS != 1u8 { activate(); }
+}
+
+// EP0 exposes validated record metadata and bounded 64-byte reads.
+// The host checks the payload CRC again after assembling a backup.
+pub fn save_info(index: u32, out: &mut [u32; 16]) {
+    let pos: u32 = record(index);
+    let seq: u32 = generation(pos);
+    out[0u32] = SAVE_MAGIC;
+    out[1u32] = 0u32;
+    out[2u32] = 0u32;
+    out[3u32] = 0u32;
+    if seq != 0u32 && save_crc(pos) == STORE[pos +% 3u32] {
+        out[1u32] = seq;
+        out[2u32] = STORE[pos +% 2u32];
+        out[3u32] = STORE[pos +% 3u32] ^ 0xFFFF_FFFFu32;
+    }
+}
+
+pub fn save_read(block: u32, out: &mut [u32; 16]) {
+    let pos: u32 = record(block >> 7u32);
+    let start: u32 = pos +% 64u32 +% ((block & 127u32) << 4u32);
+    let seq: u32 = generation(pos);
+    for i in 0u32..16u32 {
+        out[i] = if seq == 0u32 { 0u32 } else { STORE[start +% i] };
+    }
+}
+
+static mut IMPORT: [u32; 2048];
+static mut RESTORING: bool = false;
+static mut TARGET: u32 = 0u32;
+static mut REVISION: u32 = 0u32;
+
+fn latest(key: u32) -> u32 {
+    let mut pos: u32 = 0u32;
+    let mut best: u32 = 0u32;
+    for i in 0u32..10u32 {
+        let p: u32 = record(i);
+        let seq: u32 = generation(p);
+        if seq > SEQUENCE { SEQUENCE = seq; }
+        if seq > best && STORE[p +% 2u32] == key && save_crc(p) == STORE[p +% 3u32] {
+            pos = p;
+            best = seq;
+        }
+    }
+    pos
+}
+
+fn remove_save(key: u32, newest: u32) -> bool {
+    // Invalidate old revisions first so an interruption cannot resurrect one.
+    for i in 0u32..10u32 {
+        let p: u32 = record(i);
+        if p != newest && generation(p) != 0u32 && STORE[p +% 2u32] == key {
+            if !flash_at(p << 2u32, true) || generation(p) != 0u32 { return false; }
+        }
+    }
+    flash_at(newest << 2u32, true) && generation(newest) == 0u32
+}
+
+fn manage(restore: bool) -> u8 {
+    let pos: u32 = latest(TARGET);
+    let seq: u32 = if pos == 0u32 { 0u32 } else { generation(pos) };
+    if seq != REVISION { return 3u8; }
+    if restore {
+        let mut crc: u32 = 0xFFFF_FFFFu32;
+        for i in 0u32..2048u32 { crc = crc_word(crc, IMPORT[i]); }
+        if (crc ^ 0xFFFF_FFFFu32) != EXPECTED { return 3u8; }
+        // Keep room for the mounted battery game if it has no save yet.
+        if pos == 0u32 {
+            let reserve: u32 = if SAVE_ACTIVE && CURRENT == 0u32 && TARGET != SAVE_KEY { 3u32 } else { 2u32 };
+            if destination(0u32, reserve) == 0u32 { return 4u8; }
+        }
+        if !write_record(pos, TARGET, crc, true) { return 3u8; }
+    } else {
+        if pos == 0u32 || !remove_save(TARGET, pos) { return 3u8; }
+    }
+    if SAVE_ACTIVE && TARGET == SAVE_KEY {
+        rp2350b_fc_bus::takeover();
+        activate();
+    }
+    2u8
+}
+
+pub fn save_command(packet: &[u32; 16]) {
+    STATUS = 3u8;
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..4u32 { crc = crc_word(crc, packet[i]); }
+    if (crc ^ 0xFFFF_FFFFu32) != packet[4u32] { return; }
+    TARGET = packet[1u32];
+    REVISION = packet[2u32];
+    EXPECTED = packet[3u32];
+    RECEIVED = 0u32;
+    if packet[0u32] == 0x3152_5354u32 {
+        RESTORING = true;
+        STATUS = 1u8;
+    } else if packet[0u32] == 0x3144_5354u32 {
+        STATUS = manage(false);
+    }
+}
+
+fn import_packet(packet: &[u32; 16]) {
+    let start: u32 = RECEIVED >> 2u32;
+    for i in 0u32..16u32 { IMPORT[start +% i] = packet[i]; }
+    RECEIVED = RECEIVED +% 64u32;
+    if RECEIVED == 8192u32 {
+        RESTORING = false;
+        STATUS = manage(true);
+    }
 }

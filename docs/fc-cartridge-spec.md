@@ -232,14 +232,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,292 B (28.6 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **445,988 B (435.5 KiB)** | 256K PCM + 80K PRG cache + 32K Seq + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,552 B (28.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **454,192 B (443.5 KiB)** | 256K PCM + 80K PRG cache + 32K Seq + 8K restore buffer + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
-| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **252 B** (excludes ROM calls) | Core 0 hardware stack |
+| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **316 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **71,545 B (69.9 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **73,969 B (72.2 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 28.6 (code) − 435.5 (data) − 12.0 (LUT copy)` = **~35.9 KiB free**.
+- **Main 512 KiB SRAM headroom**: `512.0 − 28.9 (code) − 443.5 (data) − 12.0 (LUT copy)` = **~27.6 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -487,10 +487,54 @@ programs the commit page. Boot selects the newest matching record with
 valid checksums. A failed save blocks replacement and retains RAM for
 retry. Older revisions can be reclaimed after a newer copy verifies.
 One spare is reserved for atomic updates, leaving capacity for nine
-distinct saved images. A tenth new key returns state 4. There is no
-USB save deletion or export command yet.
+distinct saved images. A tenth new key returns state 4. See Phase 9 for
+backup, restore and deletion.
 
 Run `python3 tools/test_fc_save.py` after building. The modeled NOR tests
 cover reboot, unchanged RAM, per-image isolation, damaged records,
 failed programming, retry, capacity and recycling. Verify M2 loss,
 power retention and program timing on the physical board.
+
+### Phase 9 — USB save management
+
+Keep USB connected, finish the in-game save and switch the console off
+before managing saves. Backup reads the last committed Flash record.
+Restoring or deleting the mounted game replaces its RAM and rearms the
+loader. Unsaved changes to that game are lost.
+
+Use the save section in `tools/fc_upload.html` or the CLI. Select a
+battery image to identify its save without uploading the ROM. The list
+shows the eight-digit image key and latest valid revision for each game.
+The CLI also accepts `--key 1234abcd` in place of the ROM path.
+
+```bash
+python3 tools/fc_upload.py --list-saves
+python3 tools/fc_upload.py game.nes --backup game.tsb
+python3 tools/fc_upload.py game.nes --restore game.tsb --yes
+python3 tools/fc_upload.py game.nes --delete-save --yes
+```
+
+The CLI refuses to overwrite an existing backup file. A backup contains
+a 16-byte little-endian header followed by exactly 8192 RAM bytes. The
+header contains `TSB1`, the image key, standard payload CRC32 and CRC32 of
+the first 12 bytes. Both clients reject a mismatched key, size or checksum.
+
+| Request | Meaning |
+| --- | --- |
+| Vendor IN `0x53` | Record index 0–9 in wValue. Returns 16 bytes containing `SAV1`, revision (zero if invalid), key and standard payload CRC32. |
+| Vendor IN `0x54` | Read 64 bytes at wValue = record index × 128 + block number (0–127). |
+| EP1 OUT `TSR1` | Restore using a 64-byte command and 128 packets of 64 bytes. |
+| EP1 OUT `TSD1` | Delete every revision of the selected key using one 64-byte command. |
+
+Send cancel before the command. The command starts with the four-byte
+magic, key, expected revision (zero for a new save), payload CRC32
+(zero for deletion) and CRC32 over the first 16 bytes. All integers are
+little-endian u32. Pad the rest with zeros. Use the ROM transfer status
+request to check completion. The firmware rejects stale revisions and
+stages the complete restore in SRAM before writing a replacement. A
+cancel or USB reset during reception leaves Flash intact. Deletion erases
+the header sectors of older copies first and the newest last. This frees
+the records for reuse and does not securely erase all payload bytes.
+
+Run `python3 tools/test_fc_save_usb.py` after the firmware build. It
+exercises the CLI against the compiled firmware with emulated USB and NOR.
