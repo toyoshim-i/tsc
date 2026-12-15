@@ -107,12 +107,35 @@ Drag and drop `target/aun-pico2-eval/pico2_eval.uf2` onto the Pico 2 `RP2350` BO
 
 | Metric | Measured (`pico2_eval.uf2`) | Notes |
 | --- | ---: | --- |
-| Zero-wait SRAM runtime code (`SramCode`) | **33,324 B (32.5 KiB)** | Core 0 synth + ΣΔ + Core 1 USB-MIDI + SysEx |
-| SRAM data (`SramData`) | **375,810 B (367.0 KiB)** | No 72 KiB PRG cache → **~112.4 KiB free** in main 512 KiB SRAM |
-| XIP Flash image | **65,237 B (63.7 KiB)** | Includes USB descriptors + 12 KiB LUTs |
-| Proven max hardware stack | **412 B** | Static proof |
+| Zero-wait SRAM runtime code (`SramCode`) | **37,640 B (36.8 KiB)** | Core 0 synth + ΣΔ + Core 1 USB-MIDI + SysEx |
+| SRAM data (`SramData`) | **377,234 B (368.4 KiB)** | No 72 KiB PRG cache → **~106.9 KiB free** in main 512 KiB SRAM |
+| XIP Flash image | **69,937 B (68.3 KiB)** | Includes USB descriptors + 12 KiB LUTs |
+| Proven max hardware stack | **444 B** | Static proof |
 
 After building both targets, run `python3 tools/test_rp2350_midi.py`.
 It checks the compiled EP1 receive path, audio from the Core 0 queue and
 absence of XIP data reads during the test render. On hardware, check USB
 enumeration, line output and sustained playback during SysEx traffic.
+
+### Testing SMF playback
+
+Select a Pico 2 or FC synth MIDI port. Load a bank first if needed.
+[Playback](chip-spec.md#rp2350-smf-playback) uses the same patches and
+voice reservations as a MIDI keyboard. Use a format 0 file with PPQN timing.
+The tool sends SysEx with `mido` and `python-rtmidi`. Replace `PORT` with
+the output name. Use `--syx test.syx` in place of `--port PORT` to create
+a SysEx file without those packages.
+
+```sh
+python3 tools/seq_midi.py --ram song.mid --offset 0x100 --loop --port PORT
+python3 tools/seq_midi.py --command pause --port PORT
+python3 tools/seq_midi.py --command play --port PORT
+python3 tools/seq_midi.py --command fade --port PORT
+python3 tools/seq_midi.py --flash 0x60000 --loop --port PORT
+python3 tools/seq_midi.py --command stop --port PORT
+```
+
+The RAM command stops playback before uploading. The Flash command only
+selects an existing image offset. Neither command writes Flash. Raw SysEx
+has no per-message ACK. Use the FC status register to check playback on a
+cartridge or listen to the line output.

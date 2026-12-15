@@ -12,6 +12,7 @@
 // - BANK_HI / XFER_CTRL mirror bit7=BUSY immediately on write.
 
 use super::core;
+use super::rp2350_seq;
 use super::core::PCM;
 use super::rp2350b_fc_loader;
 use super::rp2350b_fc_chr;
@@ -64,6 +65,7 @@ volatile static mut DMA_CH4_READ: u32 @ 0x50000100;
 volatile static mut DMA_CH4_WRITE: u32 @ 0x50000104;
 volatile static mut DMA_CH4_COUNT: u32 @ 0x50000108;
 volatile static mut DMA_CH4_CTRL_TRIG: u32 @ 0x5000010C;
+static mut LAST_SEQ: u8 = 0u8;
 static mut XFER_DMA_ACTIVE: bool = false;
 
 // Disable the sound register page during loader/game mode with an out-of-range tag.
@@ -767,13 +769,19 @@ fn loader_write(off: u8, val: u8) {
     } else if off == 0x27u8 { REQUEST = val; }
 }
 
-// ---------------------------------------------------------------------------
+// Snapshot the producer cursor once per audio block. Keep this load
+// separate from the array bases hoisted by the Thumb backend.
+#[inline(never)]
+#[space(SramCode)]
+fn queued_head() -> u32 { SPSC_HEAD }
+
 // Core 0 Helper: Drain Lock-Free SPSC Queue into Sound Core
 // ---------------------------------------------------------------------------
 #[hot]
+#[inline(never)]
 pub fn spsc_drain_to_core() {
     let mut tail: u32 = SPSC_TAIL;
-    let head: u32 = SPSC_HEAD;
+    let head: u32 = queued_head();
     while tail != head {
         let idx: u8 = (tail & 0xFFu32) as u8;
         core::chip_write_reg(SPSC_OFF[idx], SPSC_VAL[idx]);
@@ -873,7 +881,7 @@ fn latch_sound(bus: u32) {
     if (bus & 0xFFF0u32) == 0xD120u32 {
         if (SOUND_READ[35u32] & 128u8) == 0u8 {
             if (bus & 15u32) == 3u32 {
-                SOUND_READ[0u32] = val >> 7u8;
+                SOUND_READ[0u32] = (SOUND_READ[0u32] & 2u8) | (val >> 7u8);
                 SOUND_READ[35u32] = val;
             } else { XFER[bus & 15u32] = val; }
         }
@@ -889,19 +897,24 @@ fn xfer_word(i: u32) -> u32 {
 #[inline(never)]
 #[space(SramCode)]
 pub fn service_xfer() {
+    let seq: u8 = rp2350_seq::STATUS;
+    if LAST_SEQ != seq {
+        LAST_SEQ = seq;
+        SOUND_READ[0u32] = (SOUND_READ[0u32] & 1u8) | seq;
+    }
     let ctrl: u8 = SOUND_READ[35u32];
     if (ctrl & 128u8) == 0u8 {
         // Only set error bits here. Never clear a concurrent Core 1 BUSY.
         SOUND_READ[1u32] = core::chip_read_reg(1u16);
         if (core::chip_read_reg(0u16) & 128u8) != 0u8 {
-            SOUND_READ[0u32] = 128u8 | (SOUND_READ[35u32] >> 7u8);
+            SOUND_READ[0u32] = 128u8 | seq | (SOUND_READ[35u32] >> 7u8);
         }
         return;
     }
     if XFER_DMA_ACTIVE {
         if (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 { return; }
         XFER_DMA_ACTIVE = false;
-        SOUND_READ[0u32] = 0u8;
+        SOUND_READ[0u32] = seq;
         SOUND_READ[35u32] = ctrl & 127u8;
         return;
     }
@@ -914,7 +927,7 @@ pub fn service_xfer() {
         0u8 => 262144u32, 1u8 => 4096u32, 2u8 => 4160u32, 3u8 => 32768u32, _ => 0u32,
     };
     if len == 0u32 || dst +% len > capacity || src +% len > 0x1000000u32 {
-        SOUND_READ[0u32] = 128u8;
+        SOUND_READ[0u32] = seq | 128u8;
         SOUND_READ[35u32] = ctrl & 127u8;
         return;
     }

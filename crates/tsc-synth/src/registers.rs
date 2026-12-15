@@ -169,7 +169,10 @@ pub mod reg {
     pub const XFER_DST_2: u16 = 0x02A;
 
     pub const SEQ_CMD: u16 = 0x030;
-    pub const SEQ_SONG: u16 = 0x031;
+    pub const SEQ_FLAGS: u16 = 0x031;
+    pub const SEQ_ADDR_0: u16 = 0x048;
+    pub const SEQ_ADDR_1: u16 = 0x049;
+    pub const SEQ_ADDR_2: u16 = 0x04A;
 
     pub const SFX_CTRL: u16 = 0x032;
     pub const SFX_VOLPAN: u16 = 0x033;

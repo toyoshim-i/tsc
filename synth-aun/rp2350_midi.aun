@@ -211,6 +211,9 @@ static mut NOTE: [u8; 16];
 static mut VELOCITY: [u8; 16];
 static mut AGE: [u32; 16];
 static mut SERIAL: u32 = 0u32;
+static mut SEQUENCED: [bool; 16];
+static mut FROM_SMF: bool = false;
+static mut SEQ_GAIN: u32 = 127u32;
 static mut IS_MOD: [bool; 16];
 static mut PROGRAM: [u8; 16];
 static mut VOL: [u8; 16];
@@ -231,6 +234,7 @@ fn base(v: u8) -> u16 { 256u16 +% ((v as u16) << 4u16) }
 fn release(v: u8) {
     if NOTE[v] != 255u8 { core::chip_write_reg(base(v), 0u8); }
     NOTE[v] = 255u8;
+    SEQUENCED[v] = false;
 }
 
 pub fn disconnect() {
@@ -247,6 +251,7 @@ pub fn reset(patch: bool) {
     for c in 0u8..16u8 {
         OWNER[c] = if c < 8u8 { c } else { 15u8 };
         NOTE[c] = 255u8;
+        SEQUENCED[c] = false;
         PROGRAM[c] = 0u8;
         IS_MOD[c] = false;
         VOL[c] = 127u8;
@@ -269,6 +274,7 @@ fn apply_bank() {
     let mut total: u32 = 0u32;
     for c in 0u32..16u32 {
         NOTE[c] = 255u8;
+        SEQUENCED[c] = false;
         IS_MOD[c] = false;
         PROGRAM[c] = 0u8;
         total = total +% (rp2350_bank::HEADER[16u32 +% c] as u32);
@@ -319,7 +325,8 @@ fn bend(c: u8) -> u16 {
 #[inline(never)]
 fn scaled_velocity(c: u8, v: u8) -> u8 {
     let level: u32 = (VELOCITY[v] as u32) *% (VOL[c] as u32) *% (EXPR[c] as u32);
-    (level / 16129u32) as u8
+    let val: u32 = level / 16129u32;
+    if SEQUENCED[v] { ((val *% SEQ_GAIN) / 127u32) as u8 } else { val as u8 }
 }
 
 fn performance(c: u8, v: u8, cc: u8) {
@@ -373,6 +380,7 @@ fn note_on(c: u8, key: u8, vel: u8) {
         let mb: u16 = base(best);
         let ratio: i32 = (rp2350_bank::META[meta +% 13u32] as i8) as i32;
         let pitch: i32 = (key as i32) +% ratio;
+        SEQUENCED[best] = FROM_SMF;
         IS_MOD[best] = true;
         AGE[best] = SERIAL;
         NOTE[best] = key;
@@ -384,6 +392,7 @@ fn note_on(c: u8, key: u8, vel: u8) {
         performance(c, best, 255u8);
         best = best +% 1u8;
     }
+    SEQUENCED[best] = FROM_SMF;
     IS_MOD[best] = false;
     AGE[best] = SERIAL;
     NOTE[best] = key;
@@ -461,4 +470,25 @@ pub fn packet(event: u32) {
             if OWNER[v] == c && NOTE[v] != 255u8 { performance(c, v, 6u8); }
         }
     }
+}
+
+pub fn smf_event(event: u32) {
+    FROM_SMF = true;
+    packet(event);
+    FROM_SMF = false;
+}
+
+pub fn smf_gain(gain: u32) {
+    SEQ_GAIN = gain;
+    for v in 0u8..16u8 {
+        if SEQUENCED[v] && !IS_MOD[v] { performance(OWNER[v], v, 7u8); }
+    }
+}
+
+#[inline(never)]
+pub fn smf_stop() {
+    for v in 0u8..16u8 {
+        if SEQUENCED[v] { release(v); }
+    }
+    SEQ_GAIN = 127u32;
 }

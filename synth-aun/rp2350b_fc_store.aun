@@ -1,6 +1,7 @@
 // Two independent 128 KiB slots in the last 256 KiB of the first 4 MiB.
 // Program the header last. Read back through the uncached XIP alias.
 use super::rp2350b_fc_bus;
+use super::rp2350_seq;
 use super::rp2350b_fc_chr;
 volatile static mut LOOKUP: u16 @ 0x00000016;
 volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
@@ -56,6 +57,7 @@ fn program(offset: u32, erase: bool) -> bool {
     let addr: u32 = BASE +% offset;
     let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
     let len: u32 = if erase { 4096u32 } else { 256u32 };
+    rp2350_seq::quiesce();
     if FLASH_LOCK == 0u32 { return false; }
     let result: u32 = rom_call(FLASH_FN, flags, addr, len, addr_of(PAGE));
     FLASH_LOCK = 1u32;

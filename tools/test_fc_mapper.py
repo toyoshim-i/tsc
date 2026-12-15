@@ -204,7 +204,9 @@ def check_native_stream():
                       (0x5023, 0xFF), (0x5024, 3), (0x8000, 2), (0x5024, 0)]:
         cycles += [(addr, val, None), (0x9FFF, None, 1), (0xA000, None, 2), (0xA001, None, 2)]
     # Late native sound stores, then a tight polling loop with PRG fetches.
-    for addr, val in [(0x5200, 128), (0x5120, 0), (0x5124, 4), (0x5123, 130)]:
+    for addr, val in [(0x5200, 128), (0x5153, 3), (0x5154, 77), (0x5148, 0),
+                      (0x5149, 0), (0x514A, 6), (0x5131, 3), (0x5130, 1),
+                      (0x5120, 0), (0x5124, 4), (0x5123, 130)]:
         cycles += [(addr, val, None)] + [(0x8000, None, 1)] * 3
     for addr, val in [(0x5123, 130), (0x5100, 1)]:
         cycles += [(addr, None, val)] + [(0x8000, None, 1)] * 3

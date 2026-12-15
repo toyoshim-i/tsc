@@ -60,7 +60,7 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | `+$024–$027` | W | `XFER_LEN` | Transfer length in bytes (4-byte register area reserved, effective 24-bit) |
 | `+$028–$02A` | W | `XFER_DST` | Byte offset within target region (PCM uses lower 18 bits for 256 KB) |
 | `+$030` | W | `SEQ_CMD` | 0 Stop, 1 Play, 2 Fadeout, 3 Pause |
-| `+$031` | W | `SEQ_SONG` | Song number |
+| `+$031` | W | `SEQ_FLAGS` | bit0 Flash (clear for sequence RAM), bit1 A/B marker loop |
 | `+$032` | W | `SFX_CTRL` | bit0–1 group (0–3), bit7 allow round-robin overwrite when full |
 | `+$033` | W | `SFX_VOLPAN` | bit4–7 vol (0=mute, 1–15 = −42..0 dB, 3 dB steps), bit0–3 signed pan (−7..+7, −8 treated as −7) |
 | `+$034` | W | `SFX_NUM` | Sample index (write triggers raw one-shot SFX at `RATE`; sample 255 ignored) |
@@ -70,6 +70,7 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | `+$042` | W | `REV_TIME` | Reverb RT60 (0–127, init 0) |
 | `+$043` | W | `REV_DAMP` | Reverb HF damping (0–127, init 0) |
 | `+$044` | W | `REV_PREDLY` | Reverb pre-delay in ms (0–100, init 0) |
+| `+$048–$04A` | W | `SEQ_ADDR` | 24-bit byte offset of the SMF header, latched on `+$04A` |
 | `+$050–$052` | W | `DATA_ADDR` | 24-bit byte offset in target region (latches on `+$052`) |
 | `+$053` | W | `DATA_TGT` | Target region (0 PCM, 1 Sample Table, 2 Patch, 3 Seq) |
 | `+$054` | W | `DATA` | Writes 1 byte to `DATA_TGT[DATA_ADDR]` and increments `DATA_ADDR` by 1 |
@@ -176,32 +177,60 @@ All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`
 
 ---
 
-## Open Items (TBD)
+## RP2350 SMF playback
 
-- Sequencer data format, `SEQ_CMD` pause/resume/fadeout/stop details, and `SND_ERRCODE` definitions
+The FC and Pico 2 firmware play one format 0 SMF with PPQN timing.
+Write `SEQ_ADDR` low byte first, then `SEQ_FLAGS`, then `SEQ_CMD`.
+Play captures the address and flags. The last command in a block wins.
+The game manages the song layout. Each offset points directly to an
+`MThd` header with length 6 followed by one `MTrk`. The track length
+bounds decoding. Merge format 1 tracks in tick order before uploading.
 
-### SMF loop proposal (not implemented)
+| Source | Byte offset | How to populate it |
+| --- | --- | --- |
+| Sequence RAM | 0–32767 | `XFER_CTRL=$83`, `DATA_TGT=3` or USB MIDI SysEx command 2, target 3 |
+| Flash | 24-bit physical offset from the start of Flash | Include the SMF in the cartridge image. Use an address within the installed chip. |
 
-A candidate for the 32 KiB sequence buffer is one Standard MIDI File
-(format 0, PPQN timing). A host converter could merge format 1 tracks in
-tick order, preserving tempo changes and the position of note-offs at
-loop boundaries. This keeps one playback cursor on the cartridge.
+The header and entire track must fit in the selected region. Leave the
+playing range intact. Other RAM ranges can hold additional songs. After
+an XFER, wait for BUSY to clear before playing the new data.
 
-In an opt-in loop mode, interpret two standard Marker meta events as in
+| Command | Action |
+| --- | --- |
+| 0 Stop | Release sequencer notes and clear the playback position for the next Play. |
+| 1 Play | Start at the selected header or resume the same paused source, address and flags. |
+| 2 Fadeout | Fade sequencer note volumes over 1500 blocks (1 s), then stop. |
+| 3 Pause | Freeze the event cursor and mute its notes. Synth envelopes continue to run. |
+
+FC `SND_STATUS` bit 1 is set while playing, including prefetch and fade,
+and clear during pause. Check it after the audio thread processes the
+command. End of Track releases sequence notes. A malformed event, bad
+header or out-of-range read stops playback with bit 7 set. Send Stop
+or a new Play to clear a sequence error.
+
+The sequencer shares the USB MIDI channel state, patch selection and
+voice allocator. Use separate channels for live input. SMF SysEx and
+unhandled meta events are skipped. The decoder supports running status,
+four-byte VLQs and tempo changes. It processes up to eight events per
+32-sample block and carries timing credit over to the next block. Dense
+bursts can spread across blocks. The Rust reference and standalone DSP
+builds store register writes without running this firmware player.
+
+### A/B marker loops
+
+Set `SEQ_FLAGS` bit 1 to interpret standard Marker events as in
 [SmfPlayer.js](https://github.com/toyoshim/tss/blob/f377899593c9f2b11082dcb5fc0a981cbca253d5/js/tss/SmfPlayer.js#L267-L289).
 The bytes below exclude each event's delta time.
 
-| Marker | Bytes | Proposed action |
+| Marker | Bytes | Action |
 | --- | --- | --- |
 | A | `FF 06 01 41` | Save the cursor after A and the current tempo. |
 | B | `FF 06 01 42` | Restore that cursor and tempo. Continue without replaying the delay before A. |
 
-Play the intro once. Repeat the events between A and B until Stop.
-Place final note-offs before B, even when they share its tick. Ignore
-unpaired markers and zero-tick loops so malformed data cannot lock the
-audio thread. With loop mode off, treat A and B as ordinary rehearsal
-marks. The playback command encoding and event budget remain open.
+The intro plays once. Place final note-offs before B, even if they share
+its tick. Unpaired markers and zero-tick loops do not cause a jump.
+With bit 1 clear, A and B are ordinary rehearsal marks.
 
 The [Japanese SMF reference](https://github.com/yyagi8864/smfspec/blob/main/README.md#marker)
-mentions marker loops in Ys II Eternal. The exact A/B behavior above
-comes from TSS. Its source keeps a separate cursor per track.
+mentions marker loops in Ys II Eternal. TSS uses A/B with a separate cursor
+per track. Restoring tempo is a TSC playback rule.

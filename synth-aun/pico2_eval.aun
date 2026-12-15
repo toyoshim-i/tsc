@@ -24,6 +24,7 @@ mod rp2350_luts;
 mod math;
 mod core;
 mod rp2350_midi;
+mod rp2350_seq;
 mod rp2350_bank;
 mod rp2350b_hw;
 mod rp2350b_sdm;
@@ -39,6 +40,7 @@ fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); }
     loop {
         pico2_usb_midi::spsc_drain_to_core();
+        rp2350_seq::seq_step();
         core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
         rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
     }

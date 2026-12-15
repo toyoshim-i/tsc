@@ -134,11 +134,11 @@ All register writes are queued in `chip_write_reg` (or `chip_write_data`) and ap
 | R1 | Reverb, 16 calls per block (24 kHz / 22.05 kHz, constant work) | always |
 | R2 | Output `soft_clip16` × 96 per block | always |
 
-### 7. Spec Features Without a Render Path Yet
+### 7. Firmware work outside the renderer
 
-These are in `docs/chip-spec.md` but not implemented in `synth-aun/core.aun`. Their cost is not in any measurement, so the budget does not cover them yet.
+The synth-only budget excludes these firmware operations.
 
-- Sequencer playback (`SEQ_CMD` play/fadeout/pause, `SND_STATUS` bit 1)
+- [RP2350 sequencing](chip-spec.md#rp2350-smf-playback) dispatches up to eight events per block. Flash playback uses high-priority DMA 5 and a separate SRAM loop cache.
 - `XFER_CTRL` (`$023`) block transfer runs outside the renderer on the
   [FC cartridge](fc-cartridge-spec.md#phase-12--usb-midi-and-native-sound-transfers).
   The synth-only measurements exclude DMA contention.

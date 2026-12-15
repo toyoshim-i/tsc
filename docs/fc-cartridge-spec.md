@@ -249,14 +249,14 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **42,368 B (41.4 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **460,652 B (449.9 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **46,912 B (45.8 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **462,076 B (451.2 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
-| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **412 B** (excludes ROM calls) | Core 0 hardware stack |
+| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **444 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **88,353 B (86.3 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **93,141 B (91.0 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 41.4 (code) − 449.9 (data)` = **~20.7 KiB free** across the two regions.
+- **Main 512 KiB SRAM headroom**: `512.0 − 45.8 (code) − 451.2 (data)` = **~15.0 KiB free** across the two regions.
 - **Inter-Core Communication**: Core 1 pushes non-XFER `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
@@ -269,7 +269,7 @@ third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o t
 Outputs `target/aun-rp2350b-fc/rp2350b_fc.uf2` (plus `.elf`, `.bin`, `.asm`, `.sym`), ready to flash onto an RP2350B in BOOTSEL mode.
 
 ### Open Items
-1. Sequencer playback is undecided. The sequence data area remains writable.
+1. Check audio deadlines and DMA latency during simultaneous streaming, PRG transfers and USB traffic on hardware.
 2. **Hardware Verification**: confirm final PCB pinout, Famicom power-on reset timing, PIO0 bus read setup/hold margins, and ΣΔ analog LPF / APU mixing level.
 
 ### Phase 1 — fixed CHR mapping and hardware checks
@@ -618,7 +618,7 @@ Core 0 starts DMA channel 4 between blocks. Channel 2 remains available
 for PRG. Poll `$5123` bit 7 before changing parameters or using the target.
 The transfer accepts nonzero byte counts within the 24-bit Flash address
 space and the selected PCM, sample, patch or sequence region. Invalid
-commands clear BUSY and set `$5100` bit 7. Sequence playback is deferred.
+commands clear BUSY and set `$5100` bit 7.
 
 Run `python3 tools/test_rp2350_midi.py` after building FC and Pico 2.
 The continuous bus test in `tools/test_fc_mapper.py` covers native sound
@@ -636,3 +636,40 @@ include up to 256 KiB of PCM. Play on channels with reserved voices.
 Run `python3 tools/test_rp2350_bank.py` with Node.js and Unicorn after
 building both targets. It exercises the Web MIDI sender, USB replies,
 CRC failure and retry, routing, FM pairs, sampled audio and full-size PCM.
+
+### Phase 13 — Sequence RAM and Flash playback
+
+In native TSC mode, the game chooses the [SMF source and offset](chip-spec.md#rp2350-smf-playback).
+For example, play an SMF at physical Flash offset `$060000` with A/B looping.
+The example assumes the game image reserves this location.
+
+```asm
+    lda #$00
+    sta $5148
+    sta $5149
+    lda #$06
+    sta $514a
+    lda #$03        ; Flash + marker loop
+    sta $5131
+    lda #$01        ; Play
+    sta $5130
+```
+
+For RAM playback, load the SMF at any free byte offset using `$5120–$512A`
+with `$5123=$83` and poll bit 7, or set `$5153=3`, write the offset to
+`$5150–$5152` and stream bytes to `$5154`. Use the same offset at
+`$5148–$514A` and clear bit 0 of `$5131`. Stop before replacing a live
+range. The game can replace other ranges while playback continues.
+
+Core 0 uses high-priority DMA channel 5 for 256-byte aligned Flash reads.
+Two ordinary pages cover the cursor and its successor. A third slot lets
+the reader change position during an in-flight fill. A separate 512-byte
+cache saves the two pages starting at the page containing the cursor after
+marker A. The refill routine copies matching pages from SRAM without
+issuing DMA. The decoder uses the same read path after every jump.
+A missing page yields to audio rendering. Before programming Flash, the
+firmware drains any outstanding channel 5 read.
+
+Run `python3 tools/test_rp2350_seq.py` after building FC and Pico 2.
+The test delays DMA, evicts both loop pages and checks the note timing
+and DMA addresses across repeated jumps. See the [USB MIDI test tool](pico2-eval-spec.md#testing-smf-playback).

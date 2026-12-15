@@ -54,9 +54,11 @@ pub struct SoundChip {
     sfx_group_lo: [u8; 4],
     sfx_rr: [usize; 4],
 
-    // Sequencer registers (stored; playback is TBD)
+    // Sequencer registers (playback runs in the RP2350 firmware)
     seq_cmd: u8,
-    seq_song: u8,
+    seq_flags: u8,
+    seq_addr_latch: [u8; 2],
+    seq_addr: u32,
 
     // Data port state (direct byte-wise write to PCM / SampleTable / Patch / Seq)
     data_addr: u32,
@@ -116,7 +118,9 @@ impl SoundChip {
             sfx_rr: [0; 4],
 
             seq_cmd: 0,
-            seq_song: 0,
+            seq_flags: 0,
+            seq_addr_latch: [0; 2],
+            seq_addr: 0,
 
             data_addr: 0,
             data_addr_latch: [0; 2],
@@ -148,7 +152,9 @@ impl SoundChip {
         self.sfx_rr = [0; 4];
 
         self.seq_cmd = 0;
-        self.seq_song = 0;
+        self.seq_flags = 0;
+        self.seq_addr_latch = [0; 2];
+        self.seq_addr = 0;
 
         self.data_addr = 0;
         self.data_addr_latch = [0; 2];
@@ -312,7 +318,13 @@ impl SoundChip {
             reg::DATA => self.write_data_port_byte(value),
 
             reg::SEQ_CMD => self.seq_cmd = value,
-            reg::SEQ_SONG => self.seq_song = value,
+            reg::SEQ_FLAGS => self.seq_flags = value,
+            reg::SEQ_ADDR_0 => self.seq_addr_latch[0] = value,
+            reg::SEQ_ADDR_1 => self.seq_addr_latch[1] = value,
+            reg::SEQ_ADDR_2 => {
+                let [lo, mid] = self.seq_addr_latch;
+                self.seq_addr = u32::from_le_bytes([lo, mid, value, 0]);
+            }
 
             reg::SFX_CTRL => self.sfx_ctrl = value,
             reg::SFX_VOLPAN => self.sfx_volpan = value,

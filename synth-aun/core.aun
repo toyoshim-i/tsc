@@ -55,8 +55,11 @@ static mut SFX_GROUP: [u16; 4];
 static mut SFX_GROUP_LO: [u8; 4];
 static mut SFX_RR: [u8; 4];
 
-static mut SEQ_CMD: u8 = 0u8;
-static mut SEQ_SONG: u8 = 0u8;
+pub static mut SEQ_CMD: u8 = 0u8;
+pub static mut SEQ_START: u32 = 0u32;
+static mut SEQ_FLAGS: u8 = 0u8;
+static mut SEQ_ADDR: u32 = 0u32;
+static mut SEQ_LO: u32 = 0u32;
 
 static mut DATA_ADDR: u32 = 0u32;
 static mut DATA_ADDR_0: u8 = 0u8;
@@ -339,7 +342,10 @@ pub fn chip_reset() {
     SFX_CTRL = 0u8;
     SFX_VOLPAN = 0u8;
     SEQ_CMD = 0u8;
-    SEQ_SONG = 0u8;
+    SEQ_START = 0u32;
+    SEQ_FLAGS = 0u8;
+    SEQ_ADDR = 0u32;
+    SEQ_LO = 0u32;
     DATA_ADDR = 0u32;
     DATA_ADDR_0 = 0u8;
     DATA_ADDR_1 = 0u8;
@@ -499,7 +505,7 @@ fn ev_begin_block() {
 }
 
 // Flush pending writes when the queue fills (e.g., during 256KB DATA port uploads).
-fn ev_flush() {
+pub fn ev_flush() {
     ev_begin_block();
     let mut i: u16 = 0u16;
     while i < EV_LEN {
@@ -880,8 +886,14 @@ fn apply_event(offset: u16, val: u8) {
             0x052u16 => { DATA_ADDR = (DATA_ADDR_0 as u32) | ((DATA_ADDR_1 as u32) << 8u32) | ((val as u32) << 16u32); },
             0x053u16 => { DATA_TGT = val; },
             0x054u16 => { write_data_port_byte(val); },
-            0x030u16 => { SEQ_CMD = val; },
-            0x031u16 => { SEQ_SONG = val; },
+            0x030u16 => {
+                SEQ_CMD = val;
+                if val == 1u8 { SEQ_START = SEQ_ADDR | ((SEQ_FLAGS as u32) << 24u32); }
+            },
+            0x031u16 => { SEQ_FLAGS = val; },
+            0x048u16 => { SEQ_LO = (SEQ_LO & 0xFF00u32) | (val as u32); },
+            0x049u16 => { SEQ_LO = (SEQ_LO & 255u32) | ((val as u32) << 8u32); },
+            0x04Au16 => { SEQ_ADDR = SEQ_LO | ((val as u32) << 16u32); },
             0x032u16 => { SFX_CTRL = val; },
             0x033u16 => { SFX_VOLPAN = val; },
             0x034u16 => { trigger_sfx(val); },
