@@ -13,13 +13,14 @@ def encode(rom):
     mapper = (flags >> 4) | (flags7 & 0xF0)
     if mapper not in (1, 3, 4, 24, 26) or flags7 & 15 or flags & 0x0C or (mapper == 3 and flags & 2):
         raise ValueError("Only plain iNES mapper 1, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (no CNROM battery)")
-    if prg not in (1, 2) or chr_count not in (1, 2, 4):
-        raise ValueError("Expected 16/32 KiB PRG and 8/16/32 KiB CHR")
+    if prg not in (1, 2) or chr_count not in (0, 1, 2, 4):
+        raise ValueError("Expected 16/32 KiB PRG and 0/8/16/32 KiB CHR")
     split = 16 + prg * 16384
     if len(rom) != split + chr_count * 8192:
         raise ValueError("ROM size disagrees with the iNES header")
-    image = rom[16:split] * (2 // prg) + rom[split:] * (4 // chr_count)
-    opts = mapper | ((1 - (flags & 1)) << 8) | ((flags & 2) << 8)
+    image = rom[16:split] * (2 // prg)
+    image += rom[split:] * (4 // chr_count) if chr_count else bytes(32768)
+    opts = mapper | ((1 - (flags & 1)) << 8) | ((flags & 2) << 8) | (0 if chr_count else 1024)
     crc = zlib.crc32(struct.pack("<I", opts) + image)
     return struct.pack("<4sII52x", b"TSC1", opts, crc), image
 

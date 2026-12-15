@@ -1,5 +1,5 @@
 // PIO1 sees GPIO16..47. SM0 owns the data latch, SM1 owns output enables.
-use super::rp2350b_hw::{PIN_CIRAM_A10, PIN_M2, PIN_PPU_A10};
+use super::rp2350b_hw::{IO_BANK0_REGS, PIN_CHR_B10, PIN_CIRAM_A10, PIN_M2, PIN_PPU_A10};
 
 volatile static mut CTRL: u32 @ 0x50300000;
 volatile static mut IRQ_FLAGS: u32 @ 0x50300030;
@@ -258,5 +258,14 @@ pub fn vrc6_chr(bus: u32) {
         BANKS[pair] = (BANKS[pair] & 0xFFFF_0000u32) | (value << 1u32);
     } else {
         BANKS[pair] = (BANKS[pair] & 0xFFFFu32) | (value << 17u32);
+    }
+}
+
+// 8 KiB CHR RAM has only B10..B12. Override B13..B18 at the pins
+// without changing PIO1 SM1's M2-dependent output enables.
+pub fn set_chr_ram(enabled: bool) {
+    let ctrl: u32 = if enabled { 0x2007u32 } else { 7u32 }; // OUTOVER low / normal, PIO1
+    for pin in (PIN_CHR_B10 +% 3u32)..48u32 {
+        IO_BANK0_REGS[(pin << 1u32) +% 1u32] = ctrl;
     }
 }

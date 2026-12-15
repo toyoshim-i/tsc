@@ -155,8 +155,8 @@ or diagnostic UF2 leaves these slots intact. There is no USB erase command.
 Development VID/PID `16c0:1617` is provisional. Interface 0 accepts a
 64-byte bulk OUT header on EP1 (TSC1, little-endian u32 options and CRC32,
 52 reserved bytes), followed by 1024 packets of 64 bytes. Options are
-`mapper | (horizontal << 8) | (battery << 9)`. CRC32 covers the four option bytes followed by
-32 KiB PRG and 32 KiB CHR, repeating smaller images. Vendor control IN
+`mapper | (horizontal << 8) | (battery << 9) | (chr_ram << 10)`. CRC32 covers the four option bytes followed by
+32 KiB PRG and 32 KiB CHR, repeating smaller images or zero-filling absent CHR. Vendor control IN
 `0xC1/0x51` returns TSC1, state (idle 0, receiving 1, committed 2, error 3, save area full 4)
 and received bytes as little-endian u32 fields. OUT `0x41/0x52` cancels.
 The host cannot specify a flash address.
@@ -166,7 +166,8 @@ The host cannot specify a flash address.
 Install the FC firmware once. Open `http://127.0.0.1:8000/fc_upload.html`
 in a WebUSB-capable browser after starting the local server below, or use
 the CLI with PyUSB and libusb. Only iNES 1 mapper 1, 3, 4, 24 or 26 with 16/32 KiB PRG,
-8/16/32 KiB CHR and horizontal or vertical mirroring is supported.
+0/8/16/32 KiB CHR ROM and horizontal or vertical mirroring is supported.
+Zero CHR ROM selects 8 KiB of volatile CHR RAM (Phase 10).
 Trainer and four-screen images are rejected. A battery flag selects
 Flash-backed RAM for MMC1, MMC3 and VRC6. CNROM rejects this flag.
 Keep USB power connected while switching off the console for a save.
@@ -237,7 +238,7 @@ synth-aun/
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **316 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **73,969 B (72.2 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **74,065 B (72.3 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
 - **Main 512 KiB SRAM headroom**: `512.0 − 28.9 (code) − 443.5 (data) − 12.0 (LUT copy)` = **~27.6 KiB free**.
 - **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
@@ -309,8 +310,7 @@ the first dummy read on restart lets Core 1 exit before the reset vectors.
 
 Mirroring and both CHR halves
 are processed over three subsequent reads. Validate mid-frame changes on
-hardware. CHR-less images and larger ROMs remain
-unsupported. Some iNES files do not declare their PRG RAM requirements.
+hardware. Larger ROMs remain unsupported. Some iNES files do not declare their PRG RAM requirements.
 
 Run `python3 tools/test_fc_mmc1.py` after building. The compiled loop
 models at 45/47 clocks for writes and 77/83 for reads including deferred
@@ -538,3 +538,24 @@ the records for reuse and does not securely erase all payload bytes.
 
 Run `python3 tools/test_fc_save_usb.py` after the firmware build. It
 exercises the CLI against the compiled firmware with emulated USB and NOR.
+
+### Phase 10 — 8 KiB CHR RAM
+
+For iNES images with byte 5 equal to zero, both upload clients set
+option bit 10 and fill the 32 KiB CHR payload with zeros. Including this
+option in the image CRC distinguishes the save key from a cartridge
+with an all-zero CHR ROM. Existing CHR ROM transfers are unchanged.
+
+At image activation, Core 0 sets GPIO 42–47 (B13–B18) to PIO1 with
+`OUTOVER = LOW`. PIO1 retains control of the output enables, including
+release on M2 loss. B10–B12 still select the eight 1 KiB banks and
+GPIO 38 still controls CIRAM mirroring. The loader writes four zero
+pages to the same 8 KiB window. The game can then populate the SRAM
+through the PPU. Booting through the loader clears it again. Loading a
+CHR ROM restores normal output on all six pins.
+
+Run `python3 tools/test_fc_chr_ram.py` after building. It exercises
+the compiled GPIO setup, 6502 loader, bank aliases for all five mapper
+IDs, rearm, cold boot and replacement with CHR ROM. The CPU and PIO
+hot paths are unchanged. On the board, verify PPU write/readback across
+bank aliases and check that B13–B18 release when M2 stops.

@@ -1,6 +1,7 @@
 // Two independent 128 KiB slots in the last 256 KiB of the first 4 MiB.
 // Program the header last. Read back through the uncached XIP alias.
 use super::rp2350b_fc_bus;
+use super::rp2350b_fc_chr;
 volatile static mut LOOKUP: u16 @ 0x00000016;
 volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
 volatile static mut STORE: [u32; 65536] @ 0x143C0000;
@@ -68,7 +69,7 @@ fn checksum(slot: u32, opts: u32) -> u32 {
 }
 
 fn valid_options(opts: u32) -> bool {
-    let mapper: u32 = opts & 0xFFFF_FCFFu32;
+    let mapper: u32 = opts & 0xFFFF_F8FFu32;
     if mapper == 3u32 && (opts & BATTERY) != 0u32 { return false; }
     mapper == 1u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
 }
@@ -211,6 +212,7 @@ fn activate() {
         rp2350b_fc_bus::load_initial_prg_rom();
     } else {
         let opts: u32 = STORE[ACTIVE +% 2u32];
+        rp2350b_fc_chr::set_chr_ram((opts & 1024u32) != 0u32);
         SAVE_ACTIVE = (opts & BATTERY) != 0u32;
         SAVE_KEY = STORE[ACTIVE +% 3u32];
         let save: u32 = if SAVE_ACTIVE { find_save() } else { 0u32 };
