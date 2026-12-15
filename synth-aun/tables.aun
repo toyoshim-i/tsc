@@ -562,3 +562,25 @@ pub const DECAYT: [i32; 1024] = [
     32031i32, 31922i32, 31794i32, 31648i32, 31476i32, 31312i32, 31123i32, 30961i32,
     32051i32, 31946i32, 31821i32, 31679i32, 31512i32, 31353i32, 31169i32, 31011i32,
 ];
+
+// Reverb line modulation rates (0.5 Hz and 0.7 Hz) per reverb tick (fs / 2).
+#[cfg(arch = "pi32v2")]
+pub const REV_PSI_INC: [u32; 2] = [97391u32, 136348u32];
+#[cfg(not(arch = "pi32v2"))]
+pub const REV_PSI_INC: [u32; 2] = [89478u32, 125270u32];
+
+pub const REV_AP_OFF: [u16; 4] = [0u16, 115u16, 202u16, 509u16];
+pub const REV_AP_CAP: [u16; 4] = [115u16, 87u16, 307u16, 224u16];
+// Reverb delays in reverb ticks (fs / 2): the same times at 44.1 kHz as at 48 kHz.
+#[cfg(arch = "pi32v2")]
+pub const REV_AP_M: [u16; 4] = [105u16, 79u16, 281u16, 205u16];
+#[cfg(not(arch = "pi32v2"))]
+pub const REV_AP_M: [u16; 4] = [114u16, 86u16, 306u16, 223u16];
+pub const REV_AP_G: [i32; 4] = [24576i32, 24576i32, 20480i32, 20480i32];
+
+pub const REV_L_OFF: [u16; 8] = [0u16, 617u16, 1310u16, 2109u16, 3030u16, 4109u16, 5312u16, 6675u16];
+pub const REV_L_CAP: [u16; 8] = [617u16, 693u16, 799u16, 921u16, 1079u16, 1203u16, 1363u16, 1501u16];
+#[cfg(arch = "pi32v2")]
+pub const REV_FDN_N: [u16; 8] = [552u16, 635u16, 732u16, 844u16, 977u16, 1103u16, 1250u16, 1377u16];
+#[cfg(not(arch = "pi32v2"))]
+pub const REV_FDN_N: [u16; 8] = [601u16, 691u16, 797u16, 919u16, 1063u16, 1201u16, 1361u16, 1499u16];

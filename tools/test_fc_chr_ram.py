@@ -67,7 +67,7 @@ def test():
 
     upload(fc, *encode(image(42)))
     fc.cycle(0)
-    assert controls(fc) == [7] * 6
+    assert controls(fc) == [7, 7] + [0x2007] * 4
     write(0x5024, 3)
     write(0x5025, 0xA5)
     write(0x8000, 3)

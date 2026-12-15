@@ -148,7 +148,7 @@ fn map_slot(val: u8) {
     BANKS[PAIR] = (BANKS[PAIR] & KEEP) | (((val as u32) | HIGH) << SHIFT);
 }
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
 pub fn prepare(bus: u32) -> u32 {
     let val: u32 = bus >> 16u32;
@@ -173,7 +173,7 @@ use super::rp2350b_fc_bus::MMC1_REGS;
 #[inline(never)]
 #[space(SramCode)]
 pub fn mmc1_low() {
-    let mask: u32 = 6u32 | (((MMC1_REGS[0u32] as u32) >> 4u32) & 1u32);
+    let mask: u32 = 30u32 | (((MMC1_REGS[0u32] as u32) >> 4u32) & 1u32);
     let a: u32 = ((MMC1_REGS[1u32] as u32) & mask) << 3u32;
     let base: u32 = a | (a << 16u32) | 0x0002_0000u32;
     RXF0_PUTGET[0u32] = base | EVEN_MASK;
@@ -184,9 +184,9 @@ pub fn mmc1_low() {
 #[space(SramCode)]
 pub fn mmc1_high() {
     let a: u32 = if (MMC1_REGS[0u32] & 16u8) != 0u8 {
-        ((MMC1_REGS[2u32] as u32) & 7u32) << 3u32
+        ((MMC1_REGS[2u32] as u32) & 31u32) << 3u32
     } else {
-        (((MMC1_REGS[1u32] as u32) & 6u32) | 1u32) << 3u32
+        (((MMC1_REGS[1u32] as u32) & 30u32) | 1u32) << 3u32
     };
     let base: u32 = a | (a << 16u32) | 0x0002_0000u32;
     RXF0_PUTGET[2u32] = base | EVEN_MASK;
@@ -205,9 +205,9 @@ pub fn mmc1_mirror(control: u32) {
 #[space(SramCode)]
 pub fn mmc3_prepare(command: u32) {
     let reg: u32 = command & 7u32;
-    let value: u32 = (command >> 16u32) & 31u32;
+    let value: u32 = (command >> 16u32) & 255u32;
     if reg < 2u32 {
-        let first: u32 = (value & 30u32) << 1u32;
+        let first: u32 = (value & 254u32) << 1u32;
         BANKS[reg] = first | (first << 16u32) | 0x0002_0000u32;
     } else {
         let pair: u32 = (reg >> 1u32) +% 1u32;
@@ -253,7 +253,7 @@ pub static mut VRC6_SUB: [u8; 4];
 pub fn vrc6_chr(bus: u32) {
     let sub: u32 = VRC6_SUB[bus & 3u32] as u32;
     let pair: u32 = ((bus >> 12u32) & 2u32) | (sub >> 1u32);
-    let value: u32 = (bus >> 16u32) & 31u32;
+    let value: u32 = (bus >> 16u32) & 255u32;
     if (sub & 1u32) == 0u32 {
         BANKS[pair] = (BANKS[pair] & 0xFFFF_0000u32) | (value << 1u32);
     } else {
@@ -261,11 +261,11 @@ pub fn vrc6_chr(bus: u32) {
     }
 }
 
-// 8 KiB CHR RAM has only B10..B12. Override B13..B18 at the pins
-// without changing PIO1 SM1's M2-dependent output enables.
-pub fn set_chr_ram(enabled: bool) {
-    let ctrl: u32 = if enabled { 0x2007u32 } else { 7u32 }; // OUTOVER low / normal, PIO1
-    for pin in (PIN_CHR_B10 +% 3u32)..48u32 {
+// Mirror smaller CHR images at the pins, keeping PIO1 in control of OE.
+pub fn set_chr_pages(pages: u32) {
+    for bit in 0u32..6u32 {
+        let pin: u32 = PIN_CHR_B10 +% 3u32 +% bit;
+        let ctrl: u32 = if (1u32 << bit) >= pages { 0x2007u32 } else { 7u32 };
         IO_BANK0_REGS[(pin << 1u32) +% 1u32] = ctrl;
     }
 }

@@ -20,8 +20,11 @@ target pico2_eval : arm(cortex_m33) {
 }
 
 mod tables;
+mod rp2350_luts;
 mod math;
 mod core;
+mod rp2350_midi;
+mod rp2350_bank;
 mod rp2350b_hw;
 mod rp2350b_sdm;
 mod pico2_usb_midi;
@@ -44,12 +47,12 @@ fn core0_audio_loop() {
 pub fn main() {
     // 1. Bring up 150 MHz PLL_SYS, 48 MHz PLL_USB, and Pico 2 PWM/LED/USB peripherals
     rp2350b_hw::init_clocks_150mhz();
+    rp2350_luts::init_luts();
     rp2350b_hw::init_usb_clock_48mhz();
     rp2350b_hw::init_peripherals_pico2_eval();
 
     // 2. Initialize sound core with built-in test sine patch & start 1.2 MHz Sigma-Delta PWM
-    core::chip_reset();
-    pico2_usb_midi::load_builtin_test_patch();
+    rp2350_midi::reset(true);
     rp2350b_sdm::init_pwm_sdm();
 
     // 3. Start USB-MIDI 1.0 + SysEx engine on Core 1

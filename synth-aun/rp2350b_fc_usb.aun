@@ -1,6 +1,9 @@
-// Vendor interface. EP1 OUT receives a 64-byte header and 1024 payload
+// Vendor interface. EP1 OUT receives a 64-byte header and payload
 // packets. Single buffering gives hardware NAK backpressure during erase.
 use super::rp2350b_fc_store;
+use super::rp2350b_fc_bus;
+use super::rp2350_midi;
+use super::rp2350_bank;
 use super::rp2350b_hw::{RESETS_RESET, RESETS_RESET_DONE};
 
 volatile static mut ADDR: u32 @ 0x50110000;
@@ -24,6 +27,16 @@ const CONFIG: [u8; 25] = [
     7u8,5u8,1u8,2u8,64u8,0u8,0u8,
 ];
 
+// Vendor interface 0 stays available in both configurations.
+// IAD groups AudioControl 1 and MIDIStreaming 2. EP2 OUT uses 0x1C0.
+const IAD: [u8; 8] = [8u8,11u8,1u8,2u8,1u8,1u8,0u8,0u8];
+static mut MIDI_VISIBLE: bool = false;
+static mut MIDI_PID: u32 = 0u32;
+static mut POS: u32 = 0u32;
+static mut END: u32 = 0u32;
+static mut REST: u32 = 0u32;
+static mut SWITCH: bool = false;
+static mut DETACH: u32 = 0u32;
 static mut CONFIGURED: u8 = 0u8;
 static mut NEXT_ADDR: u8 = 0u8;
 static mut PID: u32 = 0u32;
@@ -53,7 +66,14 @@ fn arm_out() {
     PID = PID ^ 0x2000u32;
 }
 
+fn arm_midi() {
+    arm(37u32, MIDI_PID | 64u32);
+    MIDI_PID = MIDI_PID ^ 0x2000u32;
+}
+
 fn setup() {
+    REST = 0u32;
+    SWITCH = false;
     let req: u32 = DPRAM[0u32];
     let kind: u32 = req & 0xFFFFu32;
     let val: u32 = req >> 16u32;
@@ -64,20 +84,52 @@ fn setup() {
     DPRAM[64u32] = 0u32;
     if kind == 0x0680u32 && val == 0x100u32 {
         for i in 0u32..18u32 { BYTES[256u32 +% i] = DEVICE[i]; }
+        if MIDI_VISIBLE {
+            BYTES[260u32] = 239u8;
+            BYTES[261u32] = 2u8;
+            BYTES[262u32] = 1u8;
+        }
         n = 18u32;
     } else if kind == 0x0680u32 && val == 0x200u32 {
         for i in 0u32..25u32 { BYTES[256u32 +% i] = CONFIG[i]; }
         n = 25u32;
+        if MIDI_VISIBLE {
+            BYTES[258u32] = 125u8;
+            BYTES[260u32] = 3u8;
+            for i in 0u32..8u32 { BYTES[281u32 +% i] = IAD[i]; }
+            for i in 0u32..31u32 { BYTES[289u32 +% i] = rp2350_bank::descriptor(i, 1u8); }
+            n = 64u32;
+            if length > 64u32 { REST = if length < 125u32 { length -% 64u32 } else { 61u32 }; }
+        }
     } else if kind == 0x0500u32 {
         NEXT_ADDR = (val & 127u32) as u8;
     } else if kind == 0x0900u32 && val <= 1u32 {
         CONFIGURED = val as u8;
         PID = 0u32;
         DPRAM[3u32] = 0u32;
+        rp2350_bank::configure();
+        DPRAM[4u32] = 0u32;
+        DPRAM[36u32] = 0u32;
+        DPRAM[5u32] = 0u32;
+        POS = 0u32;
+        END = 0u32;
         if val == 1u32 {
+            if MIDI_VISIBLE {
+                DPRAM[4u32] = 0xA800_0200u32;
+                MIDI_PID = 0u32;
+                DPRAM[5u32] = 0xA800_01C0u32;
+                arm_midi();
+            }
             DPRAM[3u32] = 0xA800_0180u32; // enable, per-buffer IRQ, bulk, offset 384
             arm_out();
         }
+    } else if kind == 0x0A81u32 {
+        n = 1u32;
+    } else if kind == 0x0B01u32 && val == 0u32 {
+        // Only alternate setting zero exists.
+    } else if kind == 0x5541u32 && val == 0u32 && length == 0u32
+            && rp2350b_fc_store::STATUS != 1u8 && rp2350b_fc_bus::LOADING && rp2350b_fc_bus::USB_GAME {
+        SWITCH = true;
     } else if kind == 0x0880u32 {
         DPRAM[64u32] = CONFIGURED as u32;
         n = 1u32;
@@ -112,9 +164,24 @@ fn setup() {
 #[inline(never)]
 #[space(SramCode)]
 pub fn poll() {
+    if DETACH != 0u32 {
+        DETACH = DETACH -% 1u32;
+        if DETACH == 0u32 { SIE_CTRL = 0x2001_0000u32; }
+        return;
+    }
     let sie: u32 = SIE_STATUS;
     if (sie & 0x80000u32) != 0u32 {
         SIE_STATUS = 0x80000u32;
+        if MIDI_VISIBLE && !rp2350b_fc_bus::USB_GAME { rp2350_midi::disconnect(); }
+        MIDI_VISIBLE = !rp2350b_fc_bus::USB_GAME;
+        REST = 0u32;
+        SWITCH = false;
+        rp2350_bank::configure();
+        DPRAM[4u32] = 0u32;
+        DPRAM[36u32] = 0u32;
+        DPRAM[5u32] = 0u32;
+        POS = 0u32;
+        END = 0u32;
         ADDR = 0u32;
         NEXT_ADDR = 0u8;
         CONFIGURED = 0u8;
@@ -125,6 +192,21 @@ pub fn poll() {
     }
     let bs: u32 = BUFF_STATUS;
     if bs != 0u32 { BUFF_STATUS = bs; }
+    if (bs & 1u32) != 0u32 && SWITCH {
+        SWITCH = false;
+        if rp2350b_fc_store::enter_midi() {
+            SIE_CTRL = 0x2000_0000u32;
+            DETACH = 150u32; // 100 ms at one poll per 32 audio frames
+            CONFIGURED = 0u8;
+            rp2350_midi::reset(true);
+            return;
+        }
+    }
+    if (bs & 1u32) != 0u32 && REST != 0u32 && (sie & 0x20000u32) == 0u32 {
+        for i in 0u32..REST { BYTES[256u32 +% i] = rp2350_bank::descriptor(31u32 +% i, 1u8); }
+        arm(32u32, 0x8000u32 | REST);
+        REST = 0u32;
+    }
     if (bs & 1u32) != 0u32 && NEXT_ADDR != 0u8 {
         ADDR = NEXT_ADDR as u32;
         NEXT_ADDR = 0u8;
@@ -151,5 +233,26 @@ pub fn poll() {
     } else if rp2350b_fc_store::STATUS == 1u8 {
         IDLE = IDLE +% 1u32;
         if IDLE >= 10000000u32 { rp2350b_fc_store::cancel(); }
+    }
+    if MIDI_VISIBLE && CONFIGURED != 0u8 {
+        if (bs & 32u32) != 0u32 {
+            let n: u32 = DPRAM[37u32] & 1023u32;
+            POS = 112u32;
+            END = if n <= 64u32 && (n & 3u32) == 0u32 { POS +% (n >> 2u32) } else { POS };
+        }
+        if POS != 0u32 {
+            if rp2350b_fc_bus::USB_GAME || rp2350b_fc_store::STATUS == 1u8 { POS = END; }
+            let mut budget: u32 = 16u32;
+            while POS < END {
+                let event: u32 = DPRAM[POS];
+                let cost: u32 = rp2350_midi::cost(event);
+                if budget < cost { break; }
+                budget = budget -% cost;
+                rp2350_midi::packet(event);
+                POS = POS +% 1u32;
+            }
+            if POS == END { POS = 0u32; arm_midi(); }
+        }
+        rp2350_bank::send_ack(36u32);
     }
 }

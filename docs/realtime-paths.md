@@ -139,7 +139,9 @@ All register writes are queued in `chip_write_reg` (or `chip_write_data`) and ap
 These are in `docs/chip-spec.md` but not implemented in `synth-aun/core.aun`. Their cost is not in any measurement, so the budget does not cover them yet.
 
 - Sequencer playback (`SEQ_CMD` play/fadeout/pause, `SND_STATUS` bit 1)
-- `XFER_CTRL` (`$023`) block transfer
+- `XFER_CTRL` (`$023`) block transfer runs outside the renderer on the
+  [FC cartridge](fc-cartridge-spec.md#phase-12--usb-midi-and-native-sound-transfers).
+  The synth-only measurements exclude DMA contention.
 
 ---
 

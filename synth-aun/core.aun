@@ -7,7 +7,12 @@ use super::math::{
     soft_clip16,
     svf_a1_q28,
 };
-use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT};
+#[cfg(not(any(target = "rp2350b_fc", target = "pico2_eval")))]
+use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
+    REV_PSI_INC, REV_AP_OFF, REV_AP_CAP, REV_AP_M, REV_AP_G, REV_L_OFF, REV_L_CAP, REV_FDN_N};
+#[cfg(any(target = "rp2350b_fc", target = "pico2_eval"))]
+use super::rp2350_luts::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
+    REV_PSI_INC, REV_AP_OFF, REV_AP_CAP, REV_AP_M, REV_AP_G, REV_L_OFF, REV_L_CAP, REV_FDN_N};
 
 // Target native sample rate: 44.1 kHz on M-VAVE FM-1 (pi32v2), 48 kHz on all other targets.
 #[cfg(arch = "pi32v2")]
@@ -23,17 +28,12 @@ const REV_PD_PER_MS: u16 = 24u16;
 // ---------------------------------------------------------------------------
 // Chip SRAM Buffers (256 KB user PCM + 15,008 B hidden built-in ROM waveforms 240..=254)
 // ---------------------------------------------------------------------------
-// Reverb line modulation rates (0.5 Hz and 0.7 Hz) per reverb tick (fs / 2).
-#[cfg(arch = "pi32v2")]
-const REV_PSI_INC: [u32; 2] = [97391u32, 136348u32];
-#[cfg(not(arch = "pi32v2"))]
-const REV_PSI_INC: [u32; 2] = [89478u32, 125270u32];
+// FC USB games reuse the first 256 KiB for resident PRG.
+pub static mut PCM: [u8; 277152];
 
-static mut PCM: [u8; 277152];
-
-static mut SAMPLE_TABLE: [u8; 4096];
-static mut PATCH_TABLE: [u8; 4160];
-static mut SEQ_DATA: [u8; 32768];
+pub static mut SAMPLE_TABLE: [u8; 4096];
+pub static mut PATCH_TABLE: [u8; 4160];
+pub static mut SEQ_DATA: [u8; 32768];
 
 // ---------------------------------------------------------------------------
 // Sound Block Global State & Event Queue
@@ -180,22 +180,6 @@ static mut REV_AP_W: [u16; 4];
 
 static mut REV_L: [i16; 8176];
 static mut REV_L_W: [u16; 8];
-
-const REV_AP_OFF: [u16; 4] = [0u16, 115u16, 202u16, 509u16];
-const REV_AP_CAP: [u16; 4] = [115u16, 87u16, 307u16, 224u16];
-// Reverb delays in reverb ticks (fs / 2): the same times at 44.1 kHz as at 48 kHz.
-#[cfg(arch = "pi32v2")]
-const REV_AP_M: [u16; 4] = [105u16, 79u16, 281u16, 205u16];
-#[cfg(not(arch = "pi32v2"))]
-const REV_AP_M: [u16; 4] = [114u16, 86u16, 306u16, 223u16];
-const REV_AP_G: [i32; 4] = [24576i32, 24576i32, 20480i32, 20480i32];
-
-const REV_L_OFF: [u16; 8] = [0u16, 617u16, 1310u16, 2109u16, 3030u16, 4109u16, 5312u16, 6675u16];
-const REV_L_CAP: [u16; 8] = [617u16, 693u16, 799u16, 921u16, 1079u16, 1203u16, 1363u16, 1501u16];
-#[cfg(arch = "pi32v2")]
-const REV_FDN_N: [u16; 8] = [552u16, 635u16, 732u16, 844u16, 977u16, 1103u16, 1250u16, 1377u16];
-#[cfg(not(arch = "pi32v2"))]
-const REV_FDN_N: [u16; 8] = [601u16, 691u16, 797u16, 919u16, 1063u16, 1201u16, 1361u16, 1499u16];
 
 static mut REV_LP: [i32; 8];
 static mut REV_PSI0: u32 = 0u32;

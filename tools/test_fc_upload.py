@@ -12,12 +12,14 @@ STORE = 0x143C0000
 
 
 class Device(Cartridge):
-    def __init__(self, flash=None):
+    def __init__(self, flash=None, extended=None):
         super().__init__(legacy=False)
         u = self.cpu
-        for addr, size in [(0, 4096), (STORE, 0x40000), (0x400E0000, 4096), (RAM, 0x11000)]:
+        for addr, size in [(0, 4096), (0x14240000, 0x1C0000), (0x400E0000, 4096), (RAM, 0x11000)]:
             u.mem_map(addr, size)
         u.mem_write(STORE, flash or b"\xff" * 0x40000)
+        if extended is not None:
+            u.mem_write(0x14240000, extended)
         self.put(0x400E0810, 2)
         self.put(0x14, 0x01010000)
         u.mem_write(0x100, b"\x70\x47\x70\x47")  # lookup and flash_op return via BX LR
@@ -33,7 +35,7 @@ class Device(Cartridge):
         u.reg_write(UC_ARM_REG_R9, 0x20080000)
         u.reg_write(UC_ARM_REG_SP, 0x20081000)
         u.reg_write(UC_ARM_REG_LR, STOP | 1)
-        u.emu_start(self.address(name) | 1, STOP, count=30000000)
+        u.emu_start(self.address(name) | 1, STOP, count=150000000)
         assert u.reg_read(UC_ARM_REG_PC) == STOP
         u.context_restore(saved)
         self.put(USB + 0x50, 0)
@@ -46,7 +48,7 @@ class Device(Cartridge):
             assert (flags, addr) == (0x4F46, 4)
             cpu.reg_write(UC_ARM_REG_R0, 0x103)
             return
-        assert 0x103C0000 <= addr <= 0x10400000 - n and addr % n == 0
+        assert 0x10240000 <= addr <= 0x10400000 - n and addr % n == 0
         addr += 0x4000000
         if flags == 256:
             assert n == 4096
@@ -87,11 +89,11 @@ class Console:
     def __init__(self, fc):
         self.fc = fc
         self.ram = bytearray(65536)
-        self.chr = bytearray(32768)
+        self.chr = bytearray(fc.cycle(0xE103) * 8192)
         self.addr = 0
         self.high = True
         self.page = 0
-        self.ram[0xE000:0xE103] = bytes(fc.cycle(a) for a in range(0xE000, 0xE103))
+        self.ram[0xE000:0xE105] = bytes(fc.cycle(a) for a in range(0xE000, 0xE105))
         assert self.ram[0xE100] == 2
         for a in range(0xFFFA, 0x10000):
             self.ram[a] = fc.cycle(a)
@@ -105,10 +107,14 @@ class Console:
         return self.ram[a]
 
     def __setitem__(self, a, value):
-        if 0x5020 <= a <= 0x5026:
+        if 0x5020 <= a <= 0x5027:
             assert self.fc.cycle(a, value) is None
             self.fc.cycle(0xE000)
             self.fc.cycle(0xE001)
+            if a == 0x5027:
+                self.fc.call("stage_chr")
+                self.ram[0xE104] = self.fc.cycle(0xE104)
+                assert self.ram[0xE104] == value
             if a == 0x5026:
                 v = self.fc.cycle(0x8000)
                 assert v == self.fc.cycle(0x9FFF)
@@ -129,13 +135,17 @@ class Console:
         else:
             self.ram[a] = value
 
-    def run(self, expected):
+    def boot_game(self):
         cpu = MPU(memory=self, pc=0x9000)
-        for _ in range(200000):
+        for _ in range(50000 * (len(self.chr) // 8192)):
             cpu.step()
             if cpu.pc == 0x8134:
                 break
-        assert cpu.pc == 0x8134 and self.chr == expected[32768:]
+        assert cpu.pc == 0x8134
+
+    def run(self, expected):
+        self.boot_game()
+        assert self.chr == expected[32768:]
         assert self.fc.cycle(0x8000) == self.fc.cycle(0xC000) == expected[0]
         self.fc.cycle(0xFFFF, 3)
         self.fc.cycle(0x8000)

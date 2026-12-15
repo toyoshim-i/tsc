@@ -5,7 +5,11 @@ use super::rp2350b_fc_chr;
 volatile static mut LOOKUP: u16 @ 0x00000016;
 volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
 volatile static mut STORE: [u32; 65536] @ 0x143C0000;
-const BASE: u32 = 0x103C_0000u32;
+// Large payloads use two 768 KiB extents. Keep all TSC1 headers and
+// save records at their original offsets for in-place firmware updates.
+volatile static mut EXT: [u32; 393216] @ 0x14240000;
+const BASE: u32 = 0x1024_0000u32;
+const LEGACY: u32 = 0x180000u32;
 const STRIDE: u32 = 32768u32; // words
 const MAGIC: u32 = 0x3143_5354u32; // TSC1
 static mut PAGE: [u32; 64];
@@ -41,7 +45,14 @@ fn flash(offset: u32, erase: bool) -> bool {
 #[space(SramCode)]
 #[inline(never)]
 fn flash_at(offset: u32, erase: bool) -> bool {
-    if FLASH_FN == 0u32 || offset >= 262144u32 { return false; }
+    if offset >= 262144u32 { return false; }
+    program(LEGACY +% offset, erase)
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn program(offset: u32, erase: bool) -> bool {
+    if FLASH_FN == 0u32 || offset >= 0x1C0000u32 { return false; }
     let addr: u32 = BASE +% offset;
     let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
     let len: u32 = if erase { 4096u32 } else { 256u32 };
@@ -60,16 +71,41 @@ fn crc_word(seed: u32, word: u32) -> u32 {
     crc
 }
 
+fn ext_offset(slot: u32) -> u32 {
+    if slot == 0u32 { 0u32 } else { 0xC0000u32 }
+}
+
+fn payload_size(opts: u32) -> u32 {
+    if opts < 65536u32 { return 65536u32; }
+    let units: u32 = ((opts >> 15u32) & 510u32) +% (opts >> 24u32);
+    units << 13u32
+}
+
 fn checksum(slot: u32, opts: u32) -> u32 {
     let mut crc: u32 = crc_word(0xFFFF_FFFFu32, opts);
-    for i in 0u32..16384u32 {
-        crc = crc_word(crc, STORE[slot +% 64u32 +% i]);
+    if opts >= 65536u32 {
+        let base: u32 = ext_offset(slot) >> 2u32;
+        let words: u32 = payload_size(opts) >> 2u32;
+        for i in 0u32..words { crc = crc_word(crc, EXT[base +% i]); }
+    } else {
+        for i in 0u32..16384u32 { crc = crc_word(crc, STORE[slot +% 64u32 +% i]); }
     }
     crc ^ 0xFFFF_FFFFu32
 }
 
 fn valid_options(opts: u32) -> bool {
-    let mapper: u32 = opts & 0xFFFF_F8FFu32;
+    let mapper: u32 = opts & 0xF8FFu32;
+    if opts >= 65536u32 {
+        let prg: u32 = (opts >> 16u32) & 255u32;
+        let chr: u32 = opts >> 24u32;
+        if prg < 2u32 || prg > 16u32 || (prg & (prg -% 1u32)) != 0u32 { return false; }
+        if chr < 4u32 || chr > 64u32 || (chr & (chr -% 1u32)) != 0u32 { return false; }
+        if prg == 2u32 && chr == 4u32 { return false; }
+        if mapper == 3u32 && prg > 2u32 { return false; }
+        if mapper == 1u32 && chr > 16u32 { return false; }
+        if mapper != 3u32 && chr > 32u32 { return false; }
+        if (opts & 1024u32) != 0u32 && chr != 4u32 { return false; }
+    }
     if mapper == 3u32 && (opts & BATTERY) != 0u32 { return false; }
     mapper == 1u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
 }
@@ -207,16 +243,35 @@ pub fn power_down() {
     }
 }
 
+// The loader owns the bus while the console is off. Keep the committed
+// Flash image intact. A cold boot or another upload restores game mode.
+pub fn enter_midi() -> bool {
+    if STATUS == 1u8 || !rp2350b_fc_bus::LOADING { return false; }
+    rp2350b_fc_bus::takeover();
+    if SAVE_ACTIVE && !save_ram() {
+        rp2350b_fc_bus::resume_game();
+        STATUS = 3u8;
+        return false;
+    }
+    SAVE_ACTIVE = false;
+    rp2350b_fc_bus::USB_GAME = false;
+    true
+}
+
 fn activate() {
     if GENERATION == 0u32 {
         rp2350b_fc_bus::load_initial_prg_rom();
     } else {
         let opts: u32 = STORE[ACTIVE +% 2u32];
-        rp2350b_fc_chr::set_chr_ram((opts & 1024u32) != 0u32);
+        let large: bool = opts >= 65536u32;
+        let pages: u32 = if large { opts >> 24u32 } else { 4u32 };
+        let prg: u32 = if large { ((opts >> 16u32) & 255u32) << 14u32 } else { 32768u32 };
+        let src: u32 = if large { 0x14240000u32 +% ext_offset(ACTIVE) } else { 0x143C0100u32 +% (ACTIVE << 2u32) };
+        rp2350b_fc_chr::set_chr_pages(if (opts & 1024u32) != 0u32 { 1u32 } else { pages });
         SAVE_ACTIVE = (opts & BATTERY) != 0u32;
         SAVE_KEY = STORE[ACTIVE +% 3u32];
         let save: u32 = if SAVE_ACTIVE { find_save() } else { 0u32 };
-        rp2350b_fc_bus::load_game(0x143C_0100u32 +% (ACTIVE << 2u32), ((opts >> 8u32) & 1u32) as u8, opts as u8, save);
+        rp2350b_fc_bus::load_game(src, ((opts >> 8u32) & 1u32) as u8, opts as u8, save, prg, pages);
         if SAVE_ACTIVE { SAVED_CRC = ram_crc(); }
     }
 }
@@ -272,6 +327,18 @@ pub fn begin(opts: u32, crc: u32) {
     STATUS = 1u8;
 }
 
+fn write_payload(off: u32) -> bool {
+    if OPTIONS >= 65536u32 {
+        let addr: u32 = ext_offset(ACTIVE ^ STRIDE) +% off -% 256u32;
+        if off == 256u32 && !flash(0u32, true) { return false; }
+        if (addr & 4095u32) == 0u32 && !program(addr, true) { return false; }
+        return program(addr, false);
+    }
+    let sector: u32 = off & 0xFFFF_F000u32;
+    if (off == 256u32 || off == sector) && !flash(sector, true) { return false; }
+    flash(off, false)
+}
+
 fn commit() -> bool {
     let dest: u32 = ACTIVE ^ STRIDE;
     if checksum(dest, OPTIONS) != EXPECTED { return false; }
@@ -296,12 +363,9 @@ pub fn receive(packet: &[u32; 16]) {
     if (RECEIVED & 255u32) != 0u32 { return; }
     // Page 0 is the commit record. Payload starts at page 1.
     let off: u32 = RECEIVED;
-    let sector: u32 = off & 0xFFFF_F000u32;
-    if (off == 256u32 || off == sector) && !flash(sector, true) {
+    if !write_payload(off) {
         STATUS = 3u8;
-    } else if !flash(off, false) {
-        STATUS = 3u8;
-    } else if off == 65536u32 {
+    } else if off == payload_size(OPTIONS) {
         STATUS = if commit() { 2u8 } else { 3u8 };
     }
     if STATUS != 1u8 { activate(); }

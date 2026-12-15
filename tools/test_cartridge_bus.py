@@ -928,7 +928,7 @@ def main() -> int:
     fc_asm = "target/aun-rp2350b-fc/rp2350b_fc.asm"
     msx_asm = "target/aun-rp2350b-msx/rp2350b_msx.asm"
     if os.path.exists(fc_asm):
-        fc_spin, fc_read = measure_core1_rom_read(fc_asm, "core1_trampoline")
+        fc_spin, fc_read = measure_core1_rom_read(fc_asm, "core1_bus_loop")
         fc_e2e_best = BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + fc_sm0 + fc_read + fc_sm1) * NS_PER_CYC
         fc_e2e_worst = fc_e2e_best + max(0, fc_spin - 1) * NS_PER_CYC
         fc_margin_pct = (1.0 - fc_e2e_worst / 350.0) * 100.0

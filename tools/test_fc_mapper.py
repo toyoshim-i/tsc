@@ -17,7 +17,7 @@ TABLE = 0x50300128
 FSTAT = 0x50200004
 RXF = 0x50200020
 TXF = 0x50200014
-STOP = 0x2000FF00
+STOP = 0x2000DF00
 
 
 class Cartridge:
@@ -86,12 +86,17 @@ class Cartridge:
 
     def check(self, banks, mode):
         words = struct.unpack("<8H", self.cpu.mem_read(TABLE, 16))
+        mask = 0x3FF
+        for pin in range(42, 48):
+            ctrl = int.from_bytes(self.cpu.mem_read(0x40028004 + pin * 8, 4), "little")
+            if ctrl == 0x2007:
+                mask &= ~(1 << (pin - 38))
         for slot, word in enumerate(words):
             nt = (slot & 1, (slot >> 1) & 1, 0, 1)[mode]
-            assert word == (banks[slot] << 1) | nt, (slot, word, banks, mode)
+            assert word & mask == ((banks[slot] << 1) | nt) & mask, (slot, word, banks, mode)
 
 
-def check_bus_stream(fc, mapper, cycles, game_start):
+def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     """Replay (address, write byte or None, expected reply or None) at M2 speed.
 
     The FIFO can absorb a long RAM-only handoff. Charge any backlog to
@@ -100,14 +105,17 @@ def check_bus_stream(fc, mapper, cycles, game_start):
     from test_cartridge_bus import BUF_IN_NS, BUS_SW_NS, SYNC_CYC, NS_PER_CYC, test_fc_pio
     name = f"USB mapper {mapper} loader + RMW" if mapper else "Native loader + CHR"
     game_cap, game_ns = {1: (21, 200), 24: (22, 210), 26: (22, 210)}.get(mapper, (24, 220))
+    if large_mmc1:
+        assert mapper == 1
+        game_cap, game_ns = 24, 220
     sm0, sm1, _ = test_fc_pio()
     cpu = fc.cpu
     context = cpu.context_save()
     regions = [(a, bytes(cpu.mem_read(a, n))) for a, n in
-               ((0x20010000, 0x72000), (0x50200000, 4096), (0x50300000, 4096), (0x50400000, 4096))]
+               ((0x2000E000, 0x74000), (0x50200000, 4096), (0x50300000, 4096), (0x50400000, 4096))]
     decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
     costs = {}
-    worst = [0, 0, 0]
+    worst = [0, 0, 0, 0]
     depth = 0
 
     def count(cpu, pc, size, user):
@@ -146,10 +154,12 @@ def check_bus_stream(fc, mapper, cycles, game_start):
         stage = int(i >= game_start)
         if stage and mapper in (1, 4, 24, 26) and 0x6000 <= cycles[i][0] < 0x8000:
             stage = 2
+        if stage and not mapper and cycles[i][0] in (0x5100, 0x5123):
+            stage = 3
         worst[stage] = max(worst[stage], latency)
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.
-        cap = game_cap if stage == 1 else 24
+        cap = game_cap if stage == 1 else (25 if stage == 3 else 24)
         assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
 
     cpu.ctl_flush_tb()
@@ -173,9 +183,11 @@ def check_bus_stream(fc, mapper, cycles, game_start):
     for hook in hooks:
         cpu.hook_del(hook)
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
-    assert ns[0] <= 220 and ns[1] <= game_ns and ns[2] <= 220, ns
+    assert ns[0] <= 220 and ns[1] <= game_ns and ns[2] <= 220 and ns[3] <= 230, ns
     assert depth <= 2, (name, depth)
     ram = f", RAM {ns[2]:.1f} ns" if worst[2] else ""
+    if worst[3]:
+        ram += f", XFER {ns[3]:.1f} ns"
     print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns{ram}, RX FIFO peak {depth}/4")
 
 
@@ -191,6 +203,11 @@ def check_native_stream():
     for addr, val in [(0x5020, 63), (0x5021, 3), (0x5022, 0x87),
                       (0x5023, 0xFF), (0x5024, 3), (0x8000, 2), (0x5024, 0)]:
         cycles += [(addr, val, None), (0x9FFF, None, 1), (0xA000, None, 2), (0xA001, None, 2)]
+    # Late native sound stores, then a tight polling loop with PRG fetches.
+    for addr, val in [(0x5200, 128), (0x5120, 0), (0x5124, 4), (0x5123, 130)]:
+        cycles += [(addr, val, None)] + [(0x8000, None, 1)] * 3
+    for addr, val in [(0x5123, 130), (0x5100, 1)]:
+        cycles += [(addr, None, val)] + [(0x8000, None, 1)] * 3
     check_bus_stream(fc, 0, cycles, game_start)
 
 

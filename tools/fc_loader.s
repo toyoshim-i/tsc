@@ -34,7 +34,15 @@ stage:  lda source,x
         sta $00
         ldy #0
         ldx #0
-bank:   jsr $0200                ; CPU $8000 -> CHR source page
+bank:   txa
+        and #3
+        bne ready
+        cpx $e104
+        beq ready
+        jsr $0200+(request-source) ; ask Core 0 to stage four more pages
+await:  cpx $e104
+        bne await
+ready:  jsr $0200                ; CPU $8000 -> CHR source page
         stx $5020                ; PPU $0000 -> CHR destination page
         lda #$80
         sta $01
@@ -49,7 +57,7 @@ copy:   lda ($00),y
         cmp #$a0
         bne copy
         inx
-        cpx #4
+        cpx $e103
         bne bank
         sty $5020
         lda $e101
@@ -68,6 +76,9 @@ stub:   lda #$a5
         nop
         jmp ($fffc)
 source: stx $5026
+        nop
+        rts
+request: stx $5027
         nop
         rts
 source_end:

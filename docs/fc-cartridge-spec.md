@@ -25,7 +25,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
   - **Analog grounds**: the line-out jack, the L/R chains and their LDO sit in the top right corner on `AGND_J`; the mono chain, its LDO and the mixer sit next to the audio pins on `AGND`. Each meets `GND` at its own net tie only. This keeps the left half of the board free for the CHR address lines from the RP2350B.
 - **Core Assignment**:
   - **Core 0**: Sound synthesis + ΣΔ modulation (no interrupts, zero-XIP 0-wait SRAM execution).
-  - **Core 1**: Famicom bus I/O, PRG bank switching, `XFER` DMA, and sequencer (zero-XIP 0-wait SRAM execution).
+  - **Core 1**: Famicom bus I/O, PRG bank switching and sound register capture (zero-XIP 0-wait SRAM execution).
 
 ### CHR-RAM Handling (Famicom)
 
@@ -86,13 +86,13 @@ CHR pattern data resides in PRG ROM banks and is uploaded by the host via `$2007
 | `+$23` | W | `CHR_DATA` | Write bank bits 0–7 to commit the selected slot. Other slots remain unchanged. |
 | `+$24` | W | `MAPPER_ID` | 0 = native (reset), 3 = CNROM-style bank select. Other values disable PRG write decoding. |
 
-The loader also uses two write-only registers. `$5025 = $A5` hands off to the prepared PRG and `$5026` selects CHR source page 0–3 at CPU `$8000` during loading.
+The loader also uses three write-only registers. `$5025 = $A5` hands off to the prepared PRG and `$5026` selects a CHR source page within the staged group at CPU `$8000`. `$5027` requests a group starting at the specified multiple of four pages.
 
 The CHR registers ignore unused bits and read as zero. Reset selects page 0, vertical mirroring and slot 0 with the high bit clear. For example, writing `$83` to `$5022` then `$FF` to `$5023` maps bank 511 at PPU `$0C00–$0FFF`.
 
 Use ordinary 6502 stores. Core 1 latches the late write sample, prepares the shadow after the next CPU response and publishes it after the second. The selector alone does not publish. For consecutive writes from a read-modify-write instruction only the final write takes effect. Each 32-bit FIFO store updates two slots atomically. Schedule changes outside active fetches to avoid observing a partially updated table. No PRG DMA or BUSY polling is required.
 
-- **Immediate `BUSY` Readback**: Writes to `BANK_HI` (`$5011`) and `XFER_CTRL` (`$5123`) update their SRAM mirror immediately, so polling bit 7 right after issuing a command never sees stale `0`. `STATUS` / `SND_STATUS` bits are updated by Core 1.
+- **Immediate `BUSY` Readback**: Writes to `BANK_HI` (`$5011`) and `XFER_CTRL` (`$5123`) set BUSY before the next polling instruction reads the register. Core 1 latches a sound store after answering the next opcode fetch. `STATUS` / `SND_STATUS` bits are updated by Core 1.
 
 ---
 
@@ -130,7 +130,7 @@ Core 1 maps cache slot 8 while Core 0 prepares the image. Its zero-filled
 areas execute BRK and all three vectors lead to the 6502 loader at `$E000`.
 The loader disables rendering, NMI and audio and polls `$E100` (0 waiting,
 1 native PRG, 2 USB image). Native boot uses five pages from `0x10040000`.
-For USB boot the loader waits two vblanks, copies four 8 KiB CHR banks via
+For USB boot the loader waits two vblanks, copies the `$E103` count of 8 KiB CHR banks via
 `$2007`, then applies mirroring and mapper from `$E101–$E102`. Both paths
 switch PRG from a stub in RAM at `$0200` and execute `JMP ($FFFC)`.
 Regenerate the embedded loader with `python3 tools/build_fc_loader.py` (cc65).
@@ -144,19 +144,23 @@ USB loader so CHR is restored on console power-up with USB still attached.
 ### USB storage and protocol
 
 **Reserve flash offsets 0x3C0000–0x3FFFFF before uploading. Back up any
-existing data there.** The board needs at least 4 MiB flash. Two 128 KiB
+existing data there. Large transfers also use 0x240000–0x3BFFFF.** The board needs at least 4 MiB flash. Two 128 KiB
 slots start at 0x3C0000 and 0x3E0000. The firmware uses the RP2350
 [ROM flash API](https://github.com/raspberrypi/pico-sdk/blob/master/src/rp2_common/pico_bootrom/include/pico/bootrom.h)
-to erase 17 sectors of the inactive slot, program 64 KiB at offset 256,
+to erase and program the inactive payload (legacy 64 KiB at offset 256,
+larger images at Flash offset 0x240000 or 0x300000 respectively),
 verify CRC32 and commit the header last. Boot selects the newest valid
 generation, falling back to native PRG if neither slot validates. A firmware
 or diagnostic UF2 leaves these slots intact. There is no USB erase command.
 
 Development VID/PID `16c0:1617` is provisional. Interface 0 accepts a
 64-byte bulk OUT header on EP1 (TSC1, little-endian u32 options and CRC32,
-52 reserved bytes), followed by 1024 packets of 64 bytes. Options are
-`mapper | (horizontal << 8) | (battery << 9) | (chr_ram << 10)`. CRC32 covers the four option bytes followed by
-32 KiB PRG and 32 KiB CHR, repeating smaller images or zero-filling absent CHR. Vendor control IN
+52 reserved bytes), followed by the payload in 64-byte packets. Options are
+`mapper | (horizontal << 8) | (battery << 9) | (chr_ram << 10)`. The upper two bytes are zero for legacy 32 KiB PRG + 32 KiB CHR.
+Larger payloads store the PRG count in 16 KiB units at bits 16–23 and
+CHR count in 8 KiB units at bits 24–31. CRC32 covers all four option
+bytes followed by PRG then CHR. Each region is at least 32 KiB, repeating
+smaller images or zero-filling absent CHR. Vendor control IN
 `0xC1/0x51` returns TSC1, state (idle 0, receiving 1, committed 2, error 3, save area full 4)
 and received bytes as little-endian u32 fields. OUT `0x41/0x52` cancels.
 The host cannot specify a flash address.
@@ -165,8 +169,20 @@ The host cannot specify a flash address.
 
 Install the FC firmware once. Open `http://127.0.0.1:8000/fc_upload.html`
 in a WebUSB-capable browser after starting the local server below, or use
-the CLI with PyUSB and libusb. Only iNES 1 mapper 1, 3, 4, 24 or 26 with 16/32 KiB PRG,
-0/8/16/32 KiB CHR ROM and horizontal or vertical mirroring is supported.
+the CLI with PyUSB and libusb. Use iNES 1 with horizontal or vertical mirroring.
+PRG and CHR ROM sizes must be powers of two starting at 16 and 8 KiB respectively.
+
+| Mapper | Maximum PRG | Maximum CHR ROM |
+| --- | ---: | ---: |
+| MMC1 (1) | 256 KiB | 128 KiB |
+| CNROM (3, extended six-bit bank select) | 32 KiB | 512 KiB |
+| MMC3 (4) | 256 KiB | 256 KiB |
+| VRC6 (24/26, mode 0) | 256 KiB | 256 KiB |
+
+
+For large transfers, back up the extended Flash area first. Confirm in
+the browser or pass `--yes` to the CLI. `--check` only validates the image.
+
 Zero CHR ROM selects 8 KiB of volatile CHR RAM (Phase 10).
 Trainer and four-screen images are rejected. A battery flag selects
 Flash-backed RAM for MMC1, MMC3 and VRC6. CNROM rejects this flag.
@@ -225,7 +241,7 @@ synth-aun/
 ├── rp2350b_fc_loader.aun # Generated 6502 bootstrap
 ├── rp2350b_fc_store.aun  # Dual-slot flash storage and CRC
 ├── rp2350b_fc_usb.aun    # USB device and upload protocol
-├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0–3, 80 KiB PRG cache, SPSC, Core 1 boot
+├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, Cortex-M33 SSAT/SMULL/SMLAL asm!, main()
 ```
 
@@ -233,15 +249,15 @@ synth-aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_FFFF` | 64 KiB | **29,552 B (28.9 KiB)** | Core 0 + Core 1 zero-wait runtime code |
-| `SramData` | `0x2001_0000..0x2007_FFFF` | 448 KiB | **454,192 B (443.5 KiB)** | 256K PCM + 80K PRG cache + 32K Seq + 8K restore buffer + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **42,368 B (41.4 KiB)** | Core 0 + Core 1 zero-wait runtime code |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **460,652 B (449.9 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
-| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **316 B** (excludes ROM calls) | Core 0 hardware stack |
+| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **412 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **74,065 B (72.3 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **88,353 B (86.3 KiB)** | PICOBIN, cold boot, SRAM LMA, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `512.0 − 28.9 (code) − 443.5 (data) − 12.0 (LUT copy)` = **~27.6 KiB free**.
-- **Inter-Core Communication**: Core 1 pushes `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
+- **Main 512 KiB SRAM headroom**: `512.0 − 41.4 (code) − 449.9 (data)` = **~20.7 KiB free** across the two regions.
+- **Inter-Core Communication**: Core 1 pushes non-XFER `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
 
 ---
 
@@ -253,9 +269,8 @@ third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o t
 Outputs `target/aun-rp2350b-fc/rp2350b_fc.uf2` (plus `.elf`, `.bin`, `.asm`, `.sym`), ready to flash onto an RP2350B in BOOTSEL mode.
 
 ### Open Items
-1. **LUT SRAM Copy**: copy the 12 KiB `tables.aun` arrays into SRAM at startup to guarantee zero XIP accesses during synthesis.
-2. **`XFER` DMA Target Dispatch & Sequencer**: wire `XFER_CTRL` target regions (`0=PCM`, `1=Sample`, `2=Patch`, `3=Seq`) to DMA Ch2 and implement Core 1 sequencer playback.
-3. **Hardware Verification**: confirm final PCB pinout, Famicom power-on reset timing, PIO0 bus read setup/hold margins, and ΣΔ analog LPF / APU mixing level.
+1. Sequencer playback is undecided. The sequence data area remains writable.
+2. **Hardware Verification**: confirm final PCB pinout, Famicom power-on reset timing, PIO0 bus read setup/hold margins, and ΣΔ analog LPF / APU mixing level.
 
 ### Phase 1 — fixed CHR mapping and hardware checks
 
@@ -285,7 +300,7 @@ The 6502 program displays yellow while writing and reading all 512 KiB through `
 
 ### Phase 3 — CNROM-style bank selection
 
-After uploading patterns via `$2007` into pages 0–3 using `$5020`, write 3 to `$5024`. Any CPU write to `$8000–$FFFF` then selects the 8 KiB CHR page given by data bits 0–1. The same deferred update schedule applies as for `$5020`. PRG contents, PRG page selection and mirroring stay unchanged. Writing 0 to `$5024` disables this behavior without changing the active CHR map. Native PRG retains register access in both modes. USB CNROM games bypass the native sound and PRG banking handlers but still decode $5020–$5024.
+After uploading patterns via `$2007` into pages 0–3 using `$5020`, write 3 to `$5024`. For native and standard CNROM, any CPU write to `$8000–$FFFF` then selects the 8 KiB CHR page given by data bits 0–1. The same deferred update schedule applies as for `$5020`. PRG contents, PRG page selection and mirroring stay unchanged. Writing 0 to `$5024` disables this behavior without changing the active CHR map. Native PRG retains register access in both modes. USB CNROM games bypass the native sound and PRG banking handlers but still decode $5020–$5024.
 
 This implements the [CNROM bank register](https://www.nesdev.org/wiki/CNROM) without bus conflicts. CHR remains writable and the host converts iNES files before transfer. The diagnostic checks both ends of the PRG window, ignored upper data bits and a PRG write after disabling CNROM.
 
@@ -299,11 +314,12 @@ ignored after the first, while bit 7 resets the serial port and forces PRG
 mode 3. The two 32 KiB modes and both fixed-window 16 KiB modes use cached
 PRG. CHR supports 8 KiB or two 4 KiB banks and all four mirroring modes.
 
-Bit four determines all PRG bank bits available in this image size. Two
+The first four serial bits determine the 16 KiB PRG bank. Two
 intervening CPU reads prepare the possible mappings so the fifth write
-can select one before the next opcode fetch. Each SRAM entry packs a
+can select one before the next opcode fetch. For images up to 32 KiB each SRAM entry packs a
 16-bit address mask and a fixed base. Reading PRG takes one mask and
-an OR with the shifted base. Core 1 checks for takeover after servicing
+an OR with the shifted base. Larger images encode the low bank offset and
+the difference between banks, using CPU A14 to select the high bank. Core 1 checks for takeover after servicing
 a non-mapper cycle, before deferred work. This keeps the FIFO poll at
 five clocks. An in-flight read can still return game data. With M2 stopped
 the first dummy read on restart lets Core 1 exit before the reset vectors.
@@ -313,7 +329,7 @@ are processed over three subsequent reads. Validate mid-frame changes on
 hardware. Larger ROMs remain unsupported. Some iNES files do not declare their PRG RAM requirements.
 
 Run `python3 tools/test_fc_mmc1.py` after building. The compiled loop
-models at 45/47 clocks for writes and 77/83 for reads including deferred
+models small images at 45/47 clocks for writes and 78/83 for reads including deferred
 work. The modeled worst PRG response is 199.3 ns of 350 ns (43.0% margin,
 17 response clocks plus up to four clocks of polling jitter). The MMC1
 test enforces 200 ns and checks for flash accesses during bank switches.
@@ -344,12 +360,11 @@ check keeps its original threshold.
 
 ### Phase 5 — MMC3 banks and MMC3B IRQ pipeline
 
-Mapper 4 uses 32 KiB each of resident PRG and CHR. At
-handoff, PRG pages 0–3 and CHR slots 0–7 are mapped in order. Even
+At mapper 4 handoff, the first two and last two 8 KiB PRG pages and CHR slots 0–7 are mapped in order. Even
 writes in $8000–$9FFF select R0–R7, switch PRG mode with bit 6 and
 invert the two 4 KiB CHR halves with bit 7. Odd writes update the selected
-register. R6 controls $8000 or $C000, the other window uses page 2,
-R7 controls $A000 and page 3 stays at $E000. PRG changes are visible
+register. R6 controls $8000 or $C000, the other window uses the penultimate page,
+R7 controls $A000 and the last page stays at $E000. PRG changes are visible
 on the next read. R0 and R1 select even-aligned 2 KiB banks and R2–R5
 select 1 KiB banks. Even writes in $A000–$BFFF set vertical (0) or
 horizontal (1) mirroring. The loader initializes mirroring from the header.
@@ -410,7 +425,7 @@ and the IRQ waveform on hardware.
 The [VRC6 register map](https://www.nesdev.org/wiki/VRC6) has two wiring
 variants. Mapper 24 uses A0 and A1 directly. Mapper 26 exchanges them.
 Core 0 builds a four-entry register index table when loading the game.
-It uses the same 32 KiB resident PRG and 32 KiB CHR layout as mapper 4.
+It uses the same resident PRG and CHR layout as mapper 4.
 
 - Writes in `$8000–$8FFF` select the 16 KiB window at `$8000`. Writes in
   `$C000–$CFFF` select the 8 KiB window at `$C000`. The last page remains
@@ -445,8 +460,8 @@ Real IRQ edge timing, audio levels and game compatibility need board tests.
 
 ### Phase 7 — Volatile PRG RAM
 
-USB games on mappers 1, 4, 24 and 26 use cache slot 9 for 8 KiB at
-`$6000–$7FFF`. Loading an image restores a matching battery save or clears the slot. Re-entering the loader
+USB games on mappers 1, 4, 24 and 26 reuse 8 KiB of native waveform memory at
+`$6000–$7FFF`. Loading an image restores a matching battery save or clears the RAM. Re-entering the loader
 after M2 stops resets mapper control but preserves RAM. Disabled reads
 leave the bus undriven and disabled writes have no effect. Native page 3
 and USB CNROM retain their existing behavior.
@@ -552,10 +567,72 @@ release on M2 loss. B10–B12 still select the eight 1 KiB banks and
 GPIO 38 still controls CIRAM mirroring. The loader writes four zero
 pages to the same 8 KiB window. The game can then populate the SRAM
 through the PPU. Booting through the loader clears it again. Loading a
-CHR ROM restores normal output on all six pins.
+CHR ROM restores the pins needed by its staged size.
 
 Run `python3 tools/test_fc_chr_ram.py` after building. It exercises
 the compiled GPIO setup, 6502 loader, bank aliases for all five mapper
 IDs, rearm, cold boot and replacement with CHR ROM. The CPU and PIO
 hot paths are unchanged. On the board, verify PPU write/readback across
 bank aliases and check that B13–B18 release when M2 stops.
+
+### Phase 11 — Resident PRG and staged CHR
+
+USB games use the native PCM buffer for 256 KiB of PRG, repeating smaller
+images to mirror unused address bits. Native synth reset and rendering
+stay disabled while games own this memory. VRC6 audio runs independently.
+Bank writes select resident data immediately, including when code executes
+from PRG RAM. No Flash transfer or artificial CPU stall occurs on a switch.
+
+Core 0 stages four CHR pages at a time in cache slots 4–7. The loader
+requests each new group from internal RAM and polls `$E104` for its first
+page number. Core 0 publishes that number only after DMA completes.
+The PPU receives every page through `$2007`. GPIO overrides mirror unused
+address lines. Native CNROM retains two bank bits. Extended USB CNROM
+uses up to six, while other mappers retain their register widths.
+
+Run `python3 tools/test_fc_large.py` for maximum-size transfers, loader
+execution, bank selection and bus timing. The larger MMC1 loop has a
+220 ns read budget. The small MMC1 loop retains its 200 ns budget.
+
+### Phase 12 — USB MIDI and native sound transfers
+
+Power the cartridge over USB and connect the stereo line output. With no
+saved USB game, the vendor interface stays on interface 0 (EP1 OUT).
+AudioControl and MIDIStreaming use interfaces 1 and 2 (EP2 OUT and IN).
+Select MIDI channel 1 for a single note or channel 16 for chords.
+See the [shared MIDI and SysEx implementation](pico2-eval-spec.md#shared-rp2350-midi-implementation).
+
+With a saved USB game, normal enumeration exposes only the vendor interface.
+To audition sounds without erasing the game, switch off the console, keep
+USB powered, then use the WebUSB MIDI button or run
+`python3 tools/fc_upload.py --midi`. The vendor request `0x41/0x55`
+requires the loader to own the bus. After the status stage, Core 0 preserves
+battery RAM, stops game mapping, resets the synth and reconnects USB.
+A full power cycle restores the saved cartridge. A new upload immediately
+blocks MIDI writes to shared PCM memory. The host can still list the MIDI
+port until the next USB enumeration.
+
+Core 0 copies 12,052 bytes of synth and reverb tables to SRAM at startup.
+For native games, Core 1 captures `$5120–$512A` writes and sets BUSY.
+Core 0 starts DMA channel 4 between blocks. Channel 2 remains available
+for PRG. Poll `$5123` bit 7 before changing parameters or using the target.
+The transfer accepts nonzero byte counts within the 24-bit Flash address
+space and the selected PCM, sample, patch or sequence region. Invalid
+commands clear BUSY and set `$5100` bit 7. Sequence playback is deferred.
+
+Run `python3 tools/test_rp2350_midi.py` after building FC and Pico 2.
+The continuous bus test in `tools/test_fc_mapper.py` covers native sound
+stores and BUSY polling. The model gives 226 ns for these register reads
+(230 ns guard) and 219.3 ns for PRG reads (220 ns guard). Verify both
+on hardware with audio running and USB active.
+
+### USB MIDI sample banks
+
+In synth mode, select the FC MIDI output in the web app and use
+[Send Bank](midi-implementation.md#rp2350-bank-transfer). EP2 IN returns
+an ACK for each command. The bank occupies volatile synth SRAM and can
+include up to 256 KiB of PCM. Play on channels with reserved voices.
+
+Run `python3 tools/test_rp2350_bank.py` with Node.js and Unicorn after
+building both targets. It exercises the Web MIDI sender, USB replies,
+CRC failure and retry, routing, FM pairs, sampled audio and full-size PCM.

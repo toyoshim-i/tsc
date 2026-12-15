@@ -65,17 +65,14 @@ static BUILD: LazyLock<Build> = LazyLock::new(|| {
     }
     use_48khz_items(
         &dir.join("core.aun"),
-        &[
-            "const SYNTH_FS:",
-            "const REV_PD_PER_MS:",
-            "const REV_PSI_INC:",
-            "const REV_AP_M:",
-            "const REV_FDN_N:",
-        ],
+        &["const SYNTH_FS:", "const REV_PD_PER_MS:"],
     );
     use_48khz_items(
         &dir.join("tables.aun"),
         &[
+            "pub const REV_AP_M:",
+            "pub const REV_FDN_N:",
+            "pub const REV_PSI_INC:",
             "pub const GT:",
             "pub const EGT:",
             "pub const LFOINC:",

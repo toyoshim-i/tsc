@@ -38,25 +38,32 @@ GPIO (1.2 MHz ΣΔ PWM) ──[150 Ω]──┬──[220 Ω]──┬──|| 1
 
 ## 2. USB-MIDI 1.0 & SysEx Burst Protocol
 
-The Pico 2 enumerates as a standard **class-compliant USB-MIDI 1.0 device** (`TSC-16 Eval`, VID `0x16C0`, PID `0x1616`, driverless on macOS, Windows, and Linux) using Full-Speed Bulk OUT Endpoint 1 (64-byte packets, ~800 KB/s effective throughput).
+The Pico 2 enumerates as a standard **class-compliant USB-MIDI 1.0 device** (`TSC-16 Eval`, VID `0x16C0`, PID `0x1616`, driverless on macOS, Windows, and Linux) using Full-Speed Bulk OUT Endpoint 1 (64-byte packets).
 
 ### Out-of-the-Box Test Patch
-On boot, `load_builtin_test_patch()` automatically loads a 1,024-sample 16-bit sine wave (Sample 0) and a clean playable Patch 0 with light reverb, so connecting any DAW or MIDI keyboard immediately produces sound on channels 1–16.
+On boot, `load_builtin_test_patch()` automatically loads a 1,024-sample 16-bit sine wave (Sample 0) and a clean playable Patch 0 with light reverb, ready to play on channel 1 or 16 from a USB host.
 
-### Standard MIDI Channel Mapping (16-ch, Matching `crates/tsc-vst`)
+### Shared RP2350 MIDI implementation
 
-| MIDI Message | TSC-16 Sound Register Action (`VOICE[ch]` at `$100 + ch * 16`) |
+The Pico 2 and FC firmware share `rp2350_midi.aun`. As on FM-1, channels
+1–8 each start with one voice, 9–15 have none, and channel 16 has eight.
+A new note uses a free slot or steals the oldest held slot in that channel.
+[GS Voice Reserve](midi-implementation.md#gs-voice-reserve) changes this
+allocation. A valid checksum is required. A USB reset releases held notes.
+
+| Message | Action |
 | --- | --- |
-| Note On (`9n kk vv`, `vv > 0`) | `PITCH = kk << 8`, `VOLUME = vv`, `KEY = 0x80` |
-| Note Off (`8n kk vv` or `9n kk 00`) | `KEY = 0x00` (if matching active note) |
-| Program Change (`Cn pp`) | `PATCH = clamp(pp, 0, 63)` |
-| Pitch Bend (`En ll hh`) | `BEND = ((ll \| hh<<7) - 8192) >> 4` (±2 semitones) |
-| CC 1 (Mod Wheel) | `LFO_AMP = val` |
-| CC 7 (Channel Volume) | `VOLUME = val` |
-| CC 10 (Pan) | `PAN = val - 64` (−64..+63) |
-| CC 74 (Brightness / Cutoff) | `FILTER_OFS = val - 64` |
-| CC 91 (Reverb Send) | `SEND = val` |
-| CC 123 (All Notes Off) | `KEY = 0x00` |
+| Note On / Off | MIDI pitch, velocity, key on or off. Zero velocity releases the note. |
+| Program Change | Select a patch slot (clamped to 0–63) for subsequent notes. |
+| Pitch Bend | 14-bit wheel, default ±2 semitones. RPN 0 sets semitones and cents. NRPN cancels RPN selection. |
+| CC 7, 11 | Volume = floor(velocity × volume × expression / 127²), including held notes. |
+| CC 1, 10, 74, 76, 91 | Modulation, pan, cutoff, vibrato rate and reverb send. |
+| CC 120, 123 | Key off all held notes on this channel. |
+
+Use [Send Bank](midi-implementation.md#rp2350-bank-transfer) to load
+patches, samples, voice reserves and reverb into SRAM. Program Change
+selects slots in the uploaded bank. FM-1 factory/user bank selection is
+unavailable. The raw SysEx commands below also support individual writes.
 
 ### SysEx Burst & High-Speed Memory Upload (`F0 7D <cmd> ... F7`)
 
@@ -71,7 +78,7 @@ F0 7D 01  [off_lo7, off_hi7, val_lo4, val_hi4] * N  F7
 - `value  = (val_lo4 & 0x0F) | ((val_hi4 & 0x0F) << 4)` (`0x00..=0xFF`)
 
 #### Cmd `0x02`: 7→8-bit Packed Bulk Memory Upload (`DATA` Port)
-Streams raw bytes directly into PCM (`0`), Sample Table (`1`), Patch Table (`2`), or Sequencer (`3`) at up to ~700 KB/s (256 KiB PCM transfers in ~0.4 s):
+Streams raw bytes directly into PCM (`0`), Sample Table (`1`), Patch Table (`2`), or Sequencer (`3`) in groups of up to seven bytes per mask. The per-block event budget limits packed PCM to about 63 kB/s before protocol overhead.
 ```text
 F0 7D 02  <target: 0..3>  <addr0> <addr1> <addr2> <addr3>  [msb_mask, d0, d1, d2, d3, d4, d5, d6] * M  F7
 ```
@@ -89,8 +96,8 @@ F0 7D 03 01 F7   # Chip reset + reload built-in test sine patch
 ## 3. Dual-Core Aun Firmware & Measured Footprint
 
 Reuses `tables.aun`, `math.aun`, `core.aun`, `rp2350b_hw.aun`, and `rp2350b_sdm.aun` identically with the Famicom/MSX builds:
-- **Core 0** (`ScratchX` `r9`, interrupts disabled, 0-wait SRAM): drains 1,024-entry lock-free SPSC ring → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block` (PWM1/2 DMA).
-- **Core 1** (`ScratchY` `r9`, 0-wait SRAM): polls RP2350 `USBCTRL_REGS` / `DPSRAM` (EP0 control + EP1 Bulk OUT USB-MIDI) → decodes MIDI & SysEx → pushes register writes into SPSC ring with backpressure.
+- **Core 0** (`ScratchX` `r9`, interrupts disabled, 0-wait SRAM): decodes the 256-entry USB event queue with a per-block budget (two performance events or up to 16 SysEx packets) → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block` (PWM1/2 DMA).
+- **Core 1** (`ScratchY` `r9`, 0-wait SRAM): polls RP2350 `USBCTRL_REGS` / `DPSRAM` (EP0 control + EP1 Bulk OUT for USB-MIDI and IN for ACKs) → pushes whole four-byte events into SPSC ring with backpressure.
 
 ### Build & Flash
 ```bash
@@ -100,9 +107,12 @@ Drag and drop `target/aun-pico2-eval/pico2_eval.uf2` onto the Pico 2 `RP2350` BO
 
 | Metric | Measured (`pico2_eval.uf2`) | Notes |
 | --- | ---: | --- |
-| Zero-wait SRAM runtime code (`SramCode`) | **30,764 B (30.0 KiB)** | Core 0 synth + ΣΔ + Core 1 USB-MIDI + SysEx |
-| SRAM data (`SramData`) | **347,568 B (339.4 KiB)** | No 72 KiB PRG cache → **~130.5 KiB free** in main 512 KiB SRAM |
-| XIP Flash image | **50,480 B (49.3 KiB)** | Includes USB descriptors + 12 KiB LUTs |
-| Proven max hardware stack | **220 B** | Static proof |
+| Zero-wait SRAM runtime code (`SramCode`) | **33,324 B (32.5 KiB)** | Core 0 synth + ΣΔ + Core 1 USB-MIDI + SysEx |
+| SRAM data (`SramData`) | **375,810 B (367.0 KiB)** | No 72 KiB PRG cache → **~112.4 KiB free** in main 512 KiB SRAM |
+| XIP Flash image | **65,237 B (63.7 KiB)** | Includes USB descriptors + 12 KiB LUTs |
+| Proven max hardware stack | **412 B** | Static proof |
 
-> **Pending upstream dual-core boot support**: [toyoshim-i/aun#271](https://github.com/toyoshim-i/aun/issues/271) (`IrInst::AddrFn` & `sev`/`wfe`) is required for `launch_core1()` to jump into `core1_trampoline` on real hardware.
+After building both targets, run `python3 tools/test_rp2350_midi.py`.
+It checks the compiled EP1 receive path, audio from the Core 0 queue and
+absence of XIP data reads during the test render. On hardware, check USB
+enumeration, line output and sustained playback during SysEx traffic.

@@ -13,14 +13,20 @@ def encode(rom):
     mapper = (flags >> 4) | (flags7 & 0xF0)
     if mapper not in (1, 3, 4, 24, 26) or flags7 & 15 or flags & 0x0C or (mapper == 3 and flags & 2):
         raise ValueError("Only plain iNES mapper 1, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (no CNROM battery)")
-    if prg not in (1, 2) or chr_count not in (0, 1, 2, 4):
-        raise ValueError("Expected 16/32 KiB PRG and 0/8/16/32 KiB CHR")
+    if prg not in (1, 2, 4, 8, 16) or (mapper == 3 and prg > 2):
+        raise ValueError("Expected power-of-two PRG up to 256 KiB (32 KiB for CNROM)")
+    limit = {1: 16, 3: 64}.get(mapper, 32)
+    if chr_count > limit or chr_count & (chr_count - 1):
+        raise ValueError(f"Expected CHR RAM or power-of-two CHR up to {limit * 8} KiB")
     split = 16 + prg * 16384
     if len(rom) != split + chr_count * 8192:
         raise ValueError("ROM size disagrees with the iNES header")
-    image = rom[16:split] * (2 // prg)
-    image += rom[split:] * (4 // chr_count) if chr_count else bytes(32768)
+    p, c = max(2, prg), max(4, chr_count)
+    image = rom[16:split] * (p // prg)
+    image += rom[split:] * (c // chr_count) if chr_count else bytes(32768)
     opts = mapper | ((1 - (flags & 1)) << 8) | ((flags & 2) << 8) | (0 if chr_count else 1024)
+    if p > 2 or c > 4:
+        opts |= (p << 16) | (c << 24)
     crc = zlib.crc32(struct.pack("<I", opts) + image)
     return struct.pack("<4sII52x", b"TSC1", opts, crc), image
 
@@ -129,18 +135,19 @@ def main():
     parser.add_argument("rom", type=Path, nargs="?")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--check", action="store_true", help="validate without connecting")
+    actions.add_argument("--midi", action="store_true", help="temporarily switch a saved game to USB MIDI with the console off")
     actions.add_argument("--list-saves", action="store_true")
     actions.add_argument("--backup", type=Path, metavar="FILE")
     actions.add_argument("--restore", type=Path, metavar="FILE")
     actions.add_argument("--delete-save", action="store_true")
     parser.add_argument("--key", type=lambda s: int(s, 16), help="image CRC32 instead of ROM for save commands")
-    parser.add_argument("--yes", action="store_true", help="confirm restore or deletion")
+    parser.add_argument("--yes", action="store_true", help="confirm extended Flash use, restore or deletion")
     args = parser.parse_args()
     manage = args.backup or args.restore or args.delete_save
     key = args.key
-    if args.list_saves:
+    if args.list_saves or args.midi:
         if args.rom or key is not None:
-            parser.error("--list-saves takes no image")
+            parser.error("--list-saves and --midi take no image")
     elif args.rom and key is None:
         header, image = encode(args.rom.read_bytes())
         key = int.from_bytes(header[8:12], "little")
@@ -148,6 +155,10 @@ def main():
             parser.error("Select a battery image")
     elif not manage or args.rom or key is None or not 0 <= key <= 0xFFFFFFFF:
         parser.error("Provide a ROM or select one save with --key")
+    if args.rom and not manage and len(image) > 65536:
+        print("Extended ROM uses Flash 0x240000-0x3BFFFF. Back up existing data before uploading.")
+        if not args.check and not args.yes:
+            parser.error("Add --yes to allow use of the extended Flash area")
     if args.check:
         print("Validated", args.rom, f"CRC32 {key:08x}")
         return
@@ -159,10 +170,17 @@ def main():
     if len(devices) != 1:
         raise SystemExit(f"Expected one TSC FC cartridge, found {len(devices)}")
     dev = devices[0]
-    dev.set_configuration()
+    if dev.get_active_configuration().bConfigurationValue != 1:
+        dev.set_configuration()
     usb.util.claim_interface(dev, 0)
     try:
-        if args.list_saves:
+        if args.midi:
+            if dev.get_active_configuration().bNumInterfaces == 1:
+                dev.ctrl_transfer(0x41, 0x55, 0, 0, b"", 5000)
+                print("MIDI mode requested. Select the MIDI device after USB reconnects.")
+            else:
+                print("MIDI interface present. If you just uploaded a game, reconnect USB with the console off first.")
+        elif args.list_saves:
             for k, (seq, _, crc) in saves(dev).items():
                 print(f"{k:08x}  revision {seq}  RAM CRC32 {crc:08x}")
         elif args.backup:

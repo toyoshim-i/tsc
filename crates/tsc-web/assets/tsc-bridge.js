@@ -167,13 +167,13 @@
     const hasOut = !!getSelectedMidiOutput();
     btn.disabled = !hasOut || !midiSysexEnabled || bankSending;
     if (!hasOut) {
-      btn.title = "Select a Web MIDI output (e.g. FM-1) to enable SysEx bank transfer";
+      btn.title = "Select a Web MIDI output (FM-1, Pico 2 or FC) to enable SysEx bank transfer";
     } else if (!midiSysexEnabled) {
-      btn.title = "Browser SysEx permission is required for FM-1 bank transfer";
+      btn.title = "Browser SysEx permission is required for bank transfer";
     } else if (bankSending) {
-      btn.title = "Transferring ROM BANK to FM-1...";
+      btn.title = "Transferring ROM BANK...";
     } else {
-      btn.title = "Send current ROM BANK (TSC16.BNK) to FM-1 via USB-MIDI SysEx";
+      btn.title = "Send current ROM BANK (TSC16.BNK) to the selected synth via USB-MIDI SysEx";
     }
   }
 
@@ -221,11 +221,7 @@
         if (!d || d.length === 0) return;
         // Intercept TSC-16 SysEx ACK frames: F0 7D 54 53 7F <cmd> <status> [seq_lo seq_hi] F7
         if (d[0] === 0xf0 && d.length >= 8 && d[1] === 0x7d && d[2] === 0x54 && d[3] === 0x53 && d[4] === 0x7f) {
-          if (syxAckWaiter) {
-            const w = syxAckWaiter;
-            syxAckWaiter = null;
-            w(d);
-          }
+          if (syxAckWaiter) syxAckWaiter(d);
           return;
         }
         if (d[0] === 0xf0) return;
@@ -267,10 +263,13 @@
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (syxAckWaiter) syxAckWaiter = null;
-        reject(new Error("FM-1 SysEx ACK timeout (cmd 0x" + expectCmd.toString(16) + ")"));
+        reject(new Error("SysEx ACK timeout (cmd 0x" + expectCmd.toString(16) + ")"));
       }, timeoutMs || 3000);
       syxAckWaiter = (d) => {
-        if (d[5] !== expectCmd) return;
+        if (d[5] !== expectCmd || d[d.length - 1] !== 0xf7) return;
+        if (expectCmd === 2 && d[6] === 0 &&
+            (d.length !== 10 || d[7] !== frame[5] || d[8] !== frame[6])) return;
+        syxAckWaiter = null;
         clearTimeout(timer);
         resolve(d);
       };
@@ -313,7 +312,7 @@
       ];
       const beginAck = await sendSysExAndWaitAck(out, beginFrame, 0x01, 4000);
       if (beginAck[6] !== 0) {
-        throw new Error("FM-1 rejected bank BEGIN (code " + beginAck[6] + ")");
+        throw new Error("Device rejected bank BEGIN (code " + beginAck[6] + ")");
       }
 
       const CHUNK = 512;
@@ -325,7 +324,7 @@
         const frame = [0xf0, 0x7d, 0x54, 0x53, 0x02, seq & 0x7f, (seq >>> 7) & 0x7f, ...packed, 0xf7];
         const ack = await sendSysExAndWaitAck(out, frame, 0x02, 4000);
         if (ack[6] !== 0) {
-          throw new Error("FM-1 DATA error at chunk " + seq + " (code " + ack[6] + ")");
+          throw new Error("DATA error at chunk " + seq + " (code " + ack[6] + ")");
         }
         if ((seq & 3) === 0 || seq + 1 === totalChunks) {
           const pct = Math.round(((seq + 1) / totalChunks) * 100);
@@ -336,11 +335,11 @@
       setTransferStatus("Committing bank...", false);
       const commitAck = await sendSysExAndWaitAck(out, [0xf0, 0x7d, 0x54, 0x53, 0x03, 0xf7], 0x03, 6000);
       if (commitAck[6] !== 0) {
-        throw new Error("FM-1 bank CRC/load failed (code " + commitAck[6] + ")");
+        throw new Error("Bank CRC/load failed (code " + commitAck[6] + ")");
       }
-      setTransferStatus("Bank sent to FM-1 (" + (len / 1024).toFixed(1) + " KiB)", false);
+      setTransferStatus("Bank sent to " + (out.name || "device") + " (" + (len / 1024).toFixed(1) + " KiB)", false);
     } catch (err) {
-      console.error("[FM-1 SysEx Bank]", err);
+      console.error("[TSC-16 SysEx Bank]", err);
       setTransferStatus(String(err.message || err), true);
     } finally {
       bankSending = false;

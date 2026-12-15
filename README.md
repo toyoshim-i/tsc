@@ -156,6 +156,15 @@ third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o 
 
 To flash a Pico 2 evaluation board, hold **BOOTSEL** while plugging in USB and drag `target/aun-pico2-eval/pico2_eval.uf2` onto the `RP2350` drive.
 
+The Pico 2 and FC cartridge share [USB MIDI performance controls](docs/pico2-eval-spec.md#shared-rp2350-midi-implementation).
+Use channel 16 for chords with the default routing. In the web app, select
+the board as MIDI output and use [Send Bank](docs/midi-implementation.md#rp2350-bank-transfer)
+to load samples and routing into volatile SRAM. To test the FC cartridge without a console,
+connect USB and use the stereo line output. If a USB game is saved,
+select MIDI mode in [the uploader](tools/fc_upload.html) or run
+`python3 tools/fc_upload.py --midi` with the console off. A full power
+cycle restores the saved game.
+
 ---
 
 ## Running Tests
