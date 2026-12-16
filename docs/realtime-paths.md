@@ -59,7 +59,7 @@ The **real worst case** adds the following, because they are independent and add
 | O12 | Ended voice still runs per-sample loop (32 × `ended` branch) + SVF + mix | one-shot ended but volume EG not idle | as O11, long release |
 | O13 | Noise: per-sample phase + `next_noise` on each integer step | sample 255 | 16 noise voices at max pitch (one xorshift per sample) |
 | O14 | FM carrier: per-sample loop, FM offset add, taps can leave the fast range | `V_LINK` bit 0 | 8 FM pairs, max mod level, so taps jump around |
-| O15 | FM chain: modulator also FM carrier (LINK on consecutive voices) | LINK chain of up to 16 voices | voices 1..15 all `LINK=1` |
+| O15 | FM chain: modulator also FM carrier | — | removed: FM is 2-operator only, so chains cannot form |
 | O16 | Max pitch: `max_adv` large → O1 fails, O2..O4 each sample | high pitch + bend + LFO + EG slot 2 | pitch 32767 with an 8-bit sample |
 
 ### 2. Filter (`render_voice_svf`, Pass 2)
@@ -109,7 +109,7 @@ All register writes are queued in `chip_write_reg` (or `chip_write_data`) and ap
 | --- | --- | --- | --- |
 | E1 | Plain register write (voice field, master, reverb) | any write | per-event dispatch |
 | E2 | Key-on: 65-byte patch copy + `load_sample_to_voice` (`div_q20_u32`) + 8-slot mask scan | `KEY` bit 7 | per key-on |
-| E3 | Key-on of a LINK chain: `trigger_key_on_single` for every linked voice below | `KEY` on a LINK carrier | chain length up to 16 |
+| E3 | Key-on of an FM carrier: `trigger_key_on_single` for the modulator, then the carrier | `KEY` on a carrier | two key-ons |
 | E4 | Key-off | `KEY` bit 7 = 0 | small |
 | E5 | `trigger_sfx`: group scan + round robin + `load_sample_to_voice` | write to `$034` | per SFX |
 | E6 | DATA port byte (`write_data_port_byte`) | `$054` | per byte; PCM uploads are up to 256 KB |
@@ -120,7 +120,7 @@ All register writes are queued in `chip_write_reg` (or `chip_write_data`) and ap
 
 **Realistic scenarios (P1–P6):**
 
-- **P1 Chord**: all 16 voices keyed on in one render window (16 note-ons), with the heaviest patch. Includes FM: 8 pairs, or one 16-voice chain keyed once.
+- **P1 Chord**: all 16 voices keyed on in one render window (16 note-ons), with the heaviest patch. Includes FM: 8 pairs.
 - **P2 Voice reuse**: a full reserve, so each note-on also keys off the voice it takes (key-off and key-on of one voice in the same window).
 - **P3 Fast repeats**: each voice re-keyed at most once per render window.
 - **P4 Controllers**: bend, mod wheel, expression, and other CCs on all 16 channels at once, up to the target's MIDI input rate.
@@ -336,8 +336,8 @@ includes the reverb tail.
 ### B.2 Instructions per block
 
 The oscillator rows use a 48 kHz sample at A4 unless otherwise indicated.
-O10 and O13 use note 127. O14 uses eight pairs and O15 a 16-voice chain.
-X1 combines a two-sample 8-bit ping-pong loop, chain, HP, three EGs,
+O10 and O13 use note 127. O14 and X1 use eight FM pairs.
+X1 combines a two-sample 8-bit ping-pong loop, FM pairs, HP, three EGs,
 eight slots, S&H LFO and send. Rows without a voice count use 16 voices.
 These are reproducible examples of the catalog paths. Other combinations,
 isolated control paths and sustained floods still need coverage.
@@ -357,7 +357,6 @@ isolated control paths and sustained floods still need coverage.
 | O10 | 94,154 | 94,141 | 91,349 |
 | O13 | 83,532 | 83,519 | 80,727 |
 | O14 | 95,802 | 95,789 | 92,997 |
-| O15 | 106,467 | 106,454 | 103,662 |
 | F1 | 99,749 | 99,736 | 96,944 |
 | F2 | 99,777 | 99,764 | 96,972 |
 | F3 | 104,035 | 104,022 | 101,230 |

@@ -90,6 +90,9 @@ static mut V_BEND_LO: [u8; 16];
 static mut V_LFO_AMP: [i8; 16];
 static mut V_LFO_RATE: [i8; 16];
 static mut V_LINK: [u8; 16];
+// FM roles latched at key-on: modulated by voice v-1 / modulating voice v+1.
+static mut V_FM_CAR: [bool; 16];
+static mut V_FM_MOD: [bool; 16];
 
 static mut V_ACTIVE: [bool; 16];
 static mut V_KEY_HELD: [bool; 16];
@@ -392,6 +395,8 @@ pub fn chip_reset() {
         V_LFO_AMP[v] = 0i8;
         V_LFO_RATE[v] = 0i8;
         V_LINK[v] = 0u8;
+        V_FM_CAR[v] = false;
+        V_FM_MOD[v] = false;
 
         let base_m: u16 = (v as u16) << 4u16;
         V_MIRROR[base_m +% 4u16] = 127u8;
@@ -827,6 +832,11 @@ fn trigger_sfx(snum: u8) {
     V_BEND_LO[chosen] = 0u8;
     V_SEND[chosen] = 0u8;
     V_LINK[chosen] = 0u8;
+    // SFX ends any FM pairing that uses the chosen voice.
+    end_fm_pair(chosen as| u8 in 0..=15, false);
+    if chosen < 15u8 {
+        end_fm_pair((chosen +% 1u8) as| u8 in 0..=15, true);
+    }
 
     let bm: u16 = (chosen as u16) << 4u16;
     V_MIRROR[bm +% 2u16] = 0u8;
@@ -864,22 +874,51 @@ fn trigger_sfx(snum: u8) {
     V_PEND_OFF[chosen] = false;
 }
 
+fn stop_voice(v: u8 in 0..=15) {
+    V_ACTIVE[v] = false;
+    V_KEY_HELD[v] = false;
+}
+
+// Ends the FM pairing whose carrier is voice c. The modulator stops unless
+// keep_mod is set because it is being keyed on.
+fn end_fm_pair(c: u8 in 0..=15, keep_mod: bool) {
+    if c > 0u8 && V_FM_CAR[c] {
+        let m: u8 = c -% 1u8;
+        V_FM_CAR[c] = false;
+        V_FM_MOD[m] = false;
+        if !keep_mod {
+            stop_voice(m as| u8 in 0..=15);
+        }
+    }
+}
+
+// Key-on of voice v. FM is 2-operator only: the note is an FM note when LINK
+// of v is set and LINK of v-1 is not; voice v-1 is then keyed on first and
+// serves as its modulator until the pairing ends.
+fn fm_key_on(v: u8 in 0..=15) {
+    if v > 0u8 && (V_LINK[v] & 1u8) != 0u8 && (V_LINK[v -% 1u8] & 1u8) == 0u8 {
+        let m: u8 = v -% 1u8;
+        end_fm_pair(m as| u8 in 0..=15, false);
+        end_fm_pair(v, true);
+        trigger_key_on_single(m as| u8 in 0..=15);
+        if v < 15u8 {
+            end_fm_pair((v +% 1u8) as| u8 in 0..=15, true);
+        }
+        V_FM_CAR[v] = true;
+        V_FM_MOD[m] = true;
+    } else {
+        end_fm_pair(v, false);
+    }
+    trigger_key_on_single(v);
+}
+
 fn apply_voice_event(v: u8 in 0..=15, field: u8, val: u8) {
     update_voice_mirror(v, field, val);
     match field {
         0u8 => {
             V_KEY[v] = val;
             if (val & 0x80u8) != 0u8 {
-                let mut lowest: u8 = v;
-                while lowest > 0u8 && (V_LINK[lowest] & 1u8) != 0u8 {
-                    lowest = lowest -% 1u8;
-                }
-                let mut cur: u8 = lowest;
-                loop {
-                    trigger_key_on_single(cur as| u8 in 0..=15);
-                    if cur == v { break; }
-                    cur = cur +% 1u8;
-                }
+                fm_key_on(v);
             } else {
                 trigger_key_off_single(v);
             }
@@ -1309,9 +1348,9 @@ fn update_voice_control(v: u8) {
     let shift: u32 = (28i32 -% q) as u32;
     V_INC[v] = mul_shr_sat_u32(V_BASE_INC[v], e_q30, shift);
 
-    // 6. TPT SVF coefficients
+    // 6. TPT SVF coefficients (a modulator has no filter)
     let fmode: u8 = V_PBUF[pbase +% 4u16];
-    if !V_IS_SFX[v] && fmode != 0u8 {
+    if !V_IS_SFX[v] && !V_FM_MOD[v] && fmode != 0u8 {
         let fcut_raw: u16 = (V_PBUF[pbase +% 2u16] as u16) | ((V_PBUF[pbase +% 3u16] as u16) << 8u16);
         let fkt: i32 = (V_PBUF[pbase +% 5u16] as i8) as i32;
         let freso: i32 = (V_PBUF[pbase +% 6u16] as| u8 in 0..=127) as i32;
@@ -1361,10 +1400,17 @@ fn update_voice_control(v: u8) {
             if att < 0i32 { att = 0i32; }
             (EXPG[(att & 255i32) as u8] >> ((att >> 8i32) as u32)) as i32
         };
+        V_TGT_GM[v] = gain;
+        if V_FM_MOD[v] {
+            // A modulator only feeds its carrier: no pan, no send.
+            V_TGT_GL[v] = 0i32;
+            V_TGT_GR[v] = 0i32;
+            V_TGT_GS[v] = 0i32;
+            return;
+        }
         let pi: u8 = (((ppan +% (V_PAN[v] as i32) +% s5) as| i32 in -64..=63) +% 64i32) as u8;
         V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
         V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
-        V_TGT_GM[v] = gain;
 
         let mut satt: i32 = ((127i32 -% psend) *% 16i32) +% ((127i32 -% vsend) *% 16i32) +% s6;
         V_TGT_GS[v] = if psend == 0i32 || vsend == 0i32 || satt >= 4096i32 {
@@ -2474,6 +2520,161 @@ fn osc_general(v: u8 in 0..=15, is_fm_carrier: bool) -> u32 {
 }
 
 #[hot]
+#[inline(never)]
+fn osc_near16(n0: u32, cnt: u32, pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32,
+    pos_hi_out: &mut u32, pos_lo_out: &mut u32) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        VOICE_OSC[n] = load_pcm_i16(pos_hi << 1u32) as i16;
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+#[hot]
+#[inline(never)]
+fn osc_near8(n0: u32, cnt: u32, pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32,
+    pos_hi_out: &mut u32, pos_lo_out: &mut u32) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        VOICE_OSC[n] = (((PCM[pos_hi] as i8) as i32) << 8i32) as i16;
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+#[hot]
+#[inline(never)]
+fn osc_near_w(n0: u32, r_in: u32, pos_lo_in: u32, step: u32, inc_lo: u32, p: u32) {
+    let mut r: u32 = r_in +% 1u32;
+    let mut pos_lo: u32 = pos_lo_in;
+    let p1: u32 = p +% 1u32;
+    for n in n0..32u32 {
+        VOICE_OSC[n] = OSC_W[r];
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r = r +% step +% carry;
+        if r >= p1 { r = r -% p; }
+        pos_lo = lo1;
+    }
+    V_POS_LO_TMP = pos_lo;
+    V_R_TMP = r -% 1u32;
+}
+
+static mut V_POS_LO_TMP: u32;
+static mut V_R_TMP: u32;
+
+// One modulator sample at a loop seam or the one-shot end. Rare, so it lives in XIP.
+// Returns true when a one-shot ends.
+#[inline(never)]
+fn osc_mod_step(v: u8 in 0..=15, n: u32, pos_hi_in: u32, pos_lo_in: u32) -> bool {
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_pp: bool = (fl & 2u8) != 0u8;
+    let l: i32 = le -% ls;
+    let p: u32 = (if is_pp { l *% 2i32 } else { l }) as u32;
+    let loop_limit: u32 = (ls as u32) +% p;
+    let inc: u32 = V_INC[v];
+    let j: i32 = pos_hi_in as i32;
+    let idx: i32 = if is_loop && j >= ls {
+        let k: i32 = j -% ls;
+        if is_pp && k >= l { ls +% (l *% 2i32) -% 1i32 -% k } else { j }
+    } else if j < s { s } else { j };
+    VOICE_OSC[n] = pcm_read_sample((fl & 4u8) != 0u8, idx) as i16;
+    let lo1: u32 = pos_lo_in +% (inc << 10u32);
+    let carry: u32 = if lo1 < pos_lo_in { 1u32 } else { 0u32 };
+    let mut hi1: u32 = pos_hi_in +% (inc >> 22u32) +% carry;
+    V_POS_LO[v] = lo1;
+    if is_loop {
+        if hi1 >= loop_limit {
+            hi1 = hi1 -% p;
+            if hi1 >= loop_limit {
+                hi1 = (ls as u32) +% ((hi1 -% loop_limit) % p);
+            }
+        }
+    } else if hi1 >= (le as u32) {
+        V_POS_HI[v] = hi1;
+        return true;
+    }
+    V_POS_HI[v] = hi1;
+    false
+}
+
+// A modulator reads the nearest sample without interpolation (chip spec, FM Linking).
+// Runs once per modulator and block; only the per-sample kernels need SRAM.
+#[inline(never)]
+fn osc_mod_nearest(v: u8 in 0..=15) -> u32 {
+    let inc: u32 = V_INC[v];
+    let inc_lo: u32 = inc << 10u32;
+    let inc_hi: u32 = inc >> 22u32;
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    let l: i32 = le -% ls;
+    let p: u32 = (if (fl & 2u8) != 0u8 { l *% 2i32 } else { l }) as u32;
+    if is_loop && p <= 64u32 && (V_POS_HI[v] as i32) >= ls {
+        let step: u32 = if inc_hi < p { inc_hi } else { inc_hi % p };
+        osc_build_w(ls, l, p, (fl & 2u8) != 0u8, is_16);
+        osc_near_w(0u32, V_POS_HI[v] -% (ls as u32), V_POS_LO[v], step, inc_lo, p);
+        V_POS_LO[v] = V_POS_LO_TMP;
+        V_POS_HI[v] = (ls as u32) +% V_R_TMP;
+        return 32u32;
+    }
+    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
+    let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
+    let mut pos_hi: u32 = V_POS_HI[v];
+    let mut pos_lo: u32 = V_POS_LO[v];
+    let mut n: u32 = 0u32;
+    while n < 32u32 {
+        let j: i32 = pos_hi as i32;
+        let lo: i32 = if is_loop && j >= ls { ls } else { s };
+        let hi: i32 = if is_loop && j < ls && ls < fast_hi { ls } else { fast_hi };
+        let m: u32 = osc_run_len(j, pos_lo, inc, inc_hi, lo, hi, 32u32 -% n);
+        if m != 0u32 {
+            if is_16 {
+                osc_near16(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+            } else {
+                osc_near8(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+            }
+            n = n +% m;
+        } else {
+            let ended: bool = osc_mod_step(v, n, pos_hi, pos_lo);
+            n = n +% 1u32;
+            pos_hi = V_POS_HI[v];
+            pos_lo = V_POS_LO[v];
+            if ended {
+                V_ENDED[v] = true;
+                if V_VOL_EG_MASK[v] == 0u8 {
+                    V_ACTIVE[v] = false;
+                    return n;
+                }
+                while n < 32u32 { VOICE_OSC[n] = 0i16; n = n +% 1u32; }
+                return 32u32;
+            }
+        }
+    }
+    V_POS_LO[v] = pos_lo;
+    V_POS_HI[v] = pos_hi;
+    32u32
+}
+
+#[hot]
 fn render_voice_block(
     v: u8 in 0..=15,
     is_fm_carrier: bool,
@@ -2509,7 +2710,10 @@ fn render_voice_block(
     let in_lead_in: bool = is_loop && (pos_hi as i32) < ls;
     let block_lo: i32 = if in_lead_in { s } else { fast_lo };
     let block_hi: i32 = if in_lead_in && ls < fast_hi { ls } else { fast_hi };
-    if likely(
+    if is_mod_voice && !ended && !is_noise {
+        // A modulator reads the nearest sample without interpolation.
+        active_len = osc_mod_nearest(v);
+    } else if likely(
         !ended
             && !is_noise
             && !is_fm_carrier
@@ -2526,7 +2730,8 @@ fn render_voice_block(
     }
 
     // Pass 2: TPT SVF (skipped entirely when bypassed)
-    if fmode != 0u8 && active_len != 0u32 {
+    // A modulator has no filter.
+    if !is_mod_voice && fmode != 0u8 && active_len != 0u32 {
         render_voice_svf(v, fmode, active_len);
     }
 
@@ -2737,13 +2942,6 @@ pub fn chip_render_block(
         update_voice_control(v);
     }
 
-    let mut is_mod: [bool; 16] = [false; 16];
-    for v in 1u8..16u8 {
-        if (V_LINK[v] & 1u8) != 0u8 {
-            is_mod[v -% 1u8] = true;
-        }
-    }
-
     let matt: u16 = ((127u8 -% MASTER_VOL) as u16) << 4u16;
     let mg: i32 = if MASTER_VOL == 0u8 {
         0i32
@@ -2762,9 +2960,8 @@ pub fn chip_render_block(
 
     for v in 0u8..16u8 {
         if V_ACTIVE[v] {
-            let is_fm: bool = v > 0u8 && (V_LINK[v] & 1u8) != 0u8;
-            render_voice_block(v, is_fm, is_mod[v]);
-        } else if is_mod[v] {
+            render_voice_block(v, V_FM_CAR[v], V_FM_MOD[v]);
+        } else if V_FM_MOD[v] {
             for n in 0u8..32u8 { PREV_Y[n] = 0i16; }
         }
     }

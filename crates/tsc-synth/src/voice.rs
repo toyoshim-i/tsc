@@ -202,6 +202,10 @@ pub struct Voice {
     pub reg_lfo_rate: i8,
     pub reg_link: u8,
 
+    /// FM pairing: carrier of an FM note (modulated by voice `n-1`) / modulator of voice `n+1`'s FM note.
+    pub fm_car: bool,
+    pub fm_mod: bool,
+
     // Active playback state
     pub active: bool,
     key_on_held: bool,
@@ -281,6 +285,9 @@ impl Voice {
             reg_lfo_amp: 0,
             reg_lfo_rate: 0,
             reg_link: 0,
+
+            fm_car: false,
+            fm_mod: false,
 
             active: false,
             key_on_held: false,
@@ -473,6 +480,12 @@ impl Voice {
     }
 
     /// Trigger key-off on this voice.
+    /// Stop the voice at once (a modulator whose FM pairing ended).
+    pub fn stop(&mut self) {
+        self.active = false;
+        self.key_on_held = false;
+    }
+
     pub fn trigger_key_off(&mut self) {
         let was_held = self.key_on_held;
         self.key_on_held = false;
@@ -718,8 +731,8 @@ impl Voice {
         self.inc = ((((self.base_inc_q20 as u128) * (e as u128)) >> shift)
             .min(0xFFFF_FFFF)) as u32;
 
-        // 6. TPT SVF coefficients
-        if !self.is_sfx && self.patch.filter_mode != 0 {
+        // 6. TPT SVF coefficients (a modulator has no filter)
+        if !self.is_sfx && !self.fm_mod && self.patch.filter_mode != 0 {
             let fc = (self.patch.filter_cutoff as i64
                 + (((pk as i64 - 15_360) * self.patch.filter_keytrack as i64) >> 6)
                 + (self.reg_filter_ofs as i64) * 64
@@ -763,11 +776,18 @@ impl Voice {
                 let att = att.max(0);
                 (EXPG[(att & 255) as usize] >> (att >> 8)) as i64
             };
+            self.target_gm = gain;
+            if self.fm_mod {
+                // A modulator only feeds its carrier: no pan, no send.
+                self.target_gl = 0;
+                self.target_gr = 0;
+                self.target_gs = 0;
+                return;
+            }
             let pan_idx =
                 (self.patch.pan as i64 + self.reg_pan as i64 + slot_sum[5]).clamp(-64, 63) + 64;
             self.target_gl = (gain * PANL[pan_idx as usize] as i64) >> 16;
             self.target_gr = (gain * PANR[pan_idx as usize] as i64) >> 16;
-            self.target_gm = gain;
 
             let satt = (127 - self.patch.send as i64) * 16
                 + (127 - self.reg_send as i64) * 16
@@ -880,18 +900,23 @@ impl Voice {
             let t = ((m as u32) >> 17) as i64;
             let fm_zero = fm_shift == 0;
 
-            let a = self.fetch_sample(pcm, j0 - 1, pos_int, fm_zero);
             let b = self.fetch_sample(pcm, j0, pos_int, fm_zero);
-            let c = self.fetch_sample(pcm, j0 + 1, pos_int, fm_zero);
-            let d = self.fetch_sample(pcm, j0 + 2, pos_int, fm_zero);
+            let out_osc = if self.fm_mod {
+                // A modulator reads the nearest sample without interpolation.
+                sat16(b)
+            } else {
+                let a = self.fetch_sample(pcm, j0 - 1, pos_int, fm_zero);
+                let c = self.fetch_sample(pcm, j0 + 1, pos_int, fm_zero);
+                let d = self.fetch_sample(pcm, j0 + 2, pos_int, fm_zero);
 
-            let c1 = c - a;
-            let c2 = 2 * a - 5 * b + 4 * c - d;
-            let c3 = (d - a) + 3 * (b - c);
-            let u = (c3 * t) >> 15;
-            let u = ((u + c2) * t) >> 15;
-            let u = ((u + c1) * t) >> 16;
-            let out_osc = sat16(b + u);
+                let c1 = c - a;
+                let c2 = 2 * a - 5 * b + 4 * c - d;
+                let c3 = (d - a) + 3 * (b - c);
+                let u = (c3 * t) >> 15;
+                let u = ((u + c2) * t) >> 15;
+                let u = ((u + c1) * t) >> 16;
+                sat16(b + u)
+            };
 
             // Advance phase & wrap/end
             self.pos = self.pos.wrapping_add((self.inc as u64) << 10);
@@ -921,7 +946,7 @@ impl Voice {
         };
 
         // TPT SVF
-        let filt: i16 = if self.is_sfx || self.patch.filter_mode == 0 {
+        let filt: i16 = if self.is_sfx || self.fm_mod || self.patch.filter_mode == 0 {
             osc
         } else {
             let x = (osc as i64) << 8;

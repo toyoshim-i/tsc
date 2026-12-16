@@ -4,7 +4,7 @@
 
 This document specifies the host-independent **TSC-16 sound engine core**: its synthesis constants, Sound Block register interface (`+$000..=+$1FF`), memory data formats, and bit-exact integer DSP pipeline.
 
-- **Synthesis**: 16 voices (channels) at fixed **48 kHz** internal rate (32-sample control blocks = 1.5 kHz control rate). Each voice has 1 PCM oscillator (with optional FM phase modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 8 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
+- **Synthesis**: 16 voices (channels) at fixed **48 kHz** internal rate (32-sample control blocks = 1.5 kHz control rate). Each voice has 1 PCM oscillator (with optional 2-operator FM phase modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 8 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
 - **Outputs**: 3 signed 16-bit PCM channels per sample — **Left (`outL`)**, **Right (`outR`)**, and **Mono (`outM`)**.
 - **Reference Implementations**: Bit-exact Rust reference (`crates/tsc-synth`) and shared Aun core (`synth-aun/{tables,math,core}.aun`) targeting both RP2350B ARM32 and macOS AArch64.
 
@@ -90,12 +90,14 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | `+8..+9` | `BEND` | Signed pitch bend (`i16` LE, 1/256 semitone, latches on `+9`) |
 | `+10` | `LFO_AMP` | Signed LFO amplitude offset (`i8`, ×258) |
 | `+11` | `LFO_RATE` | Signed LFO rate offset (`i8`, 12 steps = 1 octave) |
-| `+12` | `LINK` | bit0=1: voice `n-1` modulates voice `n` (ignored on voice 0) |
+| `+12` | `LINK` | bit0=1: voice `n-1` modulates voice `n` (ignored on voice 0; read at key-on) |
 | `+13..+15` | Reserved | Always reads 0 |
 
 ### FM Linking & SFX Rules
 
-- **FM Linking**: When voice `n` has `LINK.bit0 = 1`, voice `n-1` becomes its phase modulator and is excluded from the output mix. Chains (`n-2 → n-1 → n`) are supported. Key-on on a carrier recursively keys on all chained modulators from lowest index up; key-off, pitch, and voice release remain independent per voice.
+- **FM Linking**: FM is 2-operator only. Key-on of voice `n` reads its `LINK`. If `LINK[n] = 1` and `LINK[n-1] = 0`, the note is an FM note: voice `n-1` is keyed on first and becomes the modulator of voice `n`. Otherwise voice `n` plays a plain note, so chains cannot form. Writing `LINK` affects only later key-ons. Key-off, pitch, and voice release remain independent per voice.
+- **Pairing lifetime**: The pairing lasts until the next key-on of voice `n`. It ends earlier when voice `n-1` starts an FM note of its own, or when SFX takes voice `n` or `n-1`; voice `n` then continues unmodulated. A modulator plays only within its pairing: when the pairing ends, voice `n-1` stops at once unless the same event keys it on again.
+- **Modulator restrictions**: While paired, voice `n-1` is excluded from the output mix. It reads its sample without interpolation (the `b` tap only) and skips the SVF. It ignores `FILTER_*`, `PAN`, `SEND`, the LFO `CUTOFF_DEPTH`, the `FILTER_OFS`, `PAN` and `SEND` voice registers, and slot destinations 3–6. Its volume (`LEVEL`, `VOLUME`, destination-1 slots, LFO amplitude) sets the FM depth. Pitch, portamento, EGs, the LFO and destinations 2, 7 and 8 work as on any voice.
 - **SFX**: Selects an inactive voice from `SFX_GROUP[group]`, or overwrites via per-group round-robin if `SFX_CTRL.bit7 = 1`. Initializes the chosen voice for raw one-shot playback: loop/ping-pong flags cleared, `FILTER_MODE = 0`, no EG, LFO off, `SEND = 0`, `LINK = 0`, `LEVEL = 0`, `PITCH = A4 (17664)`, `BEND = 0`. Sample 255 (noise) is ignored.
 
 ---
@@ -166,12 +168,12 @@ All synthesis uses two's-complement integer arithmetic with `int64` intermediate
 
 1. Apply queued register events in arrival order.
 2. Control-rate update for voices `0..15`: **Portamento → EG → LFO rate/amp → LFO → Slots → Increment / Filter coefficients / Gain targets**.
-3. For each sample `n = 0..31`: compute voices `0..15` (oscillator → SVF → ramped gain → accumulate buses), then 24 kHz FDN reverb (every 2 samples) and master mix.
+3. For each sample `n = 0..31`: compute voices `0..15` (oscillator → SVF → ramped gain → accumulate buses; a modulator skips the SVF and the buses), then 24 kHz FDN reverb (every 2 samples) and master mix.
 
 ### Key Formulas
 
 - **Increment**: `base = (RATE << 20) / 48000`; `d = clamp(p, 0, 32767) - 17664`; `q = floor_div(d, 3072)`; `r = d - q * 3072`; `e = (SEMI[r>>8] * FINE[r&255]) >> 30`; `inc = min((base * e) >> (28 - q), 0xFFFFFFFF)` (Q10.22).
-- **Phase & FM**: `m = (int64_t)pos + ((int64_t)fm_y << 29)`; `j0 = m >> 32`; `t = (uint32_t)m >> 17`. 4-point Catmull-Rom interpolation on `j0-1..j0+2`. One-shot with `fm == 0` clamps `j < S` to `S` and `j >= LE` to `0`.
+- **Phase & FM**: `m = (int64_t)pos + ((int64_t)fm_y << 29)`; `j0 = m >> 32`; `t = (uint32_t)m >> 17`. 4-point Catmull-Rom interpolation on `j0-1..j0+2` (a modulator uses `b = S[j0]` alone). One-shot with `fm == 0` clamps `j < S` to `S` and `j >= LE` to `0`.
 - **TPT SVF**: Q28 coefficients `g` (from `GT[545]`), `k` (from `KT[128]`), `D = (1<<28) + ((g*(g+k))>>28)`, `a1 = (1<<56)/D`, `a2 = (g*a1)>>28`, `a3 = (g*a2)>>28`. States `ic1`, `ic2` clamped to `[-2^30, 2^30 - 1]`.
 - **EG**: `v = level * 256`. Key-on holds `INITIAL` on block 0 and advances `n` on subsequent blocks. Key-off enters `RELEASE` from current `v` without advancing the prior stage. Key-scale: `c' = clamp(c - (KS * (note - 60)) / 6, 1, 127)`. Voices with destination-1 slots release when all such EGs finish `RELEASE`; voices without destination-1 slots release at sample end for one-shot samples, or on key-off for looped samples and noise.
 - **LFO**: 6 waveforms (0 Sine, 1 Tri, 2 SawUp, 3 SawDn, 4 Square, 5 S&H using voice xorshift). Skipped entirely when `PITCH_DEPTH | AMP_DEPTH | CUTOFF_DEPTH == 0`. When any EG targets `slot[8]` (LFO Amplitude): `A = clamp(reg_lfo_amp*258 + slot[8], 0, 32767)`, `o = (w * A) >> 15`; otherwise `A = 32767`, `o = w` (no multiply). `lfo_pitch = (o * PITCH_DEPTH * 32) >> 15`; `lfo_att = ((A - o) * AMP_DEPTH * 16) >> 16`; `lfo_cutoff = (o * CUTOFF_DEPTH * 192) >> 15` added to `slot[3]`.

@@ -1609,6 +1609,9 @@ fn draw_patch_view(
         },
     );
 
+    // A modulator has no filter, pan or send (chip spec, FM Linking): gray those out and keep
+    // its slots off the ignored destinations (3 Cutoff, 4 Reso, 5 Pan, 6 Send).
+    let is_mod_op = ui_state.editing_modulator;
     let (op_builtin, op_use_noise, op_params, op_sample) = if ui_state.editing_modulator {
         let m = patch.fm_mod.as_mut().unwrap();
         (
@@ -1625,6 +1628,14 @@ fn draw_patch_view(
             &mut patch.sample,
         )
     };
+    if is_mod_op {
+        for d in op_params.slot_dest.iter_mut() {
+            if (3..=6).contains(d) {
+                *d = 0;
+                *need_repack = true;
+            }
+        }
+    }
     let active_builtin = op_builtin.or(if *op_use_noise {
         Some(tsc_synth::NOISE_SAMPLE)
     } else {
@@ -1909,26 +1920,28 @@ fn draw_patch_view(
                             op_params.level = lvl as u8;
                             *need_repack = true;
                         }
-                        let mut pan = op_params.pan as i32;
-                        if rotary_knob(ui, "PAN", &mut pan, -64, 63, 0, 30.0, true, |v| {
-                            if v == 0 {
-                                "C".to_string()
-                            } else if v < 0 {
-                                format!("L{}", -v)
-                            } else {
-                                format!("R{v}")
+                        ui.add_enabled_ui(!is_mod_op, |ui| {
+                            let mut pan = op_params.pan as i32;
+                            if rotary_knob(ui, "PAN", &mut pan, -64, 63, 0, 30.0, true, |v| {
+                                if v == 0 {
+                                    "C".to_string()
+                                } else if v < 0 {
+                                    format!("L{}", -v)
+                                } else {
+                                    format!("R{v}")
+                                }
+                            }) {
+                                op_params.pan = pan as i8;
+                                *need_repack = true;
                             }
-                        }) {
-                            op_params.pan = pan as i8;
-                            *need_repack = true;
-                        }
-                        let mut send = op_params.send as i32;
-                        if rotary_knob(ui, "SEND", &mut send, 0, 127, 32, 30.0, false, |v| {
-                            v.to_string()
-                        }) {
-                            op_params.send = send as u8;
-                            *need_repack = true;
-                        }
+                            let mut send = op_params.send as i32;
+                            if rotary_knob(ui, "SEND", &mut send, 0, 127, 32, 30.0, false, |v| {
+                                v.to_string()
+                            }) {
+                                op_params.send = send as u8;
+                                *need_repack = true;
+                            }
+                        });
 
                         ui.separator();
 
@@ -2165,7 +2178,7 @@ fn draw_patch_view(
                         Vec2::new(w_flt, top_sub_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
-                            module_frame().show(ui, |ui| {
+                            ui.add_enabled_ui(!is_mod_op, |ui| module_frame().show(ui, |ui| {
                                 ui.set_min_size(Vec2::new(w_flt - 20.0, top_sub_h - 20.0));
                                 ui.horizontal(|ui| {
                                     section_title(ui, "FILTER");
@@ -2245,7 +2258,7 @@ fn draw_patch_view(
                                         *need_repack = true;
                                     }
                                 });
-                            });
+                            }));
                         },
                     );
 
@@ -2344,21 +2357,23 @@ fn draw_patch_view(
                                         op_params.lfo_amp_depth = ad as u8;
                                         *need_repack = true;
                                     }
-                                    let mut cd = op_params.lfo_cutoff_depth as i32;
-                                    if rotary_knob(
-                                        ui,
-                                        "CUTOFF",
-                                        &mut cd,
-                                        0,
-                                        127,
-                                        0,
-                                        34.0,
-                                        false,
-                                        |v| v.to_string(),
-                                    ) {
-                                        op_params.lfo_cutoff_depth = cd as u8;
-                                        *need_repack = true;
-                                    }
+                                    ui.add_enabled_ui(!is_mod_op, |ui| {
+                                        let mut cd = op_params.lfo_cutoff_depth as i32;
+                                        if rotary_knob(
+                                            ui,
+                                            "CUTOFF",
+                                            &mut cd,
+                                            0,
+                                            127,
+                                            0,
+                                            34.0,
+                                            false,
+                                            |v| v.to_string(),
+                                        ) {
+                                            op_params.lfo_cutoff_depth = cd as u8;
+                                            *need_repack = true;
+                                        }
+                                    });
                                 });
                             });
                         },
@@ -2582,6 +2597,9 @@ fn draw_patch_view(
                                                     .truncate()
                                                     .show_ui(ui, |ui| {
                                                         for (di, d) in dests.iter().enumerate() {
+                                                            if is_mod_op && (3..=6).contains(&di) {
+                                                                continue;
+                                                            }
                                                             if ui
                                                                 .selectable_value(&mut dst, di, *d)
                                                                 .changed()

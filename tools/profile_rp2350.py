@@ -89,8 +89,8 @@ class Image:
             self.write(reg + 3, pitch)
             self.write(reg + 4, 100)
             self.write(reg + 7, 127)
-            self.write(reg + 12, int(i > 0 and (link == 2 or (link == 1 and i % 2))))
-            if not link or (link == 1 and i % 2) or i == voices - 1:
+            self.write(reg + 12, int(link == 1 and i % 2))
+            if not link or i % 2:
                 self.write(reg, 128)
         for _ in range(3):
             if not self.msx:
@@ -123,9 +123,9 @@ def scenarios():
         ('O2', dict(length=16)), ('O3', dict(width=1)), ('O4', dict(length=3)),
         ('O5', dict(length=3, mode=3)), ('O10', dict(length=1, pitch=127)),
         ('O13', dict(noise=True, pitch=127)), ('O14', dict(link=1)),
-        ('O15', dict(link=2)), ('F1', dict(filt=1)), ('F2', dict(filt=2)),
+        ('F1', dict(filt=1)), ('F2', dict(filt=2)),
         ('F3', dict(filt=3)), ('Notch', dict(filt=4)), ('M2', dict(send=127)),
-        ('M4', {}), ('X1', dict(filt=3, heavy=True, send=127, link=2, length=2, width=1, mode=3)),
+        ('M4', {}), ('X1', dict(filt=3, heavy=True, send=127, link=1, length=2, width=1, mode=3)),
         ('P1', dict(filt=3, heavy=True, send=127)), ('P2', dict(filt=3, heavy=True, send=127)),
         ('P3', {}), ('P4', {}), ('P5', {}), ('P6', {}),
     ]:

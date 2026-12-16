@@ -355,32 +355,53 @@ impl SoundChip {
         }
     }
 
+    fn key_on_voice(&mut self, v: usize) {
+        let patch = self.decode_patch(self.voices[v].reg_patch);
+        let sample = self.decode_sample(patch.sample);
+        self.voices[v].trigger_key_on(patch, sample);
+    }
+
+    /// Ends the FM pairing whose carrier is voice `c`. The modulator stops
+    /// unless `keep_mod` is set because it is being keyed on.
+    fn end_fm_pair(&mut self, c: usize, keep_mod: bool) {
+        if c > 0 && self.voices[c].fm_car {
+            self.voices[c].fm_car = false;
+            self.voices[c - 1].fm_mod = false;
+            if !keep_mod {
+                self.voices[c - 1].stop();
+            }
+        }
+    }
+
+    /// Key-on of voice `v`. FM is 2-operator only: the note is an FM note when
+    /// LINK of `v` is set and LINK of `v-1` is not; voice `v-1` is then keyed
+    /// on first and serves as its modulator until the pairing ends.
+    fn fm_key_on(&mut self, v: usize) {
+        let fm = v > 0 && self.voices[v].link_enabled() && !self.voices[v - 1].link_enabled();
+        if fm {
+            // Voice v-1 starts a plain note, ending its own pairing.
+            self.end_fm_pair(v - 1, false);
+            self.end_fm_pair(v, true);
+            self.key_on_voice(v - 1);
+            // Voice v stops modulating v+1 (no chains).
+            if v + 1 < NUM_VOICES {
+                self.end_fm_pair(v + 1, true);
+            }
+            self.voices[v].fm_car = true;
+            self.voices[v - 1].fm_mod = true;
+        } else {
+            self.end_fm_pair(v, false);
+        }
+        self.key_on_voice(v);
+    }
+
     fn apply_voice_event(&mut self, voice_idx: usize, field: u16, value: u8) {
         self.update_voice_mirror(voice_idx, field, value);
         match field {
             reg::voice::KEY => {
                 self.voices[voice_idx].reg_key = value;
                 if (value & 0x80) != 0 {
-                    // Key-on carrier and all chained modulators (n-1, n-2, ...)
-                    let mut chain = [0usize; NUM_VOICES];
-                    let mut len = 0usize;
-                    let mut cur = voice_idx;
-                    loop {
-                        chain[len] = cur;
-                        len += 1;
-                        if cur > 0 && self.voices[cur].link_enabled() {
-                            cur -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    // Key-on from lowest modulator up to carrier
-                    for k in (0..len).rev() {
-                        let vi = chain[k];
-                        let patch = self.decode_patch(self.voices[vi].reg_patch);
-                        let sample = self.decode_sample(patch.sample);
-                        self.voices[vi].trigger_key_on(patch, sample);
-                    }
+                    self.fm_key_on(voice_idx);
                 } else {
                     self.voices[voice_idx].trigger_key_off();
                 }
@@ -471,6 +492,11 @@ impl SoundChip {
             let raw_pan = (self.sfx_volpan & 0x0F) as i8;
             // Sign-extend 4-bit signed (-8..+7), with -8 treated as -7.
             let pan = if raw_pan >= 8 { raw_pan - 16 } else { raw_pan }.max(-7);
+            // SFX ends any FM pairing that uses voice vi.
+            self.end_fm_pair(vi, false);
+            if vi + 1 < NUM_VOICES {
+                self.end_fm_pair(vi + 1, true);
+            }
             self.voices[vi].trigger_sfx(sample_num, sample, vol, pan);
             let a4_le = (69u16 * 256).to_le_bytes();
             let m = &mut self.voice_reg_mirror[vi];
@@ -514,12 +540,12 @@ impl SoundChip {
             v.update_control_rate();
         }
 
-        // Determine which voices are modulators (excluded from output mix).
+        // Modulators of active FM pairings are excluded from the output mix.
         let mut is_modulator = [false; NUM_VOICES];
-        for i in 1..NUM_VOICES {
-            if self.voices[i].link_enabled() {
-                is_modulator[i - 1] = true;
-            }
+        let mut is_fm = [false; NUM_VOICES];
+        for i in 0..NUM_VOICES {
+            is_modulator[i] = self.voices[i].fm_mod;
+            is_fm[i] = self.voices[i].fm_car;
         }
 
         // Master gain (Q16)
@@ -540,7 +566,7 @@ impl SoundChip {
             let mut prev_y = 0i16;
 
             for (i, &is_mod) in is_modulator.iter().enumerate() {
-                let fm_in = if self.voices[i].link_enabled() {
+                let fm_in = if is_fm[i] {
                     prev_y
                 } else {
                     0

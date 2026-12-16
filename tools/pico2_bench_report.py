@@ -1,6 +1,6 @@
 """Decode the pico2_bench SWD result block (tools/swd_bench.sh ... 512 0x2007E000)."""
 import sys
-NAMES = ('idle O1/1 O1/4 O1/8 O1/12 O1/16 O2 O3 O4 O5 O10 O13 O14 O15 F1 F2 F3 Notch '
+NAMES = ('idle O1/1 O1/4 O1/8 O1/12 O1/16 O2 O3 O4 O5 O10 O13 O14 F1 F2 F3 Notch '
          'M2 M4 X1 P1 P2 P3 P4 P5 P6').split()
 w = []
 for line in open(sys.argv[1]):
