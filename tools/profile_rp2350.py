@@ -175,7 +175,7 @@ def prime_loop(image):
 
 def check_reverb_tail():
     # The single-block cases finish before feedback has traversed the FDN.
-    # Reference PCM from Aun 1213225, including all three 32-sample channels.
+    # Reference PCM from the Rust reference (tsc-synth), including all three 32-sample channels.
     image = Image('fc')
     image.setup(4, send=127)
     for reg, value in [(65, 127), (66, 112), (67, 54), (68, 1)]:
@@ -188,7 +188,7 @@ def check_reverb_tail():
         image.call('seq_step')
         image.render()
         digest.update(image.cpu.mem_read(OUT, 3 * 32 * 2))
-    expected = 'e1deaa2d6aa778810fbedc76531e0a837141386d2caff6280f5c514ee648d3a0'
+    expected = 'c78182179788f1b7dbc2b36aeb8acb6cd93118e3ef83aec91fb5e4e148d96220'
     assert digest.hexdigest() == expected, f'FC reverb PCM changed: {digest.hexdigest()}'
 
 
