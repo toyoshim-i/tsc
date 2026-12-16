@@ -262,7 +262,6 @@ fn event() -> bool {
 #[space(SramCode, recursive)]
 #[inline(never)]
 pub fn seq_step() {
-    core::ev_flush();
     let cmd: u8 = core::SEQ_CMD;
     if cmd != 255u8 { core::SEQ_CMD = 255u8; command(cmd); }
     if STATUS != 2u8 || rp2350_bank::BLOCKED { return; }

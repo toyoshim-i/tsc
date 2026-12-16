@@ -101,19 +101,18 @@ The **real worst case** adds the following, because they are independent and add
 | C13 | Gains: send gain path (`EXPG` + `mul_shr16`) | `send > 0` | as M2 |
 | C14 | Voice release check, early return | vol EG all idle | — (faster) |
 
-### 5. Events (`apply_event`, block start, and `chip_write_reg` queue)
+### 5. Events (`apply_event` in `chip_write_reg`)
 
-All register writes are queued in `chip_write_reg` (or `chip_write_data`) and applied in arrival order at the start of the next block.
+`chip_write_reg` (or `chip_write_data`) applies each register write at once, in arrival order. Nothing renders between writes, so this matches applying them at the start of the next block; status and voice-active reads return the snapshot taken before the first write. The cost is paid by the caller between renders.
 
 | ID | Path | Trigger | Cost driver |
 | --- | --- | --- | --- |
 | E1 | Plain register write (voice field, master, reverb) | any write | per-event dispatch |
-| E2 | Key-on: 65-byte patch copy + `load_sample_to_voice` (`div_q20_u32`) + 8-slot mask scan | `KEY` bit 7 | per key-on |
+| E2 | Key-on: `load_sample_to_voice` (`div_q20_u32`, loop table of up to 67 samples for loops of 64 or less); with a stale snapshot also the 65-byte patch copy and 8-slot mask scan | `KEY` bit 7 | per key-on |
 | E3 | Key-on of an FM carrier: `trigger_key_on_single` for the modulator, then the carrier | `KEY` on a carrier | two key-ons |
 | E4 | Key-off | `KEY` bit 7 = 0 | small |
 | E5 | `trigger_sfx`: group scan + round robin + `load_sample_to_voice` | write to `$034` | per SFX |
 | E6 | DATA port byte (`write_data_port_byte`) | `$054` | per byte; PCM uploads are up to 256 KB |
-| E7 | Queue full: `ev_flush` applies up to 1024 events in the caller | > 1024 writes between two blocks | caller lock hold / stall time |
 | E8 | Worst realistic event load per render window | P1–P6 below | Σ of the above |
 
 **Event load policy (realistic playing only).** Rendering paths must fit in their worst case, but events are bounded by what real playing produces, not by the 1024-event queue size. Repeated key-ons of one voice inside one block, or 1024 events in every block, do not happen in practice. The E rows measured with 1024 events per block serve as per-event cost references.
@@ -315,7 +314,7 @@ python3 tools/profile_rp2350.py fc pico msx
 
 The 150 MHz clock supplies **100,000 cycles per 32 samples**. The table
 counts Thumb instructions executed in Unicorn for a single block per
-scenario with Aun `354ae9d`. The profiler marks blocks requiring more
+scenario with Aun `a2ea180`. The profiler marks blocks requiring more
 than one instruction per cycle with `IPC>1`. Cortex-M33 supports limited
 dual issue for some 16-bit pairs. Branches, memory latency, contention,
 DMA stalls and division can reduce throughput. Counts on either side of
@@ -329,8 +328,8 @@ complete. USB polling, Core 1, the inter-core queue and the outer loop
 are excluded. The XIP columns in the tool count instruction executions
 and data reads separately. The harness also checks that releasing
 alternating voices clears the corresponding held flags. The FC test
-compares 512 blocks of three-channel PCM against a reference digest from
-Aun `1213225`. Four voices release after 64 blocks so the comparison
+compares 512 blocks of three-channel PCM against a digest of the Rust
+reference (`tsc-synth`). Four voices release after 64 blocks so the comparison
 includes the reverb tail.
 
 ### B.2 Instructions per block
@@ -344,35 +343,35 @@ isolated control paths and sustained floods still need coverage.
 
 | Case | FC | Pico 2 | MSX |
 | --- | ---: | ---: | ---: |
-| idle | 42,589 | 42,576 | 39,944 |
-| O1/1 | 45,203 | 45,190 | 42,548 |
-| O1/4 | 53,054 | 53,041 | 50,369 |
-| O1/8 | 63,502 | 63,489 | 60,777 |
-| O1/12 | 73,957 | 73,944 | 71,192 |
-| O1/16 | 84,433 | 84,420 | 81,628 |
-| O2 | 98,854 | 98,841 | 96,049 |
-| O3 | 91,546 | 91,533 | 88,741 |
-| O4 | 94,634 | 94,621 | 91,829 |
-| O5 | 95,882 | 95,869 | 93,077 |
-| O10 | 94,154 | 94,141 | 91,349 |
-| O13 | 83,532 | 83,519 | 80,727 |
-| O14 | 95,802 | 95,789 | 92,997 |
-| F1 | 99,749 | 99,736 | 96,944 |
-| F2 | 99,777 | 99,764 | 96,972 |
-| F3 | 104,035 | 104,022 | 101,230 |
-| Notch | 103,536 | 103,523 | 100,731 |
-| M2 | 86,382 | 86,369 | 83,577 |
-| M4 | 79,738 | 79,725 | 75,701 |
-| X1 | 132,782 | 132,769 | 129,977 |
-| P1 | 164,686 | 164,673 | 144,249 |
-| P2 | 160,933 | 160,920 | 139,136 |
-| P3 | 135,415 | 135,402 | 114,978 |
-| P4 | 88,954 | 88,941 | 80,837 |
-| P5 | 102,072 | 102,059 | 96,739 |
-| P6 | 88,346 | 88,333 | 83,885 |
-| SMF-wait | 84,538 | 84,525 | — |
-| SMF-8 | 120,933 | 120,920 | — |
-| SMF-return | 86,153 | 86,140 | — |
+| idle | 30,439 | 30,426 | 30,452 |
+| O1/1 | 33,089 | 33,076 | 33,097 |
+| O1/4 | 41,039 | 41,026 | 41,032 |
+| O1/8 | 51,619 | 51,606 | 51,592 |
+| O1/12 | 62,206 | 62,193 | 62,159 |
+| O1/16 | 72,814 | 72,801 | 72,747 |
+| O2 | 81,603 | 81,590 | 81,536 |
+| O3 | 79,879 | 79,866 | 79,812 |
+| O4 | 81,623 | 81,610 | 81,556 |
+| O5 | 81,607 | 81,594 | 81,540 |
+| O10 | 81,671 | 81,658 | 81,604 |
+| O13 | 71,769 | 71,756 | 71,702 |
+| O14 | 81,327 | 81,314 | 81,252 |
+| F1 | 94,194 | 94,181 | 94,127 |
+| F2 | 93,694 | 93,681 | 93,627 |
+| F3 | 97,408 | 97,395 | 97,341 |
+| Notch | 96,925 | 96,912 | 96,858 |
+| M2 | 74,747 | 74,734 | 74,680 |
+| M4 | 89,541 | 89,528 | 89,395 |
+| X1 | 104,342 | 104,329 | 104,267 |
+| P1 | 159,649 | 159,636 | 158,543 |
+| P2 | 153,095 | 153,082 | 151,909 |
+| P3 | 123,895 | 123,882 | 122,789 |
+| P4 | 93,762 | 93,749 | 93,376 |
+| P5 | 108,871 | 108,858 | 108,645 |
+| P6 | 76,297 | 76,284 | 75,265 |
+| SMF-wait | 72,926 | 72,913 | — |
+| SMF-8 | 110,023 | 110,010 | — |
+| SMF-return | 74,552 | 74,539 | — |
 
 P1 starts a heavy HP chord with cold patch snapshots. P2 releases and
 rekeys that chord using the cached snapshots. P3
@@ -394,15 +393,61 @@ The model completes each prefetch before the next block. The jump takes
 1,902 instructions in the sequencer versus 287 for waiting, with no new
 DMA request on the jump.
 
-### B.3 Findings
+### B.3 Pico 2 hardware cycles
 
-- FC steady O1 takes 200 instructions for input, 63,388 for synthesis
-  and 20,845 for ΣΔ. The filters and long FM chain require an average
-  IPC above one even with no note events.
-- The FC and Pico 2 cases run without observed XIP instruction fetches.
-  MSX still accesses Flash. The ARM backend lowers the key-on rate
-  division to two UDIVs, the signed 16-bit saturating cast to SSAT and
-  the FDN feedback multiply-add to SMMLA.
-- Check bursts and steady state separately on hardware. Measure the Core 0
-  interval up to the PWM wait, late DMA restarts, USB traffic and concurrent
-  Flash transfers. No hardware timing or underrun result is implied here.
+[`pico2_bench`](../synth-aun/pico2_bench.aun) runs the same scenarios on a
+Pico 2 at 150 MHz and records DWT cycle counts per stage. The table lists
+the maximum of eight blocks with Core 1 running USB, against the budget of
+100,000 cycles per block. Run `tools/swd_bench.sh
+target/aun-pico2-bench/pico2_bench.elf 512 0x2007E000` and decode the
+dump with `tools/pico2_bench_report.py`.
+
+| Case | Events | Render | ΣΔ | Total | Budget |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| idle | 69 | 18,142 | 20,330 | 38,541 | 38.5 % |
+| O1/1 | 73 | 21,470 | 20,298 | 41,841 | 41.8 % |
+| O1/4 | 70 | 31,406 | 20,304 | 51,780 | 51.8 % |
+| O1/8 | 69 | 44,691 | 20,300 | 65,060 | 65.1 % |
+| O1/12 | 70 | 57,939 | 20,298 | 78,307 | 78.3 % |
+| O1/16 | 70 | 71,189 | 20,295 | 91,554 | 91.6 % |
+| O2 | 70 | 81,643 | 20,295 | 102,008 | 102.0 % |
+| O3 | 70 | 80,215 | 20,296 | 100,581 | 100.6 % |
+| O4 | 70 | 81,635 | 20,295 | 102,000 | 102.0 % |
+| O5 | 70 | 81,607 | 20,295 | 101,972 | 102.0 % |
+| O10 | 70 | 81,966 | 20,295 | 102,331 | 102.3 % |
+| O13 | 70 | 72,168 | 20,295 | 92,533 | 92.5 % |
+| O14 | 70 | 83,543 | 20,295 | 103,908 | 103.9 % |
+| F1 | 70 | 98,683 | 20,295 | 119,048 | 119.0 % |
+| F2 | 70 | 96,839 | 20,295 | 117,204 | 117.2 % |
+| F3 | 70 | 101,243 | 20,295 | 121,608 | 121.6 % |
+| Notch | 70 | 101,459 | 20,295 | 121,824 | 121.8 % |
+| M2 | 70 | 73,985 | 20,295 | 94,350 | 94.3 % |
+| M4 | 2,417 | 89,962 | 20,295 | 112,674 | 112.7 % |
+| X1 | 70 | 110,215 | 20,295 | 130,580 | 130.6 % |
+| P1 | 45,035 | 142,457 | 20,295 | 207,787 | 207.8 % |
+| P2 | 37,149 | 142,696 | 20,295 | 200,140 | 200.1 % |
+| P3 | 35,111 | 108,419 | 20,295 | 163,825 | 163.8 % |
+| P4 | 9,230 | 89,972 | 20,295 | 119,497 | 119.5 % |
+| P5 | 9,776 | 108,481 | 20,296 | 138,553 | 138.6 % |
+| P6 | 6,637 | 71,017 | 20,295 | 97,949 | 97.9 % |
+
+Register writes apply inside `chip_write_reg`, so the Events column holds
+the whole cost of the P-case writes and key-ons.
+
+### B.4 Findings
+
+- FC steady O1/16 takes 12 instructions for input, 56,267 for synthesis
+  and 16,535 for ΣΔ. The filters, X1 and the chord cases require an
+  average IPC above one.
+- Every block runs about 170 instructions from XIP on FC and Pico 2, and
+  MSX runs its event handling from Flash (28,757 XIP instructions in
+  P1). The `#[space(SramCode, recursive)]` audio loop is inlined into
+  `main`, which drops the SRAM placement of code reached only through it
+  ([aun#654](https://github.com/toyoshim-i/aun/issues/654)).
+- The ARM backend lowers the key-on rate division to two UDIVs, the
+  signed 16-bit saturating cast to SSAT and the FDN feedback multiply-add
+  to SMMLA. The Catmull-Rom taps do not use the dual 16-bit SMUAD/SMLAD
+  ([aun#658](https://github.com/toyoshim-i/aun/issues/658)).
+- B.3 covers Pico 2 only. On the FC and MSX boards, still measure the
+  Core 0 interval up to the PWM wait, late DMA restarts, bus and USB
+  traffic and concurrent Flash transfers.

@@ -10,16 +10,12 @@ def main():
     def write(reg, value):
         call(fc, "chip_write_reg", reg, value)
 
-    def flush():
-        fc.call("ev_flush")
-
     def data(offset, payload):
         for i in range(3):
             write(80 + i, (offset >> (8 * i)) & 255)
         write(83, 2)
         for byte in payload:
             write(84, byte)
-        flush()
 
     # Use distinguishable noise patches to find the table and snapshots
     # without depending on compiler-specific SRAM addresses.
@@ -44,7 +40,6 @@ def main():
         reads.clear()
         write(257 + 16 * v, p)
         write(256 + 16 * v, 128)
-        flush()
         assert sum(reads) == (65 if copy else 0), (v, p, sum(reads))
 
     key(0, 0, True)

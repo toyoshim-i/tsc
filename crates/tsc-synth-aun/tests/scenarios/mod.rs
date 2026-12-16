@@ -49,6 +49,7 @@ macro_rules! parity_tests {
             oscillator_paths_fuzz,
             control_paths_fuzz,
             data_burst_matches_register_writes,
+            voice_readback_around_sfx,
         );
     };
     (@each $chip:ty: $($name:ident,)*) => {
@@ -848,4 +849,31 @@ pub fn data_burst_matches_register_writes<C: AunChip>() {
         }
     }
     assert!(any_nonzero, "expected non-zero audio");
+}
+
+/// Voice register readback before and after each render while SFX and voice writes share a
+/// block: an SFX resets registers from the next render on, and later writes must still win.
+pub fn voice_readback_around_sfx<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    let mut rng = Rng(0x2468_ACE1);
+    dual.load_sine(0, 0);
+    let check = |dual: &mut Dual<C>, label: &str| {
+        for o in 0x100u16..0x140 {
+            assert_eq!(dual.aun.read_reg(o), dual.rust.read_reg(o), "{label}: reg {o:#x}");
+        }
+    };
+    for block in 0..300 {
+        for _ in 0..rng.below(12) {
+            match rng.below(4) {
+                0 => dual.write_reg(reg::SFX_CTRL, rng.below(4) as u8 | (rng.below(2) as u8) << 7),
+                1 => dual.write_reg(reg::SFX_GROUP_BASE + rng.below(8) as u16, rng.next() as u8),
+                2 => dual.write_reg(reg::SFX_NUM, 0),
+                _ => dual.write_reg(0x100 + rng.below(4) as u16 * 16 + rng.below(13) as u16, rng.next() as u8),
+            }
+        }
+        check(&mut dual, &format!("block {block} before render"));
+        let (r, w) = (dual.rust.render_block(), dual.aun.render_block());
+        assert!(w.l == r.l && w.r == r.r && w.m == r.m, "block {block}: audio mismatch");
+        check(&mut dual, &format!("block {block} after render"));
+    }
 }

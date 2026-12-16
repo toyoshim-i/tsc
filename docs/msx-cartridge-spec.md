@@ -233,8 +233,8 @@ The MSX firmware reuses **all** audio/hardware modules from the Famicom build (`
 third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
 ```
 Measured UF2 output (`target/aun-rp2350b-msx/rp2350b_msx.uf2`):
-- **Zero-wait SRAM runtime code (`SramCode`)**: **30,612 B (29.9 KiB)**
-- **SRAM data (`SramData`)**: **418,992 B (409.2 KiB)** (~60.9 KiB free in main 512 KiB SRAM incl. 12 KiB LUT copy)
-- **XIP Flash image**: **48,929 B (47.8 KiB)**
+- **Zero-wait SRAM runtime code (`SramCode`)**: **30,848 B (30.1 KiB)**
+- **SRAM data (`SramData`)**: **435,260 B (425.1 KiB)** (~56.8 KiB free in main 512 KiB SRAM; includes the 12 KiB LUT copy)
+- **XIP Flash image**: **60,329 B (58.9 KiB)**
 - **Proven max hardware stack**: **188 B**
 - **Pending upstream dual-core boot support**: [toyoshim-i/aun#271](https://github.com/toyoshim-i/aun/issues/271) (`IrInst::AddrFn` & `sev`/`wfe`).

@@ -68,11 +68,14 @@ static mut DATA_TGT: u8 = 0u8;
 
 static mut V_MIRROR: [u8; 256];
 
-const EV_CAP: u16 = 1024u16;
-static mut EV_OFF: [u16; 1024];
-static mut EV_VAL: [u8; 1024];
-static mut EV_LEN: u16 = 0u16;
+// Set from the first register write after a render until the next render. Writes apply at
+// once, in arrival order, which is the same as applying them at the start of the next block:
+// nothing renders in between, and status reads use the snapshot taken before the first write.
 static mut EV_BLOCK_OPEN: bool = false;
+// Readback fields an SFX reset (bit = field) that show the reset from the next render, as if
+// the SFX were applied there; a later write to the field clears its bit.
+static mut V_SFX_MIRROR: [u16; 16];
+static mut SFX_MIRROR_ANY: bool = false;
 
 // ---------------------------------------------------------------------------
 // 16-Voice SoA State
@@ -118,8 +121,11 @@ static mut V_BASE_INC: [u32; 16];
 static mut V_WRAP_M: [i32; 16];
 static mut V_WRAP_BIAS: [i32; 16];
 static mut V_WRAP_RINV: [u32; 16];
-static mut OSC_W: [i16; 68];
+// Per-voice unrolled loop of period <= 64 (68 entries from v * 68), built at key-on.
+static mut OSC_W: [i16; 1088];
 static mut V_VOL_EG_MASK: [u8; 16];
+// The EGs (bit = EG) with a destination-1 slot in the voice's patch snapshot.
+static mut V_PBUF_VOL_MASK: [u8; 16];
 
 // SFX override
 static mut V_IS_SFX: [bool; 16];
@@ -368,8 +374,9 @@ pub fn chip_reset() {
     DATA_ADDR_0 = 0u8;
     DATA_ADDR_1 = 0u8;
     DATA_TGT = 0u8;
-    EV_LEN = 0u16;
     EV_BLOCK_OPEN = false;
+    for v in 0u8..16u8 { V_SFX_MIRROR[v] = 0u16; }
+    SFX_MIRROR_ANY = false;
 
     for g in 0u8..4u8 {
         SFX_GROUP[g] = 0u16;
@@ -471,45 +478,20 @@ fn reverb_reset() {
     REV_RR2 = 0i32;
 }
 
-fn update_voice_mirror(v: u8 in 0..=15, field: u8, value: u8) {
-    if field > 12u8 {
-        return;
-    }
-    let m: u8 = match field {
-        1u8 => value as| u8 in 0..=63,
-        4u8 => value as| u8 in 0..=127,
-        7u8 => value as| u8 in 0..=127,
-        5u8 => ((value as i8) as| i8 in -64..=63) as u8,
-        6u8 => ((value as i8) as| i8 in -64..=63) as u8,
-        12u8 => if v == 0u8 { 0u8 } else { value & 1u8 },
-        _ => value,
-    };
-    let idx: u16 = ((v as u16) << 4u16) +% (field as u16);
-    V_MIRROR[idx] = m;
-}
-
-#[inline(always)]
-fn ev_push(offset: u16, value: u8) {
-    if EV_LEN >= EV_CAP {
-        ev_flush();
-    }
-    EV_OFF[EV_LEN] = offset;
-    EV_VAL[EV_LEN] = value;
-    EV_LEN = EV_LEN +% 1u16;
-}
-
 pub fn chip_write_reg(offset: u16, value: u8) {
-    if offset >= 0x100u16 && offset <= 0x1FFu16 {
-        let rel: u16 = offset -% 0x100u16;
-        let v: u8 = (rel >> 4u16) as u8;
-        let f: u8 = (rel & 0x0Fu16) as u8;
-        update_voice_mirror(v, f, value);
+    ev_begin_block();
+    // Voice registers, the common case, skip apply_event's dispatch.
+    let rel: u16 = offset -% 0x100u16;
+    if rel < 0x100u16 {
+        SND_STATUS = SND_STATUS & 0x7Fu8;
+        apply_voice_event((rel >> 4u16) as| u8 in 0..=15, (rel & 0x0Fu16) as u8, value);
+    } else {
+        apply_event(offset, value);
     }
-    ev_push(offset, value);
 }
 
-// The per-block snapshot taken before the first event of a block is applied: at the render, or
-// earlier when a full queue is flushed, so that events applied then are not reset by the render.
+// The per-block snapshot taken before the first event of a block is applied: at the first
+// register write after a render, or at the render when there was none.
 fn ev_begin_block() {
     if !EV_BLOCK_OPEN {
         PREV_SND_STATUS = SND_STATUS;
@@ -524,30 +506,21 @@ fn ev_begin_block() {
     }
 }
 
-// Flush pending writes when the queue fills (e.g., during 256KB DATA port uploads).
-pub fn ev_flush() {
-    ev_begin_block();
-    let mut i: u16 = 0u16;
-    while i < EV_LEN {
-        apply_event(EV_OFF[i], EV_VAL[i]);
-        i = i +% 1u16;
-    }
-    EV_LEN = 0u16;
-}
-
 // Burst DATA port write, for a host that calls in through one function call per register
 // write: exactly chip_write_reg(DATA_ADDR 0..2), chip_write_reg(DATA_TGT, tgt), then
-// chip_write_reg(DATA, data[i]) for i in 0..len, in that order (the queue, its flush when full,
-// and the result are the same). len is at most 256; only data[0..len] is read.
+// chip_write_reg(DATA, data[i]) for i in 0..len, in that order. len is at most 256; only
+// data[0..len] is read.
 pub fn chip_write_data(tgt: u8, addr: u32, data: &[u8; 256], len: u16) {
-    ev_push(0x050u16, addr as u8);
-    ev_push(0x051u16, (addr >> 8u32) as u8);
-    ev_push(0x052u16, (addr >> 16u32) as u8);
-    ev_push(0x053u16, tgt);
+    ev_begin_block();
+    apply_event(0x050u16, addr as u8);
+    apply_event(0x051u16, (addr >> 8u32) as u8);
+    apply_event(0x052u16, (addr >> 16u32) as u8);
+    apply_event(0x053u16, tgt);
     let n: u16 = if len < 256u16 { len } else { 256u16 };
     let mut i: u16 = 0u16;
     while i < n {
-        ev_push(0x054u16, data[i as u8]);
+        SND_STATUS = SND_STATUS & 0x7Fu8;
+        write_data_port_byte(data[i as u8]);
         i = i +% 1u16;
     }
 }
@@ -706,6 +679,9 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
         V_WRAP_BIAS[v] = 0i32;
         V_WRAP_RINV[v] = 0u32;
     }
+    if is_loop && wm <= 64i32 {
+        osc_build_w(v & 15u8, ls, le -% ls, wm as u32, (flags & 2u8) != 0u8, is_16);
+    }
     true
 }
 
@@ -734,6 +710,15 @@ fn trigger_key_on_single(v: u8 in 0..=15) {
             V_PBUF[dst32 +% k] = PATCH_TABLE[pidx +% k];
         }
         PATCH_VALID[patch] = PATCH_VALID[patch] | bit;
+        let mut mask: u8 = 0u8;
+        for si in 0u32..8u32 {
+            let b0: u8 = V_PBUF[dst32 +% 49u32 +% (si << 1u32)];
+            let eg_i: u8 = (b0 >> 6u8) & 3u8;
+            if eg_i < 3u8 && (b0 & 0x3Fu8) == 1u8 {
+                mask = mask | (1u8 << eg_i);
+            }
+        }
+        V_PBUF_VOL_MASK[v] = mask;
     }
     let dst: u16 = (v as u16) << 7u16;
 
@@ -756,16 +741,7 @@ fn trigger_key_on_single(v: u8 in 0..=15) {
         V_ACTIVE[v] = true;
     }
 
-    let mut mask: u8 = 0u8;
-    for si in 0u8..8u8 {
-        let b0: u8 = V_PBUF[dst +% 49u16 +% ((si as u16) << 1u16)];
-        let eg_i: u8 = (b0 >> 6u8) & 3u8;
-        let dest: u8 = b0 & 0x3Fu8;
-        if eg_i < 3u8 && dest == 1u8 {
-            mask = mask | (1u8 << eg_i);
-        }
-    }
-    V_VOL_EG_MASK[v] = mask;
+    V_VOL_EG_MASK[v] = V_PBUF_VOL_MASK[v];
 
     V_IC1[v] = 0i32;
     V_IC2[v] = 0i32;
@@ -838,13 +814,9 @@ fn trigger_sfx(snum: u8) {
         end_fm_pair((chosen +% 1u8) as| u8 in 0..=15, true);
     }
 
-    let bm: u16 = (chosen as u16) << 4u16;
-    V_MIRROR[bm +% 2u16] = 0u8;
-    V_MIRROR[bm +% 3u16] = 69u8;
-    V_MIRROR[bm +% 7u16] = 0u8;
-    V_MIRROR[bm +% 8u16] = 0u8;
-    V_MIRROR[bm +% 9u16] = 0u8;
-    V_MIRROR[bm +% 12u16] = 0u8;
+    // PITCH_LO, PITCH, SEND, BEND_LO, BEND and LINK.
+    V_SFX_MIRROR[chosen] = 0x138Cu16;
+    SFX_MIRROR_ANY = true;
 
     V_IS_NOISE[chosen] = false;
     V_VOL_EG_MASK[chosen] = 0u8;
@@ -872,6 +844,25 @@ fn trigger_sfx(snum: u8) {
     V_KEY_HELD[chosen] = true;
     V_PEND_ON[chosen] = true;
     V_PEND_OFF[chosen] = false;
+}
+
+#[cold]
+fn sfx_mirror_all() {
+    for v in 0u8..16u8 {
+        sfx_mirror(v, V_SFX_MIRROR[v]);
+    }
+    SFX_MIRROR_ANY = false;
+}
+
+fn sfx_mirror(v: u8 in 0..=15, m: u16) {
+    let bm: u16 = (v as u16) << 4u16;
+    if (m & 0x0004u16) != 0u16 { V_MIRROR[bm +% 2u16] = 0u8; }
+    if (m & 0x0008u16) != 0u16 { V_MIRROR[bm +% 3u16] = 69u8; }
+    if (m & 0x0080u16) != 0u16 { V_MIRROR[bm +% 7u16] = 0u8; }
+    if (m & 0x0100u16) != 0u16 { V_MIRROR[bm +% 8u16] = 0u8; }
+    if (m & 0x0200u16) != 0u16 { V_MIRROR[bm +% 9u16] = 0u8; }
+    if (m & 0x1000u16) != 0u16 { V_MIRROR[bm +% 12u16] = 0u8; }
+    V_SFX_MIRROR[v] = 0u16;
 }
 
 fn stop_voice(v: u8 in 0..=15) {
@@ -912,10 +903,15 @@ fn fm_key_on(v: u8 in 0..=15) {
     trigger_key_on_single(v);
 }
 
+// Applies a voice register write and updates its readback value (fields 13..15 read 0).
 fn apply_voice_event(v: u8 in 0..=15, field: u8, val: u8) {
-    update_voice_mirror(v, field, val);
+    let idx: u16 = ((v as u16) << 4u16) +% (field as u16);
+    if SFX_MIRROR_ANY {
+        V_SFX_MIRROR[v] = V_SFX_MIRROR[v] & (0xFFFFu16 ^ (1u16 << (field as u16)));
+    }
     match field {
         0u8 => {
+            V_MIRROR[idx] = val;
             V_KEY[v] = val;
             if (val & 0x80u8) != 0u8 {
                 fm_key_on(v);
@@ -924,27 +920,33 @@ fn apply_voice_event(v: u8 in 0..=15, field: u8, val: u8) {
             }
         },
         1u8 => {
-            let old: u8 = V_PATCH_IDX[v];
             let patch: u8 = val as| u8 in 0..=63;
+            V_MIRROR[idx] = patch;
+            let old: u8 = V_PATCH_IDX[v];
             if old != patch {
                 PATCH_VALID[old] = PATCH_VALID[old] & (0xFFFFu16 ^ (1u16 << (v as u16)));
                 V_PATCH_IDX[v] = patch;
             }
         },
-        2u8 => { V_PITCH_LO[v] = val; },
-        3u8 => { V_PITCH[v] = (V_PITCH_LO[v] as u16) | ((val as u16) << 8u16); },
-        4u8 => { V_VOLUME[v] = val as| u8 in 0..=127; },
-        5u8 => { V_PAN[v] = (val as i8) as| i8 in -64..=63; },
-        6u8 => { V_FILTER_OFS[v] = (val as i8) as| i8 in -64..=63; },
-        7u8 => { V_SEND[v] = val as| u8 in 0..=127; },
-        8u8 => { V_BEND_LO[v] = val; },
+        2u8 => { V_MIRROR[idx] = val; V_PITCH_LO[v] = val; },
+        3u8 => { V_MIRROR[idx] = val; V_PITCH[v] = (V_PITCH_LO[v] as u16) | ((val as u16) << 8u16); },
+        4u8 => { let x: u8 = val as| u8 in 0..=127; V_MIRROR[idx] = x; V_VOLUME[v] = x; },
+        5u8 => { let x: i8 = (val as i8) as| i8 in -64..=63; V_MIRROR[idx] = x as u8; V_PAN[v] = x; },
+        6u8 => { let x: i8 = (val as i8) as| i8 in -64..=63; V_MIRROR[idx] = x as u8; V_FILTER_OFS[v] = x; },
+        7u8 => { let x: u8 = val as| u8 in 0..=127; V_MIRROR[idx] = x; V_SEND[v] = x; },
+        8u8 => { V_MIRROR[idx] = val; V_BEND_LO[v] = val; },
         9u8 => {
+            V_MIRROR[idx] = val;
             let raw: u16 = (V_BEND_LO[v] as u16) | ((val as u16) << 8u16);
             V_BEND[v] = raw as i16;
         },
-        10u8 => { V_LFO_AMP[v] = val as i8; },
-        11u8 => { V_LFO_RATE[v] = val as i8; },
-        12u8 => { V_LINK[v] = if v == 0u8 { 0u8 } else { val & 1u8 }; },
+        10u8 => { V_MIRROR[idx] = val; V_LFO_AMP[v] = val as i8; },
+        11u8 => { V_MIRROR[idx] = val; V_LFO_RATE[v] = val as i8; },
+        12u8 => {
+            let x: u8 = if v == 0u8 { 0u8 } else { val & 1u8 };
+            V_MIRROR[idx] = x;
+            V_LINK[v] = x;
+        },
         _ => {},
     }
 }
@@ -1023,25 +1025,26 @@ fn ramp_step(i: u8, total: u32) -> i32 {
     if RAMP_NEG[i] { (0u32 -% dq) as i32 } else { dq as i32 }
 }
 
-fn eg_ks_time(c: u8, ks: u8, note: i32) -> u32 {
+// Stage time of rate c, key-scaled by kso = (KS * (note - 60)) / 6.
+fn eg_ks_time(c: u8, kso: i32) -> u32 {
     if c == 0u8 {
         return 0u32;
     }
     let cc: i32 = (c as| u8 in 0..=127) as i32;
-    let k: i32 = (ks as| u8 in 0..=3) as i32;
-    let adj: u8 = (cc -% ((k *% (note -% 60i32)) / 6i32)) as| u8 in 1..=127;
+    let adj: u8 = (cc -% kso) as| u8 in 1..=127;
     EGT[adj]
 }
 
 #[hot]
 fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
     let mut stage: u8 = stage_in;
-    let ks: u8 = V_PBUF[pbase +% 10u16];
+    let k: i32 = (V_PBUF[pbase +% 10u16] as| u8 in 0..=3) as i32;
+    let kso: i32 = (k *% (note -% 60i32)) / 6i32;
     loop {
         match stage {
             1u8 => {
                 // HOLD
-                let t: u32 = eg_ks_time(V_PBUF[pbase], ks, note);
+                let t: u32 = eg_ks_time(V_PBUF[pbase], kso);
                 if t == 0u32 { stage = 2u8; continue; }
                 EG_STAGE[ei] = 1u8;
                 EG_N[ei] = 0u32;
@@ -1050,7 +1053,7 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
             },
             2u8 => {
                 // ATTACK
-                let t: u32 = eg_ks_time(V_PBUF[pbase +% 1u16], ks, note);
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 1u16], kso);
                 let tgt: i32 = ((V_PBUF[pbase +% 6u16] as i8) as i32) << 8i32;
                 if t == 0u32 { EG_V[ei] = tgt; stage = 3u8; continue; }
                 EG_STAGE[ei] = 2u8;
@@ -1061,7 +1064,7 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
             },
             3u8 => {
                 // DECAY1
-                let t: u32 = eg_ks_time(V_PBUF[pbase +% 2u16], ks, note);
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 2u16], kso);
                 let tgt: i32 = ((V_PBUF[pbase +% 7u16] as i8) as i32) << 8i32;
                 if t == 0u32 { EG_V[ei] = tgt; stage = 4u8; continue; }
                 EG_STAGE[ei] = 3u8;
@@ -1072,7 +1075,7 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
             },
             4u8 => {
                 // DECAY2
-                let t: u32 = eg_ks_time(V_PBUF[pbase +% 3u16], ks, note);
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 3u16], kso);
                 let tgt: i32 = ((V_PBUF[pbase +% 8u16] as i8) as i32) << 8i32;
                 if t == 0u32 {
                     EG_V[ei] = tgt;
@@ -1095,7 +1098,7 @@ fn eg_enter(ei: u8, pbase: u16, stage_in: u8, note: i32) {
             },
             6u8 => {
                 // RELEASE
-                let t: u32 = eg_ks_time(V_PBUF[pbase +% 4u16], ks, note);
+                let t: u32 = eg_ks_time(V_PBUF[pbase +% 4u16], kso);
                 let tgt: i32 = ((V_PBUF[pbase +% 9u16] as i8) as i32) << 8i32;
                 if t == 0u32 {
                     EG_V[ei] = tgt;
@@ -1765,15 +1768,17 @@ fn osc_run8(
     *pos_lo_out = pos_lo;
 }
 
-// Unrolls one loop period into OSC_W: OSC_W[k] is the sample at loop offset (k - 1) mod p
-// (ping-pong reflected), for k in 0..p+3, so the four taps of offset r are OSC_W[r..r+4].
-#[hot]
-fn osc_build_w(ls: i32, l: i32, p: u32, is_pp: bool, is_16: bool) {
+// Unrolls one loop period into voice v's OSC_W: OSC_W[wb + k] is the sample at loop offset
+// (k - 1) mod p (ping-pong reflected), for k in 0..p+3, so the four taps of offset r are
+// OSC_W[wb + r..wb + r + 4]. Built at key-on: PCM rewritten under a sounding note is undefined
+// (chip spec), so the table stays valid for the note.
+fn osc_build_w(v: u8 in 0..=15, ls: i32, l: i32, p: u32, is_pp: bool, is_16: bool) {
+    let wb: u32 = (v as u32) *% 68u32;
     let mut c: u32 = p -% 1u32;
     for k in 0u32..(p +% 3u32) {
         let off: i32 = if is_pp && (c as i32) >= l { (l *% 2i32) -% 1i32 -% (c as i32) } else { c as i32 };
         let idx: u32 = (ls +% off) as u32;
-        OSC_W[k] = if is_16 { load_pcm_i16(idx << 1u32) as i16 } else { (((PCM[idx] as i8) as i32) << 8i32) as i16 };
+        OSC_W[wb +% k] = if is_16 { load_pcm_i16(idx << 1u32) as i16 } else { (((PCM[idx] as i8) as i32) << 8i32) as i16 };
         c = c +% 1u32;
         if c >= p {
             c = 0u32;
@@ -1787,6 +1792,7 @@ fn osc_build_w(ls: i32, l: i32, p: u32, is_pp: bool, is_16: bool) {
 #[inline(never)]
 fn osc_run_w(
     n0: u32,
+    wb: u32,
     r_in: u32,
     pos_lo_in: u32,
     step: u32,
@@ -1799,10 +1805,11 @@ fn osc_run_w(
     let mut pos_lo: u32 = pos_lo_in;
     for n in n0..32u32 {
         let t: i32 = (pos_lo >> 17u32) as i32;
-        let a: i32 = OSC_W[r] as i32;
-        let b: i32 = OSC_W[r +% 1u32] as i32;
-        let c: i32 = OSC_W[r +% 2u32] as i32;
-        let d: i32 = OSC_W[r +% 3u32] as i32;
+        let w: u32 = wb +% r;
+        let a: i32 = OSC_W[w] as i32;
+        let b: i32 = OSC_W[w +% 1u32] as i32;
+        let c: i32 = OSC_W[w +% 2u32] as i32;
+        let d: i32 = OSC_W[w +% 3u32] as i32;
 
         let c1: i32 = c -% a;
         let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
@@ -1954,7 +1961,7 @@ fn osc_fm_taps_slow(v: u8 in 0..=15, j0: i32, pos_hi: u32, fm_zero: bool, use_w:
     let m: i32 = if is_loop { p as i32 } else { le -% s };
     let r: i32 = wrap_mod(v, j0 -% base, m);
     if use_w {
-        let ru: u32 = r as u32;
+        let ru: u32 = (v as u32) *% 68u32 +% (r as u32);
         FM_TAPS[0u32] = OSC_W[ru] as i32;
         FM_TAPS[1u32] = OSC_W[ru +% 1u32] as i32;
         FM_TAPS[2u32] = OSC_W[ru +% 2u32] as i32;
@@ -2293,6 +2300,7 @@ fn osc_fm_w(
 ) {
     let bias: i32 = V_WRAP_BIAS[v];
     let rinv: u32 = V_WRAP_RINV[v];
+    let wb: u32 = (v as u32) *% 68u32;
     let mut r_ph: u32 = pos_hi_in -% (ls as u32);
     let mut pos_lo: u32 = pos_lo_in;
     for n in n0..32u32 {
@@ -2313,7 +2321,7 @@ fn osc_fm_w(
             let rr: u32 = xp -% q *% (p as u32);
             r = (if rr >= (p as u32) { rr -% (p as u32) } else { rr }) as i32;
         }
-        let ru: u32 = r as u32;
+        let ru: u32 = wb +% (r as u32);
         let a: i32 = OSC_W[ru] as i32;
         let b: i32 = OSC_W[ru +% 1u32] as i32;
         let c: i32 = OSC_W[ru +% 2u32] as i32;
@@ -2388,9 +2396,6 @@ fn osc_general(v: u8 in 0..=15, is_fm_carrier: bool) -> u32 {
     // Inside the loop the phase only matters modulo p.
     let step: u32 = if !is_loop || inc_hi < p { inc_hi } else { inc_hi % p };
     let small: bool = is_loop && p <= 64u32;
-    if small {
-        osc_build_w(ls, l, p, is_pp, is_16);
-    }
 
     let mut ended: bool = false;
     let mut n: u32 = 0u32;
@@ -2434,7 +2439,7 @@ fn osc_general(v: u8 in 0..=15, is_fm_carrier: bool) -> u32 {
                 let r0: u32 = (j0 -% ls) as u32;
                 if small {
                     let mut r: u32 = 0u32;
-                    osc_run_w(n, r0, pos_lo, step, inc_lo, p, &mut r, &mut pos_lo);
+                    osc_run_w(n, (v as u32) *% 68u32, r0, pos_lo, step, inc_lo, p, &mut r, &mut pos_lo);
                     pos_hi = (ls as u32) +% r;
                     n = 32u32;
                 } else {
@@ -2555,12 +2560,12 @@ fn osc_near8(n0: u32, cnt: u32, pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc
 
 #[hot]
 #[inline(never)]
-fn osc_near_w(n0: u32, r_in: u32, pos_lo_in: u32, step: u32, inc_lo: u32, p: u32) {
+fn osc_near_w(n0: u32, wb: u32, r_in: u32, pos_lo_in: u32, step: u32, inc_lo: u32, p: u32) {
     let mut r: u32 = r_in +% 1u32;
     let mut pos_lo: u32 = pos_lo_in;
     let p1: u32 = p +% 1u32;
     for n in n0..32u32 {
-        VOICE_OSC[n] = OSC_W[r];
+        VOICE_OSC[n] = OSC_W[wb +% r];
         let lo1: u32 = pos_lo +% inc_lo;
         let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
         r = r +% step +% carry;
@@ -2630,8 +2635,7 @@ fn osc_mod_nearest(v: u8 in 0..=15) -> u32 {
     let p: u32 = (if (fl & 2u8) != 0u8 { l *% 2i32 } else { l }) as u32;
     if is_loop && p <= 64u32 && (V_POS_HI[v] as i32) >= ls {
         let step: u32 = if inc_hi < p { inc_hi } else { inc_hi % p };
-        osc_build_w(ls, l, p, (fl & 2u8) != 0u8, is_16);
-        osc_near_w(0u32, V_POS_HI[v] -% (ls as u32), V_POS_LO[v], step, inc_lo, p);
+        osc_near_w(0u32, (v as u32) *% 68u32, V_POS_HI[v] -% (ls as u32), V_POS_LO[v], step, inc_lo, p);
         V_POS_LO[v] = V_POS_LO_TMP;
         V_POS_HI[v] = (ls as u32) +% V_R_TMP;
         return 32u32;
@@ -2927,15 +2931,12 @@ pub fn chip_render_block(
     out_r: &mut [i16; 32],
     out_m: &mut [i16; 32],
 ) {
-    // Step 1: Apply queued events in arrival order (a full queue may have applied some already)
+    // Step 1: Register writes since the last render are already applied, in arrival order.
     ev_begin_block();
-    let mut ei: u16 = 0u16;
-    while ei < EV_LEN {
-        apply_event(EV_OFF[ei], EV_VAL[ei]);
-        ei = ei +% 1u16;
-    }
-    EV_LEN = 0u16;
     EV_BLOCK_OPEN = false;
+    if SFX_MIRROR_ANY {
+        sfx_mirror_all();
+    }
 
     // Step 2: Control-rate processing for voices 0..15
     for v in 0u8..16u8 {

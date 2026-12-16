@@ -114,6 +114,9 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | 12 | 3 | `RATE` | Reference playback rate at A4 (Hz, 24-bit; 0 = invalid) |
 | 15 | 1 | `FLAGS` | bit0 Loop, bit1 Ping-Pong, bit2 16-bit |
 
+Key-on reads the Sample Table entry. Rewriting the PCM data of a sounding
+note makes that voice's output undefined until its next key-on.
+
 - Samples **240–255** (`0xF0..=0xFF`) are reserved for **16 built-in chip waveforms** (leaving `0–239` for user Sample Table entries). Waveforms `240–254` are generated deterministically at reset in a hidden 15,008-byte tail appended immediately after the 256 KB user PCM SRAM (`262,144..277,152`, not writable via `DATA_PORT`), so playback uses the exact same Catmull-Rom / FM oscillator path with zero extra hot-loop branches:
   - `240–246` (OPL3 / MA-5 FM set, 16-bit 1,024 samples = 2,048 B each, `RATE = 450,560 Hz`, `LOOP | 16BIT`): `240` Sine (WS0), `241` Half-Sine (WS1), `242` Abs-Sine (WS2), `243` Pulse-Sine (WS3), `244` Even-Sine (WS4), `245` Abs-Even-Sine (WS5), `246` Log-Saw (WS7).
   - `247–254` (Compact retro PSG / chip set, 8-bit `LOOP`): `247` Square 50% (64 B), `248` Pulse 25% (64 B), `249` Pulse 12.5% (64 B), `250` Triangle (64 B), `251` Saw (64 B), `252` NES Tri 4-bit 16-step (32 B, `RATE = 14,080 Hz`), `253` Pulse 6.25% (64 B), `254` Metallic Noise (256 B, `RATE = 24,000 Hz`).
