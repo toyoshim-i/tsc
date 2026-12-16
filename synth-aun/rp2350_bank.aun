@@ -110,7 +110,7 @@ fn store_chunk() -> u32 {
         if pos >= 64u32 && pos < RAW {
             let b: u8 = CHUNK[i];
             if pos < 1088u32 { META[pos -% 64u32] = b; }
-            else if pos < 5248u32 { core::PATCH_TABLE[pos -% 1088u32] = b; }
+            else if pos < 5248u32 { core::write_patch_byte(pos -% 1088u32, b); }
             else if pos < 9344u32 { core::SAMPLE_TABLE[pos -% 5248u32] = b; }
             else { core::PCM[pos -% 9344u32] = b; }
             crc = crc ^ (b as u32);

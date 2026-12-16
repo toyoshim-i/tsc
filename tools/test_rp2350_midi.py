@@ -16,7 +16,7 @@ def call(fc, name, *args):
 
 
 def render(fc):
-    addr = STOP - 0x300  # unused tail of the SRAM code region
+    addr = 0x2007ff00  # unused tail of SRAM data, outside the growing code section
     call(fc, "chip_render_block", addr, addr + 64, addr + 128)
     return bytes(fc.cpu.mem_read(addr, 128))
 

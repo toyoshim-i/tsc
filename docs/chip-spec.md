@@ -119,6 +119,13 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 
 ### Patch Data (65 bytes × 64 = 4,160 bytes)
 
+Key-on takes a per-voice snapshot of the selected patch. Changing the
+patch number or writing the patch table leaves the current note intact.
+The next key-on uses the updated parameters. The Aun core reuses a valid
+snapshot when the same patch number is written again. DATA and USB bank
+writes invalidate all voices using the affected patch. On FC, wait for
+XFER completion before using the transferred patches.
+
 | Offset | Size | Name | Description |
 | --- | --- | --- | --- |
 | 0 | 1 | `SAMPLE` | Sample index (0–239 user table, 240–254 built-in ROM, 255 = noise) |

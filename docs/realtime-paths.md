@@ -365,21 +365,28 @@ isolated control paths and sustained floods still need coverage.
 | M2 | 86,382 | 86,369 | 83,577 |
 | M4 | 79,738 | 79,725 | 75,701 |
 | X1 | 132,782 | 132,769 | 129,977 |
-| P1 | 164,270 | 164,257 | 143,833 |
-| P2 | 167,477 | 167,464 | 145,680 |
-| P3 | 141,959 | 141,946 | 121,522 |
+| P1 | 164,686 | 164,673 | 144,249 |
+| P2 | 160,933 | 160,920 | 139,136 |
+| P3 | 135,415 | 135,402 | 114,978 |
 | P4 | 88,954 | 88,941 | 80,837 |
-| P5 | 108,616 | 108,603 | 103,283 |
+| P5 | 102,072 | 102,059 | 96,739 |
 | P6 | 88,346 | 88,333 | 83,885 |
 | SMF-wait | 84,538 | 84,525 | — |
-| SMF-8 | 120,725 | 120,712 | — |
+| SMF-8 | 120,933 | 120,920 | — |
 | SMF-return | 86,153 | 86,140 | — |
 
-P1 starts a heavy HP chord. P2 releases and rekeys that chord. P3
+P1 starts a heavy HP chord with cold patch snapshots. P2 releases and
+rekeys that chord using the cached snapshots. P3
 retriggers a plain chord. Each note uses 12 parameter writes plus key-on.
 P4 issues four control writes per voice. P5 writes patch and key-on.
 P6 writes a 42-byte PCM burst through the DATA port. These are
 register-level loads, separate from the MIDI parser and bank CRC cost.
+P5 writes the current patch number again. A real program change to a
+different patch requires a fresh copy. On Pico 2, snapshot reuse saves
+6,544 instructions in P2, P3 and P5 compared with the same compiler
+without caching. Cold P1 costs 416 additional instructions.
+Run `python3 tools/test_rp2350_patch_cache.py` to check reuse and
+invalidation against the compiled FC image.
 
 SMF-wait holds 16 voices while waiting for a delta. SMF-8 starts eight
 notes on channel 16 over eight held voices. SMF-return jumps from B to A

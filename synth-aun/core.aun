@@ -100,6 +100,9 @@ static mut V_PEND_OFF: [bool; 16];
 
 // Active patch snapshot (16 x 128 B power-of-2 stride for `<< 7` indexing)
 static mut V_PBUF: [u8; 2048];
+// Bit v means voice v has a current snapshot of this patch. A voice
+// belongs to at most one mask. Invalidation never changes a sounding note.
+static mut PATCH_VALID: [u16; 64];
 
 // Active sample snapshot
 static mut V_S_START: [i32; 16];
@@ -340,6 +343,7 @@ fn fill_builtin_pcm() {
 // ---------------------------------------------------------------------------
 #[cold]
 pub fn chip_reset() {
+    for p in 0u32..64u32 { PATCH_VALID[p] = 0u16; }
     fill_builtin_pcm();
     SND_STATUS = 0u8;
     SND_ERRCODE = 0u8;
@@ -566,6 +570,12 @@ pub fn chip_is_voice_active(voice: u8) -> bool {
 // ---------------------------------------------------------------------------
 // Data Port & Event Application
 // ---------------------------------------------------------------------------
+#[inline(always)]
+pub fn write_patch_byte(addr: u32, val: u8) {
+    PATCH_TABLE[addr as u16] = val;
+    PATCH_VALID[addr / 65u32] = 0u16;
+}
+
 fn write_data_port_byte(val: u8) {
     let addr: u32 = DATA_ADDR;
     if DATA_TGT == 0u8 {
@@ -584,7 +594,7 @@ fn write_data_port_byte(val: u8) {
         }
     } else if DATA_TGT == 2u8 {
         if addr < 4160u32 {
-            PATCH_TABLE[addr as u16] = val;
+            write_patch_byte(addr, val);
         } else {
             SND_STATUS = SND_STATUS | 0x80u8;
             SND_ERRCODE = 2u8;
@@ -694,13 +704,31 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     true
 }
 
+// The FC DMA writes directly to the table, bypassing the DATA port.
+// The caller has already checked that the transfer is nonempty and in bounds.
+#[cfg(target = "rp2350b_fc")]
+#[hot]
+pub fn invalidate_patch_range(offset: u32, len: u32) {
+    let mut p: u32 = offset / 65u32;
+    let last: u32 = (offset +% len -% 1u32) / 65u32;
+    while p <= last {
+        PATCH_VALID[p] = 0u16;
+        p = p +% 1u32;
+    }
+}
+
 fn trigger_key_on_single(v: u8 in 0..=15) {
     V_IS_SFX[v] = false;
     V_ENDED[v] = false;
-    let pidx: u32 = (V_PATCH_IDX[v] as u32) *% 65u32;
-    let dst32: u32 = (v as u32) << 7u32;
-    for k in 0u32..65u32 {
-        V_PBUF[dst32 +% k] = PATCH_TABLE[pidx +% k];
+    let patch: u8 = V_PATCH_IDX[v];
+    let bit: u16 = 1u16 << (v as u16);
+    if (PATCH_VALID[patch] & bit) == 0u16 {
+        let pidx: u32 = (patch as u32) *% 65u32;
+        let dst32: u32 = (v as u32) << 7u32;
+        for k in 0u32..65u32 {
+            V_PBUF[dst32 +% k] = PATCH_TABLE[pidx +% k];
+        }
+        PATCH_VALID[patch] = PATCH_VALID[patch] | bit;
     }
     let dst: u16 = (v as u16) << 7u16;
 
@@ -856,7 +884,14 @@ fn apply_voice_event(v: u8 in 0..=15, field: u8, val: u8) {
                 trigger_key_off_single(v);
             }
         },
-        1u8 => { V_PATCH_IDX[v] = val as| u8 in 0..=63; },
+        1u8 => {
+            let old: u8 = V_PATCH_IDX[v];
+            let patch: u8 = val as| u8 in 0..=63;
+            if old != patch {
+                PATCH_VALID[old] = PATCH_VALID[old] & (0xFFFFu16 ^ (1u16 << (v as u16)));
+                V_PATCH_IDX[v] = patch;
+            }
+        },
         2u8 => { V_PITCH_LO[v] = val; },
         3u8 => { V_PITCH[v] = (V_PITCH_LO[v] as u16) | ((val as u16) << 8u16); },
         4u8 => { V_VOLUME[v] = val as| u8 in 0..=127; },

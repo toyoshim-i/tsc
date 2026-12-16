@@ -914,6 +914,10 @@ pub fn service_xfer() {
     if XFER_DMA_ACTIVE {
         if (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 { return; }
         XFER_DMA_ACTIVE = false;
+        // XFER registers remain latched until BUSY clears.
+        if (ctrl & 7u8) == 2u8 {
+            core::invalidate_patch_range(xfer_word(8u32), xfer_word(4u32));
+        }
         SOUND_READ[0u32] = seq;
         SOUND_READ[35u32] = ctrl & 127u8;
         return;
