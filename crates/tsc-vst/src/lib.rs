@@ -6,7 +6,7 @@ use gui::{FileRequest, FileResult, SharedState, UiState};
 use nih_plug::prelude::*;
 use nih_plug_egui::{EguiState, create_egui_editor};
 use router::MidiRouter;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tsc_synth::{BLOCK_SIZE, BlockOutput, NUM_VOICES, SAMPLE_RATE, SoundChip};
 
@@ -147,15 +147,42 @@ impl Plugin for TscSynthPlugin {
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let shared = self.shared.clone();
+        let file_results: Arc<Mutex<Vec<FileResult>>> = Arc::new(Mutex::new(Vec::new()));
+        let dialog_in_flight = Arc::new(AtomicBool::new(false));
         create_egui_editor(
             self.params.editor_state.clone(),
             UiState::default(),
             |_, _| {},
             move |egui_ctx, _setter, ui_state| {
-                gui::draw_gui(egui_ctx, &shared, ui_state);
-                if let Some(req) = ui_state.pending_file_req.take() {
-                    if let Some(res) = handle_native_file_request(req) {
+                if let Ok(mut results) = file_results.lock() {
+                    for res in results.drain(..) {
                         gui::apply_file_result(ui_state, &shared, res);
+                    }
+                }
+
+                gui::draw_gui(egui_ctx, &shared, ui_state);
+
+                if let Some(req) = ui_state.pending_file_req.take() {
+                    if dialog_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let results = file_results.clone();
+                        let in_flight = dialog_in_flight.clone();
+                        std::thread::spawn(move || {
+                            struct ResetFlag(Arc<AtomicBool>);
+                            impl Drop for ResetFlag {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Ordering::Release);
+                                }
+                            }
+                            let _guard = ResetFlag(in_flight);
+                            if let Some(res) = handle_native_file_request(req) {
+                                if let Ok(mut guard) = results.lock() {
+                                    guard.push(res);
+                                }
+                            }
+                        });
                     }
                 }
             },
