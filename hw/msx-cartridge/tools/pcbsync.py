@@ -34,7 +34,8 @@ import shell  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parent.parent
 KICAD_FP_DIR = Path(os.environ.get("KICAD10_FOOTPRINT_DIR", "/usr/share/kicad/footprints"))
-LIBS = {"tsc_msx": PROJECT / "footprints" / "tsc_msx.pretty"}
+LIBS = {"tsc_jlcpcb": PROJECT.parent / "tsc_jlcpcb.pretty",
+        "tsc_msx": PROJECT / "footprints" / "tsc_msx.pretty"}
 NS = uuid.UUID("5d3c6f0e-6a55-4c2e-9e43-7d1c3b1f2a10")
 
 

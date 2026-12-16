@@ -88,7 +88,7 @@ module RP2350B (
 endmodule
 
 // Winbond W25Q128JV 16 MiB QSPI NOR, SOIC-8 208-mil (E1 5.23, H 7.90, L 0.65), JLCPCB Basic
-(* footprint = "Package_SO:SOIC-8_5.3x5.3mm_P1.27mm", mpn = "W25Q128JVSIQ", prefix = "U", property = "LCSC PN=C97521" *)
+(* footprint = "tsc_jlcpcb:SOIC-8_5.3x5.3mm_P1.27mm_C97521", mpn = "W25Q128JVSIQ", prefix = "U", property = "LCSC PN=C97521" *)
 module W25Q128JVSIQ (
     (* pad = "1", etype = "input" *) inout CS_N,
     (* pad = "2", etype = "bidirectional" *) inout IO1,
@@ -102,7 +102,7 @@ module W25Q128JVSIQ (
 endmodule
 
 // Nexperia 74LVC245APW octal transceiver, 5 V tolerant I/O at VCC=3.3 V, TSSOP-20 (SOT360-1)
-(* footprint = "Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm", mpn = "74LVC245APW,118", prefix = "U", property = "LCSC PN=C6082" *)
+(* footprint = "tsc_jlcpcb:TSSOP-20_4.4x6.5mm_P0.65mm_C6082", mpn = "74LVC245APW,118", prefix = "U", property = "LCSC PN=C6082" *)
 module LVC245APW (
     (* pad = "1", etype = "input" *) inout DIR,
     (* pad = "2", etype = "bidirectional" *) inout A0,
@@ -128,7 +128,7 @@ module LVC245APW (
 endmodule
 
 // TI SN74CB3T3245 8-bit 5 V-tolerant bus switch, TSSOP-20 (PW)
-(* footprint = "Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm", mpn = "SN74CB3T3245PWR", prefix = "U", property = "LCSC PN=C15298" *)
+(* footprint = "tsc_jlcpcb:TSSOP-20_4.4x6.5mm_P0.65mm_C15298", mpn = "SN74CB3T3245PWR", prefix = "U", property = "LCSC PN=C15298" *)
 module CB3T3245PW (
     (* pad = "1", etype = "no_connect" *) inout NC,
     (* pad = "2", etype = "bidirectional" *) inout A1,
@@ -154,7 +154,7 @@ module CB3T3245PW (
 endmodule
 
 // TI SN74LVC1G07 open-drain buffer, SOT-23-5 (DBV)
-(* footprint = "Package_TO_SOT_SMD:SOT-23-5", mpn = "SN74LVC1G07DBVR", prefix = "U", property = "LCSC PN=C7829" *)
+(* footprint = "tsc_jlcpcb:SOT-23-5_C7829", mpn = "SN74LVC1G07DBVR", prefix = "U", property = "LCSC PN=C7829" *)
 module LVC1G07 (
     (* pad = "1", etype = "no_connect" *) inout NC,
     (* pad = "2", etype = "input" *) inout A,
@@ -165,7 +165,7 @@ module LVC1G07 (
 endmodule
 
 // TI SN74LVC1G125 3-state buffer, SOT-23-5 (DBV)
-(* footprint = "Package_TO_SOT_SMD:SOT-23-5", mpn = "SN74LVC1G125DBVR", prefix = "U", property = "LCSC PN=C23654" *)
+(* footprint = "tsc_jlcpcb:SOT-23-5_C23654", mpn = "SN74LVC1G125DBVR", prefix = "U", property = "LCSC PN=C23654" *)
 module LVC1G125 (
     (* pad = "1", etype = "input" *) inout OE_N,
     (* pad = "2", etype = "input" *) inout A,
@@ -176,7 +176,7 @@ module LVC1G125 (
 endmodule
 
 // Diodes AP2112K 3.3 V 600 mA LDO, SOT-25
-(* footprint = "Package_TO_SOT_SMD:SOT-23-5", mpn = "AP2112K-3.3TRG1", prefix = "U", property = "LCSC PN=C51118" *)
+(* footprint = "tsc_jlcpcb:SOT-23-5_C51118", mpn = "AP2112K-3.3TRG1", prefix = "U", property = "LCSC PN=C51118" *)
 module AP2112K_3V3 (
     (* pad = "1", etype = "power_in", decouple = "required" *) inout VIN,
     (* pad = "2", etype = "power_in" *) inout GND,
@@ -187,7 +187,7 @@ module AP2112K_3V3 (
 endmodule
 
 // TI TPS7A2033 3.3 V 300 mA low-noise LDO, SOT-23-5 (DBV)
-(* footprint = "Package_TO_SOT_SMD:SOT-23-5", mpn = "TPS7A2033PDBVR", prefix = "U", property = "LCSC PN=C2862740" *)
+(* footprint = "tsc_jlcpcb:SOT-23-5_C2862740", mpn = "TPS7A2033PDBVR", prefix = "U", property = "LCSC PN=C2862740" *)
 module TPS7A2033 (
     (* pad = "1", etype = "power_in", decouple = "required" *) inout IN,
     (* pad = "2", etype = "power_in" *) inout GND,
@@ -226,7 +226,7 @@ module L2016_3U3 (
 endmodule
 
 // HRO TYPE-C-31-M-12 USB 2.0 Type-C receptacle (KiCad footprint drawn from the same HRO drawing)
-(* footprint = "tsc_fc:USB_C_Receptacle_HRO_TYPE-C-31-M-12_FC", mpn = "TYPE-C-31-M-12", prefix = "J", property = "LCSC PN=C165948" *)
+(* footprint = "tsc_jlcpcb:USB_C_Receptacle_HRO_TYPE-C-31-M-12_FC_C165948", mpn = "TYPE-C-31-M-12", prefix = "J", property = "LCSC PN=C165948" *)
 module USB_C_HRO_31M12 (
     (* pad = "A1", etype = "passive" *) inout GND_A1,
     (* pad = "A4", etype = "power_out" *) inout VBUS_A4,
@@ -267,7 +267,7 @@ module TS1187A (
 endmodule
 
 // SHOU HAN PJ-320D 3.5 mm 4-contact jack. For a TRS line out tie A and D (sleeve region) to AGND
-(* footprint = "tsc_fc:Jack_3.5mm_SHOUHAN_PJ-320D_Horizontal", mpn = "PJ-320D", prefix = "J", property = "LCSC PN=C431535" *)
+(* footprint = "tsc_jlcpcb:Jack_3.5mm_SHOUHAN_PJ-320D_Horizontal_C431535", mpn = "PJ-320D", prefix = "J", property = "LCSC PN=C431535" *)
 module PJ320D (
     (* pad = "A", etype = "passive" *) inout A,
     (* pad = "B", etype = "passive" *) inout TIP,
@@ -347,7 +347,7 @@ endmodule
 
 // Cypress (Infineon) CY62148ELL 512K x 8 SRAM, 4.5-5.5 V, 45 ns, VIH 2.2 V,
 // 32-pin TSOP II 400 mil (datasheet 38-05442 Rev. *S, Figure 1 and 51-85095), CHR-RAM
-(* footprint = "Package_SO:TSOP-II-32_21.0x10.2mm_P1.27mm", mpn = "CY62148ELL-45ZSXIT", prefix = "U", property = "LCSC PN=C2952831" *)
+(* footprint = "tsc_jlcpcb:TSOP-II-32_21.0x10.2mm_P1.27mm_C2952831", mpn = "CY62148ELL-45ZSXIT", prefix = "U", property = "LCSC PN=C2952831" *)
 module CY62148E (
     (* pad = "1", etype = "input" *) inout A17,
     (* pad = "2", etype = "input" *) inout A16,
@@ -385,7 +385,7 @@ module CY62148E (
 endmodule
 
 // TI TLV9061 10 MHz rail-to-rail op amp, 1.8-5.5 V, SOT-23-5 (DBV)
-(* footprint = "Package_TO_SOT_SMD:SOT-23-5", mpn = "TLV9061IDBVR", prefix = "U", property = "LCSC PN=C398358" *)
+(* footprint = "tsc_jlcpcb:SOT-23-5_C398358", mpn = "TLV9061IDBVR", prefix = "U", property = "LCSC PN=C398358" *)
 module TLV9061 (
     (* pad = "1", etype = "output" *) inout OUT,
     (* pad = "2", etype = "power_in" *) inout VM,

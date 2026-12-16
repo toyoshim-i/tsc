@@ -6,7 +6,7 @@ before autorouting the rest (tools/route.py keeps them as fixed wiring).
 Coordinates are board-frame (u, v) mm, see tools/shell.py. Re-running
 replaces the copper of every net listed here.
 
-QSPI (U4 flash, rot 0, right column facing the RP2350B QSPI pins):
+QSPI (flash, rot 270, right column facing the RP2350B QSPI pins):
   * SD3/SCLK/SD0 leave pads 7/6/5 inward, run a hairpin under the flash body
     to gain length, and exit between pads 8-7 / 7-6 / 6-5 straight to the MCU.
   * SS/SD1/SD2 (pads 1/2/3, far column) drop to B.Cu next to their pads,
@@ -30,7 +30,7 @@ VIA = (0.6, 0.3)
 VIA_LEN = 1.6          # board thickness, counted by KiCad length checks
 W = 0.2
 
-# --- geometry from placement (U4 at (24.0, 36.0) rot 0, U3 at (36, 36) rot 90)
+# --- geometry from placement (flash at (24.0, 36.0) rot 270, MCU at (36, 36) rot 90)
 FU, FV = 24.0, 36.0
 PITCH = 1.27
 R_PAD = FU + 3.588           # right column pad centre

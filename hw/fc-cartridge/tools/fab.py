@@ -4,11 +4,8 @@ CPL in JLCPCB's column format. Parts come from footprint properties
 ("LCSC PN", "mpn"); footprints flagged dnp, exclude_from_bom / exclude_from_pos
 (net tie, test pads) and the card-edge fingers are left out.
 
-CPL positions are in the Gerber frame (KiCad X, -Y), so JLCPCB needs no
-offset. Footprints in BODY_CENTRE have their origin off the part body (the
-jack's is midway between its locating pegs); for them the CPL gives the
-body centre, which is what JLCPCB's models centre on. The rotation column is KiCad's; check JLCPCB's placement preview, their
-footprints may be rotated.
+CPL uses KiCad placement directly in the Gerber frame (X, -Y).
+The tsc_jlcpcb footprints carry their own pick origins and zero angles.
 
 Usage (from hw/fc-cartridge): python3 tools/fab.py [board.kicad_pcb]
 """
@@ -21,14 +18,11 @@ from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kpcb import rot as rotate  # noqa: E402
 from sexpr import find, find_all, parse  # noqa: E402
 
 OUT = Path("target/fab")
 LAYERS = "F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts"
 SKIP_REFS = {"J1"}   # card-edge fingers are PCB copper, not a part
-# footprint -> body centre in footprint coordinates (see gen_footprints.py)
-BODY_CENTRE = {"Jack_3.5mm_SHOUHAN_PJ-320D_Horizontal": (0.55, 0.0)}   # 11.4 mm body, pegs 1.65 / 8.65
 
 
 def run(*args):
@@ -72,9 +66,6 @@ def main(path="board.kicad_pcb"):
         at = find(g, "at")
         x, y = float(at[1]), float(at[2])
         rot = float(at[3]) if len(at) > 3 else 0.0
-        if fp in BODY_CENTRE:
-            dx, dy = rotate(*BODY_CENTRE[fp], rot)
-            x, y = x + dx, y + dy
         layer = "top" if str(find(g, "layer")[1]) == "F.Cu" else "bottom"
         cpl.append((ref, f"{x:.4f}mm", f"{-y:.4f}mm", layer, f"{rot % 360:.1f}"))
 

@@ -26,7 +26,7 @@ MCU_DU = 26.0
 # same coordinates as hw/msx-cartridge/tools/placement.py, before the shift
 _MCU_BLOCK = {
     "MCU.U_MCU": (36, 36, 90),
-    "MCU.U_FLASH": (24, 36, 0),
+    "MCU.U_FLASH": (24, 36, 270),
     "MCU.C_FLASH": (27, 39.65, 180),
     "MCU.R_QSPI_SS": (21.6, 39.65, 0),
     "MCU.C_IOVDD3": (42.3, 43.1, 90),
@@ -67,24 +67,24 @@ PLACE.update({
     # USB-C on the top edge right of centre, next to the jack, so that USB
     # leaves the RP2350B to the right and its top row is free for GPIO 38-47;
     # CC resistors beside the 27R pair
-    "USB.J_USB": (72.6, 53.66, 180),
+    "USB.J_USB": (72.6, 52.26, 180),
     "USB.R_CC1": (75.9, 46.9, 270),
     "USB.R_CC2": (69.3, 46.9, 270),
     "PWR.D_USB": (65.6, 52.5, 90),
     # CPU bus buffers, 5 V side (pins 1-10) facing the fingers
-    "BUS.U_CTRL": (48.0, 16.5, 90),
-    "BUS.U_ADDR_LO": (57.0, 16.5, 90),
-    "BUS.U_DATA": (67.0, 16.5, 90),
-    "BUS.U_ADDR_HI": (77.0, 16.5, 90),
+    "BUS.U_CTRL": (48, 16.5, 0),
+    "BUS.U_ADDR_LO": (57, 16.5, 0),
+    "BUS.U_DATA": (67, 16.5, 0),
+    "BUS.U_ADDR_HI": (77, 16.5, 0),
     "BUS.C_CTRL": (43.6, 18.6, 270),
     "BUS.C_ADDR_LO": (52.6, 18.6, 270),
     "BUS.C_DATA": (62.6, 18.6, 270),
     "BUS.C_ADDR_HI": (72.6, 18.6, 270),
-    "BUS.U_IRQ": (45.0, 24.0, 180),
+    "BUS.U_IRQ": (45, 24, 0),
     "BUS.C_IRQ": (45.0, 26.8, 0),
     "BUS.R_IRQ": (45.0, 28.6, 0),
     # CHR-RAM: pins 15-28 towards the F.Cu fingers, 14-1 over the B.Cu ones
-    "CHR.U_CHR": (21.0, 18.6, 270),
+    "CHR.U_CHR": (21, 18.6, 180),
     "CHR.C_CHR": (32.3, 13.6, 90),
     "CHR.JP_MIRROR": (35.9, 12.4, 0),
     # CHR address drive above SRAM pins 1-7: series arrays, DNP fallback, pull-downs
@@ -99,7 +99,7 @@ PLACE.update({
     # slot power entry at pin 30, then up the left edge to the LDOs
     "PWR.D_FC": (5.6, 14.2, 270),
     "PWR.C_5V": (5.6, 19.4, 90),
-    "PWR.U_LDO_D": (39.2, 52.5, 0),
+    "PWR.U_LDO_D": (39.2, 52.5, 270),
     "PWR.C_LDO_D_IN": (36.2, 52.5, 90),
     "PWR.C_3V3_D": (42.5, 52.5, 90),
     # expansion audio mixer, AGND tie next to slot GND pin 16
@@ -107,7 +107,7 @@ PLACE.update({
     "MIX.C_APU": (39.4, 17.0, 90),
     "MIX.R_APU": (37.7, 17.0, 90),
     "MIX.R_OUT": (41.2, 17.0, 90),
-    "MIX.U_MIX": (38.6, 21.6, 0),
+    "MIX.U_MIX": (38.6, 21.6, 270),
     "MIX.R_FB": (38.6, 24.4, 0),
     "MIX.R_TSC": (35.2, 21.0, 90),
     "MIX.C_MIX": (41.9, 22.0, 90),
@@ -117,26 +117,26 @@ PLACE.update({
     "MIX.C_VAMP": (39.2, 28.0, 90),
     "MIX.R_VAMP": (41.4, 28.0, 90),
     # mono channel LDO next to its chain, input capacitor on GND
-    "PWR.U_LDO_M": (29.0, 38.0, 0),
+    "PWR.U_LDO_M": (29, 38, 180),
     "PWR.C_LDO_M_IN": (26.0, 38.0, 90),
     "PWR.C_3V3_M": (32.05, 38.0, 90),
     # line out (AGND_J island, right edge): jack opening on the top edge, the
     # L/R channels folded in two rows each beside and below the SWD header,
     # the bleeders beside the notch, their LDO and the AGND_J tie at the
     # bottom of the column
-    "J_LINE": (84.0, 51.65, 270),
-    "PWR.U_LDO_A": (84.6, 22.0, 0),
+    "J_LINE": (84, 49.6, 270),
+    "PWR.U_LDO_A": (84.6, 22, 180),
     "PWR.C_LDO_A_IN": (81.5, 22.0, 90),
     "PWR.C_3V3_A": (88.0, 22.0, 90),
     "NT_AGND_J": (84.0, 18.9, 0),
-    "AUD_R.U_BUF": (82.75, 42.70, 0),
+    "AUD_R.U_BUF": (82.75, 42.7, 270),
     "AUD_R.C_BUF": (85.55, 42.70, 90),
     "AUD_R.R_LPF1": (87.80, 42.70, 0),
     "AUD_R.C_LPF1": (88.30, 39.30, 90),
     "AUD_R.R_LPF2": (85.80, 39.30, 0),
     "AUD_R.C_LPF2": (83.55, 39.30, 90),
     "AUD_R.C_AC": (81.70, 39.30, 90),
-    "AUD_L.U_BUF": (82.75, 30.80, 0),
+    "AUD_L.U_BUF": (82.75, 30.8, 270),
     "AUD_L.C_BUF": (85.55, 30.80, 90),
     "AUD_L.R_LPF1": (87.80, 30.80, 0),
     "AUD_L.C_LPF1": (88.30, 27.40, 90),
@@ -145,7 +145,7 @@ PLACE.update({
     "AUD_L.C_AC": (81.70, 27.40, 90),
     "R_BLEED_L": (81.5, 34.7, 90),
     "R_BLEED_R": (83.3, 34.7, 90),
-    "AUD_M.U_BUF": (33.15, 32, 180),
+    "AUD_M.U_BUF": (33.15, 32, 90),
     "AUD_M.C_BUF": (33, 34.45, 0),
     "AUD_M.R_LPF1": (29.6, 32, 0),
     "AUD_M.C_LPF1": (27.1, 33.4, 90),

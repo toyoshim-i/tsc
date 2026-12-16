@@ -6,7 +6,7 @@ before tools/maze.py routes the rest.
 Coordinates are those of the MSX board (RP2350B at (36, 36)); apply() shifts
 them by placement.MCU_DU. Re-running replaces the copper written here.
 
-QSPI (U4 flash, rot 0, right column facing the RP2350B QSPI pins):
+QSPI (flash, rot 270, right column facing the RP2350B QSPI pins):
   * SD3/SCLK/SD0 leave pads 7/6/5 inward, run a hairpin under the flash body
     to gain length, and exit between pads 8-7 / 7-6 / 6-5 straight to the MCU.
   * SS/SD1/SD2 (pads 1/2/3, far column) drop to B.Cu next to their pads,
@@ -30,7 +30,7 @@ VIA = (0.6, 0.3)
 VIA_LEN = 1.2          # board thickness, counted by KiCad length checks
 W = 0.2
 
-# --- geometry from placement (U4 at (24.0, 36.0) rot 0, U3 at (36, 36) rot 90)
+# --- geometry from placement (flash at (24.0, 36.0) rot 270, MCU at (36, 36) rot 90)
 FU, FV = 24.0, 36.0
 PITCH = 1.27
 R_PAD = FU + 3.588           # right column pad centre
@@ -278,7 +278,7 @@ def usb():
     VIAS.append((dm, dv))
     ROUTES.append((dm, "F.Cu", W, [dv, (un + 0.475, rv0 - 0.82)]))
     # connector side: B6/B7 straight, A6 joins below the pads, A7 above
-    jv = placement.PLACE["USB.J_USB"][1] - 4.04
+    jv = placement.PLACE["USB.J_USB"][1] - 2.64
     ROUTES.append(("USB_D_P", "F.Cu", W, [(up, rv0 + 0.825), (up, jv)]))
     ROUTES.append(("USB_D_P", "F.Cu", W, [(ju + 0.25, jv), (ju + 0.25, jv - 1.16), (up, jv - 1.16)]))
     ROUTES.append(("USB_D_N", "F.Cu", W, [(un, rv0 + 0.825), (un, jv)]))

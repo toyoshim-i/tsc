@@ -55,3 +55,11 @@ Outputs are `board.kicad_pcb` and `target/fab/` (gerber.zip, bom.csv, cpl.csv).
   check the CHR bus and USB signals on the prototype.
 - Check part rotations in JLCPCB's placement preview.
 - Parts sit on the side away from the label, as on Nintendo boards.
+
+### JLCPCB placement
+
+The [JLCPCB footprint library](../tsc_jlcpcb.md) contains separate
+copies with assembly-specific origins and zero angles. Use the matching
+LCSC part variant, particularly for SOT-23-5. The CPL uses the board
+coordinates and angles directly. Check pin 1, locating holes and shell
+tabs in the assembly preview before approval.
