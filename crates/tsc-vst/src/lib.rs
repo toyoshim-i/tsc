@@ -124,7 +124,7 @@ impl TscSynthPlugin {
 
 impl Plugin for TscSynthPlugin {
     const NAME: &'static str = "TSC-16 Cartridge Synth";
-    const VENDOR: &'static str = "TSC";
+    const VENDOR: &'static str = "TOYOSHIMA-HOUSE";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -280,7 +280,7 @@ impl Plugin for TscSynthPlugin {
 }
 
 impl ClapPlugin for TscSynthPlugin {
-    const CLAP_ID: &'static str = "com.tsc.tsc-16";
+    const CLAP_ID: &'static str = "io.github.toyoshim-i.tsc-16";
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("Bit-exact 16-voice cartridge expansion sound chip");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
