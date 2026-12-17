@@ -225,38 +225,38 @@ fn meta(kind: u8, len: u32) -> bool {
 }
 
 #[inline(never)]
-fn event() -> bool {
-    if POS >= END { return false; }
+fn event() -> u8 {
+    if POS >= END { return 0u8; }
     let b: u8 = get(POS);
     if b >= 128u8 {
         POS = POS +% 1u32;
         if b >= 240u8 {
             let mut kind: u8 = 0u8;
             if b == 255u8 {
-                if POS >= END { return false; }
+                if POS >= END { return 0u8; }
                 kind = get(POS);
                 POS = POS +% 1u32;
-            } else if b != 240u8 && b != 247u8 { return false; }
+            } else if b != 240u8 && b != 247u8 { return 0u8; }
             RUN = 0u8;
             let len: u32 = vlq();
-            if len > END -% POS { return false; }
-            return meta(kind, len);
+            if len > END -% POS { return 0u8; }
+            return if meta(kind, len) { 2u8 } else { 0u8 };
         }
         RUN = b;
     }
-    if RUN < 128u8 || POS >= END { return false; }
+    if RUN < 128u8 || POS >= END { return 0u8; }
     let cin: u8 = RUN >> 4u8;
     let a: u8 = get(POS);
     POS = POS +% 1u32;
     let mut d: u8 = 0u8;
     if cin != 12u8 && cin != 13u8 {
-        if POS >= END { return false; }
+        if POS >= END { return 0u8; }
         d = get(POS);
         POS = POS +% 1u32;
     }
-    if a >= 128u8 || d >= 128u8 { return false; }
+    if a >= 128u8 || d >= 128u8 { return 0u8; }
     rp2350_midi::smf_event((cin as u32) | ((RUN as u32) << 8u32) | ((a as u32) << 16u32) | ((d as u32) << 24u32));
-    true
+    8u8
 }
 
 #[space(SramCode, recursive)]
@@ -280,7 +280,9 @@ pub fn seq_step() {
     // Start the clock only once the first delta is available. Account for
     // blocks spent fetching a distant event or draining a dense chord.
     if CLOCKED && CREDIT < 0xF000_0000u32 { CREDIT = CREDIT +% STEP; }
-    for count in 0u32..8u32 {
+    // Match USB-MIDI's per-block budget (16: 8 per channel event, 2 per meta/SysEx).
+    let mut budget: u32 = 16u32;
+    while budget != 0u32 {
         if POS >= END { stop(128u8); return; }
         if !prepare() { return; }
         if DELTA == NONE {
@@ -297,7 +299,10 @@ pub fn seq_step() {
         }
         CREDIT = CREDIT -% DELTA *% TEMPO;
         DELTA = NONE;
-        if !event() { stop(128u8); return; }
+        let cost: u32 = event() as u32;
+        if cost == 0u32 { stop(128u8); return; }
         if STATUS != 2u8 { return; }
+        if cost >= budget { return; }
+        budget = budget -% cost;
     }
 }
