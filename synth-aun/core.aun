@@ -1236,44 +1236,66 @@ fn recalc_voice_gain(v: u8, att_eff: i32, pi: u8, satt_eff: i32, fm_mod: bool) {
     };
 }
 
+#[inline(never)]
+fn update_voice_portamento(v: u8, pbase: u16) {
+    let pt_raw: u8 = V_PBUF[pbase +% 9u16];
+    let pt: u8 = if pt_raw > 127u8 { 127u8 } else { pt_raw };
+    let pm: u8 = V_PBUF[pbase +% 10u16];
+    if V_PITCH[v] != V_PREV_PITCH[v] {
+        let legato: bool = (pm & 1u8) != 0u8;
+        let can: bool = V_WAS_ACTIVE[v] && pt > 0u8 && (!legato || V_WAS_HELD[v]);
+        if can {
+            V_P_TOTAL[v] = EGT[pt];
+            V_P_N[v] = 0u32;
+            ramp_start(48u8 +% v, (V_PITCH[v] as i32) -% V_PG[v], EGT[pt]);
+        } else {
+            V_PG[v] = V_PITCH[v] as i32;
+            V_P_N[v] = 0u32;
+            V_P_TOTAL[v] = 0u32;
+        }
+    } else if V_PEND_ON[v] && (!V_WAS_ACTIVE[v] || pt == 0u8) {
+        V_PG[v] = V_PITCH[v] as i32;
+        V_P_N[v] = 0u32;
+        V_P_TOTAL[v] = 0u32;
+    }
+    if V_P_N[v] < V_P_TOTAL[v] {
+        let pn: u32 = V_P_N[v] +% 1u32;
+        V_P_N[v] = pn;
+        V_PG[v] = V_PG[v] +% ramp_step(48u8 +% v, V_P_TOTAL[v]);
+    }
+}
+
+#[inline(never)]
+fn update_voice_sfx_gain(v: u8) {
+    let sv: i32 = V_SFX_VOL[v] as i32;
+    let att: i32 = (15i32 -% sv) *% 128i32;
+    let gain: i32 = if sv == 0i32 || att >= 4096i32 {
+        0i32
+    } else {
+        (EXPG[(att & 255i32) as u8] >> ((att >> 8i32) as u32)) as i32
+    };
+    let pi: u8 = ((((V_SFX_PAN[v] as i32) *% 9i32) as| i32 in -64..=63) +% 64i32) as u8;
+    V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
+    V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
+    V_TGT_GM[v] = gain;
+    V_TGT_GS[v] = 0i32;
+}
+
 fn update_voice_control(v: u8) {
     if !V_ACTIVE[v] {
         V_PREV_PITCH[v] = V_PITCH[v];
         return;
     }
     let pbase: u16 = (v as u16) << 6u16;
+    let is_sfx: bool = V_IS_SFX[v];
 
     // 1. Portamento
-    if V_IS_SFX[v] {
+    if is_sfx {
         V_PG[v] = V_PITCH[v] as i32;
         V_P_N[v] = 0u32;
         V_P_TOTAL[v] = 0u32;
-    } else {
-        let pt_raw: u8 = V_PBUF[pbase +% 9u16];
-        let pt: u8 = if pt_raw > 127u8 { 127u8 } else { pt_raw };
-        let pm: u8 = V_PBUF[pbase +% 10u16];
-        if V_PITCH[v] != V_PREV_PITCH[v] {
-            let legato: bool = (pm & 1u8) != 0u8;
-            let can: bool = V_WAS_ACTIVE[v] && pt > 0u8 && (!legato || V_WAS_HELD[v]);
-            if can {
-                V_P_TOTAL[v] = EGT[pt];
-                V_P_N[v] = 0u32;
-                ramp_start(48u8 +% v, (V_PITCH[v] as i32) -% V_PG[v], EGT[pt]);
-            } else {
-                V_PG[v] = V_PITCH[v] as i32;
-                V_P_N[v] = 0u32;
-                V_P_TOTAL[v] = 0u32;
-            }
-        } else if V_PEND_ON[v] && (!V_WAS_ACTIVE[v] || pt == 0u8) {
-            V_PG[v] = V_PITCH[v] as i32;
-            V_P_N[v] = 0u32;
-            V_P_TOTAL[v] = 0u32;
-        }
-        if V_P_N[v] < V_P_TOTAL[v] {
-            let pn: u32 = V_P_N[v] +% 1u32;
-            V_P_N[v] = pn;
-            V_PG[v] = V_PG[v] +% ramp_step(48u8 +% v, V_P_TOTAL[v]);
-        }
+    } else if V_PITCH[v] != V_PREV_PITCH[v] || V_PEND_ON[v] || V_P_N[v] < V_P_TOTAL[v] {
+        update_voice_portamento(v, pbase);
     }
     V_PREV_PITCH[v] = V_PITCH[v];
 
@@ -1281,7 +1303,7 @@ fn update_voice_control(v: u8) {
     let note: i32 = pk >> 8i32;
 
     // 2. EG (skip entirely when no slot references any EG)
-    let emask: u8 = if V_IS_SFX[v] { 0u8 } else { V_PBUF_EG_MASK[v] };
+    let emask: u8 = if is_sfx { 0u8 } else { V_PBUF_EG_MASK[v] };
     if emask != 0u8 {
         for e in 0u8..3u8 {
             let ei: u8 = (v *% 3u8) +% e;
@@ -1327,7 +1349,7 @@ fn update_voice_control(v: u8) {
     let mut s8: i32 = 0i32;
     let mut has_s8: bool = false;
 
-    let smask: u8 = if V_IS_SFX[v] { 0u8 } else { V_PBUF_SLOT_MASK[v] };
+    let smask: u8 = if is_sfx { 0u8 } else { V_PBUF_SLOT_MASK[v] };
     if smask != 0u8 {
         for si in 0u8..4u8 {
             let b0: u8 = V_PBUF[pbase +% 49u16 +% ((si as u16) << 1u16)];
@@ -1368,11 +1390,14 @@ fn update_voice_control(v: u8) {
     // 4. LFO (skipped entirely when all target depths are 0)
     let mut lfo_pitch: i32 = 0i32;
     let mut lfo_att: i32 = 0i32;
-    if !V_IS_SFX[v] {
-        let lpdep: i32 = (V_PBUF[pbase +% 13u16] as| u8 in 0..=127) as i32;
-        let ladep: i32 = (V_PBUF[pbase +% 14u16] as| u8 in 0..=127) as i32;
-        let lcdep: i32 = (V_PBUF[pbase +% 15u16] as| u8 in 0..=127) as i32;
-        if (lpdep | ladep | lcdep) != 0i32 {
+    if !is_sfx {
+        let lp_raw: u8 = V_PBUF[pbase +% 13u16];
+        let la_raw: u8 = V_PBUF[pbase +% 14u16];
+        let lc_raw: u8 = V_PBUF[pbase +% 15u16];
+        if (lp_raw | la_raw | lc_raw) != 0u8 {
+            let lpdep: i32 = (lp_raw as| u8 in 0..=127) as i32;
+            let ladep: i32 = (la_raw as| u8 in 0..=127) as i32;
+            let lcdep: i32 = (lc_raw as| u8 in 0..=127) as i32;
             let lmode: u8 = V_PBUF[pbase +% 11u16];
             let lrate: i32 = (V_PBUF[pbase +% 12u16] as| u8 in 0..=127) as i32;
 
@@ -1432,7 +1457,7 @@ fn update_voice_control(v: u8) {
 
     // 6. TPT SVF coefficients (a modulator has no filter), cached on (fc, ridx)
     let fmode: u8 = V_PBUF[pbase +% 4u16];
-    if !V_IS_SFX[v] && !V_FM_MOD[v] && fmode != 0u8 {
+    if !is_sfx && !V_FM_MOD[v] && fmode != 0u8 {
         let fcut_raw: u16 = (V_PBUF[pbase +% 2u16] as u16) | ((V_PBUF[pbase +% 3u16] as u16) << 8u16);
         let fkt: i32 = (V_PBUF[pbase +% 5u16] as i8) as i32;
         let freso: i32 = (V_PBUF[pbase +% 6u16] as| u8 in 0..=127) as i32;
@@ -1447,19 +1472,8 @@ fn update_voice_control(v: u8) {
     }
 
     // 7. Volume, Pan, Send gains (Q16)
-    if V_IS_SFX[v] {
-        let sv: i32 = V_SFX_VOL[v] as i32;
-        let att: i32 = (15i32 -% sv) *% 128i32;
-        let gain: i32 = if sv == 0i32 || att >= 4096i32 {
-            0i32
-        } else {
-            (EXPG[(att & 255i32) as u8] >> ((att >> 8i32) as u32)) as i32
-        };
-        let pi: u8 = ((((V_SFX_PAN[v] as i32) *% 9i32) as| i32 in -64..=63) +% 64i32) as u8;
-        V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
-        V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
-        V_TGT_GM[v] = gain;
-        V_TGT_GS[v] = 0i32;
+    if is_sfx {
+        update_voice_sfx_gain(v);
     } else {
         let plev: i32 = (V_PBUF[pbase +% 1u16] as| u8 in 0..=127) as i32;
         let ppan: i32 = ((V_PBUF[pbase +% 7u16] as i8) as| i8 in -64..=63) as i32;
