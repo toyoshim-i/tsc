@@ -607,7 +607,6 @@ fn write_data_port_byte(val: u8) {
     DATA_ADDR = (DATA_ADDR +% 1u32) & 0x00FF_FFFFu32;
 }
 
-#[inline]
 fn next_noise(v: u8) -> i16 {
     let mut x: u32 = V_NOISE[v];
     x = x ^ (x << 13u32);
@@ -1572,7 +1571,6 @@ fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
 // Per-Voice 32-Sample Block Synthesis (Voice-Outer Loop + Contiguous 4-Pt Fast Path)
 // ---------------------------------------------------------------------------
 #[hot]
-#[inline]
 fn load_pcm_i16(byte_off: u32) -> i32 {
     (((PCM[byte_off] as u16) | ((PCM[byte_off +% 1u32] as u16) << 8u16)) as i16) as i32
 }

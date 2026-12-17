@@ -3,7 +3,6 @@
 // on both ARM32 & AArch64).
 
 #[hot]
-#[inline]
 pub fn sat16(x: i32) -> i16 {
     x as| i16
 }
@@ -81,7 +80,6 @@ pub fn mul_shr16_i32(a: i32, b: i32) -> i32 {
     (fa * fb).raw()
 }
 
-#[inline]
 pub fn mul_shr28_i32(a: i32, b: i32) -> i32 {
     let fa: Q28 = Q28::from_raw(a);
     let fb: Q28 = Q28::from_raw(b);
@@ -161,7 +159,6 @@ pub fn smul_hi_i32(a: i32, b: i32) -> i32 {
 // Uses caller-saved r0..r3, r12 only on ARM32 so inlining never clobbers r4/r5.
 #[cfg(arch = "arm")]
 #[hot]
-#[inline]
 pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
     let mut res: i32 = 0i32;
     unsafe {
