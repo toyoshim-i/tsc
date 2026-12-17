@@ -777,7 +777,7 @@ pub fn spsc_drain_to_core() {
 // ---------------------------------------------------------------------------
 // Core 1 Helpers: SPSC Push, Bank Switch & XFER DMA Management
 // ---------------------------------------------------------------------------
-#[space(SramCode)]
+#[space(ScratchYCode)]
 fn spsc_push_reg(offset: u16, val: u8) {
     let head: u32 = SPSC_HEAD;
     let next: u32 = head +% 1u32;
@@ -858,7 +858,7 @@ fn handle_sys_write(off: u8, val: u8) {
 }
 
 #[inline(always)]
-#[space(SramCode)]
+#[space(ScratchYCode)]
 fn latch_sound(bus: u32) {
     if STATUS_ADDR == 0x10000u32 { return; }
     let val: u8 = (bus >> 16u32) as u8;
@@ -1017,7 +1017,7 @@ fn set_mapper(bus: u32) {
 // ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP Famicom Bus Service + DMA Polling
 // ---------------------------------------------------------------------------
-#[space(SramCode, recursive)]
+#[space(ScratchYCode)]
 pub fn core1_bus_loop() {
     // Late M2 sample: latch the write, prepare after the next CPU response,
     // publish after the second. A 6502 store has at least two intervening
@@ -1087,7 +1087,7 @@ pub fn core1_bus_loop() {
 // ---------------------------------------------------------------------------
 // Sets Core 1's dedicated Uchiguri static base `r9` to ScratchY (0x2008_1000)
 // so Core 1 never collides with Core 0's ScratchX (0x2008_0000).
-#[space(SramCode)]
+#[space(ScratchYCode)]
 pub fn core1_trampoline() {
     unsafe {
         asm!(

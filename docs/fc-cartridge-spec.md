@@ -253,7 +253,7 @@ synth-aun/
 | `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **461,352 B (450.5 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **508 B** (excludes ROM calls) | Core 0 hardware stack |
-| `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`r9 = 0x2008_1000`) + SP (`0x2008_1FFC`) |
+| `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_17FF`) + `ScratchYCode` (`0x2008_1800..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
 | `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **93,157 B (91.0 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
 - **Main 512 KiB SRAM headroom**: `SramCode` has **4,172 B free** (51.9 / 56.0 KiB) and `SramData` has **5,592 B free** (450.5 / 456.0 KiB) — **~9.5 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
