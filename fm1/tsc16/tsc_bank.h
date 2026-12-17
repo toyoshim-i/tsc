@@ -5,9 +5,9 @@
  *                           routing[c] = voices reserved for MIDI channel c (0..16, total <= 16), the
  *                           VST/Web ROUTING; all zero = none (the reserve in effect stays)
  *   Offset 0x0040 (1024 B): 64 x 16 B Patch Meta (name[12], fm_link, fm_ratio, fm_mod_slot, flags)
- *   Offset 0x0440 (4160 B): 64 x 65 B Hardware Patch Table
- *   Offset 0x1480 (4096 B): 256 x 16 B Sample Table
- *   Offset 0x2480 (..256K): Packed PCM Data
+ *   Offset 0x0440 (4096 B): 64 x 64 B Hardware Patch Table
+ *   Offset 0x1440 (4096 B): 256 x 16 B Sample Table
+ *   Offset 0x2440 (..256K): Packed PCM Data
  */
 #pragma once
 #include <stdint.h>
@@ -18,11 +18,11 @@
 #define TSC_NPATCH       64u
 #define TSC_NBUILTIN     16u
 #define TSC_NBUILTIN_RO  6u
-#define TSC_PATCH_BYTES  65u
+#define TSC_PATCH_BYTES  64u
 #define TSC_META_OFF     0x0040u
 #define TSC_PTBL_OFF     0x0440u
-#define TSC_STBL_OFF     0x1480u
-#define TSC_PCM_OFF      0x2480u
+#define TSC_STBL_OFF     0x1440u
+#define TSC_PCM_OFF      0x2440u
 #define TSC_BUILTIN_FLASH PLAT_XDATA0_LO /* 0x93000 (4 KiB sector for B06..B15) */
 #define TSC_BANK_FLASH   PLAT_DATA_LO    /* 0x97000 .. 0xDBFFF (276 KiB for USB TSC16.BNK) */
 #define TSC_BANK_MAX_SZ  (0xDC000u - PLAT_DATA_LO)
@@ -86,11 +86,11 @@ static void tsc_set_name(char dst[12], const char *src)
     for (; i < 12u; i++) dst[i] = 0;
 }
 
-static void tsc_make_patch(uint8_t p[65], uint8_t smp, uint8_t lvl, uint8_t fmode,
+static void tsc_make_patch(uint8_t p[64], uint8_t smp, uint8_t lvl, uint8_t fmode,
                            uint16_t cutoff, uint8_t reso, uint8_t atk, uint8_t dcy1,
                            uint8_t dcy2, uint8_t rel, uint8_t sus)
 {
-    tsc_zero(p, 65u);
+    tsc_zero(p, 64u);
     p[0] = smp;
     p[1] = lvl;
     p[2] = (uint8_t)(cutoff & 0xFFu);
@@ -189,8 +189,8 @@ static void tsc_bank_init_defaults(void)
     }
 }
 
-/* Push a 65-byte patch into hardware Patch Table slot via DATA_PORT target 2 */
-static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[65]);
+/* Push a 64-byte patch into hardware Patch Table slot via DATA_PORT target 2 */
+static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[64]);
 
 /* The Edit Buffer lives in the keyboard channel's HW Patch Table slots (2 * kbd_ch, 2 * kbd_ch + 1) */
 #define TSC_KBD_CAR_SLOT ((uint8_t)(kbd_ch * 2u))
@@ -665,7 +665,7 @@ static void tsc_persist_bank_to_flash(void)
     plat_data_erase(TSC_BANK_FLASH);
     plat_data_write(TSC_BANK_FLASH, msc_rmw, 4096u);
 
-    /* Sector 1 (0x1000..0x1FFF): remaining 1152 B of bank_patches + preserved Sample Table (0x1480..0x1FFF) */
+    /* Sector 1 (0x1000..0x1FFF): remaining 1088 B of bank_patches + preserved Sample Table (0x1440..0x1FFF) */
     const uint8_t *sec1 = plat_data(TSC_BANK_FLASH + 4096u);
     if (sec1 && pcm_len > 0u) tsc_copy(msc_rmw, sec1, 4096u);
     else tsc_zero(msc_rmw, 4096u);

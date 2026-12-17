@@ -133,7 +133,7 @@ def pico():
 def xfer():
     fc = Device()
     destinations = []
-    for target, size in enumerate([262144, 4096, 4160, 32768]):
+    for target, size in enumerate([262144, 4096, 4096, 32768]):
         for off, value in [(0, 0x41234), (4, 7), (8, size - 7)]:
             for i in range(3):
                 fc.cycle(0x5120 + off + i, value >> (8 * i) & 255)
@@ -145,7 +145,7 @@ def xfer():
         src, dst, n, ctrl = struct.unpack("<4I", fc.cpu.mem_read(0x50000100, 16))
         assert (src, n) == (0x10041234, 7), (src, dst, n, ctrl)
         assert ctrl & 1 and (ctrl >> 13 & 15) == 4
-        assert 0x2000E000 <= dst - size + 7 < dst < 0x20080000
+        assert 0x2000F000 <= dst - size + 7 < dst < 0x20080000
         destinations.append((dst - size + 7, dst + 7))
         fc.put(0x5000010C, ctrl | (1 << 26))
         fc.call("service_xfer")
@@ -215,7 +215,7 @@ def test():
     # PCM at byte 4096, seven low bytes with alternating high bits.
     sysex(fc, [240, 125, 2, 0, 0, 32, 0, 0, 85, 1, 2, 3, 4, 5, 6, 7, 247])
     render(fc)
-    assert bytes([129, 2, 131, 4, 133, 6, 135]) in bytes(fc.cpu.mem_read(0x2000e000, 0x72000))
+    assert bytes([129, 2, 131, 4, 133, 6, 135]) in bytes(fc.cpu.mem_read(0x2000f000, 0x71000))
     reset_bus(fc)
     assert voice(0, 0) == 0
     print("[PASS] USB descriptors, audio, CC, RPN, GS reserve, voice stealing and SysEx")

@@ -75,13 +75,13 @@ fn data_port_writes_all_regions() {
     let mut chip = SoundChip::new();
     write_data_via_regs(&mut chip, DataTarget::Pcm, 16, &[1, 2, 3, 4]);
     write_data_via_regs(&mut chip, DataTarget::SampleTable, 32, &[5, 6, 7, 8]);
-    write_data_via_regs(&mut chip, DataTarget::Patch, 65, &[9, 10, 11]);
+    write_data_via_regs(&mut chip, DataTarget::Patch, 64, &[9, 10, 11]);
     write_data_via_regs(&mut chip, DataTarget::Seq, 100, &[12, 13]);
     chip.render_block();
 
     assert_eq!(&chip.pcm()[16..20], &[1, 2, 3, 4]);
     assert_eq!(&chip.sample_table()[32..36], &[5, 6, 7, 8]);
-    assert_eq!(&chip.patch_table()[65..68], &[9, 10, 11]);
+    assert_eq!(&chip.patch_table()[64..67], &[9, 10, 11]);
     assert_eq!(&chip.seq_data()[100..102], &[12, 13]);
 }
 
@@ -473,7 +473,7 @@ fn voice_reg_readback_and_data_port_oob_error() {
     assert_eq!(chip.read_reg(reg::voice_reg(3, reg::voice::VOLUME)), 100);
     assert_eq!(chip.read_reg(reg::voice_reg(3, reg::voice::PATCH)), 63);
 
-    // Out-of-bounds write to Patch table (> 4160 bytes) sets SND_STATUS.ERROR
+    // Out-of-bounds write to Patch table (>= 4096 bytes) sets SND_STATUS.ERROR
     write_data_via_regs(&mut chip, DataTarget::Patch, 5000, &[0xAA]);
     chip.render_block();
     assert_ne!(chip.read_reg(reg::SND_STATUS) & 0x80, 0);

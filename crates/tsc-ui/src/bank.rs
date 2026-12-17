@@ -7,9 +7,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tsc_synth::{
-    BUILTIN_SAMPLE_START, DataTarget, EgParams, LfoParams, NOISE_SAMPLE, PATCH_COUNT, PATCH_SIZE,
-    PATCH_TABLE_SIZE, PCM_SIZE, PCM_TOTAL_SIZE, Patch, SAMPLE_ENTRY_SIZE, SAMPLE_TABLE_SIZE,
-    SampleEntry, builtin_sample_entry, fill_builtin_pcm, reg,
+    BUILTIN_SAMPLE_START, DataTarget, EgParams, LfoParams, NOISE_SAMPLE, NUM_SLOTS, PATCH_COUNT,
+    PATCH_SIZE, PATCH_TABLE_SIZE, PCM_SIZE, PCM_TOTAL_SIZE, Patch, SAMPLE_ENTRY_SIZE,
+    SAMPLE_TABLE_SIZE, SampleEntry, builtin_sample_entry, fill_builtin_pcm, reg,
 };
 use crate::ChipSink;
 
@@ -237,6 +237,42 @@ impl Default for FmModulator {
     }
 }
 
+fn de_slot_u8<'de, D>(deserializer: D) -> Result<[u8; NUM_SLOTS], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Vec::<u8>::deserialize(deserializer)?;
+    let mut out = [0u8; NUM_SLOTS];
+    for (i, &b) in v.iter().take(NUM_SLOTS).enumerate() {
+        out[i] = b;
+    }
+    Ok(out)
+}
+
+fn de_slot_eg<'de, D>(deserializer: D) -> Result<[u8; NUM_SLOTS], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Vec::<u8>::deserialize(deserializer)?;
+    let mut out = [3u8; NUM_SLOTS];
+    for (i, &b) in v.iter().take(NUM_SLOTS).enumerate() {
+        out[i] = b;
+    }
+    Ok(out)
+}
+
+fn de_slot_i8<'de, D>(deserializer: D) -> Result<[i8; NUM_SLOTS], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Vec::<i8>::deserialize(deserializer)?;
+    let mut out = [0i8; NUM_SLOTS];
+    for (i, &b) in v.iter().take(NUM_SLOTS).enumerate() {
+        out[i] = b;
+    }
+    Ok(out)
+}
+
 /// All hardware patch synthesis parameters except the packed `SAMPLE` index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchParams {
@@ -260,16 +296,19 @@ pub struct PatchParams {
     pub eg_time: [[u8; 5]; 3],
     pub eg_level: [[i8; 5]; 3],
     pub eg_ks: [u8; 3],
-    pub slot_eg: [u8; 8],
-    pub slot_dest: [u8; 8],
-    pub slot_depth: [i8; 8],
+    #[serde(deserialize_with = "de_slot_eg")]
+    pub slot_eg: [u8; NUM_SLOTS],
+    #[serde(deserialize_with = "de_slot_u8")]
+    pub slot_dest: [u8; NUM_SLOTS],
+    #[serde(deserialize_with = "de_slot_i8")]
+    pub slot_depth: [i8; NUM_SLOTS],
 }
 
 impl Default for PatchParams {
     fn default() -> Self {
-        let mut slot_eg = [3u8; 8];
-        let mut slot_dest = [0u8; 8];
-        let mut slot_depth = [0i8; 8];
+        let mut slot_eg = [3u8; NUM_SLOTS];
+        let mut slot_dest = [0u8; NUM_SLOTS];
+        let mut slot_depth = [0i8; NUM_SLOTS];
         slot_eg[0] = 0;
         slot_dest[0] = 1; // Volume EG0
         slot_depth[0] = 127;
@@ -313,7 +352,7 @@ impl PatchParams {
                 ks: self.eg_ks[i].min(3),
             };
         }
-        let mut slots = [tsc_synth::registers::Slot::default(); 8];
+        let mut slots = [tsc_synth::registers::Slot::default(); NUM_SLOTS];
         for (i, slot) in slots.iter_mut().enumerate() {
             *slot = tsc_synth::registers::Slot {
                 eg: self.slot_eg[i].min(3),
@@ -992,8 +1031,8 @@ impl PatchSet {
     pub fn to_fm1_bnk_bytes(&self) -> (Vec<u8>, PackedBank) {
         const META_OFF: usize = 0x0040;
         const PTBL_OFF: usize = 0x0440;
-        const STBL_OFF: usize = 0x1480;
-        const PCM_OFF: usize = 0x2480;
+        const STBL_OFF: usize = 0x1440;
+        const PCM_OFF: usize = 0x2440;
         const MAX_PCM: usize = 262_144;
 
         let packed = self.pack();

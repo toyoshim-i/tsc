@@ -856,7 +856,7 @@ fn make_base_patch(vol_eg: EgParams, use_filter: bool, ref_peak: f64, hold_until
         dest: 1,
         depth: 127,
     };
-    for i in 1..8 {
+    for i in 1..4 {
         p.slots[i] = Slot {
             eg: 3,
             dest: 0,

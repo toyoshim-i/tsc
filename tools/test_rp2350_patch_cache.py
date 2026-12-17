@@ -19,38 +19,38 @@ def main():
 
     # Use distinguishable noise patches to find the table and snapshots
     # without depending on compiler-specific SRAM addresses.
-    patch = bytes([255]) + bytes(range(1, 65))
+    patch = bytes([255]) + bytes(range(1, 64))
     data(0, patch)
-    data(65, patch[:-1] + b'B')
-    data(63 * 65, patch[:-1] + b'C')
+    data(64, patch[:-1] + b'B')
+    data(63 * 64, patch[:-1] + b'C')
 
     def locations():
-        ram = bytes(fc.cpu.mem_read(0x2000e000, 0x72000))
+        ram = bytes(fc.cpu.mem_read(0x2000f000, 0x71000))
         pos = ram.find(patch)
         while pos != -1:
-            yield 0x2000e000 + pos
+            yield 0x2000f000 + pos
             pos = ram.find(patch, pos + 1)
 
     table, = locations()
     reads = []
     fc.cpu.hook_add(UC_HOOK_MEM_READ, lambda u, a, addr, size, val, ctx: reads.append(size),
-                    begin=table, end=table + 4160 - 1)
+                    begin=table, end=table + 4096 - 1)
 
     def key(v, p, copy):
         reads.clear()
         write(257 + 16 * v, p)
         write(256 + 16 * v, 128)
-        assert sum(reads) == (65 if copy else 0), (v, p, sum(reads))
+        assert sum(reads) == (64 if copy else 0), (v, p, sum(reads))
 
     key(0, 0, True)
     buf, = set(locations()) - {table}
     key(0, 0, False)
     key(15, 0, True)
     key(14, 63, True)
-    data(64, b'X')
-    assert fc.cpu.mem_read(buf, 65) == patch
+    data(63, b'X')
+    assert fc.cpu.mem_read(buf, 64) == patch
     key(0, 0, True)
-    assert fc.cpu.mem_read(buf + 64, 1) == b'X'
+    assert fc.cpu.mem_read(buf + 63, 1) == b'X'
     key(15, 0, True)
     key(14, 63, False)
     key(0, 1, True)
@@ -59,15 +59,15 @@ def main():
     key(0, 1, False)
 
     # A single DMA crosses the boundary between patches 0 and 1.
-    for off, value in [(0, 0x41234), (4, 2), (8, 64)]:
+    for off, value in [(0, 0x41234), (4, 2), (8, 63)]:
         for i in range(3):
             fc.cycle(0x5120 + off + i, value >> (8 * i) & 255)
             fc.cycle(0x8000)
     fc.cycle(0x5123, 130)
     fc.cycle(0x8000)
     fc.call("service_xfer")
-    assert int.from_bytes(fc.cpu.mem_read(0x50000104, 4), 'little') == table + 64
-    fc.cpu.mem_write(table + 64, b'YZ')
+    assert int.from_bytes(fc.cpu.mem_read(0x50000104, 4), 'little') == table + 63
+    fc.cpu.mem_write(table + 63, b'YZ')
     fc.call("service_xfer")
     assert fc.cpu.mem_read(buf, 1) == b'\xff'
     key(0, 1, True)

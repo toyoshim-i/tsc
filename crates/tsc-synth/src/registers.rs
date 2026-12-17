@@ -16,8 +16,9 @@ pub const SAMPLE_ENTRY_SIZE: usize = 16;
 pub const SAMPLE_TABLE_SIZE: usize = SAMPLE_TABLE_ENTRIES * SAMPLE_ENTRY_SIZE;
 
 pub const PATCH_COUNT: usize = 64;
-pub const PATCH_SIZE: usize = 65;
+pub const PATCH_SIZE: usize = 64;
 pub const PATCH_TABLE_SIZE: usize = PATCH_COUNT * PATCH_SIZE;
+pub const NUM_SLOTS: usize = 4;
 
 pub const SEQ_SIZE: usize = 32 * 1024;
 
@@ -395,7 +396,7 @@ pub struct Slot {
     pub depth: i8,
 }
 
-/// Decoded 65-byte patch data.
+/// Decoded 64-byte patch data (57 bytes active + 7 bytes reserved padding).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Patch {
     pub sample: u8,
@@ -410,7 +411,7 @@ pub struct Patch {
     pub porta_mode: u8,
     pub lfo: LfoParams,
     pub eg: [EgParams; 3],
-    pub slots: [Slot; 8],
+    pub slots: [Slot; NUM_SLOTS],
 }
 
 impl Patch {
@@ -434,7 +435,7 @@ impl Patch {
                 cutoff_depth: bytes[15].min(127),
             },
             eg: [EgParams::default(); 3],
-            slots: [Slot::default(); 8],
+            slots: [Slot::default(); NUM_SLOTS],
         };
 
         for i in 0..3 {
@@ -452,7 +453,7 @@ impl Patch {
             };
         }
 
-        for i in 0..8 {
+        for i in 0..NUM_SLOTS {
             let base = 49 + i * 2;
             let b0 = bytes[base];
             p.slots[i] = Slot {
@@ -492,7 +493,7 @@ impl Patch {
             b[base + 10] = self.eg[i].ks;
         }
 
-        for i in 0..8 {
+        for i in 0..NUM_SLOTS {
             let base = 49 + i * 2;
             b[base] = ((self.slots[i].eg & 0x03) << 6) | (self.slots[i].dest & 0x3F);
             b[base + 1] = self.slots[i].depth as u8;

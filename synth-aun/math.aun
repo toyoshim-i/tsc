@@ -3,6 +3,7 @@
 // on both ARM32 & AArch64).
 
 #[hot]
+#[inline]
 pub fn sat16(x: i32) -> i16 {
     x as| i16
 }
@@ -10,17 +11,25 @@ pub fn sat16(x: i32) -> i16 {
 // Unity gain up to +/-0.75 full scale, then a quadratic knee whose
 // slope falls from one to zero over the next 16384 input steps.
 #[hot]
-#[inline(always)]
-pub fn soft_clip16(x: i32) -> i16 {
+#[inline(never)]
+fn soft_clip16_knee(x: i32) -> i16 {
     // Fold negative samples with one's complement, preserving the full i16 range.
     let sign: i32 = x >> 31i32;
     let magnitude: i32 = x ^ sign;
     let limited: i32 = if magnitude > 40960i32 { 40960i32 } else { magnitude };
-    let delta: i32 = limited -% 24576i32;
-    let excess: i32 = if delta < 0i32 { 0i32 } else { delta };
+    let excess: i32 = limited -% 24576i32;
     // Round the reduction up so integer steps stay monotonic through the knee.
     let curved: i32 = limited -% ((excess *% excess +% 32767i32) >> 15i32);
     sat16(curved ^ sign)
+}
+
+#[hot]
+#[inline(always)]
+pub fn soft_clip16(x: i32) -> i16 {
+    if likely(((x +% 24576i32) as u32) <= 49152u32) {
+        return x as i16;
+    }
+    soft_clip16_knee(x)
 }
 
 pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
@@ -72,6 +81,7 @@ pub fn mul_shr16_i32(a: i32, b: i32) -> i32 {
     (fa * fb).raw()
 }
 
+#[inline]
 pub fn mul_shr28_i32(a: i32, b: i32) -> i32 {
     let fa: Q28 = Q28::from_raw(a);
     let fb: Q28 = Q28::from_raw(b);
@@ -151,6 +161,7 @@ pub fn smul_hi_i32(a: i32, b: i32) -> i32 {
 // Uses caller-saved r0..r3, r12 only on ARM32 so inlining never clobbers r4/r5.
 #[cfg(arch = "arm")]
 #[hot]
+#[inline]
 pub fn mac_shr28_i32(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
     let mut res: i32 = 0i32;
     unsafe {

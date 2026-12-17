@@ -658,7 +658,7 @@ pub fn render_disco1_comparison(
 
     let mut upload_patch = |chip: &mut SoundChip, patch: Patch| -> u8 {
         let p_idx = patch_cursor;
-        let p_off = (p_idx as u32) * 65;
+        let p_off = (p_idx as u32) * 64;
         chip.write_reg(reg::DATA_TGT, 2);
         chip.write_reg(reg::DATA_ADDR_0, (p_off & 0xFF) as u8);
         chip.write_reg(reg::DATA_ADDR_1, ((p_off >> 8) & 0xFF) as u8);
@@ -720,7 +720,7 @@ pub fn render_disco1_comparison(
             p.sample = s_idx;
             p.level = 18; // ~-6 dB lower so drums sit naturally with FM
             p.send = 12;
-            for i in 0..8 {
+            for i in 0..4 {
                 p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
             }
             adpcm_patch_map.insert(id, upload_patch(&mut chip, p));
@@ -748,7 +748,7 @@ pub fn render_disco1_comparison(
             }
         };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 {
+        for i in 1..4 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
         upload_patch(&mut chip, p)
@@ -770,7 +770,7 @@ pub fn render_disco1_comparison(
             ks: 0,
         };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 {
+        for i in 1..4 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
         upload_patch(&mut chip, p)
@@ -788,7 +788,7 @@ pub fn render_disco1_comparison(
             ks: 0,
         };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 {
+        for i in 1..4 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
         upload_patch(&mut chip, p)
@@ -1346,7 +1346,7 @@ fn render_solo_32s(
     };
     let mut upload_patch = |chip: &mut SoundChip, patch: Patch| -> u8 {
         let p_idx = patch_cursor;
-        let p_off = (p_idx as u32) * 65;
+        let p_off = (p_idx as u32) * 64;
         chip.write_reg(reg::DATA_TGT, 2);
         chip.write_reg(reg::DATA_ADDR_0, (p_off & 0xFF) as u8);
         chip.write_reg(reg::DATA_ADDR_1, ((p_off >> 8) & 0xFF) as u8);
@@ -1381,7 +1381,7 @@ fn render_solo_32s(
             let s_idx = upload_sample(&mut chip, &pcm_i8, entry);
             let mut p = Patch::default();
             p.sample = s_idx; p.level = 18; p.send = 0;
-            for i in 0..8 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
+            for i in 0..4 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
             adpcm_patch_map.insert(id, upload_patch(&mut chip, p));
         }
     }
@@ -1396,7 +1396,7 @@ fn render_solo_32s(
             EgParams { time: [0, 0, 50, 80, 28], level: [127, 127, 114, 108, 0], ks: 0 }
         };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
+        for i in 1..4 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
         upload_patch(&mut chip, p)
     };
     let ssg_sus = make_ssg(false);
@@ -1406,7 +1406,7 @@ fn render_solo_32s(
         p.sample = 255; p.level = 12; p.filter_mode = 3; p.filter_cutoff = 112 * 256; p.filter_reso = 24;
         p.eg[0] = EgParams { time: [0, 0, 24, 34, 20], level: [127, 127, 60, 0, 0], ks: 0 };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
+        for i in 1..4 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
         upload_patch(&mut chip, p)
     };
     let rim_p = {
@@ -1414,7 +1414,7 @@ fn render_solo_32s(
         p.sample = 255; p.level = 10; p.filter_mode = 2; p.filter_cutoff = 92 * 256; p.filter_reso = 40;
         p.eg[0] = EgParams { time: [0, 0, 22, 32, 20], level: [127, 127, 50, 0, 0], ks: 0 };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
+        for i in 1..4 { p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 }; }
         upload_patch(&mut chip, p)
     };
 
@@ -1602,10 +1602,10 @@ fn patch_to_params(p: &Patch) -> tsc_ui::bank::PatchParams {
         eg_level[i] = p.eg[i].level;
         eg_ks[i] = p.eg[i].ks;
     }
-    let mut slot_eg = [3u8; 8];
-    let mut slot_dest = [0u8; 8];
-    let mut slot_depth = [0i8; 8];
-    for i in 0..8 {
+    let mut slot_eg = [3u8; 4];
+    let mut slot_dest = [0u8; 4];
+    let mut slot_depth = [0i8; 4];
+    for i in 0..4 {
         slot_eg[i] = p.slots[i].eg;
         slot_dest[i] = p.slots[i].dest;
         slot_depth[i] = p.slots[i].depth;
@@ -1943,7 +1943,7 @@ pub fn export_mucom_midi_and_bank(
             let mut p = Patch::default();
             p.level = 18;
             p.send = 96; // -11.7 dB (subtle room on drums)
-            for i in 0..8 {
+            for i in 0..4 {
                 p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
             }
             let sample = StandaloneSample {
@@ -2051,7 +2051,7 @@ pub fn export_mucom_midi_and_bank(
         p.send = 104; // -8.6 dB
         p.eg[0] = mucom_ssg_env_to_eg(env);
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 {
+        for i in 1..4 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
         let mut name = format!(
@@ -2092,7 +2092,7 @@ pub fn export_mucom_midi_and_bank(
             ks: 0,
         };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 {
+        for i in 1..4 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
         push_patch(StandalonePatch {
@@ -2118,7 +2118,7 @@ pub fn export_mucom_midi_and_bank(
             ks: 0,
         };
         p.slots[0] = Slot { eg: 0, dest: 1, depth: 127 };
-        for i in 1..8 {
+        for i in 1..4 {
             p.slots[i] = Slot { eg: 3, dest: 0, depth: 0 };
         }
         push_patch(StandalonePatch {

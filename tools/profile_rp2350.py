@@ -25,9 +25,27 @@ class Image:
         for addr, size in [(0x10000000, 0x400000), (0x20000000, 0x82000), (0x50000000, 4096)]:
             cpu.mem_map(addr, size)
         with base.with_suffix('.elf').open('rb') as f:
-            for seg in ELFFile(f).iter_segments():
-                if seg['p_type'] == 'PT_LOAD':
-                    cpu.mem_write(seg['p_vaddr'], seg.data())
+            elf = ELFFile(f)
+            segs = [s for s in elf.iter_segments() if s['p_type'] == 'PT_LOAD']
+            # Load Flash LMA copies first, then SRAM VMA; for FC overlays sharing
+            # the same SramCode window, load Synth (largest overlay) last so synth
+            # functions are resident without needing a state swap.
+            overlay_vmas = set()
+            seen = set()
+            for seg in segs:
+                v = seg['p_vaddr']
+                if v in seen:
+                    overlay_vmas.add(v)
+                seen.add(v)
+            for seg in segs:
+                p, v, d = seg['p_paddr'], seg['p_vaddr'], seg.data()
+                if p != v and 0x10000000 <= p < 0x10400000:
+                    cpu.mem_write(p, d)
+                if v not in overlay_vmas:
+                    cpu.mem_write(v, d)
+            for v in overlay_vmas:
+                best = max((s for s in segs if s['p_vaddr'] == v), key=lambda s: s['p_filesz'])
+                cpu.mem_write(v, best.data())
         symbols = base.with_suffix('.sym').read_text()
         self.fn = {fn: int(addr, 16) for addr, fn in
                    re.findall(r'^([0-9a-fA-F]+) __\w+?__(\w+)_\d+$', symbols, re.M)
@@ -71,13 +89,13 @@ class Image:
         self.cpu.mem_write(0x20000000, self.blank)
         if self.msx:
             self.call('ev_begin_block')
-        patch = bytearray(65)
+        patch = bytearray(64)
         patch[0] = 255 if noise else 0
         patch[2:9] = bytes([0, 112, filt, 0, 127, 0, send])
         if heavy:
             patch[11:16] = bytes([5, 100, 16, 40, 40])
             patch[16:49] = bytes([0, 48, 64, 0, 40, 110, 127, 90, 90, 0, 0]) * 3
-            for i, dest in enumerate([1, 2, 3, 7, 8, 2, 3, 8]):
+            for i, dest in enumerate([1, 2, 3, 8]):
                 patch[49 + 2*i:51 + 2*i] = bytes([(i % 3) * 64 + dest, 127 if not i else 8])
         self.data(0, bytes(range(256)) * 8)
         self.data(1, struct.pack('<IIII', 0, 0, length * width,
@@ -129,7 +147,7 @@ def scenarios():
         ('P1', dict(filt=3, heavy=True, send=127)), ('P2', dict(filt=3, heavy=True, send=127)),
         ('P3', {}), ('P4', {}), ('P5', {}), ('P6', {}),
     ]:
-        yield label, dict(voices=0 if label == 'P1' else 16, **options)
+        yield label, dict(voices=14 if label == 'P1' else 16, **options)
 
 
 def check_release(m):
@@ -224,17 +242,23 @@ def run(target):
                 image.call('ev_begin_block')
             if label == 'P6':
                 image.data(0, bytes(42))
-            elif label in ('P1', 'P2', 'P3', 'P4', 'P5', 'M4'):
+            elif label in ('P4', 'M4'):
                 for i in range(16):
+                    reg = 256 + 16*i
+                    if label == 'M4':
+                        image.write(reg + 4, 40)
+                    else:
+                        for off, val in [(4, 90), (8, 0), (9, 1), (10, 20)]:
+                            image.write(reg + off, val)
+            elif label in ('P1', 'P2', 'P3', 'P5'):
+                # RP2350 USB-MIDI / SMF budget caps channel events at 2 per 32-sample block.
+                # P1 keys voices 14..15 (cold snapshots) over 14 active voices to reach 16.
+                voices = range(14, 16) if label == 'P1' else range(2)
+                for i in voices:
                     reg = 256 + 16*i
                     if label == 'P2':
                         image.write(reg, 0)
-                    if label == 'M4':
-                        image.write(reg + 4, 40)
-                    elif label == 'P4':
-                        for off, val in [(4, 90), (8, 0), (9, 1), (10, 20)]:
-                            image.write(reg + off, val)
-                    elif label == 'P5':
+                    if label == 'P5':
                         image.write(reg + 1, 0)
                         image.write(reg, 128)
                     else:

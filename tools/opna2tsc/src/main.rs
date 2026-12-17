@@ -28,10 +28,10 @@ fn to_standalone_patch(fv: &FittedVoice) -> StandalonePatch {
         eg_level[i] = p.eg[i].level;
         eg_ks[i] = p.eg[i].ks;
     }
-    let mut slot_eg = [3u8; 8];
-    let mut slot_dest = [0u8; 8];
-    let mut slot_depth = [0i8; 8];
-    for i in 0..8 {
+    let mut slot_eg = [3u8; 4];
+    let mut slot_dest = [0u8; 4];
+    let mut slot_depth = [0i8; 4];
+    for i in 0..4 {
         slot_eg[i] = p.slots[i].eg;
         slot_dest[i] = p.slots[i].dest;
         slot_depth[i] = p.slots[i].depth;

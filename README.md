@@ -19,7 +19,7 @@ The entire synthesis pipeline runs bit-identically across the Rust reference eng
   - PCM oscillator (signed 8-bit / 16-bit, loop & ping-pong, Q32.32 phase with 4-point Catmull-Rom interpolation) + built-in 32-bit xorshift noise generator (sample `255`).
   - Adjacent-voice FM phase modulation chains (`voice n-1 → voice n`, up to ±4 cycles).
   - TPT SVF filter (Off / LP / BP / HP / Notch) with resonance and key tracking.
-  - 3× 5-stage Time/Level envelope generators, 8 modulation routing slots, LFO, and portamento.
+  - 3× 5-stage Time/Level envelope generators, 4 modulation routing slots, LFO, and portamento.
 - **Shared Effects & Memory**: Mono-in / stereo-out 24 kHz FDN reverb, 256 KiB PCM SRAM, 256-entry Sample Table, and 64-entry Patch Table.
 - **3-Channel Audio Output**: Left (`L`), Right (`R`), and Mono (`M`) — rendered via 1.2 MHz 2nd-order noise-shaping ΣΔ PWM on RP2350 hardware.
 - **VST3 / CLAP Plugin**: Single-instance 16-channel multi-timbral synth (`nih-plug` + `egui`) with rotary-knob UI, standalone `.tscpatch` / `.tscbank` authoring, WAV import/processing, automatic 256 KiB SRAM packing, and Chip ROM export.

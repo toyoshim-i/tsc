@@ -2495,7 +2495,7 @@ fn draw_patch_view(
                         },
                     );
 
-                    // MOD SLOTS (x8): sleek 8-row vertical list fitted to w_slots
+                    // MOD SLOTS (x4): 4-row vertical list fitted to w_slots
                     ui.allocate_ui_with_layout(
                         Vec2::new(w_slots, bot_sub_h),
                         egui::Layout::top_down(egui::Align::LEFT),
@@ -2537,7 +2537,7 @@ fn draw_patch_view(
                                             );
                                         }
                                     });
-                                    for s in 0..8 {
+                                    for s in 0..tsc_synth::NUM_SLOTS {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 3.0;
                                             ui.add_sized(

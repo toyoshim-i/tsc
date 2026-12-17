@@ -36,7 +36,7 @@ typedef struct {
     uint8_t bank_env;     /* 0..2 (TIMES / LEVELS / REL+KS) */
     uint8_t bank_lfo;     /* 0..1 (WAVE+RATE / DEPTH) */
     uint8_t bank_help;    /* 0..1 (1/2 CONTROLS / 2/2 FM & USB) */
-    uint8_t mod_slot_sel; /* 0..7 */
+    uint8_t mod_slot_sel; /* 0..3 */
     uint8_t save_slot;    /* 0..63 */
     uint8_t save_pos;     /* 0..10 */
     uint8_t last_knob;    /* 0..3 */
@@ -807,7 +807,7 @@ static void ui_render_lfo(void)
     ui_patch_scope(sc);
     ui_draw_header(sc, "LFO", op ? NULL : tsc_cur_meta()->name, acc, op);
 
-    static const char *const STABS[2] = {"LFO", "MOD SLOTS (8)"};
+    static const char *const STABS[2] = {"LFO", "MOD SLOTS (4)"};
     ui_knob_t k[4]; tsc_zero(k, sizeof k);
 
     if (g_ui.sub_lfo == 0u) {
@@ -888,7 +888,7 @@ static void ui_render_lfo(void)
     } else {
         static const char *const DST[9] = {"NONE","VOL","PITCH","CUTOFF","RESO","PAN","SEND","LFO RT","LFO AM"};
         static const char *const SRC[3] = {"EG1", "EG2", "EG3"};
-        uint8_t s0 = g_ui.mod_slot_sel < 4u ? 0u : 2u;
+        uint8_t s0 = 0u;
 
         cv_begin(240, 74, C_BG_DARK);
         ui_draw_subtabs("SEL:", STABS, 2, 1, acc);
@@ -911,9 +911,9 @@ static void ui_render_lfo(void)
         cv_blit(0, 28);
 
         cv_begin(240, 74, C_BG_DARK);
-        for (int i = 2; i < 6; i++) {
+        for (int i = 2; i < 4; i++) {
             uint8_t idx = s0 + (uint8_t)i;
-            if (idx >= 8u) break;
+            if (idx >= 4u) break;
             uint8_t b0 = p[49u + idx * 2u]; int8_t dep = (int8_t)p[50u + idx * 2u];
             uint8_t eg = (b0 >> 6) & 3u, dst = b0 & 0x3Fu;
             int32_t ry = 1 + (i - 2) * 18;
@@ -933,7 +933,7 @@ static void ui_render_lfo(void)
         uint8_t b0 = p[49u + g_ui.mod_slot_sel * 2u];
         int8_t dep = (int8_t)p[50u + g_ui.mod_slot_sel * 2u];
         uint8_t eg = (b0 >> 6) & 3u, dst = b0 & 0x3Fu;
-        k[0].label = "SLOT"; k[0].val[0] = '#'; fmt_u(k[0].val + 1, g_ui.mod_slot_sel + 1u); k[0].pct = ((g_ui.mod_slot_sel + 1) * 100) / 8;
+        k[0].label = "SLOT"; k[0].val[0] = '#'; fmt_u(k[0].val + 1, g_ui.mod_slot_sel + 1u); k[0].pct = ((g_ui.mod_slot_sel + 1) * 100) / 4;
         k[1].label = "SRC"; fmt_cat(k[1].val, SRC[eg % 3u]); k[1].pct = ((eg % 3u) * 100) / 2;
         k[2].label = "DEST"; fmt_cat(k[2].val, DST[dst < 9u ? dst : 0u]); k[2].pct = ((dst < 9u ? dst : 0u) * 100) / 8;
         k[3].label = "DEPTH"; fmt_s(k[3].val, dep); k[3].pct = (dep * 100) / 127; k[3].bipolar = 1;

@@ -101,7 +101,7 @@ fn store_chunk() -> u32 {
         for i in 0u32..64u32 { HEADER[i] = CHUNK[i]; }
         let pcm: u32 = word(8u32);
         if pcm > 262144u32 { return 2u32; }
-        RAW = 9344u32 +% pcm;
+        RAW = 9280u32 +% pcm;
         if RAW > SIZE || SIZE > ((RAW +% 511u32) & 0xFFFF_FE00u32) { return 2u32; }
     }
     let mut crc: u32 = CRC;
@@ -110,9 +110,9 @@ fn store_chunk() -> u32 {
         if pos >= 64u32 && pos < RAW {
             let b: u8 = CHUNK[i];
             if pos < 1088u32 { META[pos -% 64u32] = b; }
-            else if pos < 5248u32 { core::write_patch_byte(pos -% 1088u32, b); }
-            else if pos < 9344u32 { core::SAMPLE_TABLE[pos -% 5248u32] = b; }
-            else { core::PCM[pos -% 9344u32] = b; }
+            else if pos < 5184u32 { core::write_patch_byte(pos -% 1088u32, b); }
+            else if pos < 9280u32 { core::SAMPLE_TABLE[pos -% 5184u32] = b; }
+            else { core::PCM[pos -% 9280u32] = b; }
             crc = crc ^ (b as u32);
             for bit in 0u32..8u32 {
                 let mask: u32 = 0u32 -% (crc & 1u32);
@@ -132,7 +132,7 @@ pub fn finish() -> u8 {
     if CMD == 0u8 { status = 1u32; }
     else if CMD == 1u8 {
         if COUNT != 5u32 { status = 1u32; }
-        else if ARG < 9344u32 || ARG > 272384u32 { status = 2u32; }
+        else if ARG < 9280u32 || ARG > 271872u32 { status = 2u32; }
         else {
             SIZE = ARG;
             POS = 0u32;

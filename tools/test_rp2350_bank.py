@@ -47,17 +47,17 @@ def bank():
     # Non-zero sample index, PCM offset and program. The stepped loop
     # crosses sectors and ends halfway through the last one.
     pcm = bytes(16) + bytes([96, 160]) * 256
-    b = bytearray(0x2480 + len(pcm))
+    b = bytearray(0x2440 + len(pcm))
     struct.pack_into("<4sII", b, 0, b"TSCB", 1, len(pcm))
     b[16:19] = bytes([0, 2, 2])
     b[64 + 9 * 16 + 12:64 + 9 * 16 + 15] = bytes([1, 12, 7])
     for slot in (7, 9):
-        offset = 1088 + slot * 65
+        offset = 1088 + slot * 64
         b[offset] = 5
         b[offset + 16:offset + 27] = bytes([0, 4, 32, 0, 28, 0, 127, 96, 96, 0, 0])
         b[offset + 49:offset + 51] = bytes([1, 127])
-    struct.pack_into("<IIII", b, 5248 + 5 * 16, 16, 16, len(pcm), 48000 | 1 << 24)
-    b[9344:] = pcm
+    struct.pack_into("<IIII", b, 5184 + 5 * 16, 16, 16, len(pcm), 48000 | 1 << 24)
+    b[9280:] = pcm
     struct.pack_into("<I", b, 60, zlib.crc32(b[64:]))
     return b.ljust((len(b) + 511) & ~511, b'\0')
 
@@ -137,7 +137,7 @@ def test():
     request(fc, 3, [], 2)
     data = bank()
     broken = bytearray(data)
-    broken[9344] ^= 128
+    broken[9280] ^= 128
     transfer(fc, broken, 2)
     send(fc, [9, 144, 69, 127])
     assert fc.cycle(0x5200) == 0
@@ -157,11 +157,11 @@ def test():
 
     # Cross the 7-bit sequence boundary and verify the final padded sector.
     pcm = bytes(range(256)) * 1024
-    full = data[:9344] + pcm
+    full = data[:9280] + pcm
     struct.pack_into("<I", full, 8, len(pcm))
     struct.pack_into("<I", full, 60, zlib.crc32(full[64:]))
     transfer(fc, full.ljust((len(full) + 511) & ~511, b'\0'))
-    assert pcm in bytes(fc.cpu.mem_read(0x2000E000, 0x72000))
+    assert pcm in bytes(fc.cpu.mem_read(0x2000F000, 0x71000))
     print("[PASS] Full 256 KiB PCM payload in FC SRAM")
 
 

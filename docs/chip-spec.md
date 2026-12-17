@@ -122,7 +122,7 @@ note makes that voice's output undefined until its next key-on.
   - `247–254` (Compact retro PSG / chip set, 8-bit `LOOP`): `247` Square 50% (64 B), `248` Pulse 25% (64 B), `249` Pulse 12.5% (64 B), `250` Triangle (64 B), `251` Saw (64 B), `252` NES Tri 4-bit 16-step (32 B, `RATE = 14,080 Hz`), `253` Pulse 6.25% (64 B), `254` Metallic Noise (256 B, `RATE = 24,000 Hz`).
   - `255`: Built-in 32-bit Marsaglia xorshift noise generator (`x ^= x << 13; x ^= x >> 17; x ^= x << 5; sample = (int16_t)(x >> 16)`), seeded per voice at boot with `0x12345678 ^ (n * 0x9E3779B9)` and treated as `RATE = 48,000 Hz`.
 
-### Patch Data (65 bytes × 64 = 4,160 bytes)
+### Patch Data (64 bytes × 64 = 4,096 bytes)
 
 Key-on takes a per-voice snapshot of the selected patch. Changing the
 patch number or writing the patch table leaves the current note intact.
@@ -145,7 +145,8 @@ XFER completion before using the transferred patches.
 | 10 | 1 | `PORTA_MODE` | bit0=1 legato only, bit0=0 always |
 | 11 | 5 | `LFO` | `[MODE, RATE, PITCH_DEPTH, AMP_DEPTH, CUTOFF_DEPTH]` (`MODE` bits 0–2 waveform, bit 3 key-sync) |
 | 16 | 33 | `EG[3]` | 3× 11-byte 5-stage Time/Level EG (`TIME[5]`, `LEVEL[5]`, `KS`) |
-| 49 | 16 | `SLOT[8]` | 8× 2-byte slots (`b0: eg<<6 \| dest`, `b1: depth i8`; `eg`: `0..=2` = `EG[0..2]`, `3` = unused) |
+| 49 | 8 | `SLOT[4]` | 4× 2-byte slots (`b0: eg<<6 \| dest`, `b1: depth i8`; `eg`: `0..=2` = `EG[0..2]`, `3` = unused) |
+| 57 | 7 | `RESERVED` | Padding to 64 bytes (write 0) |
 
 #### Modulation Slot Destinations
 
@@ -223,10 +224,11 @@ or a new Play to clear a sequence error.
 The sequencer shares the USB MIDI channel state, patch selection and
 voice allocator. Use separate channels for live input. SMF SysEx and
 unhandled meta events are skipped. The decoder supports running status,
-four-byte VLQs and tempo changes. It processes up to eight events per
-32-sample block and carries timing credit over to the next block. Dense
-bursts can spread across blocks. The Rust reference and standalone DSP
-builds store register writes without running this firmware player.
+four-byte VLQs and tempo changes. It shares the USB-MIDI per-block budget
+(16 units: 8 per channel event, 2 per meta/SysEx event; at most two channel
+events or eight meta events per 32-sample block) and carries timing credit over
+to the next block. Dense bursts spread across blocks. The Rust reference and
+standalone DSP builds store register writes without running this firmware player.
 
 ### A/B marker loops
 

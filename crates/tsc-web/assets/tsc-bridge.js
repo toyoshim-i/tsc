@@ -295,7 +295,7 @@
       return;
     }
     const bytes = new Uint8Array(bnkU8 || 0);
-    if (bytes.length < 9344) {
+    if (bytes.length < 9280) {
       setTransferStatus("Invalid bank image", true);
       return;
     }

@@ -101,7 +101,7 @@ for it before sending the next frame.
 
 - **BEGIN** silences all voices and starts a transfer. The image length
   is sent as five 7-bit groups, least significant first. It must be at
-  least 9344 bytes (`0x2480`, the header, patches and sample table) and
+  least 9280 bytes (`0x2440`, the header, patches and sample table) and
   at most 282,624 bytes (276 KiB). Status `0` is OK, `1` is a
   truncated frame and `2` is a bad length.
 - **DATA** carries 512 bytes of the image at offset `seq × 512`, with

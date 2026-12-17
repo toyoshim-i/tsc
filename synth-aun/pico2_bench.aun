@@ -38,13 +38,13 @@ volatile static mut RES: [u32; 512] @ 0x2007E000;
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
 static mut OUT_M: [i16; 32];
-static mut PATCH: [u8; 65];
+static mut PATCH: [u8; 64];
 
 const NCASE: u32 = 26u32;
 const REPS: u32 = 8u32;
 // idle, O1/1,4,8,12,16, O2, O3, O4, O5, O10, O13, O14, F1, F2, F3, Notch,
 // M2, M4, X1, P1, P2, P3, P4, P5, P6
-const C_VOICES: [u8; 26] = [0u8, 1u8, 4u8, 8u8, 12u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 0u8, 16u8, 16u8, 16u8, 16u8, 16u8];
+const C_VOICES: [u8; 26] = [0u8, 1u8, 4u8, 8u8, 12u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 14u8, 16u8, 16u8, 16u8, 16u8, 16u8];
 const C_WIDTH: [u8; 26] = [2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8];
 const C_LENGTH: [u16; 26] = [1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 16u16, 1024u16, 3u16, 3u16, 1u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 2u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16];
 const C_MODE: [u8; 26] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8];
@@ -57,7 +57,7 @@ const C_SEND: [u8; 26] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 // 0 none, 1 M4, 2 P1/P3 full key-on, 3 P2 off+on, 4 P4, 5 P5, 6 P6
 const C_EVENT: [u8; 26] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 3u8, 2u8, 4u8, 5u8, 6u8];
 const HEAVY_EG: [u8; 11] = [0u8, 48u8, 64u8, 0u8, 40u8, 110u8, 127u8, 90u8, 90u8, 0u8, 0u8];
-const HEAVY_DEST: [u8; 8] = [1u8, 2u8, 3u8, 7u8, 8u8, 2u8, 3u8, 8u8];
+const HEAVY_DEST: [u8; 4] = [1u8, 2u8, 3u8, 8u8];
 const KEYON: [u8; 12] = [0u8, 0u8, 69u8, 100u8, 0u8, 0u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8];
 
 static mut MIN: [u32; 162];
@@ -98,7 +98,7 @@ fn setup(c: u32) {
     data_u32(0u32);
     data_u32((C_LENGTH[c] as u32) *% width);
     data_u32(48000u32 | (mode << 24u32));
-    for i in 0u32..65u32 { PATCH[i] = 0u8; }
+    for i in 0u32..64u32 { PATCH[i] = 0u8; }
     if C_NOISE[c] != 0u8 { PATCH[0u32] = 255u8; }
     PATCH[3u32] = 112u8;
     PATCH[4u32] = C_FILT[c];
@@ -111,13 +111,13 @@ fn setup(c: u32) {
         PATCH[14u32] = 40u8;
         PATCH[15u32] = 40u8;
         for k in 0u32..33u32 { PATCH[16u32 +% k] = HEAVY_EG[k % 11u32]; }
-        for i in 0u32..8u32 {
+        for i in 0u32..4u32 {
             PATCH[49u32 +% 2u32 *% i] = ((i % 3u32) *% 64u32) as u8 +% HEAVY_DEST[i];
             PATCH[50u32 +% 2u32 *% i] = if i == 0u32 { 127u8 } else { 8u8 };
         }
     }
     data_begin(2u8);
-    for i in 0u32..65u32 { w(84u16, PATCH[i]); }
+    for i in 0u32..64u32 { w(84u16, PATCH[i]); }
     w(65u16, 48u8);
     let voices: u32 = C_VOICES[c] as u32;
     let link: u8 = C_LINK[c];
@@ -143,18 +143,26 @@ fn events(c: u32) {
     if ev == 6u8 {
         data_begin(0u8);
         for _i in 0u32..42u32 { w(84u16, 0u8); }
-    } else if ev != 0u8 {
+    } else if ev == 1u8 || ev == 4u8 {
         for i in 0u32..16u32 {
             let reg: u16 = 256u16 +% ((i as u16) << 4u16);
-            if ev == 3u8 { w(reg, 0u8); }
             if ev == 1u8 {
                 w(reg +% 4u16, 40u8);
-            } else if ev == 4u8 {
+            } else {
                 w(reg +% 4u16, 90u8);
                 w(reg +% 8u16, 0u8);
                 w(reg +% 9u16, 1u8);
                 w(reg +% 10u16, 20u8);
-            } else if ev == 5u8 {
+            }
+        }
+    } else if ev != 0u8 {
+        // RP2350 USB-MIDI / SMF budget caps channel events at 2 per 32-sample block.
+        // P1 (C_VOICES == 14) keys voices 14..15 (cold snapshots) to reach 16 voices.
+        let start: u32 = if C_VOICES[c] == 14u8 { 14u32 } else { 0u32 };
+        for i in start..(start +% 2u32) {
+            let reg: u16 = 256u16 +% ((i as u16) << 4u16);
+            if ev == 3u8 { w(reg, 0u8); }
+            if ev == 5u8 {
                 w(reg +% 1u16, 0u8);
                 w(reg, 128u8);
             } else {

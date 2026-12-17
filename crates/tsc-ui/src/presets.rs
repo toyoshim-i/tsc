@@ -613,9 +613,9 @@ fn oneshot_drum_patch(name: &str, sample: StandaloneSample, send: u8) -> Standal
         ..PatchParams::default()
     };
     // No volume EG -> plays as pure one-shot sample to end
-    params.slot_eg = [3; 8];
-    params.slot_dest = [0; 8];
-    params.slot_depth = [0; 8];
+    params.slot_eg = [3; 4];
+    params.slot_dest = [0; 4];
+    params.slot_depth = [0; 4];
     StandalonePatch {
         name: name.to_string(),
         builtin_sample: None,

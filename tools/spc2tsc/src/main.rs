@@ -371,9 +371,9 @@ pub(crate) fn build_patch_params(loop_enabled: bool, hint: Option<VoiceHint>) ->
 
     if !loop_enabled {
         // One-shot without live ADSR hint: no Volume EG so it plays cleanly to sample end
-        params.slot_eg = [3; 8];
-        params.slot_dest = [0; 8];
-        params.slot_depth = [0; 8];
+        params.slot_eg = [3; 4];
+        params.slot_dest = [0; 4];
+        params.slot_depth = [0; 4];
         return params;
     }
 

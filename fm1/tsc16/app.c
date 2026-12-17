@@ -56,7 +56,7 @@ static inline void tsc_write_data_locked(uint8_t tgt, uint32_t addr, const uint8
 #else
 typedef struct {
     uint8_t regs[512];
-    uint8_t patch_table[64 * 65];
+    uint8_t patch_table[64 * 64];
     uint8_t voice_active[16];
     uint16_t voice_pitch[16];
     uint8_t voice_vol[16];
@@ -153,10 +153,10 @@ static uint32_t last_scope_ms;
 #include "tsc_bank.h"
 #include "tsc_ui.h"
 
-static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[65])
+static void tsc_upload_hw_patch(uint8_t hw_slot, const uint8_t p[64])
 {
-    uint32_t addr = (uint32_t)(hw_slot & 63u) * 65u;
-    TSC_WRITE_DATA(2u, addr, p, 65u); /* Patch Table */
+    uint32_t addr = (uint32_t)(hw_slot & 63u) << 6;
+    TSC_WRITE_DATA(2u, addr, p, 64u); /* Patch Table */
 }
 
 static void tsc_apply_reverb_regs(void)
@@ -965,7 +965,7 @@ static void handle_knob(int ki, int32_t d)
         } else {
             uint8_t *sp = p + 49u + (uint32_t)g_ui.mod_slot_sel * 2u;
             uint8_t eg = (sp[0] >> 6) & 3u, dst = sp[0] & 0x3Fu;
-            if (ki == 0) g_ui.mod_slot_sel = (uint8_t)clamp((int32_t)g_ui.mod_slot_sel + d, 0, 7);
+            if (ki == 0) g_ui.mod_slot_sel = (uint8_t)clamp((int32_t)g_ui.mod_slot_sel + d, 0, 3);
             if (ki == 1) { eg = (uint8_t)clamp((int32_t)eg + d, 0, 2); sp[0] = (uint8_t)((eg << 6) | dst); }
             if (ki == 2) { dst = (uint8_t)clamp((int32_t)dst + d, 0, 8); sp[0] = (uint8_t)((eg << 6) | dst); }
             if (ki == 3) sp[1] = (uint8_t)(int8_t)clamp((int8_t)sp[1] + d * 2, -128, 127);
@@ -1166,7 +1166,7 @@ void app_frame(void)
         else if (g_ui.page == PG_EDIT && g_ui.sub_edit == 0u) g_ui.bank_osc = (uint8_t)clamp((int32_t)g_ui.bank_osc + da, 0, 1);
         else if (g_ui.page == PG_ENV) g_ui.bank_env = (uint8_t)clamp((int32_t)g_ui.bank_env + da, 0, 2);
         else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 0u) g_ui.bank_lfo = (uint8_t)clamp((int32_t)g_ui.bank_lfo + da, 0, 1);
-        else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 1u) g_ui.mod_slot_sel = (uint8_t)clamp((int32_t)g_ui.mod_slot_sel + da, 0, 7);
+        else if (g_ui.page == PG_LFO && g_ui.sub_lfo == 1u) g_ui.mod_slot_sel = (uint8_t)clamp((int32_t)g_ui.mod_slot_sel + da, 0, 3);
         else if (g_ui.page == PG_GLO && g_ui.sub_glo == 3u) g_ui.bank_help = (uint8_t)clamp((int32_t)g_ui.bank_help + da, 0, 1);
         g_ui.dirty_screen = 1u;
     }
