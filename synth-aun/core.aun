@@ -1040,7 +1040,8 @@ fn ramp_start(i: u8, diff: i32, total: u32) {
 }
 
 // The change from step n to step n + 1 of ramp i.
-#[inline(always)]
+#[hot]
+#[inline(never)]
 fn ramp_step(i: u8, total: u32) -> i32 {
     let mut r: u32 = RAMP_R[i] +% RAMP_DR[i];
     let mut dq: u32 = RAMP_DQ[i] as u32;
@@ -1659,6 +1660,66 @@ fn render_voice_svf(
 }
 
 #[hot]
+#[inline(never)]
+fn render_voice_mix_ramp(
+    v: u8 in 0..=15,
+    len: u32,
+    is_mod_voice: bool,
+) {
+    let p_gm: i32 in 0..=65536 = V_PREV_GM[v] as! _;
+    let d_gm: i32 = V_TGT_GM[v] -% p_gm;
+    if is_mod_voice {
+        let mut gm_q5: i32 = p_gm << 5i32;
+        for n in 0u32..len {
+            gm_q5 = gm_q5 +% d_gm;
+            let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
+            PREV_Y[n] = sat16(((VOICE_OSC[n] as i32) *% gm_n) >> 16i32);
+        }
+        return;
+    }
+    let p_gl: i32 in 0..=65536 = V_PREV_GL[v] as! _;
+    let p_gr: i32 in 0..=65536 = V_PREV_GR[v] as! _;
+    let p_gs: i32 in 0..=65536 = V_PREV_GS[v] as! _;
+    let d_gl: i32 = V_TGT_GL[v] -% p_gl;
+    let d_gr: i32 = V_TGT_GR[v] -% p_gr;
+    let d_gs: i32 = V_TGT_GS[v] -% p_gs;
+    let mut gl_q5: i32 = p_gl << 5i32;
+    let mut gr_q5: i32 = p_gr << 5i32;
+    let mut gm_q5: i32 = p_gm << 5i32;
+    if (p_gs | d_gs) == 0i32 {
+        for n in 0u32..len {
+            let filt: i32 = VOICE_OSC[n] as i32;
+            gl_q5 = gl_q5 +% d_gl;
+            let gl_n: i32 in 0..=65536 = (gl_q5 >> 5i32) as! _;
+            BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+            gr_q5 = gr_q5 +% d_gr;
+            let gr_n: i32 in 0..=65536 = (gr_q5 >> 5i32) as! _;
+            BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
+            gm_q5 = gm_q5 +% d_gm;
+            let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
+            BUS_M[n] = BUS_M[n] +% (sat16((filt *% gm_n) >> 16i32) as i32);
+        }
+    } else {
+        let mut gs_q5: i32 = p_gs << 5i32;
+        for n in 0u32..len {
+            let filt: i32 = VOICE_OSC[n] as i32;
+            gl_q5 = gl_q5 +% d_gl;
+            let gl_n: i32 in 0..=65536 = (gl_q5 >> 5i32) as! _;
+            BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+            gr_q5 = gr_q5 +% d_gr;
+            let gr_n: i32 in 0..=65536 = (gr_q5 >> 5i32) as! _;
+            BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
+            gm_q5 = gm_q5 +% d_gm;
+            let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
+            BUS_M[n] = BUS_M[n] +% (sat16((filt *% gm_n) >> 16i32) as i32);
+            gs_q5 = gs_q5 +% d_gs;
+            let gs_n: i32 in 0..=65536 = (gs_q5 >> 5i32) as! _;
+            BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
+        }
+    }
+}
+
+#[hot]
 fn render_voice_mix(
     v: u8 in 0..=15,
     len: u32,
@@ -1678,49 +1739,28 @@ fn render_voice_mix(
 
     if (d_gm | d_gl | d_gr | d_gs) == 0i32 {
         // Steady-state gain fast path (most blocks): zero per-sample ramp math
-        // Note: filt in [-32768, 32767] and gain in [0, 65536] => product fits in i32 (100% bit-exact)
         if is_mod_voice {
             for n in 0u32..len {
                 PREV_Y[n] = sat16(((VOICE_OSC[n] as i32) *% p_gm) >> 16i32);
             }
         } else if p_gs == 0i32 {
-            // Steady-state non-modulator without reverb send (no dead PREV_Y write)
             for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
-                let y: i16 = sat16((filt *% p_gm) >> 16i32);
                 BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
                 BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
-                BUS_M[n] = BUS_M[n] +% (y as i32);
+                BUS_M[n] = BUS_M[n] +% (sat16((filt *% p_gm) >> 16i32) as i32);
             }
         } else {
-            // Steady-state non-modulator with reverb send (no dead PREV_Y write)
             for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
-                let y: i16 = sat16((filt *% p_gm) >> 16i32);
                 BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
                 BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
-                BUS_M[n] = BUS_M[n] +% (y as i32);
+                BUS_M[n] = BUS_M[n] +% (sat16((filt *% p_gm) >> 16i32) as i32);
                 BUS_S[n] = BUS_S[n] +% ((filt *% p_gs) >> 16i32);
             }
         }
     } else {
-        for n in 0u32..len {
-            let filt: i32 = VOICE_OSC[n] as i32;
-            let n1: i32 = (n +% 1u32) as i32;
-            let gm_n: i32 in 0..=65536 = (p_gm +% ((d_gm *% n1) >> 5i32)) as! _;
-            let y: i16 = sat16((filt *% gm_n) >> 16i32);
-            if is_mod_voice {
-                PREV_Y[n] = y;
-            } else {
-                let gl_n: i32 in 0..=65536 = (p_gl +% ((d_gl *% n1) >> 5i32)) as! _;
-                let gr_n: i32 in 0..=65536 = (p_gr +% ((d_gr *% n1) >> 5i32)) as! _;
-                let gs_n: i32 in 0..=65536 = (p_gs +% ((d_gs *% n1) >> 5i32)) as! _;
-                BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
-                BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
-                BUS_M[n] = BUS_M[n] +% (y as i32);
-                BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
-            }
-        }
+        render_voice_mix_ramp(v, len, is_mod_voice);
     }
     if is_mod_voice {
         for n in len..32u32 {
