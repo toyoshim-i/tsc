@@ -942,7 +942,7 @@ def main() -> int:
         print("[PASS] FC  static ROM body and jitter budget check")
 
     if os.path.exists(msx_asm):
-        msx_spin, msx_read = measure_core1_rom_read(msx_asm, "core1_trampoline")
+        msx_spin, msx_read = measure_core1_rom_read(msx_asm, "core1_msx_bus_loop")
         msx_e2e_best = BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + msx_sm0 + msx_read + msx_sm1) * NS_PER_CYC
         msx_e2e_worst = msx_e2e_best + max(0, msx_spin - 1) * NS_PER_CYC
         # Compare against MSX M1 1-wait (560 ns, 50% margin = 280 ns) and normal 3T read (450 ns)
