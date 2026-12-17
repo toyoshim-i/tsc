@@ -107,9 +107,9 @@ Drag and drop `target/aun-pico2-eval/pico2_eval.uf2` onto the Pico 2 `RP2350` BO
 
 | Metric | Measured (`pico2_eval.uf2`) | Notes |
 | --- | ---: | --- |
-| Zero-wait SRAM runtime code (`SramCode`) | **49,436 B (48.3 KiB)** | Core 0 synth + ΣΔ + Core 1 USB-MIDI + SysEx (0 XIP execution) |
-| SRAM data (`SramData`) | **376,502 B (367.7 KiB)** | No 72 KiB PRG cache → **~96.0 KiB free** in main 512 KiB SRAM |
-| XIP Flash image | **72,357 B (70.7 KiB)** | Includes USB descriptors + 12 KiB LUTs |
+| Zero-wait SRAM runtime code (`SramCode`) | **48,864 B (47.7 KiB)** | Core 0 synth + ΣΔ (0 XIP execution; Core 1 USB loop runs from XIP cache to avoid SRAM bank contention) |
+| SRAM data (`SramData`) | **376,502 B (367.7 KiB)** | No 72 KiB PRG cache → **~96.6 KiB free** in main 512 KiB SRAM |
+| XIP Flash image | **72,345 B (70.6 KiB)** | Includes USB descriptors + Core 1 USB loop + 12 KiB LUTs |
 | Proven max hardware stack | **444 B** | Static proof |
 
 After building both targets, run `python3 tools/test_rp2350_midi.py`.

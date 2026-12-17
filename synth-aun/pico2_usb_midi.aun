@@ -245,7 +245,6 @@ fn usb_handle_setup() {
 // ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP USB-MIDI Polling
 // ---------------------------------------------------------------------------
-#[space(SramCode, recursive)]
 pub fn core1_usb_midi_loop() {
     loop {
         let sie: u32 = USB_SIE_STATUS;
@@ -306,7 +305,6 @@ pub fn core1_usb_midi_loop() {
 // ---------------------------------------------------------------------------
 // Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
 // ---------------------------------------------------------------------------
-#[space(SramCode)]
 pub fn core1_trampoline() {
     unsafe {
         asm!(
