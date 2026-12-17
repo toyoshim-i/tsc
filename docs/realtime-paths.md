@@ -119,11 +119,13 @@ The **real worst case** adds the following, because they are independent and add
 
 **Realistic scenarios (P1–P6):**
 
-- **P1 Chord**: all 16 voices keyed on in one render window (16 note-ons), with the heaviest patch. Includes FM: 8 pairs.
-- **P2 Voice reuse**: a full reserve, so each note-on also keys off the voice it takes (key-off and key-on of one voice in the same window).
-- **P3 Fast repeats**: each voice re-keyed at most once per render window.
-- **P4 Controllers**: bend, mod wheel, expression, and other CCs on all 16 channels at once, up to the target's MIDI input rate.
-- **P5 Program changes**: program change on all 16 channels at the same time as notes (song start).
+On targets with a multi-block render window (such as FM-1 at 8 blocks / 5.80 ms), a 16-voice chord lands in one window. On RP2350 (1 block = 0.667 ms), both USB-MIDI and the internal SMF sequencer cap channel events at **2 per block** (`budget = 16`, `cost = 8`), so a 16-voice burst spreads across 8 blocks (5.33 ms); the RP2350 `P1`/`P2`/`P3`/`P5` benchmarks therefore fire 2 voices per block (with 14–16 active voices) while `P4` retains 16-voice controller fan-out.
+
+- **P1 Chord**: all 16 voices keyed on in one render window (FM-1: 16 note-ons; RP2350: 2 cold-snapshot note-ons over 14 active voices, reaching 16), with the heaviest patch. Includes FM: 8 pairs.
+- **P2 Voice reuse**: a full reserve, so each note-on also keys off the voice it takes (key-off and key-on of one voice in the same window; RP2350: 2 voices over 16 active).
+- **P3 Fast repeats**: each voice re-keyed at most once per render window (RP2350: 2 voices over 16 active).
+- **P4 Controllers**: bend, mod wheel, expression, and other CCs on all 16 channels at once, up to the target's MIDI input rate (16 voices × 4 writes).
+- **P5 Program changes**: program change on active channels at the same time as notes (RP2350: 2 voices over 16 active).
 - **P6 Bank / sample transfer**: full bank or sample upload from the host (offline cartridge swap on targets where flash overwrite mutes playback).
 
 ### 6. Output and Reverb
@@ -137,7 +139,7 @@ The **real worst case** adds the following, because they are independent and add
 
 The synth-only budget excludes these firmware operations.
 
-- [RP2350 sequencing](chip-spec.md#rp2350-smf-playback) dispatches up to eight events per block. Flash playback uses high-priority DMA 5 and a separate SRAM loop cache.
+- [RP2350 sequencing](chip-spec.md#rp2350-smf-playback) uses the same per-block budget as USB-MIDI (16 units: up to two channel events or eight meta events per block). Flash playback uses high-priority DMA 5 and a separate SRAM loop cache.
 - `XFER_CTRL` (`$023`) block transfer runs outside the renderer on the
   [FC cartridge](fc-cartridge-spec.md#phase-12--usb-midi-and-native-sound-transfers).
   The synth-only measurements exclude DMA contention.
@@ -314,7 +316,8 @@ python3 tools/profile_rp2350.py fc pico msx
 
 The 150 MHz clock supplies **100,000 cycles per 32 samples**. The table
 counts Thumb instructions executed in Unicorn for a single block per
-scenario with Aun `a2ea180`. The profiler marks blocks requiring more
+scenario with Aun `1c6ec07` (4 modulation slots / 64-byte patches, 0 XIP
+instruction execution across all three targets). The profiler marks blocks requiring more
 than one instruction per cycle with `IPC>1`. Cortex-M33 supports limited
 dual issue for some 16-bit pairs. Branches, memory latency, contention,
 DMA stalls and division can reduce throughput. Counts on either side of
@@ -343,40 +346,40 @@ isolated control paths and sustained floods still need coverage.
 
 | Case | FC | Pico 2 | MSX |
 | --- | ---: | ---: | ---: |
-| idle | 30,439 | 30,426 | 30,452 |
-| O1/1 | 33,089 | 33,076 | 33,097 |
-| O1/4 | 41,039 | 41,026 | 41,032 |
-| O1/8 | 51,619 | 51,606 | 51,592 |
-| O1/12 | 62,206 | 62,193 | 62,159 |
-| O1/16 | 72,814 | 72,801 | 72,747 |
-| O2 | 81,603 | 81,590 | 81,536 |
-| O3 | 79,879 | 79,866 | 79,812 |
-| O4 | 81,623 | 81,610 | 81,556 |
-| O5 | 81,607 | 81,594 | 81,540 |
-| O10 | 81,671 | 81,658 | 81,604 |
-| O13 | 71,769 | 71,756 | 71,702 |
-| O14 | 81,327 | 81,314 | 81,252 |
-| F1 | 94,194 | 94,181 | 94,127 |
-| F2 | 93,694 | 93,681 | 93,627 |
-| F3 | 97,408 | 97,395 | 97,341 |
-| Notch | 96,925 | 96,912 | 96,858 |
-| M2 | 74,747 | 74,734 | 74,680 |
-| M4 | 89,541 | 89,528 | 89,395 |
-| X1 | 104,342 | 104,329 | 104,267 |
-| P1 | 159,649 | 159,636 | 158,543 |
-| P2 | 153,095 | 153,082 | 151,909 |
-| P3 | 123,895 | 123,882 | 122,789 |
-| P4 | 93,762 | 93,749 | 93,376 |
-| P5 | 108,871 | 108,858 | 108,645 |
-| P6 | 76,297 | 76,284 | 75,265 |
-| SMF-wait | 72,926 | 72,913 | — |
-| SMF-8 | 110,023 | 110,010 | — |
-| SMF-return | 74,552 | 74,539 | — |
+| idle | 28,176 | 28,104 | 28,122 |
+| O1/1 | 30,044 | 29,973 | 29,991 |
+| O1/4 | 35,648 | 35,580 | 35,598 |
+| O1/8 | 43,474 | 43,410 | 43,428 |
+| O1/12 | 51,405 | 51,345 | 51,363 |
+| O1/16 | 59,130 | 59,074 | 59,092 |
+| O2 | 66,034 | 65,994 | 66,012 |
+| O3 | 67,536 | 67,288 | 67,306 |
+| O4 | 65,680 | 65,640 | 65,658 |
+| O5 | 65,680 | 65,640 | 65,658 |
+| O10 | 65,744 | 65,704 | 65,722 |
+| O13 | 58,305 | 58,249 | 58,267 |
+| O14 | 68,345 | 68,201 | 68,219 |
+| F1 | 71,517 | 71,461 | 71,479 |
+| F2 | 71,567 | 71,511 | 71,529 |
+| F3 | 75,725 | 75,669 | 75,687 |
+| Notch | 75,305 | 75,249 | 75,267 |
+| M2 | 61,128 | 61,072 | 61,090 |
+| M4 | 70,788 | 70,748 | 70,638 |
+| X1 | 91,594 | 91,013 | 91,039 |
+| P1 | 105,182 | 104,147 | 103,957 |
+| P2 | 104,576 | 103,540 | 103,334 |
+| P3 | 63,423 | 63,297 | 63,091 |
+| P4 | 75,773 | 75,429 | 74,935 |
+| P5 | 61,876 | 61,750 | 61,720 |
+| P6 | 62,259 | 62,173 | 61,209 |
+| SMF-wait | 59,956 | 59,900 | — |
+| SMF-8 | 54,900 | 54,690 | — |
+| SMF-return | 61,560 | 61,504 | — |
 
-P1 starts a heavy HP chord with cold patch snapshots. P2 releases and
-rekeys that chord using the cached snapshots. P3
-retriggers a plain chord. Each note uses 12 parameter writes plus key-on.
-P4 issues four control writes per voice. P5 writes patch and key-on.
+P1 starts 2 heavy HP notes with cold patch snapshots over 14 active voices (reaching 16). P2 releases and
+rekeys 2 notes using the cached snapshots over 16 active voices. P3
+retriggers 2 plain notes. Each note uses 12 parameter writes plus key-on.
+P4 issues four control writes per voice across all 16 voices. P5 writes patch and key-on for 2 voices.
 P6 writes a 42-byte PCM burst through the DATA port. These are
 register-level loads, separate from the MIDI parser and bank CRC cost.
 P5 writes the current patch number again. A real program change to a
@@ -436,14 +439,14 @@ the whole cost of the P-case writes and key-ons.
 
 ### B.4 Findings
 
-- FC steady O1/16 takes 12 instructions for input, 56,267 for synthesis
-  and 16,535 for ΣΔ. The filters, X1 and the chord cases require an
-  average IPC above one.
-- Every block runs about 170 instructions from XIP on FC and Pico 2, and
-  MSX runs its event handling from Flash (28,757 XIP instructions in
-  P1). The `#[space(SramCode, recursive)]` audio loop is inlined into
-  `main`, which drops the SRAM placement of code reached only through it
-  ([aun#654](https://github.com/toyoshim-i/aun/issues/654)).
+- FC steady O1/16 takes 12 instructions for input, 42,683 for synthesis
+  and 16,435 for ΣΔ (59,130 total). All steady-state cases (`O*`, `F*`,
+  `M*`, `X1`) and realistic event cases (`P3`–`P6`, `SMF-*`) now fit
+  under 100,000 instructions; only `P1`/`P2` (16 full-feature non-FM
+  voices with 2-note key-on) sit just above 100k (~104k).
+- XIP instruction execution is 0 across FC, Pico 2, and MSX (`aun#654`
+  fixed SRAM placement propagation; FC shares `SramCode` via
+  `#[swap_boundary(SramCode)]` `Synth`/`Game` overlays).
 - The ARM backend lowers the key-on rate division to two UDIVs, the
   signed 16-bit saturating cast to SSAT and the FDN feedback multiply-add
   to SMMLA. The Catmull-Rom taps do not use the dual 16-bit SMUAD/SMLAD
