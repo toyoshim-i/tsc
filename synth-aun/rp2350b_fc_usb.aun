@@ -31,6 +31,8 @@ const CONFIG: [u8; 25] = [
 // IAD groups AudioControl 1 and MIDIStreaming 2. EP2 OUT uses 0x1C0.
 const IAD: [u8; 8] = [8u8,11u8,1u8,2u8,1u8,1u8,0u8,0u8];
 static mut MIDI_VISIBLE: bool = false;
+static mut MIDI_DISCONNECT_REQ: bool = false;
+static mut MIDI_RESET_REQ: bool = false;
 static mut MIDI_PID: u32 = 0u32;
 static mut POS: u32 = 0u32;
 static mut END: u32 = 0u32;
@@ -163,16 +165,16 @@ fn setup() {
 
 #[inline(never)]
 #[space(SramCode)]
-pub fn poll() {
+pub fn poll_common() -> u32 {
     if DETACH != 0u32 {
         DETACH = DETACH -% 1u32;
         if DETACH == 0u32 { SIE_CTRL = 0x2001_0000u32; }
-        return;
+        return 0u32;
     }
     let sie: u32 = SIE_STATUS;
     if (sie & 0x80000u32) != 0u32 {
         SIE_STATUS = 0x80000u32;
-        if MIDI_VISIBLE && !rp2350b_fc_bus::USB_GAME { rp2350_midi::disconnect(); }
+        if MIDI_VISIBLE && !rp2350b_fc_bus::USB_GAME { MIDI_DISCONNECT_REQ = true; }
         MIDI_VISIBLE = !rp2350b_fc_bus::USB_GAME;
         REST = 0u32;
         SWITCH = false;
@@ -188,7 +190,7 @@ pub fn poll() {
         DPRAM[3u32] = 0u32;
         BUFF_STATUS = 0xFFFF_FFFFu32;
         rp2350b_fc_store::cancel();
-        return;
+        return 0u32;
     }
     let bs: u32 = BUFF_STATUS;
     if bs != 0u32 { BUFF_STATUS = bs; }
@@ -198,8 +200,8 @@ pub fn poll() {
             SIE_CTRL = 0x2000_0000u32;
             DETACH = 150u32; // 100 ms at one poll per 32 audio frames
             CONFIGURED = 0u8;
-            rp2350_midi::reset(true);
-            return;
+            MIDI_RESET_REQ = true;
+            return 0u32;
         }
     }
     if (bs & 1u32) != 0u32 && REST != 0u32 && (sie & 0x20000u32) == 0u32 {
@@ -234,6 +236,20 @@ pub fn poll() {
         IDLE = IDLE +% 1u32;
         if IDLE >= 10000000u32 { rp2350b_fc_store::cancel(); }
     }
+    bs
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn poll_midi(bs: u32) {
+    if MIDI_DISCONNECT_REQ {
+        MIDI_DISCONNECT_REQ = false;
+        rp2350_midi::disconnect();
+    }
+    if MIDI_RESET_REQ {
+        MIDI_RESET_REQ = false;
+        rp2350_midi::reset(true);
+    }
     if MIDI_VISIBLE && CONFIGURED != 0u8 {
         if (bs & 32u32) != 0u32 {
             let n: u32 = DPRAM[37u32] & 1023u32;
@@ -254,5 +270,14 @@ pub fn poll() {
             if POS == END { POS = 0u32; arm_midi(); }
         }
         rp2350_bank::send_ack(36u32);
+    }
+}
+
+#[inline(never)]
+pub fn poll() {
+    let bs: u32 = poll_common();
+    super::sync_overlay();
+    if !rp2350b_fc_bus::USB_GAME && rp2350b_fc_store::STATUS != 1u8 {
+        super::dispatch_midi(bs);
     }
 }

@@ -5,7 +5,7 @@
 //   third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
 //
 // Memory map (RP2350B 520 KiB SRAM):
-//   0x2000_0000..0x2000_DFFF ( 56 KiB): SramCode (Core 0 + Core 1 zero-wait runtime code)
+//   0x2000_0000..0x2000_DFFF ( 56 KiB): SramCode (resident + Synth/Game overlay window)
 //   0x2000_E000..0x2007_FFFF (456 KiB): SramData (256K PCM + 72K PRG cache + 32K Seq + synth + SDM)
 //   0x2008_0000..0x2008_07FF (  2 KiB): ScratchX (Core 0 Uchiguri r9 frame)
 //   0x2008_0800..0x2008_0FFF (  2 KiB): Core 0 MSP stack
@@ -17,6 +17,7 @@ target rp2350b_fc : arm(cortex_m33) {
     space SramData : ram         @ 0x2000E000..0x2007FFFF;
     space ScratchX : state_frame @ 0x20080000..0x200807FF;
     stack Msp                    @ 0x20080800..0x20080FFF;
+    on_swap(ops: &const [LoadOp]) => on_sram_swap(ops);
 }
 
 mod tables;
@@ -38,32 +39,120 @@ mod rp2350b_fc_vrc6;
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
 static mut OUT_M: [i16; 32];
+static mut OVERLAY_INIT: bool = false;
+static mut OVERLAY_IS_GAME: bool = false;
+static mut FC_MODE: FcMode;
+static mut CORE1_MODE: FcMode;
+
+fn on_sram_swap(_ops: &const [LoadOp]) {}
+
+machine FcMode {
+    state Boot;
+    #[swap_boundary(SramCode)]
+    state Synth;
+    #[swap_boundary(SramCode)]
+    state Game;
+    transitions {
+        Boot -> Synth;
+        Boot -> Game;
+        Synth -> Game;
+        Game -> Synth;
+    }
+    on Synth {
+        fn run_audio(&mut self) {
+            while !rp2350b_fc_bus::USB_GAME && rp2350b_fc_store::STATUS != 1u8 {
+                if rp2350b_fc_chr::lost_m2() { rp2350b_fc_store::power_down(); }
+                rp2350b_fc_bus::stage_chr();
+                let bs: u32 = rp2350b_fc_usb::poll_common();
+                if rp2350b_fc_bus::USB_GAME || rp2350b_fc_store::STATUS == 1u8 { return; }
+                rp2350b_fc_usb::poll_midi(bs);
+                rp2350b_fc_bus::service_xfer();
+                rp2350b_fc_bus::spsc_drain_to_core();
+                rp2350_seq::seq_step();
+                core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+                rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            }
+        }
+        fn midi_poll(&mut self, bs: u32) { rp2350b_fc_usb::poll_midi(bs); }
+        fn midi_reset(&mut self) { rp2350_midi::reset(true); }
+    }
+    on Game {
+        fn run_audio(&mut self) {
+            while rp2350b_fc_bus::USB_GAME && rp2350b_fc_store::STATUS != 1u8 {
+                if rp2350b_fc_chr::lost_m2() { rp2350b_fc_store::power_down(); }
+                rp2350b_fc_bus::stage_chr();
+                let _bs: u32 = rp2350b_fc_usb::poll_common();
+                if !rp2350b_fc_bus::USB_GAME || rp2350b_fc_store::STATUS == 1u8 { return; }
+                if rp2350b_fc_vrc6::ACTIVE {
+                    rp2350b_fc_vrc6::render_vrc6(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+                } else {
+                    // Game PRG and RAM occupy the native PCM and waveform store.
+                    for i in 0u32..32u32 { OUT_L[i] = 0i16; OUT_R[i] = 0i16; OUT_M[i] = 0i16; }
+                }
+                rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            }
+        }
+        fn run_mapper(&mut self, mapper: u8) {
+            if mapper == 1u8 {
+                if rp2350b_fc_bus::LARGE_PRG { rp2350b_fc_bus::mmc1_large(); } else { rp2350b_fc_bus::mmc1_small(); }
+            } else if mapper == 4u8 {
+                rp2350b_fc_bus::mmc3_irq_start();
+                rp2350b_fc_bus::mmc3_loop();
+            } else {
+                rp2350b_fc_bus::vrc6_loop();
+            }
+        }
+    }
+}
+
+pub fn sync_overlay() {
+    if !OVERLAY_INIT {
+        FC_MODE = FcMode::new();
+        CORE1_MODE = FcMode::new();
+        OVERLAY_INIT = true;
+        OVERLAY_IS_GAME = false;
+    }
+    if rp2350b_fc_bus::USB_GAME {
+        if !OVERLAY_IS_GAME || !rp2350b_fc_bus::GAME_OVERLAY_READY {
+            FC_MODE.goto(Game);
+            CORE1_MODE.goto(Game);
+            OVERLAY_IS_GAME = true;
+            unsafe { asm!("dmb"); }
+            rp2350b_fc_bus::GAME_OVERLAY_READY = true;
+        }
+    } else if OVERLAY_IS_GAME || rp2350b_fc_bus::GAME_OVERLAY_READY {
+        rp2350b_fc_bus::wait_core1_out_of_overlay();
+        FC_MODE.goto(Synth);
+        OVERLAY_IS_GAME = false;
+    } else {
+        FC_MODE.goto(Synth);
+    }
+}
+
+pub fn dispatch_midi(bs: u32) {
+    FC_MODE.midi_poll(bs);
+}
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn run_game_mapper(mapper: u8) {
+    CORE1_MODE.run_mapper(mapper);
+}
 
 // Core 0 zero-XIP, interrupt-free real-time synthesis & Sigma-Delta loop.
-#[space(SramCode, recursive)]
+#[space(SramCode)]
 fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
     loop {
-        if rp2350b_fc_chr::lost_m2() { rp2350b_fc_store::power_down(); }
-        rp2350b_fc_bus::stage_chr();
-        rp2350b_fc_usb::poll();
         if rp2350b_fc_store::STATUS == 1u8 {
             rp2350b_sdm::mute_fc();
             while rp2350b_fc_store::STATUS == 1u8 { rp2350b_fc_usb::poll(); }
-            if !rp2350b_fc_bus::USB_GAME { rp2350_midi::reset(true); }
-        }
-        if rp2350b_fc_vrc6::ACTIVE {
-            rp2350b_fc_vrc6::render_vrc6(&mut OUT_L, &mut OUT_R, &mut OUT_M);
-        } else if rp2350b_fc_bus::USB_GAME {
-            // Game PRG and RAM occupy the native PCM and waveform store.
-            for i in 0u32..32u32 { OUT_L[i] = 0i16; OUT_R[i] = 0i16; OUT_M[i] = 0i16; }
+            sync_overlay();
+            if !rp2350b_fc_bus::USB_GAME { FC_MODE.midi_reset(); }
         } else {
-            rp2350b_fc_bus::service_xfer();
-            rp2350b_fc_bus::spsc_drain_to_core();
-            rp2350_seq::seq_step();
-            core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+            sync_overlay();
         }
-        rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+        FC_MODE.run_audio();
     }
 }
 
@@ -84,7 +173,7 @@ pub fn main() {
     rp2350b_fc_store::boot();
 
     // 4. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM
-    if !rp2350b_fc_bus::USB_GAME { rp2350_midi::reset(true); }
+    if !rp2350b_fc_bus::USB_GAME { FC_MODE.midi_reset(); }
     rp2350b_sdm::init_pwm_sdm();
 
     rp2350b_hw::init_usb_clock_48mhz();

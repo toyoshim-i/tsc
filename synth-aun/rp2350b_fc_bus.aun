@@ -172,6 +172,8 @@ const BOOT: u32 = 65536u32;
 const MAIL: u32 = 65792u32;
 pub volatile static mut LOADING: bool = true;
 pub volatile static mut USB_GAME: bool = false;
+pub volatile static mut CORE1_IN_OVERLAY: bool = false;
+pub volatile static mut GAME_OVERLAY_READY: bool = false;
 
 #[cold]
 pub fn init_stage1_boot_stub() {
@@ -323,6 +325,10 @@ fn reset_game_maps() {
     VRC6_PRG[2u32] = 30u8;
     VRC6_PRG[3u32] = 31u8;
     VRC6_RAM_PAGE = 0u32;
+    MMC1_REGS[0u32] = 12u8;
+    MMC1_REGS[1u32] = 0u8;
+    MMC1_REGS[2u32] = 0u8;
+    MMC1_REGS[3u32] = 0u8;
 }
 
 pub fn ram_word(index: u32) -> u32 {
@@ -405,8 +411,26 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32, prg: u32, pages: u
     PRG_CACHE[MAIL +% 1u32] = if mapper == 1u8 { 2u8 } else { mirror };
     CNROM_MASK = (pages -% 1u32) << 16u32;
     PRG_CACHE[MAIL +% 2u32] = mapper;
+    GAME_OVERLAY_READY = false;
     PRG_CACHE[MAIL] = 2u8;
 }
+
+pub fn wait_core1_out_of_overlay() {
+    GAME_OVERLAY_READY = false;
+    unsafe { asm!("dmb"); }
+    if CORE1_IN_OVERLAY {
+        LOADING = true;
+        unsafe { asm!("dmb"); }
+        // Wake Core 1 if M2 stopped while waiting on PIO0 RX FIFO.
+        // 0x0000_8000 has /ROMSEL=1 and does not match any PRG-RAM window.
+        PIO0_SM0_INSTR = 0xE021u32; // set x, 1
+        PIO0_SM0_INSTR = 0xA0C1u32; // mov isr, x
+        PIO0_SM0_INSTR = 0x406Fu32; // in null, 15 -> isr = 0x8000
+        PIO0_SM0_INSTR = 0x8000u32; // push noblock
+        while CORE1_IN_OVERLAY {}
+    }
+}
+
 
 #[inline(never)]
 #[space(SramCode)]
@@ -426,7 +450,7 @@ pub fn resume_game() {
 }
 
 // Large images encode the low bank offset plus the bank delta in bits 0..3.
-static mut LARGE_PRG: bool = false;
+pub static mut LARGE_PRG: bool = false;
 static mut MMC1_MAP: [u32; 64];
 static mut MMC1_NEXT: [u32; 4];
 
@@ -453,19 +477,15 @@ pub static mut MMC1_REGS: [u8; 4];
 // this session. Check takeover after responding, outside the FIFO spin.
 #[inline(never)]
 #[space(SramCode)]
-fn mmc1_small() { mmc1_loop(false); }
+pub fn mmc1_small() { mmc1_loop(false); }
 
 #[inline(never)]
 #[space(SramCode)]
-fn mmc1_large() { mmc1_loop(true); }
+pub fn mmc1_large() { mmc1_loop(true); }
 
 #[inline(always)]
 #[space(SramCode)]
 fn mmc1_loop(large: bool) {
-    MMC1_REGS[0u32] = 12u8;
-    MMC1_REGS[1u32] = 0u8;
-    MMC1_REGS[2u32] = 0u8;
-    MMC1_REGS[3u32] = 0u8;
     let mut pages: u32 = MMC1_MAP[48u32];
     let mut shift: u32 = 16u32;
     let mut inhibit: bool = false;
@@ -547,9 +567,9 @@ fn mmc1_loop(large: bool) {
 volatile static mut PIO0_IRQ_FLAGS: u32 @ 0x50200030;
 volatile static mut PIO0_TXF3: u32 @ 0x5020001C;
 
-#[inline(never)]
+#[inline(always)]
 #[space(SramCode)]
-fn mmc3_irq_start() {
+pub fn mmc3_irq_start() {
     // Restart only SM2/3, clearing ISR and any stalled WAIT. Restore the
     // PCs and X/Y explicitly. SM0/1 continue serving the CPU throughout.
     PIO0_CTRL = 0xC3u32;
@@ -586,7 +606,7 @@ static mut MMC3_PRG: [u8; 7];
 
 #[inline(never)]
 #[space(SramCode)]
-fn mmc3_loop() {
+pub fn mmc3_loop() {
     let mut pending: u32 = 0u32;
     let mut ram_page: u32 = 0u32;
     loop {
@@ -666,7 +686,7 @@ static mut VRC6_RAM_PAGE: u32 = 0u32;
 
 #[inline(never)]
 #[space(SramCode)]
-fn vrc6_loop() {
+pub fn vrc6_loop() {
     let mut pending: u32 = 0u32;
     loop {
         while (PIO0_FSTAT & 256u32) != 0u32 {}
@@ -732,43 +752,7 @@ fn vrc6_loop() {
     }
 }
 
-#[inline(never)]
-#[space(SramCode)]
-fn loader_write(off: u8, val: u8) {
-    if off == 0x25u8 && val == 0xA5u8 && PRG_CACHE[MAIL] != 0u8 {
-        // MMC1 computes its own PRG addresses. Avoid preparing the native
-        // table during its time-critical handoff from the RAM stub.
-        if USB_GAME {
-            SYS_STATUS = 1u8;
-            LOADING = false;
-            if MAPPER_ID == 1u8 {
-                if LARGE_PRG { mmc1_large(); } else { mmc1_small(); }
-                return;
-            }
-            if MAPPER_ID == 4u8 {
-                mmc3_irq_start();
-                mmc3_loop();
-                return;
-            }
-            if MAPPER_ID == 24u8 || MAPPER_ID == 26u8 {
-                vrc6_loop();
-                return;
-            }
-        }
-        if !USB_GAME {
-            STATUS_ADDR = 0xD100u32;
-        }
-        let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
-        PRG_PAGE_SLOT[0u8] = base;
-        PRG_PAGE_SLOT[1u8] = base +% 1u8;
-        PRG_PAGE_SLOT[2u8] = base +% 2u8;
-        PRG_PAGE_SLOT[3u8] = base +% 3u8;
-        PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
-        SYS_STATUS = 1u8;
-        LOADING = false;
-    } else if off == 0x27u8 { REQUEST = val; }
-}
-
+// ---------------------------------------------------------------------------
 // Snapshot the producer cursor once per audio block. Keep this load
 // separate from the array bases hoisted by the Thumb backend.
 #[inline(never)]
@@ -928,7 +912,7 @@ pub fn service_xfer() {
     let offset: u32 = xfer_word(8u32);
     let dst: u32 = if target_id == 0u8 { offset & 0x3FFFFu32 } else { offset };
     let capacity: u32 = match target_id {
-        0u8 => 262144u32, 1u8 => 4096u32, 2u8 => 4160u32, 3u8 => 32768u32, _ => 0u32,
+        0u8 => 262144u32, 1u8 => 4096u32, 2u8 => 4096u32, 3u8 => 32768u32, _ => 0u32,
     };
     if len == 0u32 || dst +% len > capacity || src +% len > 0x1000000u32 {
         SOUND_READ[0u32] = seq | 128u8;
@@ -948,11 +932,39 @@ pub fn service_xfer() {
 
 #[inline(never)]
 #[space(SramCode)]
+fn loader_handoff() {
+    if !LOADING || PRG_CACHE[MAIL] == 0u8 { return; }
+    if USB_GAME {
+        SYS_STATUS = 1u8;
+        LOADING = false;
+        let mapper: u8 = MAPPER_ID;
+        if mapper != 0u8 && mapper != 3u8 {
+            CORE1_IN_OVERLAY = true;
+            super::run_game_mapper(mapper);
+            CORE1_IN_OVERLAY = false;
+            return;
+        }
+    }
+    if !USB_GAME {
+        STATUS_ADDR = 0xD100u32;
+    }
+    let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
+    PRG_PAGE_SLOT[0u8] = base;
+    PRG_PAGE_SLOT[1u8] = base +% 1u8;
+    PRG_PAGE_SLOT[2u8] = base +% 2u8;
+    PRG_PAGE_SLOT[3u8] = base +% 3u8;
+    PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
+    SYS_STATUS = 1u8;
+    LOADING = false;
+}
+
+#[inline(never)]
+#[space(SramCode)]
 fn handle_fc_slow_cycle(bus: u32) {
     // /ROMSEL high: $6000..$7FFF (PRG page 3) or $5000..$52FF (I/O).
     if LOADING {
-        if (bus & 0x0100_FF00u32) == 0x0000_D000u32 {
-            loader_write(bus as u8, (bus >> 16u32) as u8);
+        if (bus & 0x0100_FFFFu32) == 0x0000_D027u32 {
+            REQUEST = (bus >> 16u32) as u8;
         }
         return;
     }
@@ -1038,6 +1050,9 @@ pub fn core1_bus_loop() {
             if (bus & 0xFF00u32) == STATUS_ADDR {
                 PIO0_TXF1 = SOUND_READ[bus & 255u32] as u32;
             } else if (bus & 0x7000u32) >= 0x5000u32 { handle_fc_slow_cycle(bus); }
+        } else if (bus & 0x01FF_FFFFu32) == 0x00A5_D025u32 {
+            loader_handoff();
+            continue;
         } else if (bus & 0xFFFDu32) == 0x0000_D024u32 {
             // $5024 mapper select or $5026 loader source window.
             set_mapper(bus);

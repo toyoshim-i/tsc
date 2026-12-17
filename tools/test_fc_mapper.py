@@ -28,8 +28,13 @@ class Cartridge:
                              (0x50400000, 0x1000), (0x40028000, 0x1000)]:
             cpu.mem_map(base, length)
         with FW.with_suffix(".elf").open("rb") as f:
+            seen_vaddr = set()
             for segment in ELFFile(f).iter_segments():
-                cpu.mem_write(segment["p_vaddr"], segment.data())
+                data = segment.data()
+                cpu.mem_write(segment["p_paddr"], data)
+                if segment["p_vaddr"] not in seen_vaddr:
+                    cpu.mem_write(segment["p_vaddr"], data)
+                    seen_vaddr.add(segment["p_vaddr"])
         symbols = FW.with_suffix(".sym").read_text()
 
         def address(fn):
@@ -45,9 +50,11 @@ class Cartridge:
         for page in range(8):
             cpu.mem_write(0x10040000 + page * 8192, bytes([page]) * 8192)
         for fn in ("init_vrc6", "init_chr", "init_stage1_boot_stub", "load_initial_prg_rom"):
+            cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
             cpu.emu_start(address(fn) | 1, STOP, count=2000)
             assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn
         self.put(FSTAT, 256)
+        cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
         cpu.emu_start(address("core1_trampoline") | 1, STOP, count=100)
         assert self.cycle(0xFFFC) == 0 and self.cycle(0xFFFD) == 0xE0
         assert self.cycle(0xE100) == 1
