@@ -504,7 +504,8 @@ fn wait_for_initial_rom_ready() {
 // Pending writes are applied before reads: a write is captured at least two
 // Z80 T-states before the next read strobe, so this keeps program order (a
 // bank select always lands before the fetch that depends on it).
-#[space(SramCode, recursive)]
+#[inline(never)]
+#[space(ScratchYCode)]
 pub fn core1_msx_bus_loop() {
     wait_for_initial_rom_ready();
     loop {
@@ -549,7 +550,7 @@ pub fn core1_msx_bus_loop() {
 // ---------------------------------------------------------------------------
 // Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
 // ---------------------------------------------------------------------------
-#[space(SramCode)]
+#[space(ScratchYCode)]
 pub fn core1_trampoline() {
     unsafe {
         asm!(

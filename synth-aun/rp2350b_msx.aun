@@ -16,8 +16,9 @@ target rp2350b_msx : arm(cortex_m33) {
     space XipFlash : code        @ 0x10000000..0x103FFFFF;
     space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
     space SramData : ram         @ 0x20010000..0x2007FFFF;
-    space ScratchX : state_frame @ 0x20080000..0x200807FF;
-    stack Msp                    @ 0x20080800..0x20080FFF;
+    space ScratchX     : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                        @ 0x20080800..0x20080FFF;
+    space ScratchYCode : sram_code   @ 0x20081800..0x20081DFF;
 }
 
 mod tables;
