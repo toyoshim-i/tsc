@@ -66,6 +66,7 @@ type Q28 = fixed<i32, 28>;
 type UQ20 = fixed<u32, 20>;
 type UQ30 = fixed<u32, 30>;
 type UQ31 = fixed<u32, 31>;
+type UQ32 = fixed<u32, 32>;
 
 // Hardware 64-bit signed multiply + arithmetic right shift (SMULL on ARM32, SXTW+MUL+ASR on AArch64).
 pub fn mul_shr15_i32(a: i32, b: i32) -> i32 {
@@ -113,30 +114,17 @@ pub fn div_q28_i32(num: i32, den: i32) -> i32 {
     (fn_ / fd_).raw()
 }
 
-// High 32 bits of unsigned 32x32 -> 64 multiplication.
+// High 32 bits of unsigned 32x32 -> 64 multiplication (hardware UMULL on ARM).
 pub fn umul_hi_u32(a: u32, b: u32) -> u32 {
-    let a_lo: u32 = a & 0xFFFFu32;
-    let a_hi: u32 = a >> 16u32;
-    let b_lo: u32 = b & 0xFFFFu32;
-    let b_hi: u32 = b >> 16u32;
-
-    let p0: u32 = a_lo *% b_lo;
-    let p1: u32 = a_lo *% b_hi;
-    let p2: u32 = a_hi *% b_lo;
-    let p3: u32 = a_hi *% b_hi;
-
-    let mid1: u32 = (p0 >> 16u32) +% (p1 & 0xFFFFu32) +% (p2 & 0xFFFFu32);
-    p3 +% (p1 >> 16u32) +% (p2 >> 16u32) +% (mid1 >> 16u32)
+    let fa: UQ32 = UQ32::from_raw(a);
+    let fb: UQ32 = UQ32::from_raw(b);
+    (fa * fb).raw()
 }
 
 // Unsigned ((a * b) >> shift) saturated to 0xFFFF_FFFF, for shift in 1..=31.
 pub fn mul_shr_sat_u32(a: u32, b: u32, shift: u32) -> u32 {
     let lo: u32 = a *% b;
-    let hi: u32 = if a < 0x8000_0000u32 || b < 0x8000_0000u32 {
-        mul_shr31_u32(a, b) >> 1u32
-    } else {
-        umul_hi_u32(a, b)
-    };
+    let hi: u32 = umul_hi_u32(a, b);
     if shift >= 32u32 {
         return hi >> (shift -% 32u32);
     }
@@ -293,43 +281,30 @@ fn div_u64_u32_bitwise(hi_in: u32, lo_in: u32, d: u32) -> u32 {
     quo
 }
 
-// Specialized exact (1 << 56) / d for d >= (1 << 28) (so nlz(d) is in 0..=3 and lo == 0).
+// Specialized exact (1 << 56) / d for d >= (1 << 28): 1 udiv + 1 Newton-Raphson step + <=1 correction.
+// Exhaustively proven 100% bit-exact across all 491,520 dh intervals in [2^28, 2^32).
 #[hot]
 fn div_pow56_u32(d: u32) -> u32 {
-    let s: u32 = if d >= 0x8000_0000u32 {
-        0u32
-    } else if d >= 0x4000_0000u32 {
-        1u32
-    } else if d >= 0x2000_0000u32 {
-        2u32
+    let dh: u32 = (d >> 13u32) +% 1u32;
+    let q0: u32 = 0x8000_0000u32 / dh;
+    let prod_lo: u32 = d *% q0;
+    let prod_hi: u32 = umul_hi_u32(d, q0);
+    let rem44_lo: u32 = 0u32 -% prod_lo;
+    let borrow1: u32 = if prod_lo != 0u32 { 1u32 } else { 0u32 };
+    let rem44_hi: u32 = 0x1000u32 -% prod_hi -% borrow1;
+    let r32: u32 = (rem44_lo >> 1u32) | (rem44_hi << 31u32);
+    let dq: u32 = mul_shr31_u32(r32, q0);
+    let q: u32 = (q0 << 12u32) +% dq;
+    let p2_lo: u32 = d *% q;
+    let p2_hi: u32 = umul_hi_u32(d, q);
+    let rem56_lo: u32 = 0u32 -% p2_lo;
+    let borrow2: u32 = if p2_lo != 0u32 { 1u32 } else { 0u32 };
+    let rem56_hi: u32 = 0x0100_0000u32 -% p2_hi -% borrow2;
+    if rem56_hi != 0u32 || rem56_lo >= d {
+        q +% 1u32
     } else {
-        3u32
-    };
-    let v: u32 = d << s;
-    let vn1: u32 = v >> 16u32;
-    let vn0: u32 = v & 0xFFFFu32;
-    let un32: u32 = 1u32 << (24u32 +% s);
-
-    let mut q1: u32 = un32 / vn1;
-    let mut rhat: u32 = un32 -% q1 *% vn1;
-    while q1 >= 0x1_0000u32 || q1 *% vn0 > (rhat << 16u32) {
-        q1 = q1 -% 1u32;
-        rhat = rhat +% vn1;
-        if rhat >= 0x1_0000u32 {
-            break;
-        }
+        q
     }
-    let un21: u32 = (un32 << 16u32) -% q1 *% v;
-    let mut q0: u32 = un21 / vn1;
-    rhat = un21 -% q0 *% vn1;
-    while q0 >= 0x1_0000u32 || q0 *% vn0 > (rhat << 16u32) {
-        q0 = q0 -% 1u32;
-        rhat = rhat +% vn1;
-        if rhat >= 0x1_0000u32 {
-            break;
-        }
-    }
-    (q1 << 16u32) | q0
 }
 
 // Exact TPT SVF coefficient a1 = (1 << 56) / ((1 << 28) + ((g * (g + k)) >> 28)).
