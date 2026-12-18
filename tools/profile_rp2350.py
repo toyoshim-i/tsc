@@ -15,6 +15,10 @@ IMAGES = {'fc': 'rp2350b_fc', 'pico': 'pico2_eval', 'msx': 'rp2350b_msx'}
 STOP = 0x20081ff0
 OUT = 0x20081000
 CYCLES_PER_BLOCK = 150_000_000 * 32 // 48_000
+# Empirical Cortex-M33 CPI calibrated against Pico 2 hardware DWT (0 XIP, 0 SRAM contention):
+# 1.188..1.243 across all 26 scenarios; 1.217..1.221 on heavy X1/P1/P2.
+EST_CPI = 1.22
+INSN_BUDGET = int(CYCLES_PER_BLOCK / EST_CPI)
 
 
 class Image:
@@ -215,7 +219,7 @@ def run(target):
         check_reverb_tail()
     image = Image(target)
     check_release(image)
-    print(target, 'case input+seq render SDM total XIP-insn XIP-data-reads')
+    print(target, 'case input+seq render SDM total est% XIP-insn XIP-data-reads status')
     cases = list(scenarios())
     if not image.msx:
         cases.extend([('SMF-wait', dict(voices=16)), ('SMF-8', dict(voices=8)),
@@ -252,7 +256,7 @@ def run(target):
                             image.write(reg + off, val)
             elif label in ('P1', 'P2', 'P3', 'P5'):
                 # RP2350 USB-MIDI / SMF budget caps channel events at 2 per 32-sample block.
-                # P1 keys voices 14..15 (cold snapshots) over 14 active voices to reach 16.
+                # P1 keys voices 14..15 over 14 active voices to reach 16.
                 voices = range(14, 16) if label == 'P1' else range(2)
                 for i in voices:
                     reg = 256 + 16*i
@@ -273,8 +277,10 @@ def run(target):
         if label == 'SMF-return':
             assert image.cpu.mem_read(0x50000148, 4) == bytes(4)
         total, code, data = map(sum, zip(*counts))
-        print(target, label, *(row[0] for row in counts), total, code, data,
-              'IPC>1' if total > CYCLES_PER_BLOCK else '-', flush=True)
+        est_pct = total * EST_CPI * 100.0 / CYCLES_PER_BLOCK
+        status = 'IPC>1' if total > CYCLES_PER_BLOCK else ('OVER' if total > INSN_BUDGET else '-')
+        print(target, label, *(row[0] for row in counts), total, f'{est_pct:.1f}%', code, data,
+              status, flush=True)
 
 
 if __name__ == '__main__':
