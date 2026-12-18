@@ -422,7 +422,7 @@ pub fn chip_reset() {
         V_PEND_ON[v] = false;
         V_PEND_OFF[v] = false;
         V_IS_NOISE[v] = false;
-        V_BASE_INC[v] = div_q20_u32(48000u32, SYNTH_FS);
+        V_BASE_INC[v] = if 48000u32 == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(48000u32, SYNTH_FS) };
         V_VOL_EG_MASK[v] = 0u8;
         V_ACTIVE_PATCH[v] = 0u8;
         V_INC_KEY_P[v] = -1i16;
@@ -681,7 +681,7 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     V_S_LSTART[v] = ls;
     V_S_LEND[v] = le;
     V_S_FLAGS[v] = flags;
-    V_BASE_INC[v] = div_q20_u32(rate, SYNTH_FS);
+    V_BASE_INC[v] = if rate == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(rate, SYNTH_FS) };
     let wm: i32 = if is_loop { if (flags & 2u8) != 0u8 { (le -% ls) *% 2i32 } else { le -% ls } } else { le -% s };
     V_WRAP_M[v] = wm;
     if wm < 4100i32 {
@@ -747,7 +747,7 @@ fn trigger_key_on_single(v: u8 in 0..=15) {
     let snum: u8 = PATCH_TABLE[pbase];
     if snum == 255u8 {
         V_IS_NOISE[v] = true;
-        V_BASE_INC[v] = div_q20_u32(48000u32, SYNTH_FS);
+        V_BASE_INC[v] = if 48000u32 == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(48000u32, SYNTH_FS) };
         V_POS_HI[v] = 0u32;
         V_POS_LO[v] = 0u32;
         V_ACTIVE[v] = true;
