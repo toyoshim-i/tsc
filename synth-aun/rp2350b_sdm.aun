@@ -204,9 +204,10 @@ fn modulate_ch_u16_strided(
     let mut pos: u32 = start_pos;
     for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        #[unroll(100%)]
         for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
+            let q: i32 = ((u as u32) >> 16u32) as i32;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u16;
@@ -231,9 +232,10 @@ fn modulate_ch_u16(
     let mut pos: u32 = 0u32;
     for n in 0u32..32u32 {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        #[unroll(100%)]
         for _os in 0u32..25u32 {
             let u: i32 = x +% (e1 << 1i32) -% e2;
-            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
+            let q: i32 = ((u as u32) >> 16u32) as i32;
             e2 = e1;
             e1 = u -% (q << 16i32);
             dst[pos] = q as u16;
