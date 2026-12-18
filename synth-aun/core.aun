@@ -152,21 +152,29 @@ static mut V_PG: [i32; 16];
 static mut V_P_N: [u32; 16];
 static mut V_P_TOTAL: [u32; 16];
 
-// EG state (16 voices x 3 EGs = 48)
-// Stage: 0=Idle, 1=Hold, 2=Attack, 3=Decay1, 4=Decay2, 5=Sustain, 6=Release
-static mut EG_STAGE: [u8; 48];
-static mut EG_V: [i32; 48];
-static mut EG_N: [u32; 48];
-static mut EG_TOTAL: [u32; 48];
+// EG state + embedded divide-free linear ramp (16 voices x 3 EGs = 48, 24 B each).
+// Stage: 0=Idle, 1=Hold, 2=Attack, 3=Decay1, 4=Decay2, 5=Sustain, 6=Release.
+struct Eg {
+    v: i32,
+    n: u32,
+    total: u32,
+    r: u32,
+    dr: u32,
+    dq: u16,
+    stage: u8,
+    neg: bool,
+}
 
-// Divide-free linear ramps (EG stages 0..47, portamento 48..63). Step n of a
-// ramp over total steps is start + trunc(diff * n / total); with |diff| = dq *
-// total + dr, step n + 1 adds dq, plus one when the remainder r (|diff| * n mod
-// total) passes total, so the value advances exactly with one divide per stage.
-static mut RAMP_R: [u32; 64];
-static mut RAMP_DR: [u32; 64];
-static mut RAMP_DQ: [u16; 64];
-static mut RAMP_NEG: [bool; 64];
+// Divide-free linear ramp for portamento (16 voices).
+struct Ramp {
+    r: u32,
+    dr: u32,
+    dq: u16,
+    neg: bool,
+}
+
+static mut EGS: [Eg; 48];
+static mut P_RAMP: [Ramp; 16];
 
 // LFO
 static mut V_LFO_PHI: [u32; 16];
@@ -462,10 +470,7 @@ pub fn chip_reset() {
     }
 
     for e in 0u8..48u8 {
-        EG_STAGE[e] = 0u8;
-        EG_V[e] = 0i32;
-        EG_N[e] = 0u32;
-        EG_TOTAL[e] = 0u32;
+        EGS[e] = Eg { v: 0i32, n: 0u32, total: 0u32, r: 0u32, dr: 0u32, dq: 0u16, stage: 0u8, neg: false };
     }
 
     reverb_reset();
@@ -1014,35 +1019,34 @@ fn apply_event(offset: u16, val: u8) {
 }
 
 // ---------------------------------------------------------------------------
-// EG Helpers (Step 2)
+// EG & Ramp Helpers (Step 2)
 // ---------------------------------------------------------------------------
-fn ramp_start(i: u8, diff: i32, total: u32) {
-    let neg: bool = diff < 0i32;
-    let ud: u32 = if neg { (0i32 -% diff) as u32 } else { diff as u32 };
-    let mut dq: u32 = 0u32;
-    let mut dr: u32 = 0u32;
-    if ud != 0u32 && total != 0u32 {
-        dq = ud / total;
-        dr = ud -% dq *% total;
+impl Ramp {
+    fn start(&mut self, diff: i32, total: u32) {
+        let neg: bool = diff < 0i32;
+        let ud: u32 = if neg { (0i32 -% diff) as u32 } else { diff as u32 };
+        let mut dq: u32 = 0u32;
+        let mut dr: u32 = 0u32;
+        if ud != 0u32 && total != 0u32 {
+            dq = ud / total;
+            dr = ud -% dq *% total;
+        }
+        self.r = 0u32;
+        self.dr = dr;
+        self.dq = dq as u16;
+        self.neg = neg;
     }
-    RAMP_R[i] = 0u32;
-    RAMP_DR[i] = dr;
-    RAMP_DQ[i] = dq as u16;
-    RAMP_NEG[i] = neg;
-}
 
-// The change from step n to step n + 1 of ramp i.
-#[hot]
-#[inline(never)]
-fn ramp_step(i: u8, total: u32) -> i32 {
-    let mut r: u32 = RAMP_R[i] +% RAMP_DR[i];
-    let mut dq: u32 = RAMP_DQ[i] as u32;
-    if r >= total {
-        r = r -% total;
-        dq = dq +% 1u32;
+    fn step(&mut self, total: u32) -> i32 {
+        let mut r: u32 = self.r +% self.dr;
+        let mut dq: u32 = self.dq as u32;
+        if r >= total {
+            r = r -% total;
+            dq = dq +% 1u32;
+        }
+        self.r = r;
+        if self.neg { (0u32 -% dq) as i32 } else { dq as i32 }
     }
-    RAMP_R[i] = r;
-    if RAMP_NEG[i] { (0u32 -% dq) as i32 } else { dq as i32 }
 }
 
 // Stage time of rate c, key-scaled by kso = (KS * (note - 60)) / 6.
@@ -1055,88 +1059,139 @@ fn eg_ks_time(c: u8, kso: i32) -> u32 {
     EGT[adj]
 }
 
-#[hot]
-fn eg_enter(ei: u8, pbase: u32, stage_in: u8, note: i32) {
-    let mut stage: u8 = stage_in;
-    let k: i32 = (PATCH_TABLE[pbase +% 10u32] as| u8 in 0..=3) as i32;
-    let kso: i32 = (k *% (note -% 60i32)) / 6i32;
-    loop {
-        match stage {
-            1u8 => {
-                // HOLD
-                let t: u32 = eg_ks_time(PATCH_TABLE[pbase], kso);
-                if t == 0u32 { stage = 2u8; continue; }
-                EG_STAGE[ei] = 1u8;
-                EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = t;
-                return;
-            },
-            2u8 => {
-                // ATTACK
-                let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 1u32], kso);
-                let tgt: i32 = ((PATCH_TABLE[pbase +% 6u32] as i8) as i32) << 8i32;
-                if t == 0u32 { EG_V[ei] = tgt; stage = 3u8; continue; }
-                EG_STAGE[ei] = 2u8;
-                EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = t;
-                ramp_start(ei, tgt -% EG_V[ei], t);
-                return;
-            },
-            3u8 => {
-                // DECAY1
-                let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 2u32], kso);
-                let tgt: i32 = ((PATCH_TABLE[pbase +% 7u32] as i8) as i32) << 8i32;
-                if t == 0u32 { EG_V[ei] = tgt; stage = 4u8; continue; }
-                EG_STAGE[ei] = 3u8;
-                EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = t;
-                ramp_start(ei, tgt -% EG_V[ei], t);
-                return;
-            },
-            4u8 => {
-                // DECAY2
-                let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 3u32], kso);
-                let tgt: i32 = ((PATCH_TABLE[pbase +% 8u32] as i8) as i32) << 8i32;
-                if t == 0u32 {
-                    EG_V[ei] = tgt;
-                    EG_STAGE[ei] = 5u8; // Sustain
-                    EG_N[ei] = 0u32;
-                    EG_TOTAL[ei] = 0u32;
+impl Eg {
+    fn start_ramp(&mut self, diff: i32, total: u32) {
+        let neg: bool = diff < 0i32;
+        let ud: u32 = if neg { (0i32 -% diff) as u32 } else { diff as u32 };
+        let mut dq: u32 = 0u32;
+        let mut dr: u32 = 0u32;
+        if ud != 0u32 && total != 0u32 {
+            dq = ud / total;
+            dr = ud -% dq *% total;
+        }
+        self.r = 0u32;
+        self.dr = dr;
+        self.dq = dq as u16;
+        self.neg = neg;
+    }
+
+    #[hot]
+    #[inline(never)]
+    fn enter(&mut self, pbase: u32, stage_in: u8, note: i32) {
+        let mut stage: u8 = stage_in;
+        let k: i32 = (PATCH_TABLE[pbase +% 10u32] as| u8 in 0..=3) as i32;
+        let kso: i32 = (k *% (note -% 60i32)) / 6i32;
+        loop {
+            match stage {
+                1u8 => {
+                    // HOLD
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase], kso);
+                    if t == 0u32 { stage = 2u8; continue; }
+                    self.stage = 1u8;
+                    self.n = 0u32;
+                    self.total = t;
                     return;
-                }
-                EG_STAGE[ei] = 4u8;
-                EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = t;
-                ramp_start(ei, tgt -% EG_V[ei], t);
-                return;
-            },
-            5u8 => {
-                EG_STAGE[ei] = 5u8;
-                EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = 0u32;
-                return;
-            },
-            6u8 => {
-                // RELEASE
-                let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 4u32], kso);
-                let tgt: i32 = ((PATCH_TABLE[pbase +% 9u32] as i8) as i32) << 8i32;
-                if t == 0u32 {
-                    EG_V[ei] = tgt;
-                    EG_STAGE[ei] = 0u8; // Idle
-                    EG_N[ei] = 0u32;
-                    EG_TOTAL[ei] = 0u32;
+                },
+                2u8 => {
+                    // ATTACK
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 1u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 6u32] as i8) as i32) << 8i32;
+                    if t == 0u32 { self.v = tgt; stage = 3u8; continue; }
+                    self.stage = 2u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
                     return;
-                }
-                EG_STAGE[ei] = 6u8;
-                EG_N[ei] = 0u32;
-                EG_TOTAL[ei] = t;
-                ramp_start(ei, tgt -% EG_V[ei], t);
-                return;
-            },
-            _ => {
-                EG_STAGE[ei] = 0u8;
-                return;
-            },
+                },
+                3u8 => {
+                    // DECAY1
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 2u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 7u32] as i8) as i32) << 8i32;
+                    if t == 0u32 { self.v = tgt; stage = 4u8; continue; }
+                    self.stage = 3u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                4u8 => {
+                    // DECAY2
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 3u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 8u32] as i8) as i32) << 8i32;
+                    if t == 0u32 {
+                        self.v = tgt;
+                        self.stage = 5u8; // Sustain
+                        self.n = 0u32;
+                        self.total = 0u32;
+                        return;
+                    }
+                    self.stage = 4u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                5u8 => {
+                    self.stage = 5u8;
+                    self.n = 0u32;
+                    self.total = 0u32;
+                    return;
+                },
+                6u8 => {
+                    // RELEASE
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 4u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 9u32] as i8) as i32) << 8i32;
+                    if t == 0u32 {
+                        self.v = tgt;
+                        self.stage = 0u8; // Idle
+                        self.n = 0u32;
+                        self.total = 0u32;
+                        return;
+                    }
+                    self.stage = 6u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                _ => {
+                    self.stage = 0u8;
+                    return;
+                },
+            }
+        }
+    }
+
+    #[hot]
+    #[inline(always)]
+    fn advance(&mut self, pbase: u32, note: i32) {
+        let st: u8 = self.stage;
+        if st == 0u8 || st == 5u8 {
+            return;
+        }
+        let n: u32 = self.n +% 1u32;
+        self.n = n;
+        let tot: u32 = self.total;
+        if st != 1u8 {
+            let mut r: u32 = self.r +% self.dr;
+            let mut dq: u32 = self.dq as u32;
+            if r >= tot {
+                r = r -% tot;
+                dq = dq +% 1u32;
+            }
+            self.r = r;
+            let step: i32 = if self.neg { (0u32 -% dq) as i32 } else { dq as i32 };
+            self.v = self.v +% step;
+        }
+        if n >= tot {
+            let next: u8 = match st {
+                1u8 => 2u8,
+                2u8 => 3u8,
+                3u8 => 4u8,
+                4u8 => 5u8,
+                _ => 0u8,
+            };
+            self.enter(pbase, next, note);
         }
     }
 }
@@ -1149,30 +1204,6 @@ fn slot_scale_32767(x: i32) -> i32 {
     let r: u32 = ux -% q *% 16129u32;
     let m: u32 = (q *% 32767u32 +% (r *% 32767u32) / 16129u32) >> 8u32;
     if x < 0i32 { (0u32 -% m) as i32 } else { m as i32 }
-}
-
-#[inline(always)]
-fn eg_advance(ei: u8, pbase: u32, note: i32) {
-    let st: u8 = EG_STAGE[ei];
-    if st == 0u8 || st == 5u8 {
-        return;
-    }
-    let n: u32 = EG_N[ei] +% 1u32;
-    EG_N[ei] = n;
-    let tot: u32 = EG_TOTAL[ei];
-    if st != 1u8 {
-        EG_V[ei] = EG_V[ei] +% ramp_step(ei, tot);
-    }
-    if n >= tot {
-        let next: u8 = match st {
-            1u8 => 2u8,
-            2u8 => 3u8,
-            3u8 => 4u8,
-            4u8 => 5u8,
-            _ => 0u8,
-        };
-        eg_enter(ei, pbase, next, note);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,7 +1273,7 @@ fn update_voice_portamento(v: u8, pbase: u32) {
         if can {
             V_P_TOTAL[v] = EGT[pt];
             V_P_N[v] = 0u32;
-            ramp_start(48u8 +% v, (V_PITCH[v] as i32) -% V_PG[v], EGT[pt]);
+            P_RAMP[v].start((V_PITCH[v] as i32) -% V_PG[v], EGT[pt]);
         } else {
             V_PG[v] = V_PITCH[v] as i32;
             V_P_N[v] = 0u32;
@@ -1256,7 +1287,7 @@ fn update_voice_portamento(v: u8, pbase: u32) {
     if V_P_N[v] < V_P_TOTAL[v] {
         let pn: u32 = V_P_N[v] +% 1u32;
         V_P_N[v] = pn;
-        V_PG[v] = V_PG[v] +% ramp_step(48u8 +% v, V_P_TOTAL[v]);
+        V_PG[v] = V_PG[v] +% P_RAMP[v].step(V_P_TOTAL[v]);
     }
 }
 
@@ -1303,21 +1334,22 @@ fn update_voice_control(v: u8) {
 
     // 2. EG (skip entirely when no slot references any EG)
     let emask: u8 = if is_sfx { 0u8 } else { PATCH_EG_MASK[patch] };
+    let eg_base: u8 = v *% 3u8;
     if emask != 0u8 {
         for e in 0u8..3u8 {
-            let ei: u8 = (v *% 3u8) +% e;
+            let ei: u8 = eg_base +% e;
             let eb: u32 = pbase +% 16u32 +% ((e as u32) *% 11u32);
             if V_PEND_ON[v] {
-                EG_V[ei] = ((PATCH_TABLE[eb +% 5u32] as i8) as i32) << 8i32;
-                eg_enter(ei, eb, 1u8, note);
+                EGS[ei].v = ((PATCH_TABLE[eb +% 5u32] as i8) as i32) << 8i32;
+                EGS[ei].enter(eb, 1u8, note);
                 if V_PEND_OFF[v] {
-                    let st: u8 = EG_STAGE[ei];
-                    if st != 0u8 && st != 6u8 { eg_enter(ei, eb, 6u8, note); }
+                    let st: u8 = EGS[ei].stage;
+                    if st != 0u8 && st != 6u8 { EGS[ei].enter(eb, 6u8, note); }
                 }
-            } else if V_PEND_OFF[v] && EG_STAGE[ei] != 6u8 && EG_STAGE[ei] != 0u8 {
-                eg_enter(ei, eb, 6u8, note);
+            } else if V_PEND_OFF[v] && EGS[ei].stage != 6u8 && EGS[ei].stage != 0u8 {
+                EGS[ei].enter(eb, 6u8, note);
             } else {
-                eg_advance(ei, eb, note);
+                EGS[ei].advance(eb, note);
             }
         }
     }
@@ -1327,7 +1359,7 @@ fn update_voice_control(v: u8) {
     if vmask != 0u8 {
         let mut any: bool = false;
         for e in 0u8..3u8 {
-            if ((vmask & (1u8 << e)) != 0u8) && EG_STAGE[(v *% 3u8) +% e] != 0u8 {
+            if ((vmask & (1u8 << e)) != 0u8) && EGS[eg_base +% e].stage != 0u8 {
                 any = true;
             }
         }
@@ -1356,7 +1388,7 @@ fn update_voice_control(v: u8) {
             let dst: u8 = b0 & 0x3Fu8;
             if eg_i < 3u8 && dst != 0u8 {
                 let dep: i32 = (PATCH_TABLE[pbase +% 50u32 +% (si << 1u32)] as i8) as i32;
-                let ev: i32 = EG_V[(v *% 3u8) +% eg_i];
+                let ev: i32 = EGS[eg_base +% eg_i].v;
                 match dst {
                     // Depth scale = 4129024 = 256 * 127^2; each term cancels the
                     // common factor so the product fits in 32 bits and one
