@@ -123,7 +123,7 @@ static mut V_NOISE_OSC: [i16; 16];
 
 // Portamento
 
-// EG state + embedded divide-free linear ramp (16 voices x 3 EGs = 48, 24 B each).
+// EG state + embedded divide-free linear ramp (16 voices x 3 EGs = 48, 32 B power-of-2 stride).
 // Stage: 0=Idle, 1=Hold, 2=Attack, 3=Decay1, 4=Decay2, 5=Sustain, 6=Release.
 struct Eg {
     v: i32,
@@ -131,17 +131,21 @@ struct Eg {
     total: u32,
     r: u32,
     dr: u32,
-    dq: u16,
+    dq: i32,
     stage: u8,
-    neg: bool,
+    inc: i8,
+    _pad0: u16,
+    _pad1: u32,
 }
 
-// Divide-free linear ramp for portamento (16 voices).
+// Divide-free linear ramp for portamento (16 voices, 16 B power-of-2 stride).
 struct Ramp {
     r: u32,
     dr: u32,
-    dq: u16,
-    neg: bool,
+    dq: i32,
+    inc: i8,
+    _pad0: u8,
+    _pad1: u16,
 }
 
 // Per-voice control-rate state (16 voices x 64 B = 1024 B, power-of-2 stride).
@@ -477,7 +481,7 @@ pub fn chip_reset() {
     }
 
     for e in 0u8..48u8 {
-        EGS[e] = Eg { v: 0i32, n: 0u32, total: 0u32, r: 0u32, dr: 0u32, dq: 0u16, stage: 0u8, neg: false };
+        EGS[e] = Eg { v: 0i32, n: 0u32, total: 0u32, r: 0u32, dr: 0u32, dq: 0i32, stage: 0u8, inc: 0i8, _pad0: 0u16, _pad1: 0u32 };
     }
 
     reverb_reset();
@@ -1040,19 +1044,19 @@ impl Ramp {
         }
         self.r = 0u32;
         self.dr = dr;
-        self.dq = dq as u16;
-        self.neg = neg;
+        self.dq = if neg { (0u32 -% dq) as i32 } else { dq as i32 };
+        self.inc = if neg { -1i8 } else { 1i8 };
     }
 
     fn step(&mut self, total: u32) -> i32 {
         let mut r: u32 = self.r +% self.dr;
-        let mut dq: u32 = self.dq as u32;
+        let mut dv: i32 = self.dq;
         if r >= total {
             r = r -% total;
-            dq = dq +% 1u32;
+            dv = dv +% (self.inc as i32);
         }
         self.r = r;
-        if self.neg { (0u32 -% dq) as i32 } else { dq as i32 }
+        dv
     }
 }
 
@@ -1078,8 +1082,8 @@ impl Eg {
         }
         self.r = 0u32;
         self.dr = dr;
-        self.dq = dq as u16;
-        self.neg = neg;
+        self.dq = if neg { (0u32 -% dq) as i32 } else { dq as i32 };
+        self.inc = if neg { -1i8 } else { 1i8 };
     }
 
     #[hot]
@@ -1181,14 +1185,13 @@ impl Eg {
         let tot: u32 = self.total;
         if st != 1u8 {
             let mut r: u32 = self.r +% self.dr;
-            let mut dq: u32 = self.dq as u32;
+            let mut dv: i32 = self.dq;
             if r >= tot {
                 r = r -% tot;
-                dq = dq +% 1u32;
+                dv = dv +% (self.inc as i32);
             }
             self.r = r;
-            let step: i32 = if self.neg { (0u32 -% dq) as i32 } else { dq as i32 };
-            self.v = self.v +% step;
+            self.v = self.v +% dv;
         }
         if n >= tot {
             let next: u8 = match st {
@@ -1316,10 +1319,6 @@ impl VoiceCtrl {
     }
 
     fn update_control(&mut self, v: u8) {
-        if !self.active {
-            self.prev_pitch = self.pitch;
-            return;
-        }
         let patch: u8 = self.active_patch as| u8 in 0..=63;
         let pbase: u32 = (patch as u32) << 6u32;
         let is_sfx: bool = self.is_sfx;
@@ -1344,34 +1343,42 @@ impl VoiceCtrl {
         let emask: u8 = if is_sfx { 0u8 } else { PATCH_EG_MASK[patch] };
         let eg_base: u8 = v *% 3u8;
         if emask != 0u8 {
-            for e in 0u8..3u8 {
-                let ei: u8 = eg_base +% e;
-                let eb: u32 = pbase +% 16u32 +% ((e as u32) *% 11u32);
-                if self.pend_on {
-                    EGS[ei].v = ((PATCH_TABLE[eb +% 5u32] as i8) as i32) << 8i32;
-                    EGS[ei].enter(eb, 1u8, note);
-                    if self.pend_off {
-                        let st: u8 = EGS[ei].stage;
-                        if st != 0u8 && st != 6u8 { EGS[ei].enter(eb, 6u8, note); }
+            let mut eb: u32 = pbase +% 16u32;
+            if !self.pend_on && !self.pend_off {
+                for e in 0u8..3u8 {
+                    EGS[eg_base +% e].advance(eb, note);
+                    eb = eb +% 11u32;
+                }
+            } else {
+                let pon: bool = self.pend_on;
+                let poff: bool = self.pend_off;
+                for e in 0u8..3u8 {
+                    let ei: u8 = eg_base +% e;
+                    if pon {
+                        EGS[ei].v = ((PATCH_TABLE[eb +% 5u32] as i8) as i32) << 8i32;
+                        EGS[ei].enter(eb, 1u8, note);
+                        if poff {
+                            let st: u8 = EGS[ei].stage;
+                            if st != 0u8 && st != 6u8 { EGS[ei].enter(eb, 6u8, note); }
+                        }
+                    } else if poff && EGS[ei].stage != 6u8 && EGS[ei].stage != 0u8 {
+                        EGS[ei].enter(eb, 6u8, note);
+                    } else {
+                        EGS[ei].advance(eb, note);
                     }
-                } else if self.pend_off && EGS[ei].stage != 6u8 && EGS[ei].stage != 0u8 {
-                    EGS[ei].enter(eb, 6u8, note);
-                } else {
-                    EGS[ei].advance(eb, note);
+                    eb = eb +% 11u32;
                 }
             }
         }
 
-        // Voice release check
+        // Voice release check (short-circuits on EG0 in the common case)
         let vmask: u8 = self.vol_eg_mask;
         if vmask != 0u8 {
-            let mut any: bool = false;
-            for e in 0u8..3u8 {
-                if ((vmask & (1u8 << e)) != 0u8) && EGS[eg_base +% e].stage != 0u8 {
-                    any = true;
-                }
-            }
-            if !any {
+            let alive: bool =
+                ((vmask & 1u8) != 0u8 && EGS[eg_base].stage != 0u8)
+                || ((vmask & 2u8) != 0u8 && EGS[eg_base +% 1u8].stage != 0u8)
+                || ((vmask & 4u8) != 0u8 && EGS[eg_base +% 2u8].stage != 0u8);
+            if !alive {
                 self.active = false;
                 return;
             }
@@ -1749,7 +1756,7 @@ fn render_voice_mix_ramp(
             BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
             gm_q5 = gm_q5 +% d_gm;
             let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
-            BUS_M[n] = BUS_M[n] +% (sat16((filt *% gm_n) >> 16i32) as i32);
+            BUS_M[n] = BUS_M[n] +% ((filt *% gm_n) >> 16i32);
         }
     } else {
         let mut gs_q5: i32 = p_gs << 5i32;
@@ -1763,7 +1770,7 @@ fn render_voice_mix_ramp(
             BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
             gm_q5 = gm_q5 +% d_gm;
             let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
-            BUS_M[n] = BUS_M[n] +% (sat16((filt *% gm_n) >> 16i32) as i32);
+            BUS_M[n] = BUS_M[n] +% ((filt *% gm_n) >> 16i32);
             gs_q5 = gs_q5 +% d_gs;
             let gs_n: i32 in 0..=65536 = (gs_q5 >> 5i32) as! _;
             BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
@@ -1800,14 +1807,14 @@ fn render_voice_mix(
                 let filt: i32 = VOICE_OSC[n] as i32;
                 BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
                 BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
-                BUS_M[n] = BUS_M[n] +% (sat16((filt *% p_gm) >> 16i32) as i32);
+                BUS_M[n] = BUS_M[n] +% ((filt *% p_gm) >> 16i32);
             }
         } else {
             for n in 0u32..len {
                 let filt: i32 = VOICE_OSC[n] as i32;
                 BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
                 BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
-                BUS_M[n] = BUS_M[n] +% (sat16((filt *% p_gm) >> 16i32) as i32);
+                BUS_M[n] = BUS_M[n] +% ((filt *% p_gm) >> 16i32);
                 BUS_S[n] = BUS_S[n] +% ((filt *% p_gs) >> 16i32);
             }
         }
@@ -3147,7 +3154,11 @@ pub fn chip_render_block(
 
     // Step 2: Control-rate processing for voices 0..15
     for v in 0u8..16u8 {
-        VOICE_CTRL[v].update_control(v);
+        if VOICE_CTRL[v].active {
+            VOICE_CTRL[v].update_control(v);
+        } else {
+            VOICE_CTRL[v].prev_pitch = VOICE_CTRL[v].pitch;
+        }
     }
 
     let matt: u16 = ((127u8 -% MASTER_VOL) as u16) << 4u16;
