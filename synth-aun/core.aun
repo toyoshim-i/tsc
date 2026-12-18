@@ -5,7 +5,7 @@ use super::math::{
     div_q20_u32, floor_div_i32, mac_shr28_i32, mul_shr15_i32,
     mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr31_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
     soft_clip16,
-    svf_a1_q28,
+    svf_a1_q28, umul_hi_u32,
 };
 #[cfg(not(any(target = "rp2350b_fc", target = "pico2_eval")))]
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
@@ -1206,13 +1206,13 @@ impl Eg {
     }
 }
 
-// Exact trunc(x * 32767 / 4129024) for |x| <= 2^22 without a 64-bit product:
-// split x by 127^2 so both partial products fit in 32 bits, then drop the 2^8.
+// Exact trunc(x * 32767 / 4129024) for |x| <= 2^22:
+// floor(floor(ux * 32767 / 256) / 16129) == floor(ux * 32767 / (256 * 16129)).
 fn slot_scale_32767(x: i32) -> i32 {
     let ux: u32 = if x < 0i32 { (0i32 -% x) as u32 } else { x as u32 };
-    let q: u32 = ux / 16129u32;
-    let r: u32 = ux -% q *% 16129u32;
-    let m: u32 = (q *% 32767u32 +% (r *% 32767u32) / 16129u32) >> 8u32;
+    let lo: u32 = ux *% 32767u32;
+    let hi: u32 = umul_hi_u32(ux, 32767u32);
+    let m: u32 = ((lo >> 8u32) | (hi << 24u32)) / 16129u32;
     if x < 0i32 { (0u32 -% m) as i32 } else { m as i32 }
 }
 
@@ -1481,13 +1481,13 @@ impl VoiceCtrl {
                     o = (w *% a) >> 15i32;
                 }
                 if lpdep != 0i32 {
-                    lfo_pitch = (o *% lpdep *% 32i32) >> 15i32;
+                    lfo_pitch = (o *% lpdep) >> 10i32;
                 }
                 if ladep != 0i32 {
-                    lfo_att = mul_shr16_i32(a -% o, ladep *% 16i32);
+                    lfo_att = ((a -% o) *% (ladep << 4i32)) >> 16i32;
                 }
                 if lcdep != 0i32 {
-                    s3 = s3 +% ((o *% lcdep *% 192i32) >> 15i32);
+                    s3 = s3 +% ((o *% lcdep *% 3i32) >> 9i32);
                 }
             }
         }
@@ -1527,14 +1527,8 @@ impl VoiceCtrl {
             let vvol: i32 = self.volume as i32;
             let vsend: i32 = self.send as i32;
 
-            let att_raw: i32 = (plev *% 32i32) +% ((127i32 -% vvol) *% 16i32) +% s1 +% lfo_att;
-            let att_eff: i32 = if vvol == 0i32 || att_raw >= 4096i32 {
-                4096i32
-            } else if att_raw < 0i32 {
-                0i32
-            } else {
-                att_raw
-            };
+            let att_raw: i32 = (((plev << 1i32) +% 127i32 -% vvol) << 4i32) +% s1 +% lfo_att;
+            let att_eff: i32 = if vvol == 0i32 { 4096i32 } else { att_raw as| i32 in 0..=4096 };
             let fm_mod: bool = self.fm_mod;
             let pi: u8 = if fm_mod {
                 0u8
@@ -1544,14 +1538,7 @@ impl VoiceCtrl {
             let satt_eff: i32 = if fm_mod || psend == 0i32 || vsend == 0i32 {
                 4096i32
             } else {
-                let satt_raw: i32 = ((127i32 -% psend) *% 16i32) +% ((127i32 -% vsend) *% 16i32) +% s6;
-                if satt_raw >= 4096i32 {
-                    4096i32
-                } else if satt_raw < 0i32 {
-                    0i32
-                } else {
-                    satt_raw
-                }
+                (((254i32 -% psend -% vsend) << 4i32) +% s6) as| i32 in 0..=4096
             };
             let gk1: u32 = ((att_eff as u32) << 8u32) | (pi as u32);
             let gk2: u32 = ((satt_eff as u32) << 1u32) | (if fm_mod { 1u32 } else { 0u32 });
@@ -2958,6 +2945,7 @@ fn rv_allpass(i: u8 in 0..=3) {
     let w0: u16 = REV_AP_W[i];
     let mut w: u32 = off +% (w0 as u32);
     let mut r: u32 = off +% (dl_idx(w0, cap, REV_AP_M[i] -% 1u16) as u32);
+    #[unroll(0%)]
     for k in 0u32..16u32 {
         let x: i32 = RV_X[k];
         let y: i32 = (REV_AP[r] as i32) -% ((g *% x) >> 15i32);
@@ -3007,6 +2995,7 @@ fn rv_line_read_mod(j: u8 in 0..=7, damp_c: i32, decay: i32) {
     let mut w: u32 = REV_L_W[j] as u32;
     let hb: u32 = (j as u32) << 4u32;
     let mut lp: i32 = REV_LP[j];
+    #[unroll(0%)]
     for k in 0u32..16u32 {
         psi = psi +% inc;
         let mod_q8: i32 = ((SINT[(psi >> 24u32) as u8] as i32) *% 8i32) >> 7i32;
@@ -3174,7 +3163,6 @@ pub fn chip_render_block(
         BUS_R[n] = 0i32;
         BUS_M[n] = 0i32;
         BUS_S[n] = 0i32;
-        PREV_Y[n] = 0i16;
     }
 
     for v in 0u8..16u8 {
