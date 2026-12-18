@@ -101,6 +101,8 @@ static mut PATCH_EG_MASK: [u8; 64];
 static mut V_S_START: [i32; 16];
 static mut V_S_LSTART: [i32; 16];
 static mut V_S_LEND: [i32; 16];
+static mut V_FAST_LO: [i32; 16];
+static mut V_FAST_HI: [i32; 16];
 static mut V_S_FLAGS: [u8; 16];
 static mut V_IS_NOISE: [bool; 16];
 // Divide-free reduction of sample indices into the loop (or one-shot) range; see wrap_mod.
@@ -696,6 +698,9 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
     V_S_START[v] = s;
     V_S_LSTART[v] = ls;
     V_S_LEND[v] = le;
+    V_FAST_LO[v] = if is_loop { ls } else { s };
+    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
+    V_FAST_HI[v] = if le < max_fast_hi { le } else { max_fast_hi };
     V_S_FLAGS[v] = flags;
     VOICE_CTRL[v].base_inc = if rate == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(rate, SYNTH_FS) };
     let wm: i32 = if is_loop { if (flags & 2u8) != 0u8 { (le -% ls) *% 2i32 } else { le -% ls } } else { le -% s };
@@ -2848,26 +2853,24 @@ fn render_voice_block(
     is_fm_carrier: bool,
     is_mod_voice: bool,
 ) {
-    let mut pos_hi: u32 = V_POS_HI[v];
-    let mut pos_lo: u32 = V_POS_LO[v];
+    let pos_hi: u32 = V_POS_HI[v];
+    let pos_lo: u32 = V_POS_LO[v];
     let inc: u32 = V_INC[v];
     let inc_lo: u32 = inc << 10u32;
     let inc_hi: u32 = inc >> 22u32;
 
     let s: i32 = V_S_START[v];
     let ls: i32 = V_S_LSTART[v];
-    let le: i32 = V_S_LEND[v];
     let fl: u8 = V_S_FLAGS[v];
     let is_loop: bool = (fl & 1u8) != 0u8;
     let is_16: bool = (fl & 4u8) != 0u8;
-    let fast_lo: i32 = if is_loop { ls } else { s };
-    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
-    let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
+    let fast_lo: i32 = V_FAST_LO[v];
+    let fast_hi: i32 = V_FAST_HI[v];
 
     let is_noise: bool = V_IS_NOISE[v];
     let is_sfx: bool = VOICE_CTRL[v].is_sfx;
     let ended: bool = V_ENDED[v];
-    let fmode: u8 = if is_sfx { 0u8 } else { PATCH_TABLE[((VOICE_CTRL[v].active_patch as u16) << 6u16) +% 4u16] };
+    let fmode: u8 = if is_sfx { 0u8 } else { PATCH_TABLE[((VOICE_CTRL[v].active_patch as u32) << 6u32) +% 4u32] };
 
     // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len].
     // Whole 16-bit blocks inside the sample take the contiguous kernel; osc_general covers the rest.
@@ -2890,9 +2893,7 @@ fn render_voice_block(
             && (pos_hi as i32) < block_hi
             && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
     ) {
-        render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
-        V_POS_LO[v] = pos_lo;
-        V_POS_HI[v] = pos_hi;
+        render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut V_POS_HI[v], &mut V_POS_LO[v]);
     } else {
         active_len = osc_general(v, is_fm_carrier);
     }
