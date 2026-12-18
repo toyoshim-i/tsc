@@ -2932,6 +2932,18 @@ fn rv_predelay() {
     let dp: u16 = (REV_PREDLY as u16) *% REV_PD_PER_MS;
     let mut pw: u32 = REV_PD_W as u32;
     let mut pr: u32 = dl_idx(REV_PD_W, 2401u16, dp) as u32;
+    if pw +% 16u32 < 2401u32 && pr +% 16u32 < 2401u32 {
+        let pw1: u32 = pw +% 1u32;
+        let pr1: u32 = pr +% 1u32;
+        for k in 0u32..16u32 {
+            let n: u32 = k << 1u32;
+            let x: i32 = soft_clip16((BUS_S[n] +% BUS_S[n +% 1u32]) >> 1i32) as i32;
+            REV_PD[pw1 +% k] = x as i16;
+            RV_X[k] = REV_PD[pr1 +% k] as i32;
+        }
+        REV_PD_W = (pw +% 16u32) as u16;
+        return;
+    }
     for k in 0u32..16u32 {
         let n: u32 = k << 1u32;
         let x: i32 = soft_clip16((BUS_S[n] +% BUS_S[n +% 1u32]) >> 1i32) as i32;
@@ -2956,6 +2968,17 @@ fn rv_allpass(i: u8 in 0..=3) {
     let w0: u16 = REV_AP_W[i];
     let mut w: u32 = off +% (w0 as u32);
     let mut r: u32 = off +% (dl_idx(w0, cap, REV_AP_M[i] -% 1u16) as u32);
+    if w +% 16u32 < end && r +% 16u32 <= end {
+        let w1: u32 = w +% 1u32;
+        for k in 0u32..16u32 {
+            let x: i32 = RV_X[k];
+            let y: i32 = (REV_AP[r +% k] as i32) -% ((g *% x) >> 15i32);
+            REV_AP[w1 +% k] = sat16(x +% ((g *% y) >> 15i32));
+            RV_X[k] = y;
+        }
+        REV_AP_W[i] = (w +% 16u32 -% off) as u16;
+        return;
+    }
     #[unroll(0%)]
     for k in 0u32..16u32 {
         let x: i32 = RV_X[k];
@@ -2981,14 +3004,24 @@ fn rv_line_read(j: u8 in 0..=7, damp_c: i32, decay: i32) {
     let hb: u32 = (j as u32) << 4u32;
     let sb: u32 = ((j as u32) & 1u32) << 4u32;
     let mut lp: i32 = REV_LP[j];
-    for k in 0u32..16u32 {
-        let oj: i32 = REV_L[r] as i32;
-        r = r +% 1u32;
-        if r >= end { r = off; }
-        RV_S[sb +% k] = RV_S[sb +% k] +% oj;
-        // damp_c <= 32767, (oj - lp) in [-65535, 65535], DECAYT <= 32767 => 32-bit mul is 100% bit-exact
-        lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
-        RV_H[hb +% k] = (lp *% decay) >> 15i32;
+    if r +% 16u32 <= end {
+        for k in 0u32..16u32 {
+            let oj: i32 = REV_L[r +% k] as i32;
+            RV_S[sb +% k] = RV_S[sb +% k] +% oj;
+            // damp_c <= 32767, (oj - lp) in [-65535, 65535], DECAYT <= 32767 => 32-bit mul is 100% bit-exact
+            lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+            RV_H[hb +% k] = (lp *% decay) >> 15i32;
+        }
+    } else {
+        #[unroll(0%)]
+        for k in 0u32..16u32 {
+            let oj: i32 = REV_L[r] as i32;
+            r = r +% 1u32;
+            if r >= end { r = off; }
+            RV_S[sb +% k] = RV_S[sb +% k] +% oj;
+            lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+            RV_H[hb +% k] = (lp *% decay) >> 15i32;
+        }
     }
     REV_LP[j] = lp;
 }
@@ -3073,6 +3106,15 @@ fn rv_line_write(j: u8 in 0..=7) {
     let end: u32 = off +% (REV_L_CAP[j] as u32);
     let hb: u32 = (j as u32) << 4u32;
     let mut w: u32 = off +% (REV_L_W[j] as u32);
+    if w +% 16u32 < end {
+        let w1: u32 = w +% 1u32;
+        for k in 0u32..16u32 {
+            REV_L[w1 +% k] = RV_H[hb +% k] as i16;
+        }
+        REV_L_W[j] = (w +% 16u32 -% off) as u16;
+        return;
+    }
+    #[unroll(0%)]
     for k in 0u32..16u32 {
         w = w +% 1u32;
         if w >= end { w = off; }
