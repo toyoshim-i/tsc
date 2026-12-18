@@ -1350,9 +1350,15 @@ impl VoiceCtrl {
         if emask != 0u8 {
             let mut eb: u32 = pbase +% 16u32;
             if !self.pend_on && !self.pend_off {
-                for e in 0u8..3u8 {
-                    EGS[eg_base +% e].advance(eb, note);
+                let mut em: u8 = emask;
+                let mut e: u8 = 0u8;
+                while em != 0u8 {
+                    if (em & 1u8) != 0u8 {
+                        EGS[eg_base +% e].advance(eb, note);
+                    }
                     eb = eb +% 11u32;
+                    em = em >> 1u8;
+                    e = e +% 1u8;
                 }
             } else {
                 let pon: bool = self.pend_on;
@@ -1402,11 +1408,13 @@ impl VoiceCtrl {
 
         let smask: u8 = if is_sfx { 0u8 } else { PATCH_SLOT_MASK[patch] };
         if smask != 0u8 {
-            for si in 0u32..4u32 {
-                let b0: u8 = PATCH_TABLE[pbase +% 49u32 +% (si << 1u32)];
-                let eg_i: u8 = (b0 >> 6u8) & 3u8;
-                let dst: u8 = b0 & 0x3Fu8;
-                if eg_i < 3u8 && dst != 0u8 {
+            let mut sm: u8 = smask;
+            let mut si: u32 = 0u32;
+            while sm != 0u8 {
+                if (sm & 1u8) != 0u8 {
+                    let b0: u8 = PATCH_TABLE[pbase +% 49u32 +% (si << 1u32)];
+                    let eg_i: u8 = (b0 >> 6u8) & 3u8;
+                    let dst: u8 = b0 & 0x3Fu8;
                     let dep: i32 = (PATCH_TABLE[pbase +% 50u32 +% (si << 1u32)] as i8) as i32;
                     let ev: i32 = EGS[eg_base +% eg_i].v;
                     match dst {
@@ -1435,6 +1443,8 @@ impl VoiceCtrl {
                         _ => {},
                     }
                 }
+                sm = sm >> 1u8;
+                si = si +% 1u32;
             }
         }
 
@@ -3107,6 +3117,26 @@ fn output_mix_block(
 ) {
     let mut rl0: i32 = RV_OL[0u32];
     let mut rr0: i32 = RV_OR[0u32];
+    if mg == 65536i32 {
+        for t in 0u32..16u32 {
+            let rl1: i32 = RV_OL[t +% 1u32];
+            let rr1: i32 = RV_OR[t +% 1u32];
+            let n0: u32 = t << 1u32;
+            let rev_l0: i32 = (rl1 +% rl0) >> 1i32;
+            let rev_r0: i32 = (rr1 +% rr0) >> 1i32;
+            out_l[n0] = soft_clip16(BUS_L[n0] +% rev_l0);
+            out_r[n0] = soft_clip16(BUS_R[n0] +% rev_r0);
+            out_m[n0] = soft_clip16(BUS_M[n0] +% ((rev_l0 +% rev_r0) >> 1i32));
+
+            let n1: u32 = n0 | 1u32;
+            out_l[n1] = soft_clip16(BUS_L[n1] +% rl1);
+            out_r[n1] = soft_clip16(BUS_R[n1] +% rr1);
+            out_m[n1] = soft_clip16(BUS_M[n1] +% ((rl1 +% rr1) >> 1i32));
+            rl0 = rl1;
+            rr0 = rr1;
+        }
+        return;
+    }
     for t in 0u32..16u32 {
         let rl1: i32 = RV_OL[t +% 1u32];
         let rr1: i32 = RV_OR[t +% 1u32];
