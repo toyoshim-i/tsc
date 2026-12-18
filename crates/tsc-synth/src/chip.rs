@@ -536,8 +536,13 @@ impl SoundChip {
         self.event_queue.clear();
 
         // Step 2: Control-rate processing for voices 0..15.
-        for v in &mut self.voices {
-            v.update_control_rate();
+        // Active non-SFX voices read their latched patch index directly from patch_table.
+        for i in 0..NUM_VOICES {
+            if self.voices[i].active && !self.voices[i].is_sfx {
+                let p = self.decode_patch(self.voices[i].active_patch);
+                self.voices[i].patch = p;
+            }
+            self.voices[i].update_control_rate();
         }
 
         // Modulators of active FM pairings are excluded from the output mix.

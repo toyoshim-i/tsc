@@ -124,12 +124,14 @@ note makes that voice's output undefined until its next key-on.
 
 ### Patch Data (64 bytes × 64 = 4,096 bytes)
 
-Key-on takes a per-voice snapshot of the selected patch. Changing the
-patch number or writing the patch table leaves the current note intact.
-The next key-on uses the updated parameters. The Aun core reuses a valid
-snapshot when the same patch number is written again. DATA and USB bank
-writes invalidate all voices using the affected patch. On FC, wait for
-XFER completion before using the transferred patches.
+Key-on latches the selected patch index (`0..=63`) for the voice; changing the
+voice's `PATCH` register leaves the sounding note on its latched patch until
+the next key-on. Sounding voices read parameters directly from `PATCH_TABLE`
+at control rate, so editing a patch entry via `DATA_PORT` or bank transfer
+takes effect immediately on any voice using that patch (except `SAMPLE` and
+waveform/loop caches, which are latched at key-on—modifying active PCM data
+while a note is sounding is undefined). On FC, wait for XFER completion before
+using transferred patches.
 
 | Offset | Size | Name | Description |
 | --- | --- | --- | --- |

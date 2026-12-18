@@ -214,8 +214,9 @@ pub struct Voice {
     pending_key_on: bool,
     pending_key_off: bool,
 
-    // Copied patch & sample at key-on
-    patch: Patch,
+    // Latched patch index & current patch view (refreshed from patch_table each block)
+    pub active_patch: u8,
+    pub patch: Patch,
     sample_entry: SampleEntry,
     is_noise: bool,
     base_inc_q20: u64,
@@ -223,7 +224,7 @@ pub struct Voice {
     vol_eg_mask: u8,
 
     // SFX override state
-    is_sfx: bool,
+    pub(crate) is_sfx: bool,
     sfx_vol: u8,
     sfx_pan: i8,
 
@@ -296,6 +297,7 @@ impl Voice {
             pending_key_on: false,
             pending_key_off: false,
 
+            active_patch: 0,
             patch: Patch::default(),
             sample_entry: SampleEntry::default(),
             is_noise: false,
@@ -367,6 +369,7 @@ impl Voice {
         self.pending_key_on = false;
         self.pending_key_off = false;
 
+        self.active_patch = 0;
         self.patch = Patch::default();
         self.sample_entry = SampleEntry::default();
         self.is_noise = false;
@@ -439,6 +442,7 @@ impl Voice {
     pub fn trigger_key_on(&mut self, patch: Patch, sample_entry: SampleEntry) {
         self.is_sfx = false;
         self.sample_ended = false;
+        self.active_patch = self.reg_patch & 0x3F;
         self.patch = patch;
         self.is_noise = patch.sample == NOISE_SAMPLE;
 
