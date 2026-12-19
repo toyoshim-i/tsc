@@ -265,7 +265,10 @@ def run(target):
                 for i in voices:
                     reg = 256 + 16*i
                     if label == 'P2':
-                        image.write(reg, 0)
+                        if 'chip_key_off' in image.fn:
+                            image.call('chip_key_off', i)
+                        else:
+                            image.write(reg, 0)
                     if label == 'P5':
                         image.write(reg + 1, 0)
                         image.write(reg, 128)

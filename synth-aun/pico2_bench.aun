@@ -161,7 +161,7 @@ fn events(c: u32) {
         let start: u32 = if C_VOICES[c] == 12u8 { 12u32 } else { 0u32 };
         for i in start..(start +% 4u32) {
             let reg: u16 = 256u16 +% ((i as u16) << 4u16);
-            if ev == 3u8 { w(reg, 0u8); }
+            if ev == 3u8 { core::chip_key_off(i as u8); }
             if ev == 5u8 {
                 w(reg +% 1u16, 0u8);
                 w(reg, 128u8);

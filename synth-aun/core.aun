@@ -594,6 +594,19 @@ pub fn chip_write_voice_regs(
     }
 }
 
+// Fast key-off for voice (field 0 = 0), semantically identical to chip_write_reg(0x100 + v*16, 0).
+pub fn chip_key_off(voice: u8) {
+    ev_begin_block();
+    SND_STATUS = SND_STATUS & 0x7Fu8;
+    let v: u8 in 0..=15 = (voice & 15u8) as! _;
+    if SFX_MIRROR_ANY {
+        V_SFX_MIRROR[v] = V_SFX_MIRROR[v] & 0xFFFEu16;
+    }
+    V_MIRROR[(v as u16) << 4u16] = 0u8;
+    V_KEY[v] = 0u8;
+    trigger_key_off_single(v);
+}
+
 // The per-block snapshot taken before the first event of a block is applied: at the first
 // register write after a render, or at the render when there was none.
 fn ev_begin_block() {

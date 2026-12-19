@@ -233,7 +233,7 @@ static mut WHEEL: [i32; 16];
 fn base(v: u8) -> u16 { 256u16 +% ((v as u16) << 4u16) }
 
 fn release(v: u8) {
-    if NOTE[v] != 255u8 { core::chip_write_reg(base(v), 0u8); }
+    if NOTE[v] != 255u8 { core::chip_key_off(v); }
     NOTE[v] = 255u8;
     SEQUENCED[v] = false;
 }
