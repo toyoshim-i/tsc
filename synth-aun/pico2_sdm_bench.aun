@@ -16,7 +16,7 @@ mod tables;
 mod rp2350_luts;
 mod math;
 mod core;
-mod rp2350_midi;
+mod midi;
 mod rp2350_seq;
 mod rp2350_bank;
 mod rp2350b_hw;
@@ -537,7 +537,7 @@ pub fn main() {
     rp2350_luts::init_luts();
     rp2350b_hw::init_usb_clock_48mhz();
     rp2350b_hw::init_peripherals_pico2_eval();
-    rp2350_midi::reset(false);
+    midi::reset(false);
     pico2_usb_midi::init_usb_midi();
     pico2_usb_midi::launch_core1();
 

@@ -1,7 +1,18 @@
-// Shared Core 0 performance and streaming SysEx decoder. One USB event per word.
+// Shared MIDI performance engine and streaming SysEx decoder.
+// Runs identically across RP2350 (USB-MIDI & internal SMF), WebAssembly (Web), and AArch64 (VST).
 use super::core;
+#[cfg(arch = "arm")]
 use super::rp2350_bank;
+#[cfg(arch = "arm")]
 use super::rp2350_luts::SINT;
+#[cfg(not(arch = "arm"))]
+use super::tables::SINT;
+
+// Shared TSC16.BNK header (64 B) and 64-slot patch metadata (64 x 16 B = 1024 B).
+pub static mut HEADER: [u8; 64];
+pub static mut META: [u8; 1024];
+pub static mut BANK_BLOCKED: bool = false;
+pub static mut BANK_LOADED: bool = false;
 
 // SysEx streaming state
 static mut SYSEX_ACTIVE: bool = false;
@@ -35,7 +46,6 @@ pub fn load_builtin_test_patch() {
     core::chip_write_reg(0x050u16, 0u8);
     core::chip_write_reg(0x051u16, 0u8);
     core::chip_write_reg(0x052u16, 0u8);
-    // START (0), LOOP_START (0)
     for _z in 0u8..8u8 { core::chip_write_reg(0x054u16, 0u8); }
     // LOOP_END = 2048 (0x00000800 LE)
     core::chip_write_reg(0x054u16, 0x00u8);
@@ -95,7 +105,27 @@ pub fn load_builtin_test_patch() {
     core::chip_write_reg(0x043u16, 40u8); // REV_DAMP
 }
 
-#[space(SramCode)]
+#[cfg(arch = "arm")]
+fn bank_cancel() { rp2350_bank::cancel(); }
+#[cfg(not(arch = "arm"))]
+fn bank_cancel() { BANK_BLOCKED = false; BANK_LOADED = false; }
+
+#[cfg(arch = "arm")]
+fn bank_start(cmd: u8) { rp2350_bank::start(cmd); }
+#[cfg(not(arch = "arm"))]
+fn bank_start(_cmd: u8) {}
+
+#[cfg(arch = "arm")]
+fn bank_push(b: u8) { rp2350_bank::push(b); }
+#[cfg(not(arch = "arm"))]
+fn bank_push(_b: u8) {}
+
+#[cfg(arch = "arm")]
+fn bank_finish() -> u8 { rp2350_bank::finish() }
+#[cfg(not(arch = "arm"))]
+fn bank_finish() -> u8 { 255u8 }
+
+#[hot]
 fn handle_sysex_byte(b: u8) {
     if b == 0xF0u8 {
         SYSEX_ACTIVE = true;
@@ -107,7 +137,7 @@ fn handle_sysex_byte(b: u8) {
     }
     if b == 0xF7u8 {
         if SYSEX_ACTIVE && SYSEX_HDR_POS == 6u8 {
-            let result: u8 = rp2350_bank::finish();
+            let result: u8 = bank_finish();
             if result == 3u8 { apply_bank(); }
         }
         if SYSEX_ACTIVE && SYSEX_HDR_POS == 3u8 && SYSEX_BLEN == 23u8 { gs_reserve(); }
@@ -136,7 +166,7 @@ fn handle_sysex_byte(b: u8) {
     }
     if SYSEX_HDR_POS == 1u8 {
         if b == 84u8 { SYSEX_HDR_POS = 4u8; return; }
-        if rp2350_bank::BLOCKED && b != 3u8 { SYSEX_ACTIVE = false; return; }
+        if BANK_BLOCKED && b != 3u8 { SYSEX_ACTIVE = false; return; }
         SYSEX_CMD = b;
         SYSEX_HDR_POS = 2u8;
         return;
@@ -147,11 +177,11 @@ fn handle_sysex_byte(b: u8) {
         return;
     }
     if SYSEX_HDR_POS == 5u8 {
-        rp2350_bank::start(b);
+        bank_start(b);
         SYSEX_HDR_POS = 6u8;
         return;
     }
-    if SYSEX_HDR_POS == 6u8 { rp2350_bank::push(b); return; }
+    if SYSEX_HDR_POS == 6u8 { bank_push(b); return; }
 
     match SYSEX_CMD {
         1u8 => {
@@ -244,7 +274,7 @@ pub fn disconnect() {
 }
 
 pub fn reset(patch: bool) {
-    rp2350_bank::cancel();
+    bank_cancel();
     core::chip_reset();
     if patch { load_builtin_test_patch(); }
     SYSEX_ACTIVE = false;
@@ -271,26 +301,100 @@ pub fn reset(patch: bool) {
 }
 
 #[inline(never)]
-fn apply_bank() {
+pub fn apply_bank() {
     let mut total: u32 = 0u32;
     for c in 0u32..16u32 {
         NOTE[c] = 255u8;
         SEQUENCED[c] = false;
         IS_MOD[c] = false;
         PROGRAM[c] = 0u8;
-        total = total +% (rp2350_bank::HEADER[16u32 +% c] as u32);
+        total = total +% (HEADER[16u32 +% c] as u32);
     }
     if total > 0u32 && total <= 16u32 {
         let mut v: u32 = 0u32;
         for c in 0u32..16u32 {
-            let n: u32 = rp2350_bank::HEADER[16u32 +% c] as u32;
+            let n: u32 = HEADER[16u32 +% c] as u32;
             for i in 0u32..n { OWNER[v] = c as u8; v = v +% 1u32; }
         }
         while v < 16u32 { OWNER[v] = 255u8; v = v +% 1u32; }
     }
     for i in 0u32..4u32 {
-        core::chip_write_reg(65u16 +% (i as u16), rp2350_bank::HEADER[12u32 +% i]);
+        core::chip_write_reg(65u16 +% (i as u16), HEADER[12u32 +% i]);
     }
+}
+
+pub fn set_bank_header_byte(i: u32, val: u8) {
+    if i < 64u32 { HEADER[i] = val; }
+}
+
+pub fn set_bank_meta_byte(i: u32, val: u8) {
+    if i < 1024u32 { META[i] = val; }
+}
+
+pub fn set_bank_loaded(loaded: bool) {
+    BANK_LOADED = loaded;
+    BANK_BLOCKED = false;
+}
+
+pub fn set_channel_program(c: u8, prog: u8) {
+    PROGRAM[c & 15u8] = prog as| u8 in 0..=63;
+}
+
+pub fn has_channel_voices(c: u8) -> bool {
+    let ch: u8 = c & 15u8;
+    for v in 0u8..16u8 {
+        if OWNER[v] == ch { return true; }
+    }
+    false
+}
+
+// Audition a patch (0..=63) directly on voice 15 (or 14->15 for FM 2-op) for GUI preview.
+pub fn trigger_audition_note(prog: u8, note: u8, vel: u8, key_on: bool) {
+    let car_v: u8 = 15u8;
+    let mod_v: u8 = 14u8;
+    if !key_on {
+        core::chip_key_off(car_v);
+        core::chip_key_off(mod_v);
+        return;
+    }
+    let p: u8 = prog as| u8 in 0..=63;
+    let meta: u32 = (p as u32) << 4u32;
+    let pair: bool = BANK_LOADED && META[meta +% 12u32] == 1u8;
+    if pair {
+        let ratio_hi: i32 = (META[meta +% 13u32] as i8) as i32;
+        let ratio_lo: i32 = (core::PATCH_TABLE[((p as u32) << 6u32) +% 57u32] as i8) as i32;
+        let pitch_q8: i32 = (((note as i32) << 8i32) +% (ratio_hi << 8i32) +% ratio_lo) as| i32 in 0..=32767;
+        let mregs: [u8; 12] = [
+            META[meta +% 14u32] & 63u8,
+            (pitch_q8 & 255i32) as u8,
+            (pitch_q8 >> 8i32) as u8,
+            127u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
+        core::chip_write_voice_regs(mod_v, &mregs, 0u8, false);
+    }
+    let cregs: [u8; 12] = [
+        p,
+        0u8,
+        note as| u8 in 0..=127,
+        vel as| u8 in 0..=127,
+        0u8,
+        0u8,
+        32u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        if pair { 1u8 } else { 0u8 },
+    ];
+    core::chip_write_voice_regs(car_v, &cregs, 128u8, true);
 }
 
 fn gs_reserve() {
@@ -357,8 +461,9 @@ fn performance(c: u8, v: u8, cc: u8) {
 
 #[inline(never)]
 fn note_on(c: u8, key: u8, vel: u8) {
-    let meta: u32 = (PROGRAM[c] as u32) << 4u32;
-    let pair: bool = rp2350_bank::LOADED && rp2350_bank::META[meta +% 12u32] == 1u8;
+    let prog: u8 = PROGRAM[c];
+    let meta: u32 = (prog as u32) << 4u32;
+    let pair: bool = BANK_LOADED && META[meta +% 12u32] == 1u8;
     let mut best: u8 = 255u8;
     let mut oldest: u32 = 0u32;
     let mut i: u8 = 0u8;
@@ -379,16 +484,19 @@ fn note_on(c: u8, key: u8, vel: u8) {
     SERIAL = SERIAL +% 1u32;
     let u: u16 = bend(c);
     if pair {
-        let ratio: i32 = (rp2350_bank::META[meta +% 13u32] as i8) as i32;
-        let pitch: i32 = (key as i32) +% ratio;
+        // Modulator pitch in Q8 semitones: integer part in META[+13] (i8) plus
+        // signed 1/256-semitone fractional offset in carrier PATCH_TABLE[+57] (i8).
+        let ratio_hi: i32 = (META[meta +% 13u32] as i8) as i32;
+        let ratio_lo: i32 = (core::PATCH_TABLE[((prog as u32) << 6u32) +% 57u32] as i8) as i32;
+        let pitch_q8: i32 = (((key as i32) << 8i32) +% (ratio_hi << 8i32) +% ratio_lo) as| i32 in 0..=32767;
         SEQUENCED[best] = FROM_SMF;
         IS_MOD[best] = true;
         AGE[best] = SERIAL;
         NOTE[best] = key;
         let mregs: [u8; 12] = [
-            rp2350_bank::META[meta +% 14u32] & 63u8,
-            0u8,
-            pitch as| u8 in 0..=127,
+            META[meta +% 14u32] & 63u8,
+            (pitch_q8 & 255i32) as u8,
+            (pitch_q8 >> 8i32) as u8,
             127u8,
             0u8,
             0u8,
@@ -408,7 +516,7 @@ fn note_on(c: u8, key: u8, vel: u8) {
     NOTE[best] = key;
     VELOCITY[best] = vel;
     let regs: [u8; 12] = [
-        PROGRAM[c],
+        prog,
         0u8,
         key,
         scaled_velocity(c, best),
@@ -465,8 +573,8 @@ pub fn cost(event: u32) -> u32 {
     }
 }
 
+#[hot]
 #[inline(never)]
-#[space(SramCode, recursive)]
 pub fn packet(event: u32) {
     let cin: u8 = event as u8;
     let status: u8 = (event >> 8u32) as u8;
@@ -478,7 +586,7 @@ pub fn packet(event: u32) {
         if cin == 4u8 || cin == 7u8 { handle_sysex_byte(b); }
         return;
     }
-    if rp2350_bank::BLOCKED { return; }
+    if BANK_BLOCKED { return; }
     if cin != (status >> 4u8) || a >= 128u8 || b >= 128u8 { return; }
     let c: u8 = status & 15u8;
     if cin == 8u8 || (cin == 9u8 && b == 0u8) {
@@ -486,7 +594,7 @@ pub fn packet(event: u32) {
     } else if cin == 9u8 { note_on(c, a, b); }
     else if cin == 11u8 { control(c, a, b); }
     else if cin == 12u8 {
-        if rp2350_bank::LOADED {
+        if BANK_LOADED {
             for v in 0u8..16u8 { if OWNER[v] == c { release(v); } }
         }
         PROGRAM[c] = a as| u8 in 0..=63;

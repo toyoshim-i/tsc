@@ -1,7 +1,7 @@
 // Core 0 SMF format 0 player. All offsets (including loop positions) are
 // byte addresses in one source. The decoder never reads the XIP window.
 use super::core;
-use super::rp2350_midi;
+use super::midi;
 use super::rp2350_bank;
 
 volatile static mut READ5: u32 @ 0x50000140;
@@ -126,7 +126,7 @@ fn be(i: u32, n: u32) -> u32 {
 fn stop(status: u8) {
     STATUS = status;
     PAUSED = false;
-    rp2350_midi::smf_stop();
+    midi::smf_stop();
 }
 
 #[inline(never)]
@@ -135,7 +135,7 @@ fn command(cmd: u8) {
     if cmd == 3u8 && STATUS == 2u8 {
         PAUSED = true;
         STATUS = 0u8;
-        rp2350_midi::smf_gain(0u32);
+        midi::smf_gain(0u32);
         return;
     }
     if cmd == 2u8 && STATUS == 2u8 { FADE = 1500u32; return; }
@@ -143,7 +143,7 @@ fn command(cmd: u8) {
     if PAUSED && SOURCE == core::SEQ_START {
         PAUSED = false;
         STATUS = 2u8;
-        rp2350_midi::smf_gain(if FADE == 0u32 { 127u32 } else { FADE *% 127u32 / 1500u32 });
+        midi::smf_gain(if FADE == 0u32 { 127u32 } else { FADE *% 127u32 / 1500u32 });
         return;
     }
     stop(2u8);
@@ -256,8 +256,8 @@ fn event() -> u8 {
     }
     if a >= 128u8 || d >= 128u8 { return 0u8; }
     let word: u32 = (cin as u32) | ((RUN as u32) << 8u32) | ((a as u32) << 16u32) | ((d as u32) << 24u32);
-    rp2350_midi::smf_event(word);
-    rp2350_midi::cost(word) as u8
+    midi::smf_event(word);
+    midi::cost(word) as u8
 }
 
 #[space(SramCode, recursive)]
@@ -265,11 +265,11 @@ fn event() -> u8 {
 pub fn seq_step() {
     let cmd: u8 = core::SEQ_CMD;
     if cmd != 255u8 { core::SEQ_CMD = 255u8; command(cmd); }
-    if STATUS != 2u8 || rp2350_bank::BLOCKED { return; }
+    if STATUS != 2u8 || midi::BANK_BLOCKED { return; }
     if FADE > 0u32 {
         FADE = FADE -% 1u32;
         if FADE == 0u32 { stop(0u8); return; }
-        if FADE % 12u32 == 0u32 { rp2350_midi::smf_gain(FADE *% 127u32 / 1500u32); }
+        if FADE % 12u32 == 0u32 { midi::smf_gain(FADE *% 127u32 / 1500u32); }
     }
     if FLASH { finish_dma(); }
     if HEADER {

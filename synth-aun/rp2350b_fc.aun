@@ -25,7 +25,7 @@ mod tables;
 mod rp2350_luts;
 mod math;
 mod core;
-mod rp2350_midi;
+mod midi;
 mod rp2350_seq;
 mod rp2350_bank;
 mod rp2350b_hw;
@@ -75,7 +75,7 @@ machine FcMode {
             }
         }
         fn midi_poll(&mut self, bs: u32) { rp2350b_fc_usb::poll_midi(bs); }
-        fn midi_reset(&mut self) { rp2350_midi::reset(true); }
+        fn midi_reset(&mut self) { midi::reset(true); }
     }
     on Game {
         fn run_audio(&mut self) {

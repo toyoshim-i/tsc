@@ -23,7 +23,7 @@ mod tables;
 mod rp2350_luts;
 mod math;
 mod core;
-mod rp2350_midi;
+mod midi;
 mod rp2350_seq;
 mod rp2350_bank;
 mod rp2350b_hw;
@@ -54,7 +54,7 @@ pub fn main() {
     rp2350b_hw::init_peripherals_pico2_eval();
 
     // 2. Initialize sound core with built-in test sine patch & start 1.2 MHz Sigma-Delta PWM
-    rp2350_midi::reset(true);
+    midi::reset(true);
     rp2350b_sdm::init_pwm_sdm();
 
     // 3. Start USB-MIDI 1.0 + SysEx engine on Core 1

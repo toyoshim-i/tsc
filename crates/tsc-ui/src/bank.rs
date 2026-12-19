@@ -1105,6 +1105,9 @@ impl PatchSet {
                         fm_ratio = ((fm_mod.pitch_offset as f32) / 256.0)
                             .round()
                             .clamp(-128.0, 127.0) as i8;
+                        let fm_frac = (fm_mod.pitch_offset as i32 - (fm_ratio as i32) * 256)
+                            .clamp(-128, 127) as i8;
+                        out[p_off + 57] = fm_frac as u8;
                         let src = (hw_m as usize) * PATCH_SIZE;
                         let dst = PTBL_OFF + ms * PATCH_SIZE;
                         out[dst..dst + PATCH_SIZE]

@@ -1,9 +1,8 @@
 // TSC16.BNK v1. The sender waits for each ACK before reusing the
 // 512-byte staging buffer. SRAM is updated in place with playback gated.
 use super::core;
+use super::midi;
 
-pub static mut HEADER: [u8; 64];
-pub static mut META: [u8; 1024];
 static mut CHUNK: [u8; 512];
 static mut CMD: u8 = 0u8;
 static mut COUNT: u32 = 0u32;
@@ -13,8 +12,6 @@ static mut SIZE: u32 = 0u32;
 static mut RAW: u32 = 0u32;
 static mut POS: u32 = 0u32;
 static mut CRC: u32 = 0u32;
-pub static mut BLOCKED: bool = false;
-pub static mut LOADED: bool = false;
 
 volatile static mut ACK: u32 = 0u32;
 volatile static mut USB: [u32; 144] @ 0x50100000;
@@ -54,8 +51,8 @@ pub fn send_ack(idx: u32) {
 
 pub fn cancel() {
     SIZE = 0u32;
-    BLOCKED = false;
-    LOADED = false;
+    midi::BANK_BLOCKED = false;
+    midi::BANK_LOADED = false;
 }
 
 pub fn start(cmd: u8) {
@@ -86,8 +83,8 @@ pub fn push(b: u8) {
 }
 
 fn word(i: u32) -> u32 {
-    (HEADER[i] as u32) | ((HEADER[i +% 1u32] as u32) << 8u32)
-        | ((HEADER[i +% 2u32] as u32) << 16u32) | ((HEADER[i +% 3u32] as u32) << 24u32)
+    (midi::HEADER[i] as u32) | ((midi::HEADER[i +% 1u32] as u32) << 8u32)
+        | ((midi::HEADER[i +% 2u32] as u32) << 16u32) | ((midi::HEADER[i +% 3u32] as u32) << 24u32)
 }
 
 #[inline(never)]
@@ -98,7 +95,7 @@ fn store_chunk() -> u32 {
     let n: u32 = if left < 512u32 { left } else { 512u32 };
     if COUNT != 2u32 +% n +% (n +% 6u32) / 7u32 { return 1u32; }
     if POS == 0u32 {
-        for i in 0u32..64u32 { HEADER[i] = CHUNK[i]; }
+        for i in 0u32..64u32 { midi::HEADER[i] = CHUNK[i]; }
         let pcm: u32 = word(8u32);
         if pcm > 262144u32 { return 2u32; }
         RAW = 9280u32 +% pcm;
@@ -109,7 +106,7 @@ fn store_chunk() -> u32 {
         let pos: u32 = POS +% i;
         if pos >= 64u32 && pos < RAW {
             let b: u8 = CHUNK[i];
-            if pos < 1088u32 { META[pos -% 64u32] = b; }
+            if pos < 1088u32 { midi::META[pos -% 64u32] = b; }
             else if pos < 5184u32 { core::write_patch_byte(pos -% 1088u32, b); }
             else if pos < 9280u32 { core::SAMPLE_TABLE[pos -% 5184u32] = b; }
             else { core::PCM[pos -% 9280u32] = b; }
@@ -137,8 +134,8 @@ pub fn finish() -> u8 {
             SIZE = ARG;
             POS = 0u32;
             CRC = 0xFFFF_FFFFu32;
-            BLOCKED = true;
-            LOADED = false;
+            midi::BANK_BLOCKED = true;
+            midi::BANK_LOADED = false;
             core::chip_reset();
         }
     } else if CMD == 2u8 {
@@ -149,8 +146,8 @@ pub fn finish() -> u8 {
             || (word(60u32) != 0u32 && word(60u32) != (CRC ^ 0xFFFF_FFFFu32)) { status = 2u32; }
         else {
             SIZE = 0u32;
-            BLOCKED = false;
-            LOADED = true;
+            midi::BANK_BLOCKED = false;
+            midi::BANK_LOADED = true;
         }
     } else { return 255u8; }
     ACK = 0x8000_0000u32 | ((ARG & 16383u32) << 16u32) | ((CMD as u32) << 8u32) | status;

@@ -2,7 +2,7 @@
 // packets. Single buffering gives hardware NAK backpressure during erase.
 use super::rp2350b_fc_store;
 use super::rp2350b_fc_bus;
-use super::rp2350_midi;
+use super::midi;
 use super::rp2350_bank;
 use super::rp2350b_hw::{RESETS_RESET, RESETS_RESET_DONE};
 
@@ -240,15 +240,15 @@ pub fn poll_common() -> u32 {
 }
 
 #[inline(never)]
-#[space(SramCode)]
+#[space(SramCode, recursive)]
 pub fn poll_midi(bs: u32) {
     if MIDI_DISCONNECT_REQ {
         MIDI_DISCONNECT_REQ = false;
-        rp2350_midi::disconnect();
+        midi::disconnect();
     }
     if MIDI_RESET_REQ {
         MIDI_RESET_REQ = false;
-        rp2350_midi::reset(true);
+        midi::reset(true);
     }
     if MIDI_VISIBLE && CONFIGURED != 0u8 {
         if (bs & 32u32) != 0u32 {
@@ -261,10 +261,10 @@ pub fn poll_midi(bs: u32) {
             let mut budget: u32 = 80u32;
             while POS < END {
                 let event: u32 = DPRAM[POS];
-                let cost: u32 = rp2350_midi::cost(event);
+                let cost: u32 = midi::cost(event);
                 if budget < cost { break; }
                 budget = budget -% cost;
-                rp2350_midi::packet(event);
+                midi::packet(event);
                 POS = POS +% 1u32;
             }
             if POS == END { POS = 0u32; arm_midi(); }

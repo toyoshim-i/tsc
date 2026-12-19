@@ -13,7 +13,7 @@
 //                [target(0..3), addr0..3 (4x7bit), (msb_mask, b0..b6)*]
 //    - Cmd 0x03: System control (0x00 = chip reset, 0x01 = load built-in test sine patch)
 
-use super::rp2350_midi;
+use super::midi;
 use super::rp2350_bank;
 use super::rp2350b_hw::{
     SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR, SIO_GPIO_OUT_CLR, SIO_GPIO_OUT_SET,
@@ -89,18 +89,18 @@ fn enqueue(event: u32) {
 }
 
 #[inline(never)]
-#[space(SramCode)]
+#[space(SramCode, recursive)]
 pub fn spsc_drain_to_core() {
     let mut tail: u32 = SPSC_TAIL;
     let head: u32 = SPSC_HEAD;
     let mut budget: u32 = 80u32;
     while tail != head && budget != 0u32 {
         let event: u32 = EVENTS[tail & 255u32];
-        let cost: u32 = rp2350_midi::cost(event);
+        let cost: u32 = midi::cost(event);
         if cost > budget { break; }
         tail = tail +% 1u32;
-        if event == 0u32 { rp2350_midi::disconnect(); }
-        else { rp2350_midi::packet(event); }
+        if event == 0u32 { midi::disconnect(); }
+        else { midi::packet(event); }
         budget = budget -% cost;
     }
     SPSC_TAIL = tail;

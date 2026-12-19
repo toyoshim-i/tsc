@@ -17,7 +17,7 @@ mod tables;
 mod rp2350_luts;
 mod math;
 mod core;
-mod rp2350_midi;
+mod midi;
 mod rp2350_seq;
 mod rp2350_bank;
 mod rp2350b_hw;
@@ -87,7 +87,7 @@ fn render() {
 }
 
 fn setup(c: u32) {
-    rp2350_midi::reset(false);
+    midi::reset(false);
     data_begin(0u8);
     for i in 0u32..2048u32 { w(84u16, (i & 255u32) as u8); }
     let width: u32 = C_WIDTH[c] as u32;
@@ -264,7 +264,7 @@ pub fn main() {
     rp2350_luts::init_luts();
     rp2350b_hw::init_usb_clock_48mhz();
     rp2350b_hw::init_peripherals_pico2_eval();
-    rp2350_midi::reset(false);
+    midi::reset(false);
     rp2350b_sdm::init_pwm_sdm();
 
     // Let an SWD session that issued the reset detach first: it rewrites DEMCR.
@@ -288,7 +288,7 @@ pub fn main() {
         RES[i +% 162u32] = MAX[i];
     }
     RES[511u32] = 0xC0DE_0000u32;
-    rp2350_midi::reset(false);
+    midi::reset(false);
 
     // Wait until EP1 IN is enabled by SET_CONFIGURATION, then stream forever.
     while (USBB[2u32] & 0x8000_0000u32) == 0u32 {}
