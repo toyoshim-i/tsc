@@ -258,7 +258,7 @@ pub fn poll_midi(bs: u32) {
         }
         if POS != 0u32 {
             if rp2350b_fc_bus::USB_GAME || rp2350b_fc_store::STATUS == 1u8 { POS = END; }
-            let mut budget: u32 = 32u32;
+            let mut budget: u32 = 36u32;
             while POS < END {
                 let event: u32 = DPRAM[POS];
                 let cost: u32 = rp2350_midi::cost(event);

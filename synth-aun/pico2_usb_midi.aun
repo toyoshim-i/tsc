@@ -93,7 +93,7 @@ fn enqueue(event: u32) {
 pub fn spsc_drain_to_core() {
     let mut tail: u32 = SPSC_TAIL;
     let head: u32 = SPSC_HEAD;
-    let mut budget: u32 = 32u32;
+    let mut budget: u32 = 36u32;
     while tail != head && budget != 0u32 {
         let event: u32 = EVENTS[tail & 255u32];
         let cost: u32 = rp2350_midi::cost(event);

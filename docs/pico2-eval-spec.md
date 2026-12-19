@@ -96,7 +96,7 @@ F0 7D 03 01 F7   # Chip reset + reload built-in test sine patch
 ## 3. Dual-Core Aun Firmware & Measured Footprint
 
 Reuses `tables.aun`, `math.aun`, `core.aun`, `rp2350b_hw.aun`, and `rp2350b_sdm.aun` identically with the Famicom/MSX builds:
-- **Core 0** (`ScratchX` `r9`, interrupts disabled, 0-wait SRAM): decodes the 256-entry USB event queue with a per-block budget (four performance events or up to 32 SysEx packets) → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block` (PWM1/2 DMA).
+- **Core 0** (`ScratchX` `r9`, interrupts disabled, 0-wait SRAM): decodes the 256-entry USB event queue with a per-block budget (36 units: up to four Note-On/CC/PB events plus four Note-Off/PC events, or up to 36 SysEx packets) → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block` (PWM1/2 DMA).
 - **Core 1** (`ScratchY` `r9`, 0-wait SRAM): polls RP2350 `USBCTRL_REGS` / `DPSRAM` (EP0 control + EP1 Bulk OUT for USB-MIDI and IN for ACKs) → pushes whole four-byte events into SPSC ring with backpressure.
 
 ### Build & Flash
