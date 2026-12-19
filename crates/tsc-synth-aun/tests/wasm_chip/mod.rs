@@ -49,6 +49,29 @@ while (readExact(cmd, 1)) {
     readExact(cmd, 1);
     cmd[0] = ex.tsc_is_voice_active(cmd[0]) ? 1 : 0;
     fs.writeSync(fdOut, cmd.subarray(0, 1));
+  } else if (op === 5) {
+    readExact(cmd, 1);
+    ex.tsc_midi_reset(cmd[0]);
+  } else if (op === 6) {
+    readExact(cmd, 4);
+    ex.tsc_midi_packet((cmd[0] | (cmd[1] << 8) | (cmd[2] << 16) | (cmd[3] << 24)) >>> 0);
+  } else if (op === 7) {
+    readExact(cmd, 4);
+    ex.tsc_midi_set_bank_header_byte(cmd[0] | (cmd[1] << 8), cmd[2]);
+  } else if (op === 8) {
+    readExact(cmd, 4);
+    ex.tsc_midi_set_bank_meta_byte(cmd[0] | (cmd[1] << 8), cmd[2]);
+  } else if (op === 9) {
+    readExact(cmd, 1);
+    ex.tsc_midi_set_bank_loaded(cmd[0]);
+  } else if (op === 10) {
+    ex.tsc_midi_apply_bank();
+  } else if (op === 11) {
+    readExact(cmd, 2);
+    ex.tsc_midi_set_channel_program(cmd[0], cmd[1]);
+  } else if (op === 12) {
+    readExact(cmd, 4);
+    ex.tsc_midi_trigger_audition(cmd[0], cmd[1], cmd[2], cmd[3]);
   }
 }
 "#;
@@ -110,6 +133,59 @@ impl WasmChip {
             out.m[i] = i16::from_le_bytes([raw[128 + i * 2], raw[128 + i * 2 + 1]]);
         }
         out
+    }
+
+    #[allow(dead_code)]
+    pub fn midi_reset(&mut self, patch: bool) {
+        self.stdin.write_all(&[5, patch as u8]).unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub fn midi_packet(&mut self, word: u32) {
+        let le = word.to_le_bytes();
+        self.stdin
+            .write_all(&[6, le[0], le[1], le[2], le[3]])
+            .unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub fn midi_trigger_audition(&mut self, prog: u8, note: u8, vel: u8, key_on: bool) {
+        self.stdin
+            .write_all(&[12, prog, note, vel, key_on as u8])
+            .unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_bank_bnk(&mut self, bnk: &[u8], programs: &[u8; 16], master_vol: u8) {
+        assert!(bnk.len() >= 9280);
+        let pcm_len = u32::from_le_bytes([bnk[8], bnk[9], bnk[10], bnk[11]]) as usize;
+        self.write_bulk(0, 0, &bnk[9280..9280 + pcm_len]);
+        self.write_bulk(1, 0, &bnk[5184..9280]);
+        self.write_bulk(2, 0, &bnk[1088..5184]);
+        for (i, &b) in bnk[0..64].iter().enumerate() {
+            let le = (i as u16).to_le_bytes();
+            self.stdin.write_all(&[7, le[0], le[1], b, 0]).unwrap();
+        }
+        for (i, &b) in bnk[64..1088].iter().enumerate() {
+            let le = (i as u16).to_le_bytes();
+            self.stdin.write_all(&[8, le[0], le[1], b, 0]).unwrap();
+        }
+        self.stdin.write_all(&[9, 1, 10]).unwrap();
+        self.write_reg(0x040, master_vol & 0x7f);
+        for (c, &p) in programs.iter().enumerate() {
+            self.stdin.write_all(&[11, c as u8, p.min(63)]).unwrap();
+        }
+    }
+
+    #[allow(dead_code)]
+    fn write_bulk(&mut self, target: u8, addr: u32, bytes: &[u8]) {
+        self.write_reg(0x053, target);
+        self.write_reg(0x050, (addr & 0xff) as u8);
+        self.write_reg(0x051, ((addr >> 8) & 0xff) as u8);
+        self.write_reg(0x052, ((addr >> 16) & 0xff) as u8);
+        for &b in bytes {
+            self.write_reg(0x054, b);
+        }
     }
 }
 

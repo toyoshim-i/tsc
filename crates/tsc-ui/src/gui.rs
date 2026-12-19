@@ -121,7 +121,7 @@ impl SharedState {
         if bank_idx == 0 {
             slot.min(PATCH_COUNT - 1) as u8
         } else {
-            crate::router::AUDITION_PROGRAM
+            crate::AUDITION_PROGRAM
         }
     }
 

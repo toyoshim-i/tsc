@@ -1,6 +1,4 @@
-use tsc_synth::SoundChip;
 use tsc_vst::bank::{PatchSet, StandalonePatch, StandaloneSample};
-use tsc_vst::router::MidiRouter;
 use tsc_vst::wav;
 
 #[test]
@@ -88,17 +86,23 @@ fn packer_deduplicates_samples_and_computes_sram_offsets() {
     );
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 #[test]
 fn all_factory_presets_produce_audio() {
+    use tsc_synth_aun::AunSoundChip;
+
     let set = PatchSet::default_bank();
-    let packed = set.pack();
-    let mut chip = SoundChip::new();
-    packed.upload_to_chip(&mut chip);
-    let mut router = MidiRouter::new();
-    router.sync_from_bank(&set, &packed, &mut chip);
+    let (bnk, _packed) = set.to_fm1_bnk_bytes();
+    let mut programs = [0u8; 16];
+    for (c, cfg) in set.midi_channels.iter().enumerate() {
+        programs[c] = cfg.program.min(63);
+    }
+    let mut chip = AunSoundChip::new();
+    chip.midi_reset(false);
+    chip.upload_bank_bnk(&bnk, &programs, set.master_vol.min(127));
 
     for patch_idx in 0..26u8 {
-        router.trigger_preview(patch_idx, true, &mut chip);
+        chip.midi_trigger_audition(patch_idx, 69, 110, true);
         let mut peak = 0i32;
         for _ in 0..120 {
             let out = chip.render_block();
@@ -106,7 +110,7 @@ fn all_factory_presets_produce_audio() {
                 peak = peak.max((s as i32).abs());
             }
         }
-        router.trigger_preview(patch_idx, false, &mut chip);
+        chip.midi_trigger_audition(patch_idx, 69, 0, false);
         for _ in 0..5 {
             chip.render_block();
         }
@@ -114,19 +118,32 @@ fn all_factory_presets_produce_audio() {
     }
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 #[test]
-fn router_drives_normal_and_fm_channels_to_audible_output() {
-    let set = PatchSet::default_bank();
-    let packed = set.pack();
-    let mut chip = SoundChip::new();
-    packed.upload_to_chip(&mut chip);
+fn midi_engine_drives_normal_and_fm_channels_to_audible_output() {
+    use tsc_synth_aun::AunSoundChip;
 
-    let mut router = MidiRouter::new();
+    fn midi_word(status: u8, d1: u8, d2: u8) -> u32 {
+        (((status >> 4) as u32) & 0x0f)
+            | ((status as u32) << 8)
+            | (((d1 & 0x7f) as u32) << 16)
+            | (((d2 & 0x7f) as u32) << 24)
+    }
+
+    let set = PatchSet::default_bank();
+    let (bnk, _packed) = set.to_fm1_bnk_bytes();
+    let mut programs = [0u8; 16];
+    for (c, cfg) in set.midi_channels.iter().enumerate() {
+        programs[c] = cfg.program.min(63);
+    }
+    let mut chip = AunSoundChip::new();
+    chip.midi_reset(false);
+    chip.upload_bank_bnk(&bnk, &programs, set.master_vol.min(127));
+
     // Ch 0 (MIDI Ch 1) is FM 2-op (V0 mod -> V1 car)
-    router.sync_from_bank(&set, &packed, &mut chip);
-    router.note_on(0, 69, 100, &mut chip);
+    chip.midi_packet(midi_word(0x90, 69, 100));
     // Ch 1 (MIDI Ch 2) is Normal poly (V4..)
-    router.note_on(1, 60, 100, &mut chip);
+    chip.midi_packet(midi_word(0x91, 60, 100));
 
     let mut peak = 0i32;
     for _ in 0..20 {
@@ -138,8 +155,8 @@ fn router_drives_normal_and_fm_channels_to_audible_output() {
     assert!(peak > 1000, "Expected audible output from routed MIDI notes, got peak={peak}");
 
     // Note off releases both notes
-    router.note_off(0, 69, &mut chip);
-    router.note_off(1, 60, &mut chip);
+    chip.midi_packet(midi_word(0x80, 69, 0));
+    chip.midi_packet(midi_word(0x81, 60, 0));
     for _ in 0..200 {
         chip.render_block();
     }

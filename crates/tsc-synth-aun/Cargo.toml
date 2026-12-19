@@ -6,3 +6,6 @@ description = "Rust FFI wrapper around the Aun-compiled AArch64 TSC-16 sound eng
 
 [dependencies]
 tsc-synth = { path = "../tsc-synth" }
+
+[dev-dependencies]
+tsc-ui = { path = "../tsc-ui" }

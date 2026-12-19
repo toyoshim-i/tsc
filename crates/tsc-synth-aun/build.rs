@@ -4,12 +4,18 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    // The AArch64 core links natively on macOS Apple Silicon only (see src/lib.rs).
+    // The AArch64 core links natively on AArch64 macOS and Linux (see src/lib.rs).
     let target = |key: &str| env::var(key).unwrap();
-    if target("CARGO_CFG_TARGET_OS") != "macos" || target("CARGO_CFG_TARGET_ARCH") != "aarch64" {
-        println!("cargo:rerun-if-changed=build.rs");
-        return;
-    }
+    let target_os = target("CARGO_CFG_TARGET_OS");
+    let target_arch = target("CARGO_CFG_TARGET_ARCH");
+    let (aun_format, is_macos) = match (target_os.as_str(), target_arch.as_str()) {
+        ("macos", "aarch64") => ("darwin-s", true),
+        ("linux", "aarch64") => ("elf-s", false),
+        _ => {
+            println!("cargo:rerun-if-changed=build.rs");
+            return;
+        }
+    };
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
@@ -20,6 +26,7 @@ fn main() {
         "tables.aun",
         "math.aun",
         "core.aun",
+        "midi.aun",
         "macos_aarch64.aun",
     ] {
         println!(
@@ -53,7 +60,7 @@ fn main() {
             "build",
             "--release",
             "--format",
-            "darwin-s",
+            aun_format,
             "--context",
             synth_aun_dir.join("macos_aarch64.aun").to_str().unwrap(),
             "-o",
@@ -83,18 +90,26 @@ fn main() {
     let obj_path = out_dir.join("tsc_aun.o");
     let lib_path = out_dir.join("libtsc_aun.a");
 
-    let status = Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-c",
-            asm_path.to_str().unwrap(),
-            "-o",
-            obj_path.to_str().unwrap(),
-        ])
-        .status()
-        .expect("failed to run clang");
-    assert!(status.success(), "clang assemble failed");
+    let status = if is_macos {
+        Command::new("clang")
+            .args([
+                "-arch",
+                "arm64",
+                "-c",
+                asm_path.to_str().unwrap(),
+                "-o",
+                obj_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("failed to run clang")
+    } else {
+        let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        Command::new(cc)
+            .args(["-c", asm_path.to_str().unwrap(), "-o", obj_path.to_str().unwrap()])
+            .status()
+            .expect("failed to run cc")
+    };
+    assert!(status.success(), "assemble failed");
 
     let status = Command::new("ar")
         .args([

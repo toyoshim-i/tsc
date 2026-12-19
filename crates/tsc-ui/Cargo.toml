@@ -2,7 +2,7 @@
 name = "tsc-ui"
 version = "0.1.0"
 edition = "2021"
-description = "Platform-independent egui UI, patch/bank packer, WAV tools, and MIDI router for TSC-16"
+description = "Platform-independent egui UI, patch/bank packer, and WAV tools for TSC-16"
 
 [dependencies]
 tsc-synth = { path = "../tsc-synth" }
