@@ -280,8 +280,8 @@ pub fn seq_step() {
     // Start the clock only once the first delta is available. Account for
     // blocks spent fetching a distant event or draining a dense chord.
     if CLOCKED && CREDIT < 0xF000_0000u32 { CREDIT = CREDIT +% STEP; }
-    // Match USB-MIDI's per-block budget (16: 8 per channel event, 2 per meta/SysEx).
-    let mut budget: u32 = 16u32;
+    // Match USB-MIDI's per-block budget (32: 8 per channel event, 2 per meta/SysEx).
+    let mut budget: u32 = 32u32;
     while budget != 0u32 {
         if POS >= END { stop(128u8); return; }
         if !prepare() { return; }
