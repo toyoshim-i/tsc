@@ -11,9 +11,15 @@ mod web_app {
     use std::sync::{Arc, Mutex};
     use tsc_synth::DataTarget;
     use tsc_ui::gui::{self, FileRequest, FileResult, SharedState, UiState};
-    use tsc_ui::router::MidiRouter;
     use tsc_ui::ChipSink;
     use wasm_bindgen::prelude::*;
+
+    fn midi_word(status: u8, d1: u8, d2: u8) -> u32 {
+        (((status >> 4) as u32) & 0x0f)
+            | ((status as u32) << 8)
+            | (((d1 & 0x7f) as u32) << 16)
+            | (((d2 & 0x7f) as u32) << 24)
+    }
 
     #[wasm_bindgen]
     extern "C" {
@@ -29,6 +35,12 @@ mod web_app {
         fn audio_error() -> String;
         #[wasm_bindgen(js_namespace = tscAudio, js_name = sendRegs)]
         fn audio_send_regs(regs: &[u32]);
+        #[wasm_bindgen(js_namespace = tscAudio, js_name = sendMidi)]
+        fn audio_send_midi(words: &[u32]);
+        #[wasm_bindgen(js_namespace = tscAudio, js_name = sendBankMeta)]
+        fn audio_send_bank_meta(header: &[u8], meta: &[u8], programs: &[u8], master_vol: u8);
+        #[wasm_bindgen(js_namespace = tscAudio, js_name = sendAudition)]
+        fn audio_send_audition(prog: u8, note: u8, vel: u8, key_on: bool);
         #[wasm_bindgen(js_namespace = tscAudio, js_name = sendBulk)]
         fn audio_send_bulk(target: u8, addr: u32, bytes: &[u8]);
         #[wasm_bindgen(js_namespace = tscAudio, js_name = smfLoad)]
@@ -158,7 +170,6 @@ mod web_app {
     pub struct TscWebApp {
         shared: Arc<Mutex<SharedState>>,
         ui_state: UiState,
-        router: MidiRouter,
         sink: RemoteChipSink,
         smf: SmfPlayer,
         smf_error: String,
@@ -185,7 +196,6 @@ mod web_app {
             Self {
                 shared: Arc::new(Mutex::new(SharedState::new())),
                 ui_state: UiState::default(),
-                router: MidiRouter::new(),
                 sink: RemoteChipSink::new(),
                 smf: SmfPlayer::new(),
                 smf_error: String::new(),
@@ -212,30 +222,40 @@ mod web_app {
             let Ok(mut st) = self.shared.lock() else {
                 return;
             };
-            if st.bank_dirty || !self.initial_uploaded {
-                // Use fast bulk upload for PCM/SampleTable/PatchTable
-                audio_send_bulk(DataTarget::Pcm as u8, 0, &st.packed.pcm);
-                audio_send_bulk(DataTarget::SampleTable as u8, 0, &st.packed.sample_table);
-                audio_send_bulk(DataTarget::Patch as u8, 0, &st.packed.patch_table);
-                st.bank_dirty = false;
-                self.initial_uploaded = true;
-            }
+            let need_bank = st.bank_dirty || st.routing_dirty || !self.initial_uploaded;
             let mut routing_changed = false;
             let mut smf_routing_changed = false;
-            if st.routing_dirty {
-                self.router
-                    .sync_from_bank(&st.bank, &st.packed, &mut self.sink);
-                st.routing_dirty = false;
-                routing_changed = true;
-                if st.bank.midi_channels != self.last_midi_channels {
-                    self.last_midi_channels = st.bank.midi_channels;
-                    smf_routing_changed = true;
+            if need_bank {
+                let (bnk, _packed) = st.bank.to_fm1_bnk_bytes();
+                // Upload the exact same .tscbnk layout that RP2350 loads (header, meta, patch, sample, pcm)
+                let pcm_len = u32::from_le_bytes([bnk[8], bnk[9], bnk[10], bnk[11]]) as usize;
+                audio_send_bulk(DataTarget::Pcm as u8, 0, &bnk[9280..9280 + pcm_len]);
+                audio_send_bulk(DataTarget::SampleTable as u8, 0, &bnk[5184..9280]);
+                audio_send_bulk(DataTarget::Patch as u8, 0, &bnk[1088..5184]);
+                let mut programs = [0u8; 16];
+                for (c, cfg) in st.bank.midi_channels.iter().enumerate() {
+                    programs[c] = cfg.program.min(63);
                 }
+                audio_send_bank_meta(
+                    &bnk[0..64],
+                    &bnk[64..1088],
+                    &programs,
+                    st.bank.master_vol.min(127),
+                );
+                st.bank_dirty = false;
+                if st.routing_dirty {
+                    st.routing_dirty = false;
+                    routing_changed = true;
+                    if st.bank.midi_channels != self.last_midi_channels {
+                        self.last_midi_channels = st.bank.midi_channels;
+                        smf_routing_changed = true;
+                    }
+                }
+                self.initial_uploaded = true;
             }
             if let Some((patch_slot, key_on)) = st.preview_cmd.take() {
                 audio_start();
-                self.router
-                    .trigger_preview(patch_slot, key_on, &mut self.sink);
+                audio_send_audition(patch_slot.min(63), 69, 110, key_on);
             }
             if let Some(json) = library_take_loaded() {
                 if let Some(lib) = tsc_ui::bank::UserLibrary::from_json(&json) {
@@ -251,8 +271,8 @@ mod web_app {
             self.active_audition_prog =
                 st.active_audition_program(self.ui_state.active_bank, self.ui_state.active_patch);
             if routing_changed || self.last_sent_audition_prog != Some(self.active_audition_prog) {
-                self.router
-                    .program_change(self.kbd_channel, self.active_audition_prog);
+                let prog = self.active_audition_prog.min(63);
+                audio_send_midi(&[midi_word(0xC0 | (self.kbd_channel & 0x0f), prog, 0)]);
                 self.last_sent_audition_prog = Some(self.active_audition_prog);
             }
 
@@ -288,36 +308,41 @@ mod web_app {
             }
         }
 
-        fn dispatch_event_to(
-            router: &mut MidiRouter,
-            sink: &mut RemoteChipSink,
+        fn smf_event_to_word(
             apply_pc: bool,
             ch_mask: u16,
             populated_slots: &[bool; 64],
             ev: &SmfEvent,
-        ) {
+        ) -> Option<u32> {
             match ev.kind {
                 SmfEventKind::NoteOn { ch, note, vel } => {
                     if (ch_mask & (1u16 << (ch & 0x0f))) != 0 {
-                        router.note_on(ch, note, vel, sink);
+                        Some(midi_word(0x90 | (ch & 0x0f), note, vel))
+                    } else {
+                        None
                     }
                 }
                 SmfEventKind::NoteOff { ch, note } => {
-                    router.note_off(ch, note, sink);
+                    Some(midi_word(0x80 | (ch & 0x0f), note, 0))
                 }
                 SmfEventKind::ControlChange { ch, cc, val } => {
-                    router.control_change(ch, cc, val, sink);
+                    Some(midi_word(0xB0 | (ch & 0x0f), cc, val))
                 }
                 SmfEventKind::ProgramChange { ch, program } => {
-                    if apply_pc {
-                        let idx = program as usize;
-                        if idx < 64 && populated_slots[idx] {
-                            router.program_change(ch, program);
-                        }
+                    let idx = program as usize;
+                    if apply_pc && idx < 64 && populated_slots[idx] {
+                        Some(midi_word(0xC0 | (ch & 0x0f), program, 0))
+                    } else {
+                        None
                     }
                 }
                 SmfEventKind::PitchBend { ch, normalized } => {
-                    router.pitch_bend(ch, normalized, sink);
+                    let raw14 = ((normalized + 1.0) * 8192.0).round().clamp(0.0, 16383.0) as u16;
+                    Some(midi_word(
+                        0xE0 | (ch & 0x0f),
+                        (raw14 & 0x7f) as u8,
+                        ((raw14 >> 7) & 0x7f) as u8,
+                    ))
                 }
             }
         }
@@ -326,76 +351,66 @@ mod web_app {
             let Some(song) = &self.smf.song else {
                 return Vec::new();
             };
-            let mut sim_router = self.router.clone();
-            let mut dummy = RemoteChipSink::new();
-            for ch in 0..16u8 {
-                sim_router.control_change(ch, 123, 0, &mut dummy);
-            }
-            let mut state_sink = RemoteChipSink::new();
+            let mut words = Vec::new();
             let idx = song.events.partition_point(|e| e.time_sec < target_sec);
             for ev in &song.events[..idx] {
                 match ev.kind {
                     SmfEventKind::ControlChange { .. }
                     | SmfEventKind::ProgramChange { .. }
                     | SmfEventKind::PitchBend { .. } => {
-                        Self::dispatch_event_to(
-                            &mut sim_router,
-                            &mut state_sink,
+                        if let Some(w) = Self::smf_event_to_word(
                             self.smf.apply_program_change,
                             self.smf_ch_mask,
                             &self.populated_slots,
                             ev,
-                        );
+                        ) {
+                            words.push(w);
+                        }
                     }
                     SmfEventKind::NoteOn { .. } | SmfEventKind::NoteOff { .. } => {}
                 }
             }
-            state_sink.regs
+            words
         }
 
-        /// Pre-compile the loaded SMF into a chip-block-timed register stream
-        /// (`[block, count, reg0, ...]`) and transfer it to the AudioWorklet for
-        /// zero-jitter 32-sample-accurate playback.
+        /// Pre-compile the loaded SMF into a chip-block-timed USB-MIDI packet stream
+        /// (`[block, count, word0, ...]`) and transfer it to the AudioWorklet for
+        /// zero-jitter 32-sample-accurate playback through the shared Aun midi.aun engine.
         fn compile_and_upload_smf(&mut self, start_block: u32, playing: bool) {
             let Some(song) = &self.smf.song else {
                 return;
             };
-            let mut sim_router = self.router.clone();
-            let mut ano_sink = RemoteChipSink::new();
-            for ch in 0..16u8 {
-                sim_router.control_change(ch, 123, 0, &mut ano_sink);
-            }
-            let ano_regs = ano_sink.regs;
+            let ano_regs: Vec<u32> = Vec::new();
 
-            let mut stream: Vec<u32> = Vec::with_capacity(song.events.len() * 5);
-            let mut ev_sink = RemoteChipSink::new();
+            let mut stream: Vec<u32> = Vec::with_capacity(song.events.len() * 2);
+            let mut ev_words: Vec<u32> = Vec::new();
             let mut cur_blk: Option<u32> = None;
 
             for ev in &song.events {
                 let blk = (ev.time_sec * CHIP_BLOCKS_PER_SEC).round().max(0.0) as u32;
                 if let Some(prev) = cur_blk {
-                    if blk != prev && !ev_sink.regs.is_empty() {
+                    if blk != prev && !ev_words.is_empty() {
                         stream.push(prev);
-                        stream.push(ev_sink.regs.len() as u32);
-                        stream.extend_from_slice(&ev_sink.regs);
-                        ev_sink.regs.clear();
+                        stream.push(ev_words.len() as u32);
+                        stream.extend_from_slice(&ev_words);
+                        ev_words.clear();
                     }
                 }
                 cur_blk = Some(blk);
-                Self::dispatch_event_to(
-                    &mut sim_router,
-                    &mut ev_sink,
+                if let Some(w) = Self::smf_event_to_word(
                     self.smf.apply_program_change,
                     self.smf_ch_mask,
                     &self.populated_slots,
                     ev,
-                );
+                ) {
+                    ev_words.push(w);
+                }
             }
             if let Some(last) = cur_blk {
-                if !ev_sink.regs.is_empty() {
+                if !ev_words.is_empty() {
                     stream.push(last);
-                    stream.push(ev_sink.regs.len() as u32);
-                    stream.extend_from_slice(&ev_sink.regs);
+                    stream.push(ev_words.len() as u32);
+                    stream.extend_from_slice(&ev_words);
                 }
             }
 
@@ -884,6 +899,7 @@ mod web_app {
             if !msgs.is_empty() {
                 audio_start();
             }
+            let mut batch: Vec<u32> = Vec::with_capacity(msgs.len());
             for packed in msgs {
                 let status = ((packed >> 16) & 0xff) as u8;
                 let d1 = ((packed >> 8) & 0xff) as u8;
@@ -894,32 +910,27 @@ mod web_app {
                     0x90 => {
                         let c = (ch & 0x0f) as usize;
                         let n = (d1 & 0x7f) as usize;
-                        if d2 > 0 {
-                            self.midi_active_notes[c][n] = true;
-                            self.router.note_on(ch, d1, d2, &mut self.sink);
-                        } else {
-                            self.midi_active_notes[c][n] = false;
-                            self.router.note_off(ch, d1, &mut self.sink);
-                        }
+                        self.midi_active_notes[c][n] = d2 > 0;
+                        batch.push(midi_word(status, d1, d2));
                     }
                     0x80 => {
                         self.midi_active_notes[(ch & 0x0f) as usize][(d1 & 0x7f) as usize] = false;
-                        self.router.note_off(ch, d1, &mut self.sink);
+                        batch.push(midi_word(status, d1, d2));
                     }
                     0xB0 => {
                         if matches!(d1, 120 | 123) {
                             self.midi_active_notes[(ch & 0x0f) as usize] = [false; 128];
                         }
-                        self.router.control_change(ch, d1, d2, &mut self.sink);
+                        batch.push(midi_word(status, d1, d2));
                     }
-                    0xC0 => self.router.program_change(ch, d1),
-                    0xE0 => {
-                        let raw14 = (d1 as u16) | ((d2 as u16) << 7);
-                        let norm = (raw14 as f32 / 8192.0) - 1.0;
-                        self.router.pitch_bend(ch, norm, &mut self.sink);
+                    0xC0 | 0xE0 => {
+                        batch.push(midi_word(status, d1, d2));
                     }
                     _ => {}
                 }
+            }
+            if !batch.is_empty() {
+                audio_send_midi(&batch);
             }
         }
 
@@ -1022,26 +1033,30 @@ mod web_app {
             }
         }
 
+        fn has_channel_voices(&self, ch: u8) -> bool {
+            (self.enabled_ch_mask & (1u16 << (ch & 0x0f))) != 0
+        }
+
         fn kbd_note_on(&mut self, note: u8, velocity: u8) {
-            let active_prog = self.active_audition_program();
-            let ch = self.kbd_channel;
-            if self.router.has_channel_voices(ch) {
-                self.router.program_change(ch, active_prog);
-                self.router.note_on(ch, note, velocity, &mut self.sink);
+            let active_prog = self.active_audition_program().min(63);
+            let ch = self.kbd_channel & 0x0f;
+            if self.has_channel_voices(ch) {
+                audio_send_midi(&[
+                    midi_word(0xC0 | ch, active_prog, 0),
+                    midi_word(0x90 | ch, note, velocity),
+                ]);
             } else {
-                self.router
-                    .trigger_audition_note(active_prog, note, velocity, true, &mut self.sink);
+                audio_send_audition(active_prog, note, velocity, true);
             }
         }
 
         fn kbd_note_off(&mut self, note: u8) {
-            let active_prog = self.active_audition_program();
-            let ch = self.kbd_channel;
-            if self.router.has_channel_voices(ch) {
-                self.router.note_off(ch, note, &mut self.sink);
+            let active_prog = self.active_audition_program().min(63);
+            let ch = self.kbd_channel & 0x0f;
+            if self.has_channel_voices(ch) {
+                audio_send_midi(&[midi_word(0x80 | ch, note, 0)]);
             } else {
-                self.router
-                    .trigger_audition_note(active_prog, note, 0, false, &mut self.sink);
+                audio_send_audition(active_prog, note, 0, false);
             }
         }
 
@@ -1200,7 +1215,7 @@ mod web_app {
                     .on_hover_text("Target MIDI channel for PATCH Program Change & keyboard playback");
                     let old_ch = self.kbd_channel;
                     let mut new_ch = old_ch;
-                    let ch_tip = if self.router.has_channel_voices(old_ch) {
+                    let ch_tip = if self.has_channel_voices(old_ch) {
                         format!("MIDI Ch {} (routed)", old_ch + 1)
                     } else {
                         format!(
@@ -1231,8 +1246,8 @@ mod web_app {
                     if new_ch != old_ch {
                         self.release_all_kbd_notes();
                         self.kbd_channel = new_ch;
-                        self.router
-                            .program_change(self.kbd_channel, self.active_audition_prog);
+                        let prog = self.active_audition_prog.min(63);
+                        audio_send_midi(&[midi_word(0xC0 | (self.kbd_channel & 0x0f), prog, 0)]);
                         self.last_sent_audition_prog = Some(self.active_audition_prog);
                     }
                 });

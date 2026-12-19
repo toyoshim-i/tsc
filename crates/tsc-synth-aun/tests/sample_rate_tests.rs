@@ -41,7 +41,7 @@ fn synth_aun() -> PathBuf {
 static WASM_44K: LazyLock<PathBuf> = LazyLock::new(|| {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("synth-aun-44k");
     fs::create_dir_all(&dir).unwrap();
-    for name in ["math.aun", "wasm32.aun"] {
+    for name in ["math.aun", "midi.aun", "wasm32.aun"] {
         fs::copy(synth_aun().join(name), dir.join(name)).unwrap();
     }
     for name in ["core.aun", "tables.aun"] {

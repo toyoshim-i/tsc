@@ -7,6 +7,7 @@ target tsc_wasm32 : wasm32(simd128) {}
 mod tables;
 mod math;
 mod core;
+mod midi;
 
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
@@ -60,4 +61,44 @@ pub fn tsc_out_r_ptr() -> u32 {
 
 pub fn tsc_out_m_ptr() -> u32 {
     addr_of(OUT_M)
+}
+
+pub fn tsc_midi_reset(patch: bool) {
+    midi::reset(patch);
+}
+
+pub fn tsc_midi_packet(event: u32) {
+    midi::packet(event);
+}
+
+pub fn tsc_midi_smf_event(event: u32) {
+    midi::smf_event(event);
+}
+
+pub fn tsc_midi_smf_stop() {
+    midi::smf_stop();
+}
+
+pub fn tsc_midi_set_bank_header_byte(i: u32, val: u8) {
+    midi::set_bank_header_byte(i, val);
+}
+
+pub fn tsc_midi_set_bank_meta_byte(i: u32, val: u8) {
+    midi::set_bank_meta_byte(i, val);
+}
+
+pub fn tsc_midi_set_bank_loaded(loaded: bool) {
+    midi::set_bank_loaded(loaded);
+}
+
+pub fn tsc_midi_apply_bank() {
+    midi::apply_bank();
+}
+
+pub fn tsc_midi_set_channel_program(c: u8, prog: u8) {
+    midi::set_channel_program(c, prog);
+}
+
+pub fn tsc_midi_trigger_audition(prog: u8, note: u8, vel: u8, key_on: bool) {
+    midi::trigger_audition_note(prog, note, vel, key_on);
 }

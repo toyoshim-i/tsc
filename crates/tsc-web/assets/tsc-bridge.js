@@ -96,6 +96,23 @@
       const copy = new Uint32Array(u32Array);
       postWorklet({ type: "regs", data: copy }, [copy.buffer]);
     },
+    sendMidi(u32Array) {
+      if (!u32Array || u32Array.length === 0) return;
+      const copy = new Uint32Array(u32Array);
+      postWorklet({ type: "midi", data: copy }, [copy.buffer]);
+    },
+    sendBankMeta(headerU8, metaU8, programsU8, masterVol) {
+      const header = new Uint8Array(headerU8);
+      const meta = new Uint8Array(metaU8);
+      const programs = new Uint8Array(programsU8);
+      postWorklet(
+        { type: "bank", header, meta, programs, masterVol: masterVol | 0 },
+        [header.buffer, meta.buffer, programs.buffer]
+      );
+    },
+    sendAudition(prog, note, vel, keyOn) {
+      postWorklet({ type: "audition", prog: prog | 0, note: note | 0, vel: vel | 0, keyOn: !!keyOn });
+    },
     sendBulk(target, addr, u8Array) {
       if (!u8Array || u8Array.length === 0) return;
       const copy = new Uint8Array(u8Array);
