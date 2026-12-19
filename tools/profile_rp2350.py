@@ -9,7 +9,7 @@ import struct
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS, UC_HOOK_CODE, UC_HOOK_MEM_READ
 from unicorn.arm_const import (UC_ARM_REG_PC, UC_ARM_REG_LR, UC_ARM_REG_R0, UC_ARM_REG_R1,
-                               UC_ARM_REG_R2, UC_ARM_REG_SP, UC_ARM_REG_R9)
+                               UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP, UC_ARM_REG_R9)
 
 IMAGES = {'fc': 'rp2350b_fc', 'pico': 'pico2_eval', 'msx': 'rp2350b_msx'}
 STOP = 0x20081ff0
@@ -68,7 +68,7 @@ class Image:
         cpu.reg_write(UC_ARM_REG_R9, 0x20080000)
         cpu.reg_write(UC_ARM_REG_SP, OUT)
         cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
-        for reg, val in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2), args):
+        for reg, val in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
             cpu.reg_write(reg, val)
         cpu.emu_start(self.fn[fn] | 1, STOP, count=2_000_000)
         assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn

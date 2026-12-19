@@ -2978,6 +2978,20 @@ fn render_voice_block(
             && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
     ) {
         render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut V_POS_HI[v], &mut V_POS_LO[v]);
+    } else if !ended
+        && !is_noise
+        && !is_fm_carrier
+        && is_16
+        && pos_lo == 0u32
+        && inc_hi >= 1u32
+        && (pos_hi as i32) == block_lo
+        && (pos_hi as i32) < block_hi
+        && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
+    {
+        // Key-on at block_lo with zero fractional phase (t == 0): Catmull-Rom reduces to tap b,
+        // and inc_hi >= 1 advances pos_hi past block_lo for the remaining 31 contiguous samples.
+        VOICE_OSC[0u32] = load_pcm_i16(pos_hi << 1u32) as i16;
+        osc_run16(1u32, 31u32, pos_hi +% inc_hi, inc_lo, inc_hi, inc_lo, &mut V_POS_HI[v], &mut V_POS_LO[v]);
     } else {
         active_len = osc_general(v, is_fm_carrier);
     }
