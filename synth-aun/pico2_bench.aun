@@ -166,8 +166,7 @@ fn events(c: u32) {
                 w(reg +% 1u16, 0u8);
                 w(reg, 128u8);
             } else {
-                for k in 0u32..12u32 { w(reg +% 1u16 +% (k as u16), KEYON[k]); }
-                w(reg, 128u8);
+                core::chip_write_voice_regs(i as u8, &KEYON, 128u8, true);
             }
         }
     }

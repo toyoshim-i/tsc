@@ -520,6 +520,80 @@ pub fn chip_write_reg(offset: u16, value: u8) {
     }
 }
 
+// Burst write of voice registers 1..=12 (PATCH..LINK) and optional KEY (field 0).
+// Semantically identical to writing fields 1..=12 (then field 0 if write_key) via chip_write_reg.
+pub fn chip_write_voice_regs(
+    voice: u8,
+    regs: &[u8; 12],
+    key: u8,
+    write_key: bool,
+) {
+    ev_begin_block();
+    SND_STATUS = SND_STATUS & 0x7Fu8;
+    let v: u8 in 0..=15 = (voice & 15u8) as! _;
+    let base: u16 = (v as u16) << 4u16;
+    if SFX_MIRROR_ANY {
+        let mask: u16 = if write_key { 0xE000u16 } else { 0xE001u16 };
+        V_SFX_MIRROR[v] = V_SFX_MIRROR[v] & mask;
+    }
+
+    let patch: u8 = regs[0u32] as| u8 in 0..=63;
+    V_MIRROR[base +% 1u16] = patch;
+    V_PATCH_IDX[v] = patch;
+
+    let plo: u8 = regs[1u32];
+    let phi: u8 = regs[2u32];
+    V_MIRROR[base +% 2u16] = plo;
+    V_MIRROR[base +% 3u16] = phi;
+    V_PITCH_LO[v] = plo;
+    VOICE_CTRL[v].pitch = (plo as u16) | ((phi as u16) << 8u16);
+
+    let vol: u8 = regs[3u32] as| u8 in 0..=127;
+    V_MIRROR[base +% 4u16] = vol;
+    VOICE_CTRL[v].volume = vol;
+
+    let pan: i8 = (regs[4u32] as i8) as| i8 in -64..=63;
+    V_MIRROR[base +% 5u16] = pan as u8;
+    VOICE_CTRL[v].pan = pan;
+
+    let filt: i8 = (regs[5u32] as i8) as| i8 in -64..=63;
+    V_MIRROR[base +% 6u16] = filt as u8;
+    VOICE_CTRL[v].filter_ofs = filt;
+
+    let send: u8 = regs[6u32] as| u8 in 0..=127;
+    V_MIRROR[base +% 7u16] = send;
+    VOICE_CTRL[v].send = send;
+
+    let blo: u8 = regs[7u32];
+    let bhi: u8 = regs[8u32];
+    V_MIRROR[base +% 8u16] = blo;
+    V_MIRROR[base +% 9u16] = bhi;
+    V_BEND_LO[v] = blo;
+    VOICE_CTRL[v].bend = ((blo as u16) | ((bhi as u16) << 8u16)) as i16;
+
+    let la: u8 = regs[9u32];
+    V_MIRROR[base +% 10u16] = la;
+    VOICE_CTRL[v].lfo_amp = la as i8;
+
+    let lr: u8 = regs[10u32];
+    V_MIRROR[base +% 11u16] = lr;
+    VOICE_CTRL[v].lfo_rate = lr as i8;
+
+    let lnk: u8 = if v == 0u8 { 0u8 } else { regs[11u32] & 1u8 };
+    V_MIRROR[base +% 12u16] = lnk;
+    V_LINK[v] = lnk;
+
+    if write_key {
+        V_MIRROR[base] = key;
+        V_KEY[v] = key;
+        if (key & 0x80u8) != 0u8 {
+            fm_key_on(v);
+        } else {
+            trigger_key_off_single(v);
+        }
+    }
+}
+
 // The per-block snapshot taken before the first event of a block is applied: at the first
 // register write after a render, or at the render when there was none.
 fn ev_begin_block() {

@@ -377,20 +377,29 @@ fn note_on(c: u8, key: u8, vel: u8) {
     }
     if best == 255u8 { return; }
     SERIAL = SERIAL +% 1u32;
+    let u: u16 = bend(c);
     if pair {
-        let mb: u16 = base(best);
         let ratio: i32 = (rp2350_bank::META[meta +% 13u32] as i8) as i32;
         let pitch: i32 = (key as i32) +% ratio;
         SEQUENCED[best] = FROM_SMF;
         IS_MOD[best] = true;
         AGE[best] = SERIAL;
         NOTE[best] = key;
-        core::chip_write_reg(mb +% 1u16, rp2350_bank::META[meta +% 14u32] & 63u8);
-        core::chip_write_reg(mb +% 2u16, 0u8);
-        core::chip_write_reg(mb +% 3u16, pitch as| u8 in 0..=127);
-        core::chip_write_reg(mb +% 4u16, 127u8);
-        for f in 5u16..13u16 { core::chip_write_reg(mb +% f, 0u8); }
-        performance(c, best, 255u8);
+        let mregs: [u8; 12] = [
+            rp2350_bank::META[meta +% 14u32] & 63u8,
+            0u8,
+            pitch as| u8 in 0..=127,
+            127u8,
+            0u8,
+            0u8,
+            0u8,
+            u as u8,
+            (u >> 8u16) as u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
+        core::chip_write_voice_regs(best, &mregs, 0u8, false);
         best = best +% 1u8;
     }
     SEQUENCED[best] = FROM_SMF;
@@ -398,13 +407,21 @@ fn note_on(c: u8, key: u8, vel: u8) {
     AGE[best] = SERIAL;
     NOTE[best] = key;
     VELOCITY[best] = vel;
-    let b: u16 = base(best);
-    core::chip_write_reg(b +% 1u16, PROGRAM[c]);
-    core::chip_write_reg(b +% 2u16, 0u8);
-    core::chip_write_reg(b +% 3u16, key);
-    core::chip_write_reg(b +% 12u16, if pair { 1u8 } else { 0u8 });
-    performance(c, best, 255u8);
-    core::chip_write_reg(b, 128u8);
+    let regs: [u8; 12] = [
+        PROGRAM[c],
+        0u8,
+        key,
+        scaled_velocity(c, best),
+        PAN[c],
+        CUT[c],
+        SEND[c],
+        u as u8,
+        (u >> 8u16) as u8,
+        MOD[c],
+        RATE[c],
+        if pair { 1u8 } else { 0u8 },
+    ];
+    core::chip_write_voice_regs(best, &regs, 128u8, true);
 }
 
 fn control(c: u8, cc: u8, value: u8) {
