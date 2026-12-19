@@ -119,7 +119,7 @@ The **real worst case** adds the following, because they are independent and add
 
 **Realistic scenarios (P1–P6):**
 
-On targets with a multi-block render window (such as FM-1 at 8 blocks / 5.80 ms), a 16-voice chord lands in one window. On RP2350 (1 block = 0.667 ms), both USB-MIDI and the internal SMF sequencer cap heavy channel events (Note-On/CC/Pitch Bend, `cost = 8`) at **4 per block** (`budget = 36`, while lightweight Note-Off/Program Change cost `1`, allowing 4 Note-Off + 4 Note-On in one block), so a 16-voice burst spreads across 4 blocks (2.67 ms); the RP2350 `P1`/`P2`/`P3`/`P5` benchmarks therefore fire 4 voices per block (with 12–16 active voices) while `P4` retains 16-voice controller fan-out.
+On targets with a multi-block render window (such as FM-1 at 8 blocks / 5.80 ms), a 16-voice chord lands in one window. On RP2350 (1 block = 0.667 ms), both USB-MIDI and the internal SMF sequencer cap heavy channel events (Note-On/CC/Pitch Bend, `cost = 9`) at **8 per block** (`budget = 80`, while lightweight Note-Off/Program Change cost `1`, allowing 8 Note-Off + 8 Note-On in one block), so a 16-voice burst spreads across 2 blocks (1.33 ms); the RP2350 `P1`/`P2`/`P3`/`P5` benchmarks therefore fire 8 voices per block (with 8–16 active voices) while `P4` retains 16-voice controller fan-out.
 
 - **P1 Chord**: all 16 voices keyed on in one render window (FM-1: 16 note-ons; RP2350: 2 cold-snapshot note-ons over 14 active voices, reaching 16), with the heaviest patch. Includes FM: 8 pairs.
 - **P2 Voice reuse**: a full reserve, so each note-on also keys off the voice it takes (key-off and key-on of one voice in the same window; RP2350: 2 voices over 16 active).
@@ -139,7 +139,7 @@ On targets with a multi-block render window (such as FM-1 at 8 blocks / 5.80 ms)
 
 The synth-only budget excludes these firmware operations.
 
-- [RP2350 sequencing](chip-spec.md#rp2350-smf-playback) uses the same per-block budget as USB-MIDI (36 units: 8 per Note-On/CC/PB, 2 per meta/SysEx, 1 per Note-Off/PC). Flash playback uses high-priority DMA 5 and a separate SRAM loop cache.
+- [RP2350 sequencing](chip-spec.md#rp2350-smf-playback) uses the same per-block budget as USB-MIDI (80 units: 9 per Note-On/CC/PB, 2 per meta/SysEx, 1 per Note-Off/PC). Flash playback uses high-priority DMA 5 and a separate SRAM loop cache.
 - `XFER_CTRL` (`$023`) block transfer runs outside the renderer on the
   [FC cartridge](fc-cartridge-spec.md#phase-12--usb-midi-and-native-sound-transfers).
   The synth-only measurements exclude DMA contention.

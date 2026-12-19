@@ -44,7 +44,7 @@ const NCASE: u32 = 26u32;
 const REPS: u32 = 8u32;
 // idle, O1/1,4,8,12,16, O2, O3, O4, O5, O10, O13, O14, F1, F2, F3, Notch,
 // M2, M4, X1, P1, P2, P3, P4, P5, P6
-const C_VOICES: [u8; 26] = [0u8, 1u8, 4u8, 8u8, 12u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 12u8, 16u8, 16u8, 16u8, 16u8, 16u8];
+const C_VOICES: [u8; 26] = [0u8, 1u8, 4u8, 8u8, 12u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 8u8, 16u8, 16u8, 16u8, 16u8, 16u8];
 const C_WIDTH: [u8; 26] = [2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8];
 const C_LENGTH: [u16; 26] = [1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 16u16, 1024u16, 3u16, 3u16, 1u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 2u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16, 1024u16];
 const C_MODE: [u8; 26] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8];
@@ -156,10 +156,10 @@ fn events(c: u32) {
             }
         }
     } else if ev != 0u8 {
-        // RP2350 USB-MIDI / SMF budget caps channel events at 4 per 32-sample block.
-        // P1 (C_VOICES == 12) keys voices 12..15 to reach 16 voices.
-        let start: u32 = if C_VOICES[c] == 12u8 { 12u32 } else { 0u32 };
-        for i in start..(start +% 4u32) {
+        // RP2350 USB-MIDI / SMF budget caps heavy channel events at 8 per 32-sample block.
+        // P1 (C_VOICES == 8) keys voices 8..15 to reach 16 voices.
+        let start: u32 = if C_VOICES[c] == 8u8 { 8u32 } else { 0u32 };
+        for i in start..(start +% 8u32) {
             let reg: u16 = 256u16 +% ((i as u16) << 4u16);
             if ev == 3u8 { core::chip_key_off(i as u8); }
             if ev == 5u8 {

@@ -151,7 +151,7 @@ def scenarios():
         ('P1', dict(filt=3, heavy=True, send=127)), ('P2', dict(filt=3, heavy=True, send=127)),
         ('P3', {}), ('P4', {}), ('P5', {}), ('P6', {}),
     ]:
-        yield label, dict(voices=12 if label == 'P1' else 16, **options)
+        yield label, dict(voices=8 if label == 'P1' else 16, **options)
 
 
 def check_release(m):
@@ -255,9 +255,9 @@ def run(target):
                         for off, val in [(4, 90), (8, 0), (9, 1), (10, 20)]:
                             image.write(reg + off, val)
             elif label in ('P1', 'P2', 'P3', 'P5'):
-                # RP2350 USB-MIDI / SMF budget caps channel events at 4 per 32-sample block.
-                # P1 keys voices 12..15 over 12 active voices to reach 16.
-                voices = range(12, 16) if label == 'P1' else range(4)
+                # RP2350 USB-MIDI / SMF budget caps heavy channel events at 8 per 32-sample block.
+                # P1 keys voices 8..15 over 8 active voices to reach 16.
+                voices = range(8, 16) if label == 'P1' else range(8)
                 keyon_buf = OUT + 512
                 has_burst = 'chip_write_voice_regs' in image.fn
                 if has_burst and label != 'P5':

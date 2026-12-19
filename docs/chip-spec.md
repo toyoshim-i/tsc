@@ -227,9 +227,9 @@ The sequencer shares the USB MIDI channel state, patch selection and
 voice allocator. Use separate channels for live input. SMF SysEx and
 unhandled meta events are skipped. The decoder supports running status,
 four-byte VLQs and tempo changes. It shares the USB-MIDI per-block budget
-(36 units: 8 per Note-On/CC/Pitch Bend, 2 per SMF meta/SysEx event, 1 per
-Note-Off/Program Change; at most four Note-On events — including four Note-Off
-plus four Note-On — per 32-sample block) and carries timing credit over
+(80 units: 9 per Note-On/CC/Pitch Bend, 2 per SMF meta/SysEx event, 1 per
+Note-Off/Program Change; at most eight Note-On events — including eight Note-Off
+plus eight Note-On — per 32-sample block) and carries timing credit over
 to the next block. Dense bursts spread across blocks. The Rust reference and
 standalone DSP builds store register writes without running this firmware player.
 

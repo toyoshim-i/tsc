@@ -452,14 +452,14 @@ fn control(c: u8, cc: u8, value: u8) {
 }
 
 // Bound work between 32-sample renders.
-// Heavy events (Note-On with vel > 0, CC, Pitch Bend) cost 8; lightweight events
+// Heavy events (Note-On with vel > 0, CC, Pitch Bend) cost 9; lightweight events
 // (Note-Off, Note-On vel 0, Program Change, pressure, SysEx packet) cost 1.
 pub fn cost(event: u32) -> u32 {
     let cin: u32 = event & 15u32;
     if cin == 11u32 || cin == 14u32 {
-        8u32
+        9u32
     } else if cin == 9u32 && (event >> 24u32) != 0u32 {
-        8u32
+        9u32
     } else {
         1u32
     }
