@@ -55,10 +55,13 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | --- | --- | --- | --- |
 | `+$000` | R | `SND_STATUS` | bit0 `XFER_BUSY`, bit1 `SEQ_PLAYING`, bit7 `ERROR` (cleared on next sound block write) |
 | `+$001` | R | `SND_ERRCODE` | Last error code (TBD) |
+| `+$002–$003` | R | `VOICE_ACTIVE` | Synth core readback (`u16` LE): bit `v` = voice `v` active at end of last block |
+| `+$004–$006` | R | `MASTER_PEAK_L/R/M` | Synth core readback: master L/R/Mono peak (0–127) with peak-hold & decay (−1 per 2 blocks) |
+| `+$007` | R | `SCOPE_SEQ` | Synth core readback: wrapping `u8` block counter incremented on each `SCOPE_WAVE` update |
 | `+$020–$022` | W | `XFER_SRC` | Flash physical address (24-bit, byte units) |
-| `+$023` | R/W | `XFER_CTRL` | W: bit7=1 start, bit0–2 target (0 PCM, 1 Sample Table, 2 Patch, 3 Seq); R: bit7=`BUSY` |
-| `+$024–$027` | W | `XFER_LEN` | Transfer length in bytes (4-byte register area reserved, effective 24-bit) |
-| `+$028–$02A` | W | `XFER_DST` | Byte offset within target region (PCM uses lower 18 bits for 256 KB) |
+| `+$023` | R/W | `XFER_CTRL` | W: bit7=1 start, bit0–2 target (0 PCM, 1 Sample Table, 2 Patch, 3 Seq, 4 `.tscbnk` bulk load); R: bit7=`BUSY` |
+| `+$024–$027` | W | `XFER_LEN` | Transfer length in bytes (4-byte register area reserved, effective 24-bit; ignored for target 4) |
+| `+$028–$02A` | W | `XFER_DST` | Byte offset within target region (PCM uses lower 18 bits for 256 KB; ignored for target 4) |
 | `+$030` | W | `SEQ_CMD` | 0 Stop, 1 Play, 2 Fadeout, 3 Pause |
 | `+$031` | W | `SEQ_FLAGS` | bit0 Flash (clear for sequence RAM), bit1 A/B marker loop |
 | `+$032` | W | `SFX_CTRL` | bit0–1 group (0–3), bit7 allow round-robin overwrite when full |
@@ -74,7 +77,39 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | `+$050–$052` | W | `DATA_ADDR` | 24-bit byte offset in target region (latches on `+$052`) |
 | `+$053` | W | `DATA_TGT` | Target region (0 PCM, 1 Sample Table, 2 Patch, 3 Seq) |
 | `+$054` | W | `DATA` | Writes 1 byte to `DATA_TGT[DATA_ADDR]` and increments `DATA_ADDR` by 1 |
+| `+$060–$07F` | R | `SEQ_TELEM[32]` | Sequencer-only telemetry (valid ONLY while an onboard sequencer is active; all 32 bytes read `0` when idle/direct mode) |
+| `+$080–$08F` | R | `VOICE_METER[16]` | Synth core readback: bit7=`active`, bits6..0=voice gain peak (0–127, peak-hold & decay) |
+| `+$090–$09F` | R | `VOICE_TRIG_SEQ[16]` | Synth core readback: wrapping `u8` key-on / SFX trigger counter per voice (no read side effects) |
+| `+$0C0–$0FF` | R | `SCOPE_WAVE[64]` | Synth core readback: 64 signed 8-bit mono samples (`outM >> 8` at 24 kHz, chronological oldest→newest) |
 | `+$100–$1FF` | R/W | `VOICE[16]` | Direct voice control (16 bytes × 16 voices) |
+
+### Telemetry Separation: Synth Core vs. Sequencer
+
+Readback registers are strictly partitioned into **Synth Core Readback** (always valid in TSC mode regardless of whether voices are driven directly, via USB-MIDI, SMF, or future sequencer engines) and **Sequencer Readback** (valid only while an onboard sequencer is active; reads all `0x00` otherwise):
+
+- **Synth Core Readback** (`+$002–$007`, `+$080–$09F`, `+$0C0–$0FF`, `+$100–$1FF`):
+  - Updated at the end of every 32-sample (48 kHz) block with zero read side effects.
+  - Peak meters (`MASTER_PEAK_L/R/M`, `VOICE_METER[16]` bits 6..0) hold their maximum and decrement by 1 every 2 blocks (~169 ms full decay from 127→0) so 60 Hz VBlank polling never misses short transients.
+  - `VOICE_TRIG_SEQ[v]` increments by 1 (mod 256) on each valid key-on or SFX trigger on voice `v`; hosts detect triggers by comparing against the previous frame's value without read-to-clear side effects.
+  - `SCOPE_WAVE[0..63]` holds the most recent 64 mono output samples decimated 2:1 to 24 kHz (`(outM[2*i] >> 8) as i8`, 2.67 ms window), shifted by 16 samples each block.
+- **Sequencer Readback (`+$060–$07F`)** — all 32 bytes return `0x00` whenever `SEQ_TYPE == 0` (stopped or direct-register mode):
+
+| Offset | R | Name | Description |
+| --- | --- | --- | --- |
+| `+$060` | R | `SEQ_TYPE` | Active sequencer engine: `0`=None/Idle, `1`=SMF, `2`=Reserved (e.g. MDXNT) |
+| `+$061` | R | `SEQ_STATE` | `0`=Stopped, `1`=Playing, `2`=Fadeout, `3`=Paused |
+| `+$062–$063` | R | `SEQ_TEMPO` | Current tempo in BPM (`u16` LE; `0` when idle) |
+| `+$064` | R | `SEQ_LOOP_CNT` | Wrapping `u8` A/B loop count (`0` when idle) |
+| `+$065–$067` | R | `SEQ_ELAPSED` | Elapsed playback time (`u24` LE in 10 ms units = exact 15 blocks/tick; `0` when idle) |
+| `+$068–$06F` | R | Reserved | Always reads `0` |
+| `+$070–$07F` | R | `SEQ_VOICE_CH[16]` | Voice `v` sequencer channel map: `0x80 \| ch` (`ch = 0..15`) when assigned, `0x00` otherwise |
+
+### `XFER_CTRL` Target 4 (`.tscbnk` Bulk Load)
+
+Writing `XFER_CTRL = 0x84` (`start=1, target=4`) loads a complete `TSC16.BNK` v1 (`TSCB`) image from physical Flash offset `XFER_SRC` (`XFER_LEN` and `XFER_DST` are ignored):
+1. Validates the 64-byte header (`magic == "TSCB"`, `version == 1`, `pcm_bytes <= 262,144`, and image fits within 16 MiB Flash).
+2. Copies `HEADER[64]` (`0x0000`), `META[1024]` (`0x0040`), `PATCH_TABLE[4096]` (`0x0440`), `SAMPLE_TABLE[4096]` (`0x1440`), and `PCM[pcm_bytes]` (`0x2440`) into SRAM, invalidating patch caches.
+3. Applies bank channel routing and default reverb registers via `midi::apply_bank()` and clears `XFER_BUSY`. On validation error, sets `SND_STATUS.ERROR` (bit 7) and clears `XFER_BUSY`.
 
 ### Direct Voice Control (`+$100 + n * 16`)
 

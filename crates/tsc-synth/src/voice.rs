@@ -265,7 +265,7 @@ pub struct Voice {
     prev_gs: i64,
     target_gl: i64,
     target_gr: i64,
-    target_gm: i64,
+    pub(crate) target_gm: i64,
     target_gs: i64,
 }
 

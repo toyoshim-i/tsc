@@ -7,10 +7,10 @@ use super::math::{
     soft_clip16,
     svf_a1_q28, umul_hi_u32,
 };
-#[cfg(not(any(target = "rp2350b_fc", target = "pico2_eval")))]
+#[cfg(not(any(target = "rp2350b_fc", target = "rp2350b_msx", target = "pico2_eval")))]
 use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
     REV_PSI_INC, REV_AP_OFF, REV_AP_CAP, REV_AP_M, REV_AP_G, REV_L_OFF, REV_L_CAP, REV_FDN_N};
-#[cfg(any(target = "rp2350b_fc", target = "pico2_eval"))]
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx", target = "pico2_eval"))]
 use super::rp2350_luts::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
     REV_PSI_INC, REV_AP_OFF, REV_AP_CAP, REV_AP_M, REV_AP_G, REV_L_OFF, REV_L_CAP, REV_FDN_N};
 
@@ -67,6 +67,19 @@ static mut DATA_ADDR_1: u8 = 0u8;
 static mut DATA_TGT: u8 = 0u8;
 
 static mut V_MIRROR: [u8; 256];
+
+// Synth core telemetry (updated at end of each 32-sample block; zero read side effects)
+static mut TELEM_ACTIVE_MASK: u16 = 0u16;
+static mut TELEM_PEAK_L: u8 = 0u8;
+static mut TELEM_PEAK_R: u8 = 0u8;
+static mut TELEM_PEAK_M: u8 = 0u8;
+static mut TELEM_SCOPE_SEQ: u8 = 0u8;
+static mut TELEM_TICK: u8 = 0u8;
+static mut TELEM_V_PEAK: [u8; 16];
+static mut TELEM_V_METER: [u8; 16];
+static mut TELEM_V_TRIG: [u8; 16];
+static mut TELEM_V_TRIG_SNAP: [u8; 16];
+static mut TELEM_SCOPE: [u8; 64];
 
 // Set from the first register write after a render until the next render. Writes apply at
 // once, in arrival order, which is the same as applying them at the start of the next block:
@@ -415,6 +428,22 @@ pub fn chip_reset() {
         V_MIRROR[mi] = 0u8;
     }
 
+    TELEM_ACTIVE_MASK = 0u16;
+    TELEM_PEAK_L = 0u8;
+    TELEM_PEAK_R = 0u8;
+    TELEM_PEAK_M = 0u8;
+    TELEM_SCOPE_SEQ = 0u8;
+    TELEM_TICK = 0u8;
+    for tv in 0u8..16u8 {
+        TELEM_V_PEAK[tv] = 0u8;
+        TELEM_V_METER[tv] = 0u8;
+        TELEM_V_TRIG[tv] = 0u8;
+        TELEM_V_TRIG_SNAP[tv] = 0u8;
+    }
+    for ts in 0u8..64u8 {
+        TELEM_SCOPE[ts] = 0u8;
+    }
+
     for v in 0u8..16u8 {
         V_KEY[v] = 0u8;
         V_PATCH_IDX[v] = 0u8;
@@ -647,6 +676,24 @@ pub fn chip_read_reg(offset: u16) -> u8 {
         if EV_BLOCK_OPEN { PREV_SND_STATUS } else { SND_STATUS }
     } else if offset == 0x001u16 {
         if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE }
+    } else if offset == 0x002u16 {
+        (TELEM_ACTIVE_MASK & 0xFFu16) as u8
+    } else if offset == 0x003u16 {
+        (TELEM_ACTIVE_MASK >> 8u16) as u8
+    } else if offset == 0x004u16 {
+        TELEM_PEAK_L
+    } else if offset == 0x005u16 {
+        TELEM_PEAK_R
+    } else if offset == 0x006u16 {
+        TELEM_PEAK_M
+    } else if offset == 0x007u16 {
+        TELEM_SCOPE_SEQ
+    } else if offset >= 0x080u16 && offset <= 0x08Fu16 {
+        TELEM_V_METER[(offset -% 0x080u16) as u8]
+    } else if offset >= 0x090u16 && offset <= 0x09Fu16 {
+        TELEM_V_TRIG_SNAP[(offset -% 0x090u16) as u8]
+    } else if offset >= 0x0C0u16 && offset <= 0x0FFu16 {
+        TELEM_SCOPE[(offset -% 0x0C0u16) as u8]
     } else if offset >= 0x100u16 && offset <= 0x1FFu16 {
         V_MIRROR[offset -% 0x100u16]
     } else {
@@ -807,7 +854,7 @@ fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
 
 // The FC DMA writes directly to the table, bypassing the DATA port.
 // The caller has already checked that the transfer is nonempty and in bounds.
-#[cfg(target = "rp2350b_fc")]
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
 #[hot]
 pub fn invalidate_patch_range(offset: u32, len: u32) {
     let mut p: u32 = offset >> 6u32;
@@ -882,6 +929,7 @@ fn trigger_key_on_single(v: u8 in 0..=15) {
     V_KEY_HELD[v] = true;
     VOICE_CTRL[v].pend_on = true;
     VOICE_CTRL[v].pend_off = false;
+    TELEM_V_TRIG[v] = TELEM_V_TRIG[v] +% 1u8;
 }
 
 fn trigger_key_off_single(v: u8 in 0..=15) {
@@ -975,6 +1023,7 @@ fn trigger_sfx(snum: u8) {
     V_KEY_HELD[chosen] = true;
     VOICE_CTRL[chosen].pend_on = true;
     VOICE_CTRL[chosen].pend_off = false;
+    TELEM_V_TRIG[chosen] = TELEM_V_TRIG[chosen] +% 1u8;
 }
 
 #[cold]
@@ -3299,6 +3348,70 @@ fn output_mix_block(
     }
 }
 
+// End-of-block telemetry snapshot (master peak-hold, voice active/meters, 24 kHz mono scope).
+#[inline(never)]
+fn update_telem_end(
+    out_l: &[i16; 32],
+    out_r: &[i16; 32],
+    out_m: &[i16; 32],
+    decay: bool,
+) {
+    let mut amask: u16 = 0u16;
+    for v in 0u8..16u8 {
+        TELEM_V_TRIG_SNAP[v] = TELEM_V_TRIG[v];
+        if VOICE_CTRL[v].active {
+            V_PREV_GL[v] = V_TGT_GL[v];
+            V_PREV_GR[v] = V_TGT_GR[v];
+            V_PREV_GM[v] = V_TGT_GM[v];
+            V_PREV_GS[v] = V_TGT_GS[v];
+            amask = amask | (1u16 << (v as u16));
+            TELEM_V_METER[v] = 0x80u8 | TELEM_V_PEAK[v];
+        } else {
+            TELEM_V_METER[v] = TELEM_V_PEAK[v];
+        }
+    }
+    TELEM_ACTIVE_MASK = amask;
+
+    let mut blk_l: i32 = 0i32;
+    let mut blk_r: i32 = 0i32;
+    let mut blk_m: i32 = 0i32;
+    for n in 0u8..32u8 {
+        let sl: i32 = out_l[n] as i32;
+        let al: i32 = if sl < 0i32 { 0i32 -% sl } else { sl };
+        if al > blk_l { blk_l = al; }
+        let sr: i32 = out_r[n] as i32;
+        let ar: i32 = if sr < 0i32 { 0i32 -% sr } else { sr };
+        if ar > blk_r { blk_r = ar; }
+        let sm: i32 = out_m[n] as i32;
+        let am: i32 = if sm < 0i32 { 0i32 -% sm } else { sm };
+        if am > blk_m { blk_m = am; }
+    }
+    let pl_i: i32 = blk_l >> 8i32;
+    let pr_i: i32 = blk_r >> 8i32;
+    let pm_i: i32 = blk_m >> 8i32;
+    let pl: u8 = if pl_i >= 127i32 { 127u8 } else { pl_i as u8 };
+    let pr: u8 = if pr_i >= 127i32 { 127u8 } else { pr_i as u8 };
+    let pm: u8 = if pm_i >= 127i32 { 127u8 } else { pm_i as u8 };
+
+    if decay {
+        if TELEM_PEAK_L > 0u8 { TELEM_PEAK_L = TELEM_PEAK_L -% 1u8; }
+        if TELEM_PEAK_R > 0u8 { TELEM_PEAK_R = TELEM_PEAK_R -% 1u8; }
+        if TELEM_PEAK_M > 0u8 { TELEM_PEAK_M = TELEM_PEAK_M -% 1u8; }
+    }
+    if pl > TELEM_PEAK_L { TELEM_PEAK_L = pl; }
+    if pr > TELEM_PEAK_R { TELEM_PEAK_R = pr; }
+    if pm > TELEM_PEAK_M { TELEM_PEAK_M = pm; }
+
+    for i in 0u8..48u8 {
+        TELEM_SCOPE[i] = TELEM_SCOPE[i +% 16u8];
+    }
+    for i in 0u8..16u8 {
+        TELEM_SCOPE[48u8 +% i] = ((out_m[i << 1u8] >> 8i16) as i8) as u8;
+    }
+    TELEM_SCOPE_SEQ = TELEM_SCOPE_SEQ +% 1u8;
+    TELEM_TICK = TELEM_TICK +% 1u8;
+}
+
 // ---------------------------------------------------------------------------
 // Main 32-Sample Block Synthesis Entry Point
 // ---------------------------------------------------------------------------
@@ -3316,11 +3429,21 @@ pub fn chip_render_block(
     }
 
     // Step 2: Control-rate processing for voices 0..15
+    let decay: bool = (TELEM_TICK & 1u8) == 0u8;
     for v in 0u8..16u8 {
+        let mut cur_v: u8 = 0u8;
         if VOICE_CTRL[v].active {
             VOICE_CTRL[v].update_control(v);
+            let g: i32 = V_TGT_GM[v] >> 9i32;
+            cur_v = if g <= 0i32 { 0u8 } else if g >= 127i32 { 127u8 } else { g as u8 };
         } else {
             VOICE_CTRL[v].prev_pitch = VOICE_CTRL[v].pitch;
+        }
+        if decay && TELEM_V_PEAK[v] > 0u8 {
+            TELEM_V_PEAK[v] = TELEM_V_PEAK[v] -% 1u8;
+        }
+        if cur_v > TELEM_V_PEAK[v] {
+            TELEM_V_PEAK[v] = cur_v;
         }
     }
 
@@ -3365,13 +3488,6 @@ pub fn chip_render_block(
     REV_RR1 = RV_OR[17u8];
     output_mix_block(out_l, out_r, out_m, mg);
 
-    // Commit gain targets
-    for v in 0u8..16u8 {
-        if VOICE_CTRL[v].active {
-            V_PREV_GL[v] = V_TGT_GL[v];
-            V_PREV_GR[v] = V_TGT_GR[v];
-            V_PREV_GM[v] = V_TGT_GM[v];
-            V_PREV_GS[v] = V_TGT_GS[v];
-        }
-    }
+    // Commit gain targets & end-of-block telemetry snapshot
+    update_telem_end(out_l, out_r, out_m, decay);
 }

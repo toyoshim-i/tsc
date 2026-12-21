@@ -74,6 +74,18 @@ pub struct SoundChip {
     // 16 voices & 24kHz FDN reverb
     voices: Vec<Voice>,
     reverb: Reverb,
+
+    // Synth core telemetry (updated at end of each 32-sample block; zero read side effects)
+    voice_active_mask: u16,
+    master_peak_l: u8,
+    master_peak_r: u8,
+    master_peak_m: u8,
+    scope_seq: u8,
+    telem_tick: u8,
+    voice_peak: [u8; NUM_VOICES],
+    voice_meter: [u8; NUM_VOICES],
+    voice_trig_seq: [u8; NUM_VOICES],
+    scope_wave: [u8; 64],
 }
 
 impl Default for SoundChip {
@@ -130,6 +142,17 @@ impl SoundChip {
             event_queue: Vec::with_capacity(64),
             voices,
             reverb: Reverb::new(),
+
+            voice_active_mask: 0,
+            master_peak_l: 0,
+            master_peak_r: 0,
+            master_peak_m: 0,
+            scope_seq: 0,
+            telem_tick: 0,
+            voice_peak: [0; NUM_VOICES],
+            voice_meter: [0; NUM_VOICES],
+            voice_trig_seq: [0; NUM_VOICES],
+            scope_wave: [0; 64],
         }
     }
 
@@ -171,6 +194,17 @@ impl SoundChip {
             v.reset();
         }
         self.reverb.reset();
+
+        self.voice_active_mask = 0;
+        self.master_peak_l = 0;
+        self.master_peak_r = 0;
+        self.master_peak_m = 0;
+        self.scope_seq = 0;
+        self.telem_tick = 0;
+        self.voice_peak = [0; NUM_VOICES];
+        self.voice_meter = [0; NUM_VOICES];
+        self.voice_trig_seq = [0; NUM_VOICES];
+        self.scope_wave = [0; 64];
     }
 
     fn update_voice_mirror(&mut self, voice_idx: usize, field: u16, value: u8) {
@@ -212,7 +246,16 @@ impl SoundChip {
         match offset {
             reg::SND_STATUS => self.snd_status,
             reg::SND_ERRCODE => self.snd_errcode,
+            reg::VOICE_ACTIVE_LO => (self.voice_active_mask & 0xFF) as u8,
+            reg::VOICE_ACTIVE_HI => (self.voice_active_mask >> 8) as u8,
+            reg::MASTER_PEAK_L => self.master_peak_l,
+            reg::MASTER_PEAK_R => self.master_peak_r,
+            reg::MASTER_PEAK_M => self.master_peak_m,
+            reg::SCOPE_SEQ => self.scope_seq,
             reg::XFER_CTRL => 0, // No QSPI flash transfer in host virtual chip
+            0x080..=0x08F => self.voice_meter[(offset - 0x080) as usize],
+            0x090..=0x09F => self.voice_trig_seq[(offset - 0x090) as usize],
+            0x0C0..=0x0FF => self.scope_wave[(offset - 0x0C0) as usize],
             0x100..=0x1FF => {
                 let voice_idx = ((offset - reg::VOICE_BASE) / reg::VOICE_STRIDE) as usize;
                 let field = ((offset - reg::VOICE_BASE) % reg::VOICE_STRIDE) as usize;
@@ -234,6 +277,23 @@ impl SoundChip {
     }
     pub fn seq_data(&self) -> &[u8] {
         &self.seq_data
+    }
+
+    /// Direct bulk write into an internal SRAM region (used by Flash XFER emulation).
+    pub fn load_region(&mut self, target: DataTarget, offset: usize, data: &[u8]) -> bool {
+        let dst: &mut [u8] = match target {
+            DataTarget::Pcm => &mut self.pcm[..PCM_SIZE],
+            DataTarget::SampleTable => &mut self.sample_table,
+            DataTarget::Patch => &mut self.patch_table,
+            DataTarget::Seq => &mut self.seq_data,
+        };
+        if offset + data.len() > dst.len() {
+            self.snd_status |= 0x80;
+            self.snd_errcode = 2;
+            return false;
+        }
+        dst[offset..offset + data.len()].copy_from_slice(data);
+        true
     }
 
     /// Returns whether voice `n` (0..16) is currently active.
@@ -359,6 +419,9 @@ impl SoundChip {
         let patch = self.decode_patch(self.voices[v].reg_patch);
         let sample = self.decode_sample(patch.sample);
         self.voices[v].trigger_key_on(patch, sample);
+        if self.voices[v].active {
+            self.voice_trig_seq[v] = self.voice_trig_seq[v].wrapping_add(1);
+        }
     }
 
     /// Ends the FM pairing whose carrier is voice `c`. The modulator stops
@@ -498,6 +561,7 @@ impl SoundChip {
                 self.end_fm_pair(vi + 1, true);
             }
             self.voices[vi].trigger_sfx(sample_num, sample, vol, pan);
+            self.voice_trig_seq[vi] = self.voice_trig_seq[vi].wrapping_add(1);
             let a4_le = (69u16 * 256).to_le_bytes();
             let m = &mut self.voice_reg_mirror[vi];
             m[reg::voice::PITCH_LO as usize] = a4_le[0];
@@ -537,12 +601,24 @@ impl SoundChip {
 
         // Step 2: Control-rate processing for voices 0..15.
         // Active non-SFX voices read their latched patch index directly from patch_table.
+        let decay = (self.telem_tick & 1) == 0;
         for i in 0..NUM_VOICES {
             if self.voices[i].active && !self.voices[i].is_sfx {
                 let p = self.decode_patch(self.voices[i].active_patch);
                 self.voices[i].patch = p;
             }
             self.voices[i].update_control_rate();
+            let cur_v = if self.voices[i].active {
+                ((self.voices[i].target_gm >> 9) as i32).clamp(0, 127) as u8
+            } else {
+                0
+            };
+            if decay && self.voice_peak[i] > 0 {
+                self.voice_peak[i] -= 1;
+            }
+            if cur_v > self.voice_peak[i] {
+                self.voice_peak[i] = cur_v;
+            }
         }
 
         // Modulators of active FM pairings are excluded from the output mix.
@@ -608,8 +684,65 @@ impl SoundChip {
             out_m[n] = soft_clip16(((bus_m + ((rev_l + rev_r) >> 1)) * mg) >> 16);
         }
 
-        for v in &mut self.voices {
+        let mut active_mask: u16 = 0;
+        for (i, v) in self.voices.iter_mut().enumerate() {
             v.end_block();
+            if v.active {
+                active_mask |= 1u16 << i;
+                self.voice_meter[i] = 0x80 | self.voice_peak[i];
+            } else {
+                self.voice_meter[i] = self.voice_peak[i];
+            }
         }
+        self.voice_active_mask = active_mask;
+
+        // Master L/R/M peak-hold + 24 kHz mono scope ring (oldest -> newest)
+        let mut blk_l: i32 = 0;
+        let mut blk_r: i32 = 0;
+        let mut blk_m: i32 = 0;
+        for n in 0..BLOCK_SIZE {
+            let al = (out_l[n] as i32).abs();
+            let ar = (out_r[n] as i32).abs();
+            let am = (out_m[n] as i32).abs();
+            if al > blk_l {
+                blk_l = al;
+            }
+            if ar > blk_r {
+                blk_r = ar;
+            }
+            if am > blk_m {
+                blk_m = am;
+            }
+        }
+        let pl = (blk_l >> 8).min(127) as u8;
+        let pr = (blk_r >> 8).min(127) as u8;
+        let pm = (blk_m >> 8).min(127) as u8;
+        if decay {
+            if self.master_peak_l > 0 {
+                self.master_peak_l -= 1;
+            }
+            if self.master_peak_r > 0 {
+                self.master_peak_r -= 1;
+            }
+            if self.master_peak_m > 0 {
+                self.master_peak_m -= 1;
+            }
+        }
+        if pl > self.master_peak_l {
+            self.master_peak_l = pl;
+        }
+        if pr > self.master_peak_r {
+            self.master_peak_r = pr;
+        }
+        if pm > self.master_peak_m {
+            self.master_peak_m = pm;
+        }
+
+        self.scope_wave.copy_within(16..64, 0);
+        for i in 0..16 {
+            self.scope_wave[48 + i] = ((out_m[i * 2] >> 8) as i8) as u8;
+        }
+        self.scope_seq = self.scope_seq.wrapping_add(1);
+        self.telem_tick = self.telem_tick.wrapping_add(1);
     }
 }

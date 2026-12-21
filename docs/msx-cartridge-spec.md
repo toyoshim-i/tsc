@@ -199,7 +199,10 @@ Identical layout to Famicom ([fc-cartridge-spec.md](fc-cartridge-spec.md)):
 | `+$12` | W | `BANK_PAGE` | Target page number (`2..=5`, typically `3..=5` when Page 2 is fixed) |
 
 ### Sound Block (`$5100–$52FF`, Extended Mode)
-Maps `+$000..=+$1FF` of [chip-spec.md](chip-spec.md) directly.
+Maps `+$000..=+$1FF` of [chip-spec.md](chip-spec.md) directly, including:
+- **Synth Core Readback** (always available while unlocked): `$5102–$5107` (`VOICE_ACTIVE`, `MASTER_PEAK_L/R/M`, `SCOPE_SEQ`), `$5180–$519F` (`VOICE_METER[16]`, `VOICE_TRIG_SEQ[16]`), `$51C0–$51FF` (`SCOPE_WAVE[64]`), and `$5200–$52FF` (`VOICE[0..15]` mirrors).
+- **Sequencer Readback** (`$5160–$517F`): valid only while the onboard SMF sequencer (or a future sequencer engine) is active; returns all `0x00` when stopped or in direct-register mode.
+- **Flash `XFER` DMA (`$5120–$512A`)**: targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash `XFER_SRC` → `HEADER` + `META` + `PATCH_TABLE` + `SAMPLE_TABLE` + `PCM` + `midi::apply_bank()`).
 
 ---
 

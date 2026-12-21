@@ -43,6 +43,49 @@ static mut LOOP_RUN: u8 = 0u8;
 static mut LOOP_TEMPO: u32 = 0u32;
 static mut ELAPSED: bool = false;
 static mut FADE: u32 = 0u32;
+static mut BPM: u16 = 0u16;
+static mut LOOP_CNT: u8 = 0u8;
+static mut ELAPSED_CS: u32 = 0u32;
+static mut SUB_BLK: u8 = 0u8;
+
+fn update_bpm() {
+    if TEMPO == 0u32 {
+        BPM = 0u16;
+        return;
+    }
+    let b: u32 = (180_000_000u32 +% (TEMPO >> 1u32)) / TEMPO;
+    BPM = if b == 0u32 { 1u16 } else if b > 65535u32 { 65535u16 } else { b as u16 };
+}
+
+// Sequencer-only telemetry readback (+$060..=+$07F).
+// Returns all 0x00 when the sequencer is idle/stopped (direct-register mode).
+pub fn seq_read_reg(off: u16) -> u8 {
+    if STATUS != 2u8 && !PAUSED {
+        return 0u8;
+    }
+    if off == 0x060u16 {
+        1u8 // SEQ_TYPE: 1 = SMF
+    } else if off == 0x061u16 {
+        if PAUSED { 3u8 } else if FADE > 0u32 { 2u8 } else { 1u8 }
+    } else if off == 0x062u16 {
+        (BPM & 0xFFu16) as u8
+    } else if off == 0x063u16 {
+        (BPM >> 8u16) as u8
+    } else if off == 0x064u16 {
+        LOOP_CNT
+    } else if off == 0x065u16 {
+        (ELAPSED_CS & 0xFFu32) as u8
+    } else if off == 0x066u16 {
+        ((ELAPSED_CS >> 8u32) & 0xFFu32) as u8
+    } else if off == 0x067u16 {
+        ((ELAPSED_CS >> 16u32) & 0xFFu32) as u8
+    } else if off >= 0x070u16 && off <= 0x07Fu16 {
+        let ch: u8 = midi::voice_owner((off -% 0x070u16) as u8);
+        if ch < 16u8 { 0x80u8 | ch } else { 0u8 }
+    } else {
+        0u8
+    }
+}
 
 #[inline(never)]
 fn finish_dma() {
@@ -126,6 +169,11 @@ fn be(i: u32, n: u32) -> u32 {
 fn stop(status: u8) {
     STATUS = status;
     PAUSED = false;
+    FADE = 0u32;
+    BPM = 0u16;
+    LOOP_CNT = 0u8;
+    ELAPSED_CS = 0u32;
+    SUB_BLK = 0u8;
     midi::smf_stop();
 }
 
@@ -157,6 +205,10 @@ fn command(cmd: u8) {
     for i in 0u32..3u32 { TAG[i] = NONE; }
     HEADER = true;
     TEMPO = 1500000u32;
+    update_bpm();
+    LOOP_CNT = 0u8;
+    ELAPSED_CS = 0u32;
+    SUB_BLK = 0u8;
     CLOCKED = false;
     CREDIT = 0u32;
     FADE = 0u32;
@@ -202,6 +254,7 @@ fn meta(kind: u8, len: u32) -> bool {
         if len != 3u32 { return false; }
         TEMPO = be(POS, 3u32) *% 3u32;
         if TEMPO == 0u32 { return false; }
+        update_bpm();
     }
     if kind == 6u8 && len == 1u32 && (SOURCE & 0x0200_0000u32) != 0u32 {
         let mark: u8 = get(POS);
@@ -216,6 +269,8 @@ fn meta(kind: u8, len: u32) -> bool {
         } else if mark == 66u8 && LOOP != NONE && ELAPSED {
             POS = LOOP;
             TEMPO = LOOP_TEMPO;
+            update_bpm();
+            LOOP_CNT = LOOP_CNT +% 1u8;
             RUN = LOOP_RUN;
             return true;
         }
@@ -266,6 +321,11 @@ pub fn seq_step() {
     let cmd: u8 = core::SEQ_CMD;
     if cmd != 255u8 { core::SEQ_CMD = 255u8; command(cmd); }
     if STATUS != 2u8 || midi::BANK_BLOCKED { return; }
+    SUB_BLK = SUB_BLK +% 1u8;
+    if SUB_BLK >= 15u8 {
+        SUB_BLK = 0u8;
+        ELAPSED_CS = (ELAPSED_CS +% 1u32) & 0x00FF_FFFFu32;
+    }
     if FADE > 0u32 {
         FADE = FADE -% 1u32;
         if FADE == 0u32 { stop(0u8); return; }

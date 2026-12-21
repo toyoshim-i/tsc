@@ -22,8 +22,12 @@ target rp2350b_msx : arm(cortex_m33) {
 }
 
 mod tables;
+mod rp2350_luts;
 mod math;
 mod core;
+mod midi;
+mod rp2350_bank;
+mod rp2350_seq;
 mod rp2350b_hw;
 mod rp2350b_sdm;
 mod rp2350b_msx_bus;
@@ -37,7 +41,9 @@ static mut OUT_M: [i16; 32];
 fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
     loop {
+        rp2350b_msx_bus::service_xfer();
         rp2350b_msx_bus::spsc_drain_to_core();
+        rp2350_seq::seq_step();
         core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
         rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
     }
@@ -46,6 +52,7 @@ fn core0_audio_loop() {
 pub fn main() {
     // 1. Bring up 150 MHz PLL_SYS and MSX GPIO/PIO/PWM/DMA peripherals
     rp2350b_hw::init_clocks_150mhz();
+    rp2350_luts::init_luts();
     rp2350b_hw::init_peripherals_msx();
 
     // 2. Start PIO0 + Core 1 immediately (asserts /WAIT if MSX accesses slot early)
@@ -55,8 +62,8 @@ pub fn main() {
     // 3. Load initial 32 KiB PRG ROM (banks 0..=3) into SRAM & assert READY
     rp2350b_msx_bus::load_initial_msx_rom();
 
-    // 4. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM (Mono -> SOUNDIN)
-    core::chip_reset();
+    // 4. Initialize sound core, MIDI router, and 1.2 MHz 2nd-order Sigma-Delta PWM (Mono -> SOUNDIN)
+    midi::reset(false);
     rp2350b_sdm::init_pwm_sdm();
 
     // 5. Enter zero-XIP Core 0 real-time audio loop (never returns)

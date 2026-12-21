@@ -604,3 +604,68 @@ fn q10_22_increment_preserves_pitch_above_750hz_with_pitch_eg() {
         "Expected E8 ({zc_e4}) to be distinctly higher than C8 ({zc_c4})"
     );
 }
+
+#[test]
+fn synth_core_telemetry_and_idle_sequencer_isolation() {
+    let mut chip = SoundChip::new();
+    load_sine_sample(&mut chip, 0, 0);
+    let p = make_basic_patch(0);
+    write_data_via_regs(&mut chip, DataTarget::Patch, 0, &p.to_bytes());
+
+    // Before key-on: all telemetry and sequencer registers must read 0.
+    assert_eq!(chip.read_reg(reg::VOICE_ACTIVE_LO), 0);
+    assert_eq!(chip.read_reg(reg::VOICE_ACTIVE_HI), 0);
+    assert_eq!(chip.read_reg(reg::MASTER_PEAK_M), 0);
+    assert_eq!(chip.read_reg(reg::VOICE_TRIG_SEQ_BASE), 0);
+    for off in 0x060..=0x07Fu16 {
+        assert_eq!(chip.read_reg(off), 0, "seq reg {off:#x} must be 0 when idle");
+    }
+
+    // Trigger voice 3 (A4).
+    chip.write_reg(reg::voice_reg(3, reg::voice::PATCH), 0);
+    write_pitch(&mut chip, 3, 69 * 256);
+    chip.write_reg(reg::voice_reg(3, reg::voice::KEY), 0x80);
+
+    // Side-effect-free read before block render doesn't crash or advance counters.
+    assert_eq!(chip.read_reg(reg::SCOPE_SEQ), 0);
+
+    let mut last_blk = tsc_synth::BlockOutput::default();
+    for _ in 0..8 {
+        last_blk = chip.render_block();
+    }
+
+    assert_eq!(chip.read_reg(reg::VOICE_ACTIVE_LO), 1 << 3);
+    assert_eq!(chip.read_reg(reg::VOICE_ACTIVE_HI), 0);
+    assert_eq!(chip.read_reg(reg::SCOPE_SEQ), 8);
+    assert_eq!(chip.read_reg(reg::VOICE_TRIG_SEQ_BASE + 3), 1);
+    let meter3 = chip.read_reg(reg::VOICE_METER_BASE + 3);
+    assert_ne!(meter3 & 0x80, 0, "voice 3 active bit must be set");
+    assert!(
+        (meter3 & 0x7F) > 100,
+        "voice 3 meter level expected >100, got {}",
+        meter3 & 0x7F
+    );
+    assert!(chip.read_reg(reg::MASTER_PEAK_M) > 80);
+    // Latest 16 bytes of SCOPE_WAVE match out_m[2*i] >> 8 of last block.
+    for i in 0..16 {
+        let expected = ((last_blk.m[i * 2] >> 8) as i8) as u8;
+        assert_eq!(chip.read_reg(reg::SCOPE_WAVE_BASE + 48 + i as u16), expected);
+    }
+    // Sequencer telemetry remains strictly 0 in direct mode.
+    for off in 0x060..=0x07Fu16 {
+        assert_eq!(chip.read_reg(off), 0);
+    }
+
+    // Key off and render until release finishes and peak decays.
+    chip.write_reg(reg::voice_reg(3, reg::voice::KEY), 0x00);
+    for _ in 0..320 {
+        chip.render_block();
+    }
+    assert_eq!(chip.read_reg(reg::VOICE_ACTIVE_LO), 0);
+    assert_eq!(chip.read_reg(reg::VOICE_METER_BASE + 3) & 0x80, 0);
+    assert_eq!(chip.read_reg(reg::VOICE_METER_BASE + 3) & 0x7F, 0);
+    assert_eq!(chip.read_reg(reg::MASTER_PEAK_M), 0);
+    // Repeated reads never alter VOICE_TRIG_SEQ.
+    assert_eq!(chip.read_reg(reg::VOICE_TRIG_SEQ_BASE + 3), 1);
+    assert_eq!(chip.read_reg(reg::VOICE_TRIG_SEQ_BASE + 3), 1);
+}

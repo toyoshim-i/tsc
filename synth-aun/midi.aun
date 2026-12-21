@@ -347,6 +347,10 @@ pub fn has_channel_voices(c: u8) -> bool {
     false
 }
 
+pub fn voice_owner(v: u8) -> u8 {
+    if v < 16u8 { OWNER[v] } else { 255u8 }
+}
+
 // Audition a patch (0..=63) directly on voice 15 (or 14->15 for FM 2-op) for GUI preview.
 pub fn trigger_audition_note(prog: u8, note: u8, vel: u8, key_on: bool) {
     let car_v: u8 = 15u8;

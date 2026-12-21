@@ -156,6 +156,12 @@ pub fn fill_builtin_pcm(pcm: &mut [u8]) {
 pub mod reg {
     pub const SND_STATUS: u16 = 0x000;
     pub const SND_ERRCODE: u16 = 0x001;
+    pub const VOICE_ACTIVE_LO: u16 = 0x002;
+    pub const VOICE_ACTIVE_HI: u16 = 0x003;
+    pub const MASTER_PEAK_L: u16 = 0x004;
+    pub const MASTER_PEAK_R: u16 = 0x005;
+    pub const MASTER_PEAK_M: u16 = 0x006;
+    pub const SCOPE_SEQ: u16 = 0x007;
 
     pub const XFER_SRC_0: u16 = 0x020;
     pub const XFER_SRC_1: u16 = 0x021;
@@ -191,6 +197,22 @@ pub mod reg {
     pub const DATA_ADDR_2: u16 = 0x052;
     pub const DATA_TGT: u16 = 0x053;
     pub const DATA: u16 = 0x054;
+
+    // Sequencer-only telemetry (0x060..=0x07F; all 0x00 when no sequencer is active)
+    pub const SEQ_TYPE: u16 = 0x060;
+    pub const SEQ_STATE: u16 = 0x061;
+    pub const SEQ_TEMPO_LO: u16 = 0x062;
+    pub const SEQ_TEMPO_HI: u16 = 0x063;
+    pub const SEQ_LOOP_CNT: u16 = 0x064;
+    pub const SEQ_ELAPSED_0: u16 = 0x065;
+    pub const SEQ_ELAPSED_1: u16 = 0x066;
+    pub const SEQ_ELAPSED_2: u16 = 0x067;
+    pub const SEQ_VOICE_CH_BASE: u16 = 0x070; // 0x070..=0x07F
+
+    // Synth core telemetry (always available in TSC mode)
+    pub const VOICE_METER_BASE: u16 = 0x080; // 0x080..=0x08F
+    pub const VOICE_TRIG_SEQ_BASE: u16 = 0x090; // 0x090..=0x09F
+    pub const SCOPE_WAVE_BASE: u16 = 0x0C0; // 0x0C0..=0x0FF
 
     pub const VOICE_BASE: u16 = 0x100; // 0x100..=0x1FF (16 voices x 16 bytes)
     pub const VOICE_STRIDE: u16 = 16;
