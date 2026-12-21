@@ -237,42 +237,6 @@ impl Default for FmModulator {
     }
 }
 
-fn de_slot_u8<'de, D>(deserializer: D) -> Result<[u8; NUM_SLOTS], D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = Vec::<u8>::deserialize(deserializer)?;
-    let mut out = [0u8; NUM_SLOTS];
-    for (i, &b) in v.iter().take(NUM_SLOTS).enumerate() {
-        out[i] = b;
-    }
-    Ok(out)
-}
-
-fn de_slot_eg<'de, D>(deserializer: D) -> Result<[u8; NUM_SLOTS], D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = Vec::<u8>::deserialize(deserializer)?;
-    let mut out = [3u8; NUM_SLOTS];
-    for (i, &b) in v.iter().take(NUM_SLOTS).enumerate() {
-        out[i] = b;
-    }
-    Ok(out)
-}
-
-fn de_slot_i8<'de, D>(deserializer: D) -> Result<[i8; NUM_SLOTS], D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = Vec::<i8>::deserialize(deserializer)?;
-    let mut out = [0i8; NUM_SLOTS];
-    for (i, &b) in v.iter().take(NUM_SLOTS).enumerate() {
-        out[i] = b;
-    }
-    Ok(out)
-}
-
 /// All hardware patch synthesis parameters except the packed `SAMPLE` index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchParams {
@@ -296,11 +260,8 @@ pub struct PatchParams {
     pub eg_time: [[u8; 5]; 3],
     pub eg_level: [[i8; 5]; 3],
     pub eg_ks: [u8; 3],
-    #[serde(deserialize_with = "de_slot_eg")]
     pub slot_eg: [u8; NUM_SLOTS],
-    #[serde(deserialize_with = "de_slot_u8")]
     pub slot_dest: [u8; NUM_SLOTS],
-    #[serde(deserialize_with = "de_slot_i8")]
     pub slot_depth: [i8; NUM_SLOTS],
 }
 
