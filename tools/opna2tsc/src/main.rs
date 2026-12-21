@@ -179,11 +179,22 @@ fn main() {
         let mut pack_bits: u8 = 8;
         let mut max_rate: Option<u32> = None;
         let mut rate_div: u32 = 1;
+        let mut smf_format: u8 = 0;
         let mut out_suffix = String::new();
         let mut idx = 1usize;
         while idx < args.len() {
             match args[idx].as_str() {
                 "--song" | "--ch-check" | "--midi" => {}
+                "--smf-format" => {
+                    if let Some(v) = args.get(idx + 1).and_then(|s| s.parse::<u8>().ok()) {
+                        if v > 1 {
+                            eprintln!("Invalid --smf-format value (expected 0 or 1): {v}");
+                            std::process::exit(1);
+                        }
+                        smf_format = v;
+                        idx += 1;
+                    }
+                }
                 "--bits" => {
                     if let Some(v) = args.get(idx + 1).and_then(|s| s.parse::<u8>().ok()) {
                         pack_bits = if v >= 16 { 16 } else { 8 };
@@ -261,6 +272,7 @@ fn main() {
             pack_16bit: pack_bits == 16,
             max_rate,
             rate_div,
+            smf_format,
         };
         if args.iter().any(|a| a == "--ch-check") {
             song_render::run_channel_check(&song, &voice_bank, &adpcm_bank, &out_dir);

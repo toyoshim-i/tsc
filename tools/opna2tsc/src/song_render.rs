@@ -1642,6 +1642,7 @@ pub struct ExportFormat {
     pub pack_16bit: bool,
     pub max_rate: Option<u32>,
     pub rate_div: u32,
+    pub smf_format: u8,
 }
 
 impl Default for ExportFormat {
@@ -1650,6 +1651,7 @@ impl Default for ExportFormat {
             pack_16bit: false,
             max_rate: None,
             rate_div: 1,
+            smf_format: 0,
         }
     }
 }
@@ -2175,15 +2177,10 @@ pub fn export_mucom_midi_and_bank(
     std::fs::write(&bank_path, serde_json::to_string_pretty(&bank).unwrap())
         .expect("write tscbank");
 
-    // Build SMF Format 0 (`tpqn = 32` so 1 MUCOM88 tick = 1 MIDI tick!)
-    let mut trk: Vec<u8> = Vec::new();
-    let mut last_tick: u32 = 0;
-
+    // Build SMF (`tpqn = 32` so 1 MUCOM88 tick = 1 MIDI tick!)
+    let mut events: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut emit = |tick: u32, bytes: &[u8]| {
-        let delta = tick.saturating_sub(last_tick);
-        last_tick = tick;
-        push_vlq(&mut trk, delta);
-        trk.extend_from_slice(bytes);
+        events.push((tick, bytes.to_vec()));
     };
 
     // Tempo meta-event (us per quarter note = sec_per_tick * 32 * 1e6)
@@ -2534,18 +2531,71 @@ pub fn export_mucom_midi_and_bank(
             emit(end_tick, &[0x80 | (ch as u8), n, 0]);
         }
     }
-    emit(end_tick, &[0xFF, 0x2F, 0x00]); // End of Track
 
-    // Assemble SMF Format 0
-    let mut smf = Vec::with_capacity(22 + trk.len());
+    // Assemble SMF Format 0 or Format 1
+    let smf_format = if fmt.smf_format == 1 { 1u16 } else { 0u16 };
+    let encode_track = |evs: &[(u32, &[u8])], track_name: Option<&str>| -> Vec<u8> {
+        let mut body = Vec::new();
+        if let Some(name) = track_name {
+            let nb = name.as_bytes();
+            push_vlq(&mut body, 0);
+            body.extend_from_slice(&[0xFF, 0x03]);
+            push_vlq(&mut body, nb.len() as u32);
+            body.extend_from_slice(nb);
+        }
+        let mut last_tick = 0u32;
+        for &(tick, bytes) in evs {
+            let delta = tick.saturating_sub(last_tick);
+            last_tick = tick.max(last_tick);
+            push_vlq(&mut body, delta);
+            body.extend_from_slice(bytes);
+        }
+        push_vlq(&mut body, end_tick.saturating_sub(last_tick));
+        body.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        body
+    };
+
+    let tracks: Vec<Vec<u8>> = if smf_format == 0 {
+        let refs: Vec<(u32, &[u8])> = events.iter().map(|(t, b)| (*t, b.as_slice())).collect();
+        vec![encode_track(&refs, Some(out_stem))]
+    } else {
+        let mut meta_evs: Vec<(u32, &[u8])> = Vec::new();
+        let mut ch_evs: [Vec<(u32, &[u8])>; 16] = std::array::from_fn(|_| Vec::new());
+        for (t, b) in &events {
+            if let Some(&st) = b.first() {
+                if st >= 0x80 && st < 0xF0 {
+                    ch_evs[(st & 0x0F) as usize].push((*t, b.as_slice()));
+                } else {
+                    meta_evs.push((*t, b.as_slice()));
+                }
+            }
+        }
+        let mut out_tracks = Vec::new();
+        out_tracks.push(encode_track(&meta_evs, Some(out_stem)));
+        let ch_names = [
+            "FM 1", "FM 2", "FM 3", "FM 4", "FM 5", "FM 6",
+            "SSG 1", "SSG 2", "SSG 3", "ADPCM", "Rhythm HH", "Rhythm Rim",
+            "FM Pair 1", "FM Pair 2", "FM Pair 3", "FM Pair 4",
+        ];
+        for (ch, evs) in ch_evs.iter().enumerate() {
+            if evs.iter().any(|(_, b)| matches!(b.first(), Some(&s) if (s & 0xF0) == 0x90)) {
+                out_tracks.push(encode_track(evs, Some(ch_names[ch])));
+            }
+        }
+        out_tracks
+    };
+
+    let mut smf = Vec::new();
     smf.extend_from_slice(b"MThd");
     smf.extend_from_slice(&6u32.to_be_bytes());
-    smf.extend_from_slice(&0u16.to_be_bytes()); // Format 0
-    smf.extend_from_slice(&1u16.to_be_bytes()); // 1 track
+    smf.extend_from_slice(&smf_format.to_be_bytes());
+    smf.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
     smf.extend_from_slice(&32u16.to_be_bytes()); // 32 ticks per quarter note
-    smf.extend_from_slice(b"MTrk");
-    smf.extend_from_slice(&(trk.len() as u32).to_be_bytes());
-    smf.extend_from_slice(&trk);
+    for trk in &tracks {
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+        smf.extend_from_slice(trk);
+    }
 
     let mid_path = out_dir.join(format!("{out_stem}.mid"));
     std::fs::write(&mid_path, &smf).expect("write midi");

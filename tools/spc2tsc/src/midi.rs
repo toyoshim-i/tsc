@@ -132,22 +132,25 @@ impl DecodedSongInst {
     }
 }
 
-/// Build a single trace-guided `PatchSet` and matching SMF Format 1 byte stream.
+/// Build a single trace-guided `PatchSet` and matching SMF byte stream.
 #[cfg(test)]
 pub fn build_bank_and_midi(
     trace: &SpcTrace,
     title: &str,
     autopitch: bool,
+    smf_format: u8,
 ) -> Result<(PatchSet, Vec<u8>, Vec<String>), String> {
-    let (set, mut smfs, logs) = build_merged_bank_and_midis(&[(trace, title)], autopitch)?;
+    let (set, mut smfs, logs) =
+        build_merged_bank_and_midis(&[(trace, title)], autopitch, smf_format)?;
     Ok((set, smfs.pop().unwrap_or_default(), logs))
 }
 
 /// Build ONE shared `PatchSet` across multiple traced `.spc` songs (de-duplicating identical
-/// waveforms + ADSR) and emit one SMF Format 1 byte stream per song targeting that shared bank.
+/// waveforms + ADSR) and emit one SMF byte stream (Format 0 or 1) per song targeting that shared bank.
 pub fn build_merged_bank_and_midis(
     songs: &[(&SpcTrace, &str)],
     autopitch: bool,
+    smf_format: u8,
 ) -> Result<(PatchSet, Vec<Vec<u8>>, Vec<String>), String> {
     if songs.is_empty() {
         return Err("No traced SPC inputs provided".to_string());
@@ -373,7 +376,7 @@ pub fn build_merged_bank_and_midis(
     let mut total_notes_all = 0usize;
 
     for (idx, ((trace, title), smap)) in songs.iter().zip(per_song_maps.iter()).enumerate() {
-        let (smf, initial_prog, note_count) = trace_to_smf(trace, title, smap);
+        let (smf, initial_prog, note_count) = trace_to_smf(trace, title, smap, smf_format);
         if idx == 0 {
             for v in 0..8 {
                 if let Some(prog) = initial_prog[v] {
@@ -444,6 +447,7 @@ pub fn build_merged_bank_and_midis(
 pub fn split_songs_into_banks(
     songs: &[(&SpcTrace, &str)],
     autopitch: bool,
+    smf_format: u8,
 ) -> Result<Vec<(Vec<usize>, PatchSet, Vec<Vec<u8>>, Vec<String>)>, String> {
     const MAX_PCM_BYTES: usize = 262_144;
     const MAX_SAMPLES: usize = 240;
@@ -611,7 +615,7 @@ pub fn split_songs_into_banks(
     let mut results = Vec::with_capacity(bins.len());
     for bin in bins {
         let group: Vec<(&SpcTrace, &str)> = bin.song_indices.iter().map(|&i| songs[i]).collect();
-        let (set, smfs, logs) = build_merged_bank_and_midis(&group, autopitch)?;
+        let (set, smfs, logs) = build_merged_bank_and_midis(&group, autopitch, smf_format)?;
         results.push((bin.song_indices, set, smfs, logs));
     }
     Ok(results)
@@ -621,6 +625,7 @@ fn trace_to_smf(
     trace: &SpcTrace,
     title: &str,
     key_to_ref: &HashMap<InstKey, PatchPitchRef>,
+    smf_format: u8,
 ) -> (Vec<u8>, [Option<u8>; 8], usize) {
     let mut voice_tracks: [Vec<(u64, MidiMsg)>; 8] = std::array::from_fn(|_| Vec::new());
     let mut initial_prog: [Option<u8>; 8] = [None; 8];
@@ -861,7 +866,7 @@ fn trace_to_smf(
         }
     }
 
-    (encode_smf(title, &voice_tracks), initial_prog, total_notes)
+    (encode_smf(title, &voice_tracks, smf_format), initial_prog, total_notes)
 }
 
 fn cycle_to_tick(cycle: u64) -> u64 {
@@ -952,35 +957,80 @@ fn wrap_track(body: &[u8]) -> Vec<u8> {
     chunk
 }
 
-fn encode_smf(title: &str, voice_tracks: &[Vec<(u64, MidiMsg)>; 8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let ntrks: u16 = 1 + 8;
+fn push_midi_msg(body: &mut Vec<u8>, msg: MidiMsg) {
+    match msg {
+        MidiMsg::NoteOff(ch, n, vel) => body.extend_from_slice(&[0x80 | ch, n & 0x7F, vel & 0x7F]),
+        MidiMsg::NoteOn(ch, n, vel) => body.extend_from_slice(&[0x90 | ch, n & 0x7F, vel & 0x7F]),
+        MidiMsg::ControlChange(ch, cc, val) => {
+            body.extend_from_slice(&[0xB0 | ch, cc & 0x7F, val & 0x7F])
+        }
+        MidiMsg::ProgramChange(ch, prog) => body.extend_from_slice(&[0xC0 | ch, prog & 0x7F]),
+        MidiMsg::PitchBend(ch, val) => {
+            let lsb = (val & 0x7F) as u8;
+            let msb = ((val >> 7) & 0x7F) as u8;
+            body.extend_from_slice(&[0xE0 | ch, lsb, msb]);
+        }
+    }
+}
 
-    // MThd: Format 1, 9 tracks (1 tempo + 8 voice tracks), PPQN = 480.
+fn encode_smf(title: &str, voice_tracks: &[Vec<(u64, MidiMsg)>; 8], smf_format: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let format: u16 = if smf_format == 1 { 1 } else { 0 };
+    let ntrks: u16 = if format == 0 { 1 } else { 1 + 8 };
+
+    // MThd: Format 0 (1 track) or Format 1 (9 tracks: 1 tempo + 8 voice tracks), PPQN = 480.
     out.extend_from_slice(b"MThd");
     out.extend_from_slice(&6u32.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&format.to_be_bytes());
     out.extend_from_slice(&ntrks.to_be_bytes());
     out.extend_from_slice(&PPQN.to_be_bytes());
 
+    let push_header_meta = |buf: &mut Vec<u8>| {
+        let title_bytes = title.as_bytes();
+        write_vlq(buf, 0);
+        buf.extend_from_slice(&[0xFF, 0x03]);
+        write_vlq(buf, title_bytes.len() as u32);
+        buf.extend_from_slice(title_bytes);
+
+        write_vlq(buf, 0);
+        buf.extend_from_slice(&[
+            0xFF,
+            0x51,
+            0x03,
+            ((TEMPO_US_PER_QUARTER >> 16) & 0xFF) as u8,
+            ((TEMPO_US_PER_QUARTER >> 8) & 0xFF) as u8,
+            (TEMPO_US_PER_QUARTER & 0xFF) as u8,
+        ]);
+    };
+
+    if format == 0 {
+        let mut body = Vec::new();
+        push_header_meta(&mut body);
+
+        let mut merged: Vec<(u64, usize, usize, MidiMsg)> = Vec::new();
+        for (v, events) in voice_tracks.iter().enumerate() {
+            for (seq, &(tick, msg)) in events.iter().enumerate() {
+                merged.push((tick, v, seq, msg));
+            }
+        }
+        merged.sort_by_key(|&(tick, v, seq, _)| (tick, v, seq));
+
+        let mut prev_tick = 0u64;
+        for (tick, _, _, msg) in merged {
+            let delta = tick.saturating_sub(prev_tick) as u32;
+            prev_tick = tick.max(prev_tick);
+            write_vlq(&mut body, delta);
+            push_midi_msg(&mut body, msg);
+        }
+        write_vlq(&mut body, 0);
+        body.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        out.extend_from_slice(&wrap_track(&body));
+        return out;
+    }
+
     // Track 0: Title + Tempo (120 BPM).
     let mut meta = Vec::new();
-    let title_bytes = title.as_bytes();
-    write_vlq(&mut meta, 0);
-    meta.extend_from_slice(&[0xFF, 0x03]);
-    write_vlq(&mut meta, title_bytes.len() as u32);
-    meta.extend_from_slice(title_bytes);
-
-    write_vlq(&mut meta, 0);
-    meta.extend_from_slice(&[
-        0xFF,
-        0x51,
-        0x03,
-        ((TEMPO_US_PER_QUARTER >> 16) & 0xFF) as u8,
-        ((TEMPO_US_PER_QUARTER >> 8) & 0xFF) as u8,
-        (TEMPO_US_PER_QUARTER & 0xFF) as u8,
-    ]);
-    // End of track
+    push_header_meta(&mut meta);
     write_vlq(&mut meta, 0);
     meta.extend_from_slice(&[0xFF, 0x2F, 0x00]);
     out.extend_from_slice(&wrap_track(&meta));
@@ -1000,19 +1050,7 @@ fn encode_smf(title: &str, voice_tracks: &[Vec<(u64, MidiMsg)>; 8]) -> Vec<u8> {
             let delta = tick.saturating_sub(prev_tick) as u32;
             prev_tick = tick.max(prev_tick);
             write_vlq(&mut body, delta);
-            match msg {
-                MidiMsg::NoteOff(ch, n, vel) => body.extend_from_slice(&[0x80 | ch, n & 0x7F, vel & 0x7F]),
-                MidiMsg::NoteOn(ch, n, vel) => body.extend_from_slice(&[0x90 | ch, n & 0x7F, vel & 0x7F]),
-                MidiMsg::ControlChange(ch, cc, val) => {
-                    body.extend_from_slice(&[0xB0 | ch, cc & 0x7F, val & 0x7F])
-                }
-                MidiMsg::ProgramChange(ch, prog) => body.extend_from_slice(&[0xC0 | ch, prog & 0x7F]),
-                MidiMsg::PitchBend(ch, val) => {
-                    let lsb = (val & 0x7F) as u8;
-                    let msb = ((val >> 7) & 0x7F) as u8;
-                    body.extend_from_slice(&[0xE0 | ch, lsb, msb]);
-                }
-            }
+            push_midi_msg(&mut body, msg);
         }
         write_vlq(&mut body, 0);
         body.extend_from_slice(&[0xFF, 0x2F, 0x00]);

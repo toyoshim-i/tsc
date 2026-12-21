@@ -751,13 +751,14 @@ fn merge_spcs(spcs: Vec<ExtractedSpc>) -> (PatchSet, Vec<String>) {
 
 fn print_usage() {
     eprintln!(
-        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--bnk output.bnk] [--midi output.mid | --midi-dir dir | --split-banks dir] [--duration secs] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
+        "Usage: spc2tsc <input.spc>... [-o output.tscbank] [--bnk output.bnk] [--midi output.mid | --midi-dir dir | --split-banks dir] [--smf-format 0|1] [--duration secs] [--patches-dir dir] [--no-autopitch] [--contiguous-dir]\n\
          \n\
          Multiple inputs are merged into one bank with identical waveforms de-duplicated.\n\
          --bnk, -b <out.bnk>   also export M-VAVE FM-1 TSC16.BNK binary image\n\
          --midi, -m <out.mid>  trace SPC700 playback and emit paired SMF (.mid) + .tscbank\n\
          --midi-dir <dir>      trace multiple SPCs into ONE shared bank + <dir>/<name>.mid per song\n\
          --split-banks <dir>   auto-pack SPCs into minimal non-overflow banks (<dir>/bank01/TSC16.BNK + .mid)\n\
+         --smf-format <0|1>    SMF format: 0 (single-track, default) or 1 (multi-track)\n\
          --duration, -d <sec>  trace duration in seconds (default: ID666 tag or 120s)\n\
          --contiguous-dir      only accept directory entries laid out back-to-back from SRCN 0\n\
          \x20                     (rejects stale pointers left by previously loaded songs)"
@@ -777,6 +778,7 @@ fn main() {
     let mut midi_output: Option<PathBuf> = None;
     let mut midi_dir: Option<PathBuf> = None;
     let mut split_banks_dir: Option<PathBuf> = None;
+    let mut smf_format: u8 = 0;
     let mut duration_secs: Option<f64> = None;
     let mut patches_dir: Option<PathBuf> = None;
     let mut autopitch = true;
@@ -813,6 +815,18 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     split_banks_dir = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--smf-format" => {
+                i += 1;
+                if i < args.len() {
+                    match args[i].parse::<u8>() {
+                        Ok(f @ (0 | 1)) => smf_format = f,
+                        _ => {
+                            eprintln!("Invalid --smf-format value (expected 0 or 1): {}", args[i]);
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
             "-d" | "--duration" => {
@@ -898,7 +912,7 @@ fn main() {
             .iter()
             .map(|(tr, title, _)| (tr, title.as_str()))
             .collect();
-        let banks = match midi::split_songs_into_banks(&song_refs, autopitch) {
+        let banks = match midi::split_songs_into_banks(&song_refs, autopitch, smf_format) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("Bank split error: {e}");
@@ -1023,7 +1037,8 @@ fn main() {
                 .iter()
                 .map(|(tr, title, _)| (tr, title.as_str()))
                 .collect();
-            let (set, smfs, logs) = match midi::build_merged_bank_and_midis(&song_refs, autopitch) {
+            let (set, smfs, logs) =
+                match midi::build_merged_bank_and_midis(&song_refs, autopitch, smf_format) {
                 Ok(res) => res,
                 Err(e) => {
                     eprintln!("MIDI conversion error: {e}");
@@ -1343,15 +1358,21 @@ mod tests {
         let tr = trace::trace_spc(&spc, 0.2).unwrap();
         assert!(tr.events.len() >= 3, "expected KeyOn, Pitch, KeyOff; got {:?}", tr.events);
 
-        let (set, smf, _logs) = midi::build_bank_and_midi(&tr, "Trace Test", true).unwrap();
+        let (set, smf0, _logs) = midi::build_bank_and_midi(&tr, "Trace Test", true, 0).unwrap();
         assert_eq!(set.patches.iter().filter(|p| p.is_some()).count(), 1);
         assert!(set.midi_channels[0].enabled);
         assert_eq!(set.midi_channels[0].polyphony, 2);
         assert!(!set.pack().overflow_pcm);
-        assert!(smf.starts_with(b"MThd"));
+        assert!(smf0.starts_with(b"MThd"));
+        assert_eq!(u16::from_be_bytes([smf0[8], smf0[9]]), 0);
+        assert_eq!(u16::from_be_bytes([smf0[10], smf0[11]]), 1);
         // Verify MIDI Note On (0x90), Pitch Bend (0xE0), and Note Off (0x80) are present.
-        assert!(smf.windows(1).any(|w| w[0] == 0x90));
-        assert!(smf.windows(1).any(|w| w[0] == 0xE0));
-        assert!(smf.windows(1).any(|w| w[0] == 0x80));
+        assert!(smf0.windows(1).any(|w| w[0] == 0x90));
+        assert!(smf0.windows(1).any(|w| w[0] == 0xE0));
+        assert!(smf0.windows(1).any(|w| w[0] == 0x80));
+
+        let (_set1, smf1, _logs1) = midi::build_bank_and_midi(&tr, "Trace Test", true, 1).unwrap();
+        assert_eq!(u16::from_be_bytes([smf1[8], smf1[9]]), 1);
+        assert_eq!(u16::from_be_bytes([smf1[10], smf1[11]]), 9);
     }
 }
