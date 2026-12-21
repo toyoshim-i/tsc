@@ -1,0 +1,11 @@
+[package]
+name = "tsc-msx-emu"
+version = "0.1.0"
+edition = "2024"
+description = "C-ABI MSX TSC-16 cartridge emulator (ASCII8, $5FFF unlock, XFER DMA, SMF sequencer, and SoundChip)"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+tsc-synth = { path = "../tsc-synth" }
