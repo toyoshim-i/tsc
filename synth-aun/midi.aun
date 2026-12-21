@@ -304,8 +304,7 @@ pub fn reset(patch: bool) {
 pub fn apply_bank() {
     let mut total: u32 = 0u32;
     for c in 0u32..16u32 {
-        NOTE[c] = 255u8;
-        SEQUENCED[c] = false;
+        release(c as u8);
         IS_MOD[c] = false;
         PROGRAM[c] = 0u8;
         total = total +% (HEADER[16u32 +% c] as u32);

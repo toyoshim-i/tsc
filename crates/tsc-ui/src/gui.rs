@@ -29,6 +29,7 @@ pub struct SharedState {
     pub packed: PackedBank,
     pub bank_dirty: bool,
     pub routing_dirty: bool,
+    pub global_dirty: bool,
     pub library_dirty: bool,
     pub preview_cmd: Option<(u8, bool)>,
     /// When editing a `USER 1..N` patch, `(user_bank_idx, slot)` packed into `AUDITION_PROGRAM`.
@@ -51,6 +52,7 @@ impl SharedState {
             packed,
             bank_dirty: true,
             routing_dirty: true,
+            global_dirty: true,
             library_dirty: false,
             preview_cmd: None,
             audition_source: None,
@@ -131,7 +133,7 @@ impl SharedState {
             .and_then(|(ub, sl)| self.library.get_patch(ub, sl));
         self.packed = self.bank.pack_with_audition(aud);
         self.bank_dirty = true;
-        self.routing_dirty = true;
+        self.global_dirty = true;
         #[cfg(not(target_arch = "wasm32"))]
         if self.library_dirty {
             self.library.save_to_disk();
@@ -237,6 +239,7 @@ pub fn apply_file_result(ui_state: &mut UiState, shared: &Arc<Mutex<SharedState>
                 }
                 ui_state.status = format!("Loaded ROM BANK: {name}");
                 st.repack();
+                st.routing_dirty = true;
             }
             Err(e) => ui_state.status = format!("Load failed: {e}"),
         },
@@ -1023,6 +1026,7 @@ pub fn draw_gui_with_host_slots(
 
     let mut need_repack = false;
     let mut need_routing = false;
+    let mut need_global = false;
 
     st.bank.ensure_slots();
     st.library.ensure_initialized();
@@ -1118,7 +1122,7 @@ pub fn draw_gui_with_host_slots(
                                 p.reverb.predly = pre as u8;
                             }
                         }
-                        need_routing = true;
+                        need_global = true;
                     }
                     let mut damp = st.bank.rev_damp as i32;
                     if rotary_knob(ui, "DAMP", &mut damp, 0, 127, 32, 30.0, false, |v| {
@@ -1135,7 +1139,7 @@ pub fn draw_gui_with_host_slots(
                                 p.reverb.damp = damp as u8;
                             }
                         }
-                        need_routing = true;
+                        need_global = true;
                     }
                     let mut rtime = st.bank.rev_time as i32;
                     if rotary_knob(ui, "TIME", &mut rtime, 0, 127, 64, 30.0, false, |v| {
@@ -1147,7 +1151,7 @@ pub fn draw_gui_with_host_slots(
                                 p.reverb.time = rtime as u8;
                             }
                         }
-                        need_routing = true;
+                        need_global = true;
                     }
                     let mut rlvl = st.bank.rev_level as i32;
                     if rotary_knob(ui, "REV", &mut rlvl, 0, 127, 72, 30.0, false, |v| {
@@ -1163,7 +1167,7 @@ pub fn draw_gui_with_host_slots(
                                 p.reverb.level = rlvl as u8;
                             }
                         }
-                        need_routing = true;
+                        need_global = true;
                     }
 
                     ui.separator();
@@ -1177,7 +1181,7 @@ pub fn draw_gui_with_host_slots(
                         }
                     }) {
                         st.bank.master_vol = mvol as u8;
-                        need_routing = true;
+                        need_global = true;
                     }
                 });
             });
@@ -1188,18 +1192,23 @@ pub fn draw_gui_with_host_slots(
         .frame(egui::Frame::NONE.fill(BG_DARK).inner_margin(8.0))
         .show(ctx, |ui| match ui_state.tab {
             ViewTab::Patch => {
-                draw_patch_view(ui, &mut st, ui_state, &mut need_repack, &mut need_routing)
+                draw_patch_view(ui, &mut st, ui_state, &mut need_repack, &mut need_global)
             }
             ViewTab::PatchSet => {
-                draw_patch_set_view(ui, &mut st, ui_state, &mut need_repack, &mut need_routing)
+                draw_patch_set_view(ui, &mut st, ui_state, &mut need_repack, &mut need_global)
             }
             ViewTab::Routing => draw_routing_view(ui, &mut st, &mut need_routing),
         });
 
     if need_repack {
         st.repack();
-    } else if need_routing {
-        st.routing_dirty = true;
+    } else {
+        if need_routing {
+            st.routing_dirty = true;
+        }
+        if need_global {
+            st.global_dirty = true;
+        }
     }
 }
 

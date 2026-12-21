@@ -174,7 +174,7 @@ impl AunSoundChip {
         }
     }
 
-    fn write_bulk(&mut self, target: u8, addr: u32, bytes: &[u8]) {
+    pub fn write_bulk(&mut self, target: u8, addr: u32, bytes: &[u8]) {
         self.write_reg(0x053, target);
         self.write_reg(0x050, (addr & 0xff) as u8);
         self.write_reg(0x051, ((addr >> 8) & 0xff) as u8);

@@ -990,13 +990,20 @@ impl PatchSet {
     /// Exports this `PatchSet` as a packed M-VAVE FM-1 `TSC16.BNK` binary image
     /// matching `fm1/tsc16/tsc_bank.h` (`TSCB` v1 format, max 272,384 bytes).
     pub fn to_fm1_bnk_bytes(&self) -> (Vec<u8>, PackedBank) {
+        self.to_fm1_bnk_bytes_with_audition(None)
+    }
+
+    pub fn to_fm1_bnk_bytes_with_audition(
+        &self,
+        audition_patch: Option<&StandalonePatch>,
+    ) -> (Vec<u8>, PackedBank) {
         const META_OFF: usize = 0x0040;
         const PTBL_OFF: usize = 0x0440;
         const STBL_OFF: usize = 0x1440;
         const PCM_OFF: usize = 0x2440;
         const MAX_PCM: usize = 262_144;
 
-        let packed = self.pack();
+        let packed = self.pack_with_audition(audition_patch);
         let pcm_len = packed.used_pcm_bytes.min(MAX_PCM);
         let raw_len = PCM_OFF + pcm_len;
         // Pad to 512-byte FAT12 sector boundary
@@ -1090,6 +1097,55 @@ impl PatchSet {
                     out[p_off..p_off + PATCH_SIZE].copy_from_slice(&default_hw);
                 }
             }
+        }
+
+        // If a USER library patch is being auditioned, write it into the ephemeral
+        // AUDITION_PROGRAM (63) slot so live keyboard preview matches the selected patch.
+        if let (Some(patch), Some(hw_c)) = (audition_patch, packed.audition_carrier_hw) {
+            let slot = crate::AUDITION_PROGRAM as usize;
+            let meta_off = META_OFF + slot * 16;
+            let p_off = PTBL_OFF + slot * PATCH_SIZE;
+            out[meta_off..meta_off + 16].fill(0);
+            let name_bytes: Vec<u8> = patch
+                .name
+                .bytes()
+                .map(|b| if (0x20..=0x7E).contains(&b) { b } else { b' ' })
+                .take(11)
+                .collect();
+            out[meta_off..meta_off + name_bytes.len()].copy_from_slice(&name_bytes);
+            let src = (hw_c as usize) * PATCH_SIZE;
+            out[p_off..p_off + PATCH_SIZE]
+                .copy_from_slice(&packed.patch_table[src..src + PATCH_SIZE]);
+            let smp = out[p_off];
+            let flags: u8 = if smp == NOISE_SAMPLE {
+                0x08
+            } else if smp >= BUILTIN_SAMPLE_START {
+                0x01
+            } else {
+                0x02
+            };
+            let mut fm_link = 0u8;
+            let mut fm_ratio = 0i8;
+            let mut mod_slot = 62u8;
+            if let (Some(fm_mod), Some(hw_m)) = (&patch.fm_mod, packed.audition_mod_hw) {
+                let chosen = (0..slot).rev().find(|&s| !used_slot[s]).unwrap_or(62);
+                mod_slot = chosen as u8;
+                fm_link = 1;
+                fm_ratio = ((fm_mod.pitch_offset as f32) / 256.0)
+                    .round()
+                    .clamp(-128.0, 127.0) as i8;
+                let fm_frac = (fm_mod.pitch_offset as i32 - (fm_ratio as i32) * 256)
+                    .clamp(-128, 127) as i8;
+                out[p_off + 57] = fm_frac as u8;
+                let msrc = (hw_m as usize) * PATCH_SIZE;
+                let mdst = PTBL_OFF + chosen * PATCH_SIZE;
+                out[mdst..mdst + PATCH_SIZE]
+                    .copy_from_slice(&packed.patch_table[msrc..msrc + PATCH_SIZE]);
+            }
+            out[meta_off + 12] = fm_link;
+            out[meta_off + 13] = fm_ratio as u8;
+            out[meta_off + 14] = mod_slot;
+            out[meta_off + 15] = flags;
         }
 
         // Sample Table (4096 B)

@@ -112,16 +112,38 @@ mod plugin {
         fn sync_from_gui(&mut self) {
             if let Ok(mut st) = self.shared.try_lock() {
                 let bank_was_dirty = st.bank_dirty;
-                if st.bank_dirty || st.routing_dirty || !self.initial_uploaded {
+                let routing_was_dirty = st.routing_dirty || !self.initial_uploaded;
+                if st.bank_dirty || routing_was_dirty {
                     let (bnk, _packed) = st.bank.to_fm1_bnk_bytes();
                     let mut programs = [0u8; 16];
                     for (c, cfg) in st.bank.midi_channels.iter().enumerate() {
                         programs[c] = cfg.program.min(63);
                     }
-                    self.chip
-                        .upload_bank_bnk(&bnk, &programs, st.bank.master_vol.min(127));
+                    if routing_was_dirty {
+                        self.chip
+                            .upload_bank_bnk(&bnk, &programs, st.bank.master_vol.min(127));
+                    } else {
+                        let pcm_len =
+                            u32::from_le_bytes([bnk[8], bnk[9], bnk[10], bnk[11]]) as usize;
+                        self.chip.write_bulk(0, 0, &bnk[9280..9280 + pcm_len]);
+                        self.chip.write_bulk(1, 0, &bnk[5184..9280]);
+                        self.chip.write_bulk(2, 0, &bnk[1088..5184]);
+                        for (i, &b) in bnk[0..64].iter().enumerate() {
+                            self.chip.midi_set_bank_header_byte(i as u32, b);
+                        }
+                        for (i, &b) in bnk[64..1088].iter().enumerate() {
+                            self.chip.midi_set_bank_meta_byte(i as u32, b);
+                        }
+                        self.chip.midi_set_bank_loaded(true);
+                        self.chip.write_reg(0x040, st.bank.master_vol.min(127));
+                        self.chip.write_reg(0x041, st.bank.rev_level.min(127));
+                        self.chip.write_reg(0x042, st.bank.rev_time.min(127));
+                        self.chip.write_reg(0x043, st.bank.rev_damp.min(127));
+                        self.chip.write_reg(0x044, st.bank.rev_predly.min(100));
+                    }
                     st.bank_dirty = false;
                     st.routing_dirty = false;
+                    st.global_dirty = false;
                     self.initial_uploaded = true;
                     if bank_was_dirty {
                         if let Ok(mut pj) = self.params.bank_json.try_lock() {
@@ -130,6 +152,13 @@ mod plugin {
                             }
                         }
                     }
+                } else if st.global_dirty {
+                    self.chip.write_reg(0x040, st.bank.master_vol.min(127));
+                    self.chip.write_reg(0x041, st.bank.rev_level.min(127));
+                    self.chip.write_reg(0x042, st.bank.rev_time.min(127));
+                    self.chip.write_reg(0x043, st.bank.rev_damp.min(127));
+                    self.chip.write_reg(0x044, st.bank.rev_predly.min(100));
+                    st.global_dirty = false;
                 }
                 if let Some((patch_slot, key_on)) = st.preview_cmd.take() {
                     self.chip
