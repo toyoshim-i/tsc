@@ -23,6 +23,9 @@ pub struct SmfSong {
     pub name: String,
     pub events: Vec<SmfEvent>,
     pub duration_sec: f64,
+    /// Optional Falcom-style SMF Marker loop points (`FF 06 01 41` "A" -> `FF 06 01 42` "B").
+    pub loop_start_sec: Option<f64>,
+    pub loop_end_sec: Option<f64>,
     /// Bitmask of MIDI channels `0..16` that contain at least one Note On.
     pub used_channels: u16,
     /// Peak simultaneous active notes per MIDI channel (for auto-routing).
@@ -40,6 +43,8 @@ struct RawEvent {
 enum RawKind {
     Midi(SmfEventKind),
     Tempo(u32),
+    MarkerA,
+    MarkerB,
     EndOfTrack,
 }
 
@@ -168,6 +173,26 @@ impl SmfSong {
                             });
                             order += 1;
                         }
+                    } else if meta_type == 0x06 && meta_len == 1 && pos < chunk_end {
+                        match data[pos] {
+                            b'A' => {
+                                raw_events.push(RawEvent {
+                                    tick,
+                                    order,
+                                    kind: RawKind::MarkerA,
+                                });
+                                order += 1;
+                            }
+                            b'B' => {
+                                raw_events.push(RawEvent {
+                                    tick,
+                                    order,
+                                    kind: RawKind::MarkerB,
+                                });
+                                order += 1;
+                            }
+                            _ => {}
+                        }
                     } else if meta_type == 0x2F {
                         raw_events.push(RawEvent {
                             tick,
@@ -264,6 +289,8 @@ impl SmfSong {
         let mut channel_max_poly = [0u8; 16];
 
         let mut end_of_track_sec: f64 = 0.0;
+        let mut loop_start_sec: Option<f64> = None;
+        let mut loop_end_sec: Option<f64> = None;
         for raw in raw_events {
             if raw.tick > cur_tick {
                 let dt_ticks = (raw.tick - cur_tick) as f64;
@@ -277,6 +304,18 @@ impl SmfSong {
             match raw.kind {
                 RawKind::Tempo(us) => {
                     us_per_q = us;
+                }
+                RawKind::MarkerA => {
+                    if loop_start_sec.is_none() {
+                        loop_start_sec = Some(cur_sec);
+                    }
+                }
+                RawKind::MarkerB => {
+                    if let Some(a_sec) = loop_start_sec {
+                        if loop_end_sec.is_none() && cur_sec > a_sec {
+                            loop_end_sec = Some(cur_sec);
+                        }
+                    }
                 }
                 RawKind::EndOfTrack => {
                     if cur_sec > end_of_track_sec {
@@ -325,11 +364,16 @@ impl SmfSong {
         }
         let last_ev_sec = events.last().map(|e| e.time_sec).unwrap_or(0.0);
         let duration_sec = end_of_track_sec.max(last_ev_sec);
+        if loop_end_sec.is_none() {
+            loop_start_sec = None;
+        }
 
         Ok(Self {
             name: name.into(),
             events,
             duration_sec,
+            loop_start_sec,
+            loop_end_sec,
             used_channels,
             channel_max_poly,
         })
@@ -507,6 +551,36 @@ mod tests {
         // Only ProgramChange should be replayed on seek
         assert_eq!(fired, vec![SmfEventKind::ProgramChange { ch: 0, program: 3 }]);
         assert_eq!(player.next_idx, 4);
+    }
+
+    #[test]
+    fn parses_falcom_ab_marker_loop() {
+        let mut trk = Vec::new();
+        // 120 BPM (0.5s/beat @ 480 TPQN)
+        trk.extend_from_slice(&[0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20]);
+        trk.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        // At beat 1 (0.5s): Marker "A"
+        trk.extend_from_slice(&[0x83, 0x60, 0x80, 60, 0]);
+        trk.extend_from_slice(&[0x00, 0xFF, 0x06, 0x01, b'A']);
+        trk.extend_from_slice(&[0x00, 0x90, 64, 100]);
+        // At beat 3 (1.5s): Note-Off before Marker "B"
+        trk.extend_from_slice(&[0x87, 0x40, 0x80, 64, 0]);
+        trk.extend_from_slice(&[0x00, 0xFF, 0x06, 0x01, b'B']);
+        trk.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes());
+        smf.extend_from_slice(&1u16.to_be_bytes());
+        smf.extend_from_slice(&480u16.to_be_bytes());
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&trk);
+
+        let song = SmfSong::parse("loop.mid", &smf).expect("parse failed");
+        assert!((song.loop_start_sec.unwrap() - 0.5).abs() < 1e-6);
+        assert!((song.loop_end_sec.unwrap() - 1.5).abs() < 1e-6);
     }
 
     #[test]

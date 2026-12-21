@@ -38,7 +38,13 @@ mod web_app {
         #[wasm_bindgen(js_namespace = tscAudio, js_name = sendMidi)]
         fn audio_send_midi(words: &[u32]);
         #[wasm_bindgen(js_namespace = tscAudio, js_name = sendBankMeta)]
-        fn audio_send_bank_meta(header: &[u8], meta: &[u8], programs: &[u8], master_vol: u8);
+        fn audio_send_bank_meta(
+            header: &[u8],
+            meta: &[u8],
+            programs: &[u8],
+            master_vol: u8,
+            apply_routing: bool,
+        );
         #[wasm_bindgen(js_namespace = tscAudio, js_name = sendAudition)]
         fn audio_send_audition(prog: u8, note: u8, vel: u8, key_on: bool);
         #[wasm_bindgen(js_namespace = tscAudio, js_name = sendBulk)]
@@ -51,6 +57,8 @@ mod web_app {
             state_regs: &[u32],
             duration_blocks: u32,
             end_blocks: u32,
+            loop_start_blocks: u32,
+            loop_end_blocks: u32,
             start_block: u32,
             playing: bool,
             looping: bool,
@@ -87,10 +95,13 @@ mod web_app {
         #[wasm_bindgen(js_namespace = tscSmf, js_name = sendBankSysEx)]
         fn smf_send_bank_sysex(bytes: &[u8]);
         #[wasm_bindgen(js_namespace = tscSmf, js_name = midiOutLoad)]
+        #[allow(clippy::too_many_arguments)]
         fn smf_midi_out_load(
             events: &[f64],
             state_bytes: &[u8],
             duration_sec: f64,
+            loop_start_sec: f64,
+            loop_end_sec: f64,
             start_sec: f64,
             playing: bool,
             looping: bool,
@@ -188,6 +199,7 @@ mod web_app {
         kbd_channel: u8,
         active_audition_prog: u8,
         last_sent_audition_prog: Option<u8>,
+        last_pcm: Vec<u8>,
         initial_uploaded: bool,
     }
 
@@ -214,6 +226,7 @@ mod web_app {
                 kbd_channel: 15, // Default MIDI Ch 16 so SMF tracks on Ch 1.. aren't disturbed
                 active_audition_prog: 0,
                 last_sent_audition_prog: None,
+                last_pcm: Vec::new(),
                 initial_uploaded: false,
             }
         }
@@ -222,16 +235,28 @@ mod web_app {
             let Ok(mut st) = self.shared.lock() else {
                 return;
             };
-            let need_bank = st.bank_dirty || st.routing_dirty || !self.initial_uploaded;
+            let need_full_bank = st.bank_dirty || !self.initial_uploaded;
+            let need_routing = st.routing_dirty || !self.initial_uploaded;
             let mut routing_changed = false;
             let mut smf_routing_changed = false;
-            if need_bank {
-                let (bnk, _packed) = st.bank.to_fm1_bnk_bytes();
-                // Upload the exact same .tscbnk layout that RP2350 loads (header, meta, patch, sample, pcm)
-                let pcm_len = u32::from_le_bytes([bnk[8], bnk[9], bnk[10], bnk[11]]) as usize;
-                audio_send_bulk(DataTarget::Pcm as u8, 0, &bnk[9280..9280 + pcm_len]);
-                audio_send_bulk(DataTarget::SampleTable as u8, 0, &bnk[5184..9280]);
-                audio_send_bulk(DataTarget::Patch as u8, 0, &bnk[1088..5184]);
+            if need_full_bank || need_routing {
+                let aud = st
+                    .audition_source
+                    .and_then(|(ub, sl)| st.library.get_patch(ub, sl))
+                    .cloned();
+                let (bnk, _packed) = st.bank.to_fm1_bnk_bytes_with_audition(aud.as_ref());
+                if need_full_bank {
+                    // Upload the exact same .tscbnk layout that RP2350 loads (header, meta, patch, sample, pcm)
+                    let pcm_len = u32::from_le_bytes([bnk[8], bnk[9], bnk[10], bnk[11]]) as usize;
+                    let pcm_slice = &bnk[9280..9280 + pcm_len];
+                    if !self.initial_uploaded || pcm_slice != self.last_pcm.as_slice() {
+                        audio_send_bulk(DataTarget::Pcm as u8, 0, pcm_slice);
+                        self.last_pcm.clear();
+                        self.last_pcm.extend_from_slice(pcm_slice);
+                    }
+                    audio_send_bulk(DataTarget::SampleTable as u8, 0, &bnk[5184..9280]);
+                    audio_send_bulk(DataTarget::Patch as u8, 0, &bnk[1088..5184]);
+                }
                 let mut programs = [0u8; 16];
                 for (c, cfg) in st.bank.midi_channels.iter().enumerate() {
                     programs[c] = cfg.program.min(63);
@@ -241,17 +266,35 @@ mod web_app {
                     &bnk[64..1088],
                     &programs,
                     st.bank.master_vol.min(127),
+                    need_routing,
                 );
+                let mut ch_mask = 0u16;
+                for ch in 0..16 {
+                    if bnk[16 + ch] > 0 {
+                        ch_mask |= 1u16 << ch;
+                    }
+                }
+                self.enabled_ch_mask = ch_mask;
                 st.bank_dirty = false;
+                st.global_dirty = false;
                 if st.routing_dirty {
                     st.routing_dirty = false;
                     routing_changed = true;
-                    if st.bank.midi_channels != self.last_midi_channels {
+                    if st.bank.midi_channels != self.last_midi_channels || self.initial_uploaded {
                         self.last_midi_channels = st.bank.midi_channels;
                         smf_routing_changed = true;
                     }
                 }
                 self.initial_uploaded = true;
+            } else if st.global_dirty {
+                // Fast path for MASTER / REV / TIME / DAMP / PRE knob changes:
+                // write only the 5 global registers so audio & SMF playback stay glitch-free.
+                self.sink.write_reg(0x040, st.bank.master_vol.min(127));
+                self.sink.write_reg(0x041, st.bank.rev_level.min(127));
+                self.sink.write_reg(0x042, st.bank.rev_time.min(127));
+                self.sink.write_reg(0x043, st.bank.rev_damp.min(127));
+                self.sink.write_reg(0x044, st.bank.rev_predly.min(100));
+                st.global_dirty = false;
             }
             if let Some((patch_slot, key_on)) = st.preview_cmd.take() {
                 audio_start();
@@ -279,13 +322,6 @@ mod web_app {
             for i in 0..64 {
                 self.populated_slots[i] = st.bank.patches.get(i).and_then(|p| p.as_ref()).is_some();
             }
-            let mut ch_mask = 0u16;
-            for (ch, cfg) in st.bank.midi_channels.iter().enumerate() {
-                if cfg.enabled && cfg.polyphony > 0 {
-                    ch_mask |= 1u16 << ch;
-                }
-            }
-            self.enabled_ch_mask = ch_mask;
             drop(st);
 
             if smf_routing_changed
@@ -416,6 +452,17 @@ mod web_app {
 
             let duration_blocks = (song.duration_sec * CHIP_BLOCKS_PER_SEC).round().max(1.0) as u32;
             let end_blocks = duration_blocks;
+            let (loop_start_blocks, loop_end_blocks) =
+                match (song.loop_start_sec, song.loop_end_sec) {
+                    (Some(a_sec), Some(b_sec)) if b_sec > a_sec => {
+                        let a_blk = (a_sec * CHIP_BLOCKS_PER_SEC).round().max(0.0) as u32;
+                        let b_blk = (b_sec * CHIP_BLOCKS_PER_SEC)
+                            .round()
+                            .max((a_blk + 1) as f64) as u32;
+                        (a_blk.min(duration_blocks), b_blk.min(duration_blocks))
+                    }
+                    _ => (0, 0),
+                };
             let clamped_start = start_block.min(duration_blocks);
             let state_regs = if clamped_start > 0 {
                 self.build_smf_state_regs(clamped_start as f64 / CHIP_BLOCKS_PER_SEC)
@@ -429,6 +476,8 @@ mod web_app {
                 &state_regs,
                 duration_blocks,
                 end_blocks,
+                loop_start_blocks,
+                loop_end_blocks,
                 clamped_start,
                 playing,
                 self.smf.looping,
@@ -507,10 +556,16 @@ mod web_app {
             } else {
                 Vec::new()
             };
+            let (loop_start_sec, loop_end_sec) = match (song.loop_start_sec, song.loop_end_sec) {
+                (Some(a), Some(b)) if b > a => (a, b.min(song.duration_sec)),
+                _ => (0.0, 0.0),
+            };
             smf_midi_out_load(
                 &flat,
                 &state_bytes,
                 song.duration_sec,
+                loop_start_sec,
+                loop_end_sec,
                 clamped,
                 playing,
                 self.smf.looping,
@@ -1041,10 +1096,21 @@ mod web_app {
             let active_prog = self.active_audition_program().min(63);
             let ch = self.kbd_channel & 0x0f;
             if self.has_channel_voices(ch) {
-                audio_send_midi(&[
-                    midi_word(0xC0 | ch, active_prog, 0),
-                    midi_word(0x90 | ch, note, velocity),
-                ]);
+                if !self.smf.playing {
+                    // Reset SMF-modified volume/expression/pitch-bend before live keyboard play
+                    audio_send_midi(&[
+                        midi_word(0xB0 | ch, 7, 127),
+                        midi_word(0xB0 | ch, 11, 127),
+                        midi_word(0xE0 | ch, 0, 64),
+                        midi_word(0xC0 | ch, active_prog, 0),
+                        midi_word(0x90 | ch, note, velocity),
+                    ]);
+                } else {
+                    audio_send_midi(&[
+                        midi_word(0xC0 | ch, active_prog, 0),
+                        midi_word(0x90 | ch, note, velocity),
+                    ]);
+                }
             } else {
                 audio_send_audition(active_prog, note, velocity, true);
             }

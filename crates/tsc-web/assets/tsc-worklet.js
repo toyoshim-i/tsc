@@ -29,6 +29,8 @@ class Tsc16Processor extends AudioWorkletProcessor {
     this.smfBlock = 0;
     this.smfDurationBlocks = 0;
     this.smfEndBlocks = 0;
+    this.smfLoopStartBlocks = 0;
+    this.smfLoopEndBlocks = 0;
     this.smfPlaying = false;
     this.smfLooping = true;
     this.smfReportCounter = 0;
@@ -114,7 +116,7 @@ class Tsc16Processor extends AudioWorkletProcessor {
     } else if (msg.type === "midi") {
       this.execMidi(msg.data, false);
     } else if (msg.type === "bank") {
-      const { header, meta, programs, masterVol } = msg;
+      const { header, meta, programs, masterVol, applyRouting } = msg;
       for (let i = 0; i < header.length; i++) {
         ex.tsc_midi_set_bank_header_byte(i, header[i]);
       }
@@ -122,11 +124,17 @@ class Tsc16Processor extends AudioWorkletProcessor {
         ex.tsc_midi_set_bank_meta_byte(i, meta[i]);
       }
       ex.tsc_midi_set_bank_loaded(1);
-      ex.tsc_midi_apply_bank();
-      ex.tsc_write_reg(0x040, masterVol & 0x7f);
-      for (let c = 0; c < programs.length; c++) {
-        ex.tsc_midi_set_channel_program(c, programs[c]);
+      if (applyRouting !== false) {
+        ex.tsc_midi_apply_bank();
+        for (let c = 0; c < programs.length; c++) {
+          ex.tsc_midi_set_channel_program(c, programs[c]);
+        }
+      } else {
+        for (let i = 0; i < 4; i++) {
+          ex.tsc_write_reg(0x041 + i, header[12 + i]);
+        }
       }
+      ex.tsc_write_reg(0x040, masterVol & 0x7f);
     } else if (msg.type === "audition") {
       ex.tsc_midi_trigger_audition(msg.prog & 0x3f, msg.note & 0x7f, msg.vel & 0x7f, msg.keyOn ? 1 : 0);
     } else if (msg.type === "bulk") {
@@ -147,6 +155,11 @@ class Tsc16Processor extends AudioWorkletProcessor {
       this.smfAno = null;
       this.smfDurationBlocks = msg.durationBlocks | 0;
       this.smfEndBlocks = msg.endBlocks | 0;
+      const loopStart = Math.max(0, msg.loopStartBlocks | 0);
+      const loopEnd = Math.max(0, msg.loopEndBlocks | 0);
+      this.smfHasLoopMarkers = loopEnd > loopStart;
+      this.smfLoopStartBlocks = this.smfHasLoopMarkers ? loopStart : 0;
+      this.smfLoopEndBlocks = this.smfHasLoopMarkers ? loopEnd : 0;
       this.smfLooping = !!msg.looping;
       this.smfBlock = Math.max(0, msg.startBlock | 0);
       this.smfPlaying = !!msg.playing;
@@ -189,7 +202,11 @@ class Tsc16Processor extends AudioWorkletProcessor {
   }
 
   stepSmfBlock() {
-    if (this.smfBlock >= this.smfEndBlocks) {
+    if (this.smfLooping && this.smfHasLoopMarkers && this.smfBlock >= this.smfLoopEndBlocks) {
+      this.smfBlock = this.smfLoopStartBlocks;
+      this.seekSmfCursor(this.smfLoopStartBlocks);
+      this.reportSmfPos();
+    } else if (this.smfBlock >= this.smfEndBlocks) {
       this.ex.tsc_midi_smf_stop();
       if (this.smfLooping) {
         this.smfBlock = 0;

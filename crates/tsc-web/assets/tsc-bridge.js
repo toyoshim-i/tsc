@@ -14,11 +14,16 @@
   async function startAudio() {
     if (running) {
       if (ctx && ctx.state === "suspended") {
-        await ctx.resume();
+        ctx.resume().catch(() => {});
       }
       return true;
     }
-    if (starting) return false;
+    if (starting) {
+      if (ctx && ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      return false;
+    }
     starting = true;
     lastError = "";
     try {
@@ -49,14 +54,14 @@
       };
       node.port.postMessage({ type: "init", wasmBytes }, [wasmBytes]);
       node.connect(ctx.destination);
-      if (ctx.state === "suspended") {
-        await ctx.resume();
-      }
       for (const item of pendingQueue) {
         node.port.postMessage(item.msg, item.transfer || []);
       }
       pendingQueue = [];
       running = true;
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
       return true;
     } catch (e) {
       lastError = String(e);
@@ -101,12 +106,12 @@
       const copy = new Uint32Array(u32Array);
       postWorklet({ type: "midi", data: copy }, [copy.buffer]);
     },
-    sendBankMeta(headerU8, metaU8, programsU8, masterVol) {
+    sendBankMeta(headerU8, metaU8, programsU8, masterVol, applyRouting) {
       const header = new Uint8Array(headerU8);
       const meta = new Uint8Array(metaU8);
       const programs = new Uint8Array(programsU8);
       postWorklet(
-        { type: "bank", header, meta, programs, masterVol: masterVol | 0 },
+        { type: "bank", header, meta, programs, masterVol: masterVol | 0, applyRouting: !!applyRouting },
         [header.buffer, meta.buffer, programs.buffer]
       );
     },
@@ -118,7 +123,7 @@
       const copy = new Uint8Array(u8Array);
       postWorklet({ type: "bulk", target: target | 0, addr: addr | 0, bytes: copy }, [copy.buffer]);
     },
-    smfLoad(streamU32, anoU32, stateRegsU32, durationBlocks, endBlocks, startBlock, playing, looping) {
+    smfLoad(streamU32, anoU32, stateRegsU32, durationBlocks, endBlocks, loopStartBlocks, loopEndBlocks, startBlock, playing, looping) {
       const stream = new Uint32Array(streamU32 || 0);
       const ano = new Uint32Array(anoU32 || 0);
       const stateRegs = new Uint32Array(stateRegsU32 || 0);
@@ -132,6 +137,8 @@
           stateRegs,
           durationBlocks: durationBlocks | 0,
           endBlocks: endBlocks | 0,
+          loopStartBlocks: loopStartBlocks | 0,
+          loopEndBlocks: loopEndBlocks | 0,
           startBlock: startBlock | 0,
           playing: !!playing,
           looping: !!looping,
@@ -367,6 +374,8 @@
   // Hardware-timestamped Web MIDI Output SMF sequencer (100 ms lookahead via MIDIOutput.send)
   let moEvents = null; // Float64Array [timeSec, status, d1, d2, ...]
   let moDurationSec = 0;
+  let moLoopStartSec = 0;
+  let moLoopEndSec = 0;
   let moPlaying = false;
   let moLooping = true;
   let moStartPerfMs = 0;
@@ -423,17 +432,22 @@
       moPosSec = Math.max(0, rawPosSec);
       const horizonSec = rawPosSec + 0.10;
 
+      const loopEnd = (moLooping && moLoopEndSec > moLoopStartSec) ? moLoopEndSec : moDurationSec;
       while (moCursor + 3 < len && moEvents[moCursor] <= horizonSec) {
         const evSec = moEvents[moCursor];
+        if (moLooping && moLoopEndSec > moLoopStartSec && evSec >= moLoopEndSec) {
+          break;
+        }
         const tsMs = moStartPerfMs + evSec * 1000.0;
         moSendRaw(out, moEvents[moCursor + 1] | 0, moEvents[moCursor + 2] | 0, moEvents[moCursor + 3] | 0, tsMs);
         moCursor += 4;
       }
 
-      if (moDurationSec > 0 && horizonSec >= moDurationSec) {
+      if (loopEnd > 0 && horizonSec >= loopEnd) {
         if (moLooping) {
-          moStartPerfMs += moDurationSec * 1000.0;
-          moCursor = 0;
+          const span = Math.max(0.001, loopEnd - moLoopStartSec);
+          moStartPerfMs += span * 1000.0;
+          moSeekCursor(moLoopStartSec);
           continue;
         } else if (rawPosSec >= moDurationSec) {
           moPlaying = false;
@@ -462,11 +476,13 @@
     }
   }
 
-  function midiOutLoad(eventsF64, stateU8, durationSec, startSec, playing, looping) {
+  function midiOutLoad(eventsF64, stateU8, durationSec, loopStartSec, loopEndSec, startSec, playing, looping) {
     const out = getSelectedMidiOutput();
     moSendAllNotesOff(out);
     moEvents = new Float64Array(eventsF64 || 0);
     moDurationSec = Math.max(0, Number(durationSec) || 0);
+    moLoopStartSec = Math.max(0, Number(loopStartSec) || 0);
+    moLoopEndSec = Math.max(0, Number(loopEndSec) || moDurationSec);
     moLooping = !!looping;
     moPosSec = Math.max(0, Math.min(Number(startSec) || 0, moDurationSec));
     moSendStateTriples(out, stateU8);
