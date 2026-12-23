@@ -21,8 +21,10 @@ target msx2 : z80 {
 // ---------------------------------------------------------------------------
 // Hardware & ROM Directory Bindings
 // ---------------------------------------------------------------------------
+volatile static mut MSXVER: u8 @ 0x002D;
 volatile static mut TSC_UNLOCK: u8 @ 0x5FFF;
-volatile static mut TSC_SND: [u8; 512] @ 0x5100;
+volatile static mut TSC_SND: [u8; 256] @ 0x5100;
+volatile static mut TSC_VOICE: [u8; 256] @ 0x5200;
 volatile static mut FONT_4X6: [u8; 576] @ 0x4100;
 volatile static mut DIR_HDR: [u8; 16] @ 0x47F0;
 volatile static mut SONG_DIR: [u8; 2048] @ 0x4800;
@@ -67,6 +69,7 @@ const TEST_PANS: [u8; 3] = [0xD0u8, 0x00u8, 0x30u8];
 // ---------------------------------------------------------------------------
 // Player State (RAM @ $C000)
 // ---------------------------------------------------------------------------
+static mut IS_MSX1: u8 = 0u8;
 static mut SONG_COUNT: u8 = 0u8;
 static mut CUR_SEL: u8 = 0u8;
 static mut PLAYING_IDX: u8 = 255u8;
@@ -99,6 +102,642 @@ static mut PREV_V_FLASH: [u8; 16];
 static mut PREV_V_PAN: [u8; 16];
 static mut PREV_V_LINK: [u8; 16];
 static mut PREV_V_ACT: [u8; 16];
+
+// ---------------------------------------------------------------------------
+// TMS9918A Low-Level Screen 2 Primitives (MSX1 256x192, 16 KiB VRAM)
+//
+// Palette (TMS9918A fixed 16 colors, Cyber Dark theme):
+//   1: Black bg     4: Dark Blue panel   5: Light Blue border
+//   2: Dark Green   3: Light Green       7: Cyan (accent/scope)
+//   9: Light Red   11: Light Yellow     13: Magenta (FM/loop/rev)
+//  14: Gray dim    15: Bright White
+// ---------------------------------------------------------------------------
+// Precomputed 8px-cell top-row white/black key masks for full 128-note piano
+// (75 white keys x 2px = 150px -> 19 cells at col8 5..23, 4 white keys per cell).
+// Bit=1 is white key pixel, bit=0 is black key/gap.
+// White key k (0..74) has a black key to its right unless (k % 7) is 2 (E) or 6 (B).
+const S2_KEY_TOP_CELL: [u8; 19] = [
+    0xAEu8, 0xAEu8, 0xBAu8, 0xBAu8, 0xEAu8, 0xEBu8, 0xABu8, 0xAEu8,
+    0xAEu8, 0xBAu8, 0xBAu8, 0xEAu8, 0xEBu8, 0xABu8, 0xAEu8, 0xAEu8,
+    0xBAu8, 0xBAu8, 0xE8u8,
+];
+
+// Screen 2 oscilloscope buffer: 4 points per 8px cell (16 cells x 4 = 64 points)
+static mut S2_SCOPE_Y: [u8; 64];
+
+#[inline(always)]
+fn vram2_set_write_di(addr: u16) {
+    io_out(0x99u8, (addr & 0xFFu16) as u8);
+    io_out(0x99u8, (((addr >> 8u16) & 0x3Fu16) as u8) | 0x40u8);
+}
+
+#[inline(never)]
+fn s2_write_cell_di(col8: u8, y: u8, pat: u8, col: u8) {
+    let lo: u8 = (col8 << 3u8) | (y & 7u8);
+    let hi: u8 = y >> 3u8;
+    io_out(0x99u8, lo);
+    io_out(0x99u8, hi | 0x40u8);
+    unsafe { asm!("nop"); }
+    io_out(0x98u8, pat);
+    // TMS9918A active-display VRAM write cycle requires >= 29 T-states (8 us) after out (0x98)
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop"); }
+    io_out(0x99u8, lo);
+    io_out(0x99u8, hi | 0x60u8);
+    unsafe { asm!("nop"); }
+    io_out(0x98u8, col);
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop"); }
+}
+
+fn init_screen2() {
+    // MSX1 BIOS CHGMOD(2): SCREEN 2 (256x192, pattern @ 0x0000, name @ 0x1800, color @ 0x2000)
+    unsafe {
+        asm!(
+            "ld a, 2\ncall 0x005F",
+            clobbers(af, bc, de, hl, ix, iy)
+        );
+    }
+    vdp_reg(7u8, 0x11u8); // Black border & backdrop
+
+    unsafe { asm!("di"); }
+    // Linear identity Name Table (0..255 repeated across all 3 screen thirds @ 0x1800)
+    vram2_set_write_di(0x1800u16);
+    for _third in 0u8..3u8 {
+        for i in 0u16..256u16 {
+            io_out(0x98u8, i as u8);
+        }
+    }
+    // Hide all sprites (0xD0 at sprite attribute table 0x1B00)
+    vram2_set_write_di(0x1B00u16);
+    unsafe { asm!("nop"); }
+    io_out(0x98u8, 0xD0u8);
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop"); }
+
+    // Clear Pattern Table (0x0000..0x17FF) to 0x00 and Color Table (0x2000..0x37FF) to 0xF1
+    vram2_set_write_di(0x0000u16);
+    unsafe { asm!("nop"); }
+    for _i in 0u16..6144u16 {
+        io_out(0x98u8, 0x00u8);
+    }
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop"); }
+    vram2_set_write_di(0x2000u16);
+    unsafe { asm!("nop"); }
+    for _i in 0u16..6144u16 {
+        io_out(0x98u8, 0xF1u8);
+    }
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop"); }
+    unsafe { asm!("ei"); }
+}
+
+// Fill rectangle (col8..col8+w_cells, y..y+h) with solid color `bg` (pat=0, col=(fg<<4)|bg)
+fn s2_fill_rect(col8: u8, y: u8, w_cells: u8, h: u8, col_byte: u8, pat: u8) {
+    let mut r: u8 = 0u8;
+    while r < h {
+        let yy: u8 = y +% r;
+        let mut c: u8 = 0u8;
+        unsafe { asm!("di"); }
+        while c < w_cells {
+            s2_write_cell_di(col8 +% c, yy, pat, col_byte);
+            c = c +% 1u8;
+        }
+        unsafe { asm!("ei"); }
+        r = r +% 1u8;
+    }
+}
+
+// Draw 2 packed 4x6 glyphs into one 8px cell `col8` at scanlines y..y+5
+fn s2_draw_pair(col8: u8, y: u8, ch_l: u8, ch_r: u8, col_byte: u8) {
+    let cl: u8 = if ch_l >= 32u8 && ch_l < 128u8 { ch_l -% 32u8 } else { 0u8 };
+    let cr: u8 = if ch_r >= 32u8 && ch_r < 128u8 { ch_r -% 32u8 } else { 0u8 };
+    let bl: u16 = (cl as u16) *% 6u16;
+    let br: u16 = (cr as u16) *% 6u16;
+    let mut r: u8 = 0u8;
+    unsafe { asm!("di"); }
+    while r < 6u8 {
+        let pat: u8 = (FONT_4X6[bl +% (r as u16)] << 4u8) | FONT_4X6[br +% (r as u16)];
+        s2_write_cell_di(col8, y +% r, pat, col_byte);
+        r = r +% 1u8;
+    }
+    unsafe { asm!("ei"); }
+}
+
+fn s2_draw_str(col8: u8, y: u8, s: &[u8], col_byte: u8) {
+    let n: u16 = s.len() as u16;
+    let mut i: u16 = 0u16;
+    let mut c: u8 = col8;
+    while i < n && c < 32u8 {
+        let ch_l: u8 = s[i];
+        let ch_r: u8 = if (i +% 1u16) < n { s[i +% 1u16] } else { 32u8 };
+        s2_draw_pair(c, y, ch_l, ch_r, col_byte);
+        c = c +% 1u8;
+        i = i +% 2u16;
+    }
+}
+
+fn s2_draw_u8_2d(col8: u8, y: u8, val: u8, col_byte: u8) {
+    let mut v: u8 = val;
+    let mut tens: u8 = 0u8;
+    while v >= 10u8 { v = v -% 10u8; tens = tens +% 1u8; }
+    if tens > 9u8 { tens = 9u8; }
+    s2_draw_pair(col8, y, 48u8 +% tens, 48u8 +% v, col_byte);
+}
+
+fn s2_draw_u16_3d_trail(col8: u8, y: u8, val: u16, trail: u8, col_byte: u8) {
+    let mut v: u16 = if val > 999u16 { 999u16 } else { val };
+    let mut h: u8 = 0u8;
+    while v >= 100u16 { v = v -% 100u16; h = h +% 1u8; }
+    let mut t: u8 = 0u8;
+    while v >= 10u16 { v = v -% 10u16; t = t +% 1u8; }
+    s2_draw_pair(col8, y, 48u8 +% h, 48u8 +% t, col_byte);
+    s2_draw_pair(col8 +% 1u8, y, 48u8 +% (v as u8), trail, col_byte);
+}
+
+fn s2_draw_dir_str(col8: u8, y: u8, song_idx: u8, field_off: u8, max_chars: u8, col_byte: u8) {
+    let base: u16 = ((song_idx as u16) << 6u16) +% (field_off as u16);
+    let mut i: u8 = 0u8;
+    let mut c: u8 = col8;
+    let mut nul: bool = false;
+    while i < max_chars && c < 32u8 {
+        let mut ch_l: u8 = 32u8;
+        let mut ch_r: u8 = 32u8;
+        if !nul {
+            let b0: u8 = SONG_DIR[base +% (i as u16)];
+            if b0 == 0u8 {
+                nul = true;
+            } else if b0 >= 32u8 && b0 < 127u8 {
+                ch_l = b0;
+            }
+        }
+        if !nul && (i +% 1u8) < max_chars {
+            let b1: u8 = SONG_DIR[base +% ((i +% 1u8) as u16)];
+            if b1 == 0u8 {
+                nul = true;
+            } else if b1 >= 32u8 && b1 < 127u8 {
+                ch_r = b1;
+            }
+        }
+        s2_draw_pair(c, y, ch_l, ch_r, col_byte);
+        c = c +% 1u8;
+        i = i +% 2u8;
+    }
+}
+
+// Compute normal top/bottom 8px pattern for keyboard cell `cx` (0..18, 4 white keys per cell).
+// White key k (0..74): has black key on right if (k % 7) != 2 && (k % 7) != 6.
+// For top rows: bit=1 white key (even bits 7,5,3,1); if NO black key (E/B), right bit also 1 except C boundary.
+// Keeping clean 0xAA on top (clear black-key slots) and 0xFF with subtle 1px gap on C octaves at bottom!
+fn s2_key_cell_top(cx: u8) -> u8 {
+    S2_KEY_TOP_CELL[cx]
+}
+
+fn s2_draw_keybed_bg(y: u8) {
+    for r in 1u8..6u8 {
+        let yy: u8 = y +% r;
+        let col: u8 = if r <= 2u8 { 0xE1u8 } else { 0xF1u8 }; // Gray/Black top silhouette, clean solid White base
+        unsafe { asm!("di"); }
+        for cx in 0u8..19u8 {
+            let pat: u8 = if r <= 2u8 { s2_key_cell_top(cx) } else { 0xFFu8 };
+            s2_write_cell_di(5u8 +% cx, yy, pat, col);
+        }
+        unsafe { asm!("ei"); }
+    }
+}
+
+fn s2_draw_keybed_dot(y: u8, note: u8, highlight: bool) {
+    if note > 127u8 { return; }
+    let mut rem: u8 = note;
+    let mut oct: u8 = 0u8;
+    while rem >= 12u8 { rem = rem -% 12u8; oct = oct +% 1u8; }
+    let w_total: u8 = (oct *% 7u8) +% WHITE_OFS[rem]; // 0..74
+    let cx: u8 = w_total >> 2u8;                      // 0..18 (cell within col8 5..23)
+    let sub: u8 = w_total & 3u8;                      // 0..3 (key within 8px cell)
+    let col8: u8 = 5u8 +% cx;
+    let is_blk: bool = IS_BLACK_KEY[rem] != 0u8;
+
+    // Keep top 2px black/white keybed silhouette untouched; highlight pressed key on the
+    // solid-white bottom 3px (r=3..5) so neighboring keys in the 8px cell stay crisp white
+    // with zero TMS9918A SCREEN 2 attribute clash.
+    unsafe { asm!("di"); }
+    if !highlight {
+        for r in 3u8..6u8 { s2_write_cell_di(col8, y +% r, 0xFFu8, 0xF1u8); }
+    } else if is_blk {
+        // Pressed black key: 2px vivid magenta (13) on white (15)
+        let shift: u8 = (3u8 -% sub) << 1u8;
+        let mask: u8 = 3u8 << shift;
+        for r in 3u8..6u8 {
+            s2_write_cell_di(col8, y +% r, mask, 0xDFu8);
+        }
+    } else {
+        // Pressed white key: 2px vivid red (9) on white (15)
+        let shift: u8 = (3u8 -% sub) << 1u8;
+        let mask: u8 = 3u8 << shift;
+        for r in 3u8..6u8 {
+            s2_write_cell_di(col8, y +% r, mask, 0x9Fu8);
+        }
+    }
+    unsafe { asm!("ei"); }
+}
+
+// Draw 24-segment Master VU meter across 12 cells (col8..col8+11, 2 segs/cell, y..y+3)
+fn s2_draw_master_vu(col8: u8, y: u8, segs: u8) {
+    let mut rem: u8 = if segs > 24u8 { 24u8 } else { segs };
+    for c in 0u8..12u8 {
+        let pat: u8 = if rem >= 2u8 {
+            rem = rem -% 2u8;
+            0xEEu8
+        } else if rem == 1u8 {
+            rem = 0u8;
+            0xE0u8
+        } else {
+            0x00u8
+        };
+        let fg: u8 = if c < 7u8 { 3u8 } else if c < 10u8 { 11u8 } else { 9u8 }; // Green/Yellow/Red
+        let col: u8 = (fg << 4u8) | 1u8;
+        unsafe { asm!("di"); }
+        for r in 0u8..4u8 {
+            s2_write_cell_di(col8 +% c, y +% r, pat, col);
+        }
+        unsafe { asm!("ei"); }
+    }
+}
+
+// Draw 10-segment Voice Level meter across 5 cells (col8 24..28, 2 segs/cell, y+1..y+4)
+fn s2_draw_voice_meter(y: u8, segs: u8) {
+    let mut rem: u8 = if segs > 10u8 { 10u8 } else { segs };
+    for c in 0u8..5u8 {
+        let pat: u8 = if rem >= 2u8 {
+            rem = rem -% 2u8;
+            0xEEu8
+        } else if rem == 1u8 {
+            rem = 0u8;
+            0xE0u8
+        } else {
+            0x00u8
+        };
+        let fg: u8 = if c < 3u8 { 3u8 } else if c == 3u8 { 11u8 } else { 9u8 }; // Green/Yellow/Red
+        let col: u8 = (fg << 4u8) | 1u8;
+        unsafe { asm!("di"); }
+        for r in 1u8..5u8 {
+            s2_write_cell_di(24u8 +% c, y +% r, pat, col);
+        }
+        unsafe { asm!("ei"); }
+    }
+}
+
+// Draw Pan indicator across 3 cells (col8 29..31 = 24px, pos 0..7)
+fn s2_draw_pan(y: u8, pan_u8: u8) {
+    let p: i8 = pan_u8 as i8;
+    let shifted: u8 = (p +% 64i8) as u8;
+    let mut pos: u8 = shifted >> 4u8;
+    if pos > 7u8 { pos = 7u8; }
+    // Map pos 0..7 into 3 cells (col8 29: 0..2, col8 30: 3..4, col8 31: 5..7)
+    for c in 0u8..3u8 {
+        let mut pat: u8 = 0x00u8;
+        if c == 0u8 && pos < 3u8 {
+            pat = if pos == 0u8 { 0xC0u8 } else if pos == 1u8 { 0x18u8 } else { 0x03u8 };
+        } else if c == 1u8 && pos >= 3u8 && pos <= 4u8 {
+            pat = if pos == 3u8 { 0x60u8 } else { 0x0Cu8 };
+        } else if c == 2u8 && pos >= 5u8 {
+            pat = if pos == 5u8 { 0xC0u8 } else if pos == 6u8 { 0x18u8 } else { 0x03u8 };
+        }
+        let col: u8 = if pat != 0u8 { 0x74u8 } else { 0x54u8 }; // Cyan dot on Dark Blue track
+        unsafe { asm!("di"); }
+        s2_write_cell_di(29u8 +% c, y +% 2u8, pat, col);
+        s2_write_cell_di(29u8 +% c, y +% 3u8, pat, col);
+        unsafe { asm!("ei"); }
+    }
+}
+
+fn s2_draw_static_chrome() {
+    // Header panel (y=0..19 Dark Blue bg=4, y=20 Light Blue border=5)
+    s2_fill_rect(0u8, 0u8, 32u8, 20u8, 0xF4u8, 0x00u8);
+    s2_fill_rect(0u8, 20u8, 32u8, 1u8, 0x51u8, 0xFFu8);
+
+    s2_draw_str(0u8, 1u8, b"TSC-16 SOUND", 0x74u8); // Cyan on Dark Blue
+    s2_draw_str(13u8, 1u8, b"LP:", 0xE4u8);
+    s2_draw_str(17u8, 1u8, b"BPM:", 0xE4u8);
+    s2_draw_str(22u8, 1u8, b"TM:", 0xE4u8);
+    s2_draw_str(28u8, 1u8, b"L:", 0xE4u8);
+
+    // Master VU labels & empty bars (y=15..18)
+    s2_draw_pair(0u8, 14u8, 76u8, 32u8, 0x74u8); // 'L '
+    s2_draw_pair(16u8, 14u8, 82u8, 32u8, 0x74u8); // 'R '
+    s2_draw_master_vu(1u8, 15u8, 0u8);
+    s2_draw_master_vu(17u8, 15u8, 0u8);
+
+    // Oscilloscope frame (col8 0..15, y=22..47, center line y=35)
+    s2_fill_rect(0u8, 22u8, 16u8, 1u8, 0x51u8, 0xFFu8);
+    s2_fill_rect(0u8, 47u8, 16u8, 1u8, 0x51u8, 0xFFu8);
+    s2_fill_rect(0u8, 35u8, 16u8, 1u8, 0x21u8, 0xFFu8); // Dark Green center line
+
+    // Right status & key guide panel (col8 17..31, y=22..47)
+    s2_fill_rect(17u8, 22u8, 15u8, 26u8, 0xF4u8, 0x00u8);
+    s2_fill_rect(17u8, 22u8, 15u8, 1u8, 0x54u8, 0xFFu8);
+    s2_fill_rect(17u8, 47u8, 15u8, 1u8, 0x54u8, 0xFFu8);
+    s2_draw_str(18u8, 24u8, b"ACT:00/16   REV:--- ", 0xF4u8);
+    s2_draw_str(18u8, 30u8, b"UP/DN:SONG  SPC:PLAY", 0xE4u8);
+    s2_draw_str(18u8, 36u8, b"P:PAUS F:FADE S:STOP", 0xE4u8);
+    s2_draw_str(18u8, 42u8, b"L:LOOP Q/W:REV T:DIR", 0xE4u8);
+
+    // 16-Voice table column header (y=49..55, Dark Blue bar)
+    s2_fill_rect(0u8, 49u8, 32u8, 7u8, 0xF4u8, 0x00u8);
+    s2_draw_pair(0u8, 50u8, 86u8, 32u8, 0xF4u8); // "V "
+    s2_draw_pair(1u8, 50u8, 67u8, 72u8, 0xF4u8); // "CH"
+    s2_draw_pair(2u8, 50u8, 80u8, 84u8, 0xF4u8); // "PT"
+    s2_draw_str(3u8, 50u8, b"NOT ", 0xF4u8);
+    // C0/C2/C4/C6/C8 markers aligned to col8 5..23 keyboard
+    s2_draw_pair(6u8, 50u8, 67u8, 48u8, 0x74u8);  // C0
+    s2_draw_pair(10u8, 50u8, 67u8, 50u8, 0x74u8); // C2
+    s2_draw_pair(13u8, 50u8, 67u8, 52u8, 0x74u8); // C4
+    s2_draw_pair(17u8, 50u8, 67u8, 54u8, 0x74u8); // C6
+    s2_draw_pair(20u8, 50u8, 67u8, 56u8, 0x74u8); // C8
+    s2_draw_str(24u8, 50u8, b"LEVEL     ", 0x34u8);
+    s2_draw_str(29u8, 50u8, b"PAN   ", 0xB4u8);
+
+    // 16 voice rows (y = 56 + v * 7 -> 56..167)
+    for v in 0u8..16u8 {
+        let y: u8 = 56u8 +% (v *% 7u8);
+        s2_draw_u8_2d(0u8, y, v, 0xE1u8);
+        s2_draw_pair(1u8, y, 45u8, 45u8, 0xE1u8);
+        s2_draw_pair(2u8, y, 48u8, 48u8, 0xE1u8);
+        s2_draw_str(3u8, y, b"--- ", 0xE1u8);
+        s2_draw_keybed_bg(y);
+        s2_draw_voice_meter(y, 0u8);
+        s2_draw_pan(y, 0u8);
+    }
+
+    // Playlist divider (y=169) & background (y=170..191)
+    s2_fill_rect(0u8, 169u8, 32u8, 1u8, 0x51u8, 0xFFu8);
+    s2_fill_rect(0u8, 170u8, 32u8, 22u8, 0xF1u8, 0x00u8);
+}
+
+fn s2_draw_song_header() {
+    s2_fill_rect(0u8, 8u8, 32u8, 6u8, 0xF4u8, 0x00u8);
+    if PLAYING_IDX < SONG_COUNT {
+        s2_draw_u8_2d(0u8, 8u8, PLAYING_IDX +% 1u8, 0x74u8);
+        s2_draw_pair(1u8, 8u8, 58u8, 32u8, 0xE4u8); // ": "
+        s2_draw_dir_str(2u8, 8u8, PLAYING_IDX, 16u8, 32u8, 0xB4u8); // Yellow title
+        s2_draw_dir_str(23u8, 8u8, PLAYING_IDX, 48u8, 16u8, 0x74u8); // Cyan composer
+    } else {
+        s2_draw_str(0u8, 8u8, b"NO SONG LOADED - PRESS SPACE", 0xE4u8);
+    }
+}
+
+fn s2_draw_playlist() {
+    let mut start: u8 = 0u8;
+    if SONG_COUNT > 3u8 && CUR_SEL >= 1u8 {
+        start = CUR_SEL -% 1u8;
+        if start +% 3u8 > SONG_COUNT {
+            start = SONG_COUNT -% 3u8;
+        }
+    }
+    for r in 0u8..3u8 {
+        let y: u8 = 171u8 +% (r *% 7u8);
+        let idx: u8 = start +% r;
+        if idx < SONG_COUNT {
+            let bg: u8 = if idx == CUR_SEL { 4u8 } else { 1u8 };
+            let fg: u8 = if idx == CUR_SEL { 15u8 } else { 14u8 };
+            s2_fill_rect(0u8, y, 32u8, 7u8, (fg << 4u8) | bg, 0x00u8);
+            let mark: u8 = if idx == PLAYING_IDX { 62u8 } else { 32u8 }; // '>'
+            s2_draw_pair(0u8, y, mark, 32u8, (3u8 << 4u8) | bg);
+            s2_draw_u8_2d(1u8, y, idx +% 1u8, (7u8 << 4u8) | bg);
+            s2_draw_pair(2u8, y, 46u8, 32u8, (14u8 << 4u8) | bg); // ". "
+            s2_draw_dir_str(3u8, y, idx, 16u8, 32u8, (fg << 4u8) | bg);
+            s2_draw_dir_str(23u8, y, idx, 48u8, 16u8, (7u8 << 4u8) | bg);
+        } else {
+            s2_fill_rect(0u8, y, 32u8, 7u8, 0xF1u8, 0x00u8);
+        }
+    }
+}
+
+fn s2_update_scope() {
+    // Rising zero-crossing trigger in samples 0..16
+    let mut trig: u8 = 0u8;
+    for i in 1u8..16u8 {
+        let a: i8 = TSC_SND[0x0C0u16 +% ((i -% 1u8) as u16)] as i8;
+        let b: i8 = TSC_SND[0x0C0u16 +% (i as u16)] as i8;
+        if a <= 0i8 && b > 0i8 { trig = i; break; }
+    }
+    // 16 cells x 4 points/cell = 64 points across col8 0..15, y = 23..46 (center 35)
+    for cx in 0u8..16u8 {
+        let base: u8 = cx << 2u8;
+        // Erase old 4 points in this cell & draw new 4 points
+        unsafe { asm!("di"); }
+        for k in 0u8..4u8 {
+            let p: u8 = base +% k;
+            let idx: u8 = if (trig +% p) < 64u8 { trig +% p } else { 63u8 };
+            let s: i8 = TSC_SND[0x0C0u16 +% (idx as u16)] as i8;
+            let dy: i8 = s >> 3i8;
+            let mut ny: i16 = 35i16 -% (dy as i16);
+            if ny < 23i16 { ny = 23i16; }
+            if ny > 46i16 { ny = 46i16; }
+            let new_y: u8 = ny as u8;
+            let old_y: u8 = S2_SCOPE_Y[p];
+            if old_y != new_y {
+                if old_y >= 23u8 && old_y <= 46u8 {
+                    let bg_pat: u8 = if old_y == 35u8 { 0xFFu8 } else { 0x00u8 };
+                    let bg_col: u8 = if old_y == 35u8 { 0x21u8 } else { 0x71u8 };
+                    s2_write_cell_di(cx, old_y, bg_pat, bg_col);
+                }
+                S2_SCOPE_Y[p] = new_y;
+            }
+        }
+        // Plot all 4 points in cell `cx` (combine points sharing the same scanline)
+        for k in 0u8..4u8 {
+            let yk: u8 = S2_SCOPE_Y[base +% k];
+            let mut mask: u8 = 0u8;
+            for j in 0u8..4u8 {
+                if S2_SCOPE_Y[base +% j] == yk {
+                    mask = mask | (0xC0u8 >> (j << 1u8));
+                }
+            }
+            s2_write_cell_di(cx, yk, mask, 0x71u8); // Cyan on Black
+        }
+        unsafe { asm!("ei"); }
+    }
+}
+
+fn s2_update_header_telem() {
+    let ml: u8 = level_to_segs(TSC_SND[0x004u16]);
+    let mr: u8 = level_to_segs(TSC_SND[0x005u16]);
+    if ml != PREV_VU_L {
+        s2_draw_master_vu(1u8, 15u8, ml);
+        PREV_VU_L = ml;
+    }
+    if mr != PREV_VU_R {
+        s2_draw_master_vu(17u8, 15u8, mr);
+        PREV_VU_R = mr;
+    }
+
+    let amask: u16 = (TSC_SND[0x002u16] as u16) | ((TSC_SND[0x003u16] as u16) << 8u16);
+    let mut act_cnt: u8 = 0u8;
+    let mut m: u16 = amask;
+    for _b in 0u8..16u8 {
+        if (m & 1u16) != 0u16 { act_cnt = act_cnt +% 1u8; }
+        m = m >> 1u16;
+    }
+    if act_cnt != PREV_ACT_CNT {
+        s2_draw_u8_2d(20u8, 24u8, act_cnt, 0x74u8);
+        PREV_ACT_CNT = act_cnt;
+    }
+    if REV_LEVEL != PREV_REV_DISP {
+        s2_draw_u16_3d_trail(26u8, 24u8, REV_LEVEL as u16, 32u8, 0xD4u8);
+        PREV_REV_DISP = REV_LEVEL;
+    }
+    if LOOP_ENABLED != PREV_LP_DISP {
+        if LOOP_ENABLED != 0u8 {
+            s2_draw_pair(15u8, 1u8, 79u8, 78u8, 0x34u8); // "ON"
+        } else {
+            s2_draw_pair(15u8, 1u8, 79u8, 70u8, 0xE4u8); // "OF"
+        }
+        PREV_LP_DISP = LOOP_ENABLED;
+    }
+
+    let seq_type: u8 = TSC_SND[0x060u16];
+    let seq_state: u8 = TSC_SND[0x061u16];
+    if seq_type != PREV_SEQ_TYPE {
+        if seq_type == 1u8 {
+            s2_draw_str(7u8, 1u8, b"[SMF] ", 0x34u8);
+        } else {
+            s2_draw_str(7u8, 1u8, b"[DIR] ", 0xB4u8);
+        }
+        PREV_SEQ_TYPE = seq_type;
+    }
+    if seq_state != PREV_SEQ_STATE {
+        if seq_state == 1u8 {
+            s2_draw_str(10u8, 1u8, b"PLAY", 0x34u8);
+        } else if seq_state == 2u8 {
+            s2_draw_str(10u8, 1u8, b"FADE", 0xB4u8);
+        } else if seq_state == 3u8 {
+            s2_draw_str(10u8, 1u8, b"PAUS", 0xF4u8);
+        } else {
+            s2_draw_str(10u8, 1u8, b"STOP", 0x94u8);
+        }
+        PREV_SEQ_STATE = seq_state;
+    }
+
+    if seq_type == 0u8 {
+        if PREV_BPM != 0xFFFEu16 {
+            s2_draw_str(19u8, 1u8, b"--- ", 0xE4u8);
+            PREV_BPM = 0xFFFEu16;
+        }
+        if PREV_SEC != 0xFFFEu16 {
+            s2_draw_str(24u8, 1u8, b"--:-- ", 0xE4u8);
+            PREV_SEC = 0xFFFEu16;
+        }
+        if PREV_LOOP_CNT != 0xFEu8 {
+            s2_draw_pair(29u8, 1u8, 45u8, 45u8, 0xE4u8);
+            PREV_LOOP_CNT = 0xFEu8;
+        }
+    } else {
+        let bpm: u16 = (TSC_SND[0x062u16] as u16) | ((TSC_SND[0x063u16] as u16) << 8u16);
+        if bpm != PREV_BPM {
+            s2_draw_u16_3d_trail(19u8, 1u8, bpm, 32u8, 0xB4u8);
+            PREV_BPM = bpm;
+        }
+        let cs_lo: u16 = (TSC_SND[0x065u16] as u16) | ((TSC_SND[0x066u16] as u16) << 8u16);
+        let cs_hi: u8 = TSC_SND[0x067u16];
+        let sec: u16 = ((cs_hi as u16) *% 655u16) +% (cs_lo / 100u16);
+        if sec != PREV_SEC {
+            let mut rem: u16 = sec;
+            let mut mins: u8 = 0u8;
+            while rem >= 60u16 && mins < 99u8 { rem = rem -% 60u16; mins = mins +% 1u8; }
+            let mut mt: u8 = 0u8;
+            let mut mv: u8 = mins;
+            while mv >= 10u8 { mv = mv -% 10u8; mt = mt +% 1u8; }
+            let mut st: u8 = 0u8;
+            let mut sv: u8 = rem as u8;
+            while sv >= 10u8 { sv = sv -% 10u8; st = st +% 1u8; }
+            s2_draw_pair(24u8, 1u8, 48u8 +% mt, 48u8 +% mv, 0xF4u8);
+            s2_draw_pair(25u8, 1u8, 58u8, 48u8 +% st, 0xF4u8);
+            s2_draw_pair(26u8, 1u8, 48u8 +% sv, 32u8, 0xF4u8);
+            PREV_SEC = sec;
+        }
+        let lcnt: u8 = TSC_SND[0x064u16];
+        if lcnt != PREV_LOOP_CNT {
+            s2_draw_u8_2d(29u8, 1u8, lcnt, 0xD4u8);
+            PREV_LOOP_CNT = lcnt;
+        }
+    }
+}
+
+fn s2_update_voices() {
+    let seq_type: u8 = TSC_SND[0x060u16];
+    for v in 0u8..16u8 {
+        let y: u8 = 56u8 +% (v *% 7u8);
+        let vm: u8 = TSC_SND[0x080u16 +% (v as u16)];
+        let act: u8 = if (vm & 0x80u8) != 0u8 { 1u8 } else { 0u8 };
+        let lvl: u8 = vm & 0x7Fu8;
+        let trig: u8 = TSC_SND[0x090u16 +% (v as u16)];
+        let vbase: u8 = v << 4u8;
+        let patch: u8 = TSC_VOICE[vbase +% 1u8];
+        let note: u8 = TSC_VOICE[vbase +% 3u8];
+        let pan: u8 = TSC_VOICE[vbase +% 5u8];
+        let link: u8 = TSC_VOICE[vbase +% 12u8] & 1u8;
+
+        let mut flash: u8 = PREV_V_FLASH[v];
+        if trig != PREV_V_TRIG[v] {
+            PREV_V_TRIG[v] = trig;
+            flash = 3u8;
+        } else if flash > 0u8 {
+            flash = flash -% 1u8;
+        }
+        if flash != PREV_V_FLASH[v] || act != PREV_V_ACT[v] {
+            let vcol: u8 = if flash > 0u8 { 0xF1u8 } else if act != 0u8 { 0x71u8 } else { 0xE1u8 };
+            s2_draw_u8_2d(0u8, y, v, vcol);
+            PREV_V_FLASH[v] = flash;
+        }
+
+        let ch_raw: u8 = if seq_type != 0u8 { TSC_SND[0x070u16 +% (v as u16)] } else { 0u8 };
+        if ch_raw != PREV_V_CH[v] {
+            if (ch_raw & 0x80u8) != 0u8 {
+                s2_draw_u8_2d(1u8, y, (ch_raw & 0x0Fu8) +% 1u8, 0x71u8);
+            } else {
+                s2_draw_pair(1u8, y, 45u8, 45u8, 0xE1u8);
+            }
+            PREV_V_CH[v] = ch_raw;
+        }
+
+        if patch != PREV_V_PATCH[v] || link != PREV_V_LINK[v] || act != PREV_V_ACT[v] {
+            let pcol: u8 = if link != 0u8 { 0xD1u8 } else if act != 0u8 { 0xE1u8 } else { 0x51u8 };
+            s2_draw_u8_2d(2u8, y, patch, pcol);
+            PREV_V_PATCH[v] = patch;
+            PREV_V_LINK[v] = link;
+        }
+
+        let disp_note: u8 = if act != 0u8 { note } else { 255u8 };
+        if disp_note != PREV_V_NOTE[v] {
+            let old_n: u8 = PREV_V_NOTE[v];
+            if old_n != 255u8 {
+                s2_draw_keybed_dot(y, old_n, false);
+            }
+            if disp_note != 255u8 {
+                let mut rem: u8 = disp_note;
+                let mut oct: u8 = 0u8;
+                while rem >= 12u8 { rem = rem -% 12u8; oct = oct +% 1u8; }
+                let oct_ch: u8 = if oct == 0u8 { 45u8 } else { 47u8 +% oct };
+                s2_draw_pair(3u8, y, NOTE_CH0[rem], NOTE_CH1[rem], 0xB1u8);
+                s2_draw_pair(4u8, y, oct_ch, 32u8, 0xB1u8);
+                s2_draw_keybed_dot(y, disp_note, true);
+            } else {
+                s2_draw_str(3u8, y, b"--- ", 0xE1u8);
+            }
+            PREV_V_NOTE[v] = disp_note;
+        }
+
+        let segs: u8 = level_to_segs10(lvl);
+        if segs != PREV_V_METER[v] {
+            s2_draw_voice_meter(y, segs);
+            PREV_V_METER[v] = segs;
+        }
+
+        if pan != PREV_V_PAN[v] {
+            s2_draw_pan(y, pan);
+            PREV_V_PAN[v] = pan;
+        }
+
+        PREV_V_ACT[v] = act;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // V9938 Low-Level Screen 5 Primitives
@@ -321,8 +960,13 @@ fn load_and_play_song(idx: u8) {
     TSC_SND[0x030u16] = 1u8;
 
     PLAYING_IDX = idx;
-    draw_song_header();
-    draw_playlist();
+    if IS_MSX1 != 0u8 {
+        s2_draw_song_header();
+        s2_draw_playlist();
+    } else {
+        draw_song_header();
+        draw_playlist();
+    }
 }
 
 // Trigger a direct-register 3-voice chord (proves synth telemetry works with SEQ_TYPE==0!)
@@ -354,26 +998,26 @@ fn toggle_direct_test_chord() {
 
         // Clear any prior FM links before keying on C4, E4, G4 on voices 0, 1, 2
         for i in 0u8..3u8 {
-            let vb: u16 = 0x100u16 +% ((i as u16) << 4u16);
-            TSC_SND[vb +% 12u16] = 0u8;
+            let vb: u8 = i << 4u8;
+            TSC_VOICE[vb +% 12u8] = 0u8;
         }
         // Key on in reverse order (2, 1, 0) so unlinking old FM pairs never cuts a newly triggered voice
         for k in 0u8..3u8 {
             let i: u8 = 2u8 -% k;
-            let vb: u16 = 0x100u16 +% ((i as u16) << 4u16);
-            TSC_SND[vb +% 1u16] = 60u8;
-            TSC_SND[vb +% 2u16] = 0u8;
-            TSC_SND[vb +% 3u16] = TEST_NOTES[i];
-            TSC_SND[vb +% 4u16] = 112u8;
-            TSC_SND[vb +% 5u16] = TEST_PANS[i];
-            TSC_SND[vb +% 7u16] = 48u8;
-            TSC_SND[vb] = 0x80u8;
+            let vb: u8 = i << 4u8;
+            TSC_VOICE[vb +% 1u8] = 60u8;
+            TSC_VOICE[vb +% 2u8] = 0u8;
+            TSC_VOICE[vb +% 3u8] = TEST_NOTES[i];
+            TSC_VOICE[vb +% 4u8] = 112u8;
+            TSC_VOICE[vb +% 5u8] = TEST_PANS[i];
+            TSC_VOICE[vb +% 7u8] = 48u8;
+            TSC_VOICE[vb] = 0x80u8;
         }
         DIR_TEST_ACTIVE = 1u8;
     } else {
         for i in 0u8..3u8 {
-            let vb: u16 = 0x100u16 +% ((i as u16) << 4u16);
-            TSC_SND[vb] = 0u8;
+            let vb: u8 = i << 4u8;
+            TSC_VOICE[vb] = 0u8;
         }
         DIR_TEST_ACTIVE = 0u8;
     }
@@ -802,11 +1446,11 @@ fn update_voices() {
         let act: u8 = if (vm & 0x80u8) != 0u8 { 1u8 } else { 0u8 };
         let lvl: u8 = vm & 0x7Fu8;
         let trig: u8 = TSC_SND[0x090u16 +% (v as u16)];
-        let vbase: u16 = 0x100u16 +% ((v as u16) << 4u16);
-        let patch: u8 = TSC_SND[vbase +% 1u16];
-        let note: u8 = TSC_SND[vbase +% 3u16];
-        let pan: u8 = TSC_SND[vbase +% 5u16];
-        let link: u8 = TSC_SND[vbase +% 12u16] & 1u8;
+        let vbase: u8 = v << 4u8;
+        let patch: u8 = TSC_VOICE[vbase +% 1u8];
+        let note: u8 = TSC_VOICE[vbase +% 3u8];
+        let pan: u8 = TSC_VOICE[vbase +% 5u8];
+        let link: u8 = TSC_VOICE[vbase +% 12u8] & 1u8;
 
         // Voice trigger flash (detects <16ms hits via wrapping VOICE_TRIG_SEQ)
         let mut flash: u8 = PREV_V_FLASH[v];
@@ -896,12 +1540,12 @@ fn handle_input() {
     // UP / DOWN: navigate playlist
     if (r8 & 0x20u8) != 0u8 && SONG_COUNT > 0u8 {
         if CUR_SEL == 0u8 { CUR_SEL = SONG_COUNT -% 1u8; } else { CUR_SEL = CUR_SEL -% 1u8; }
-        draw_playlist();
+        if IS_MSX1 != 0u8 { s2_draw_playlist(); } else { draw_playlist(); }
     }
     if (r8 & 0x40u8) != 0u8 && SONG_COUNT > 0u8 {
         CUR_SEL = CUR_SEL +% 1u8;
         if CUR_SEL >= SONG_COUNT { CUR_SEL = 0u8; }
-        draw_playlist();
+        if IS_MSX1 != 0u8 { s2_draw_playlist(); } else { draw_playlist(); }
     }
     // SPACE or ENTER: load & play selected song
     if ((r8 & 0x01u8) != 0u8 || (r7 & 0x80u8) != 0u8) && SONG_COUNT > 0u8 {
@@ -947,7 +1591,12 @@ fn handle_input() {
 // Entry Point
 // ---------------------------------------------------------------------------
 pub fn main() {
-    init_screen5();
+    IS_MSX1 = if MSXVER == 0u8 { 1u8 } else { 0u8 };
+    if IS_MSX1 != 0u8 {
+        init_screen2();
+    } else {
+        init_screen5();
+    }
     tsc_unlock();
 
     // Parse Song Directory header ("TSCD" @ $47F0)
@@ -958,11 +1607,27 @@ pub fn main() {
         SONG_COUNT = 0u8;
     }
 
-    // Explicitly initialize zero-BSS state (MSX2 DRAM powers up as 0xFF)
+    // Explicitly initialize zero-BSS state (MSX DRAM powers up as 0xFF)
     CUR_SEL = 0u8;
+    PLAYING_IDX = 255u8;
+    LOOP_ENABLED = 1u8;
+    REV_LEVEL = 32u8;
     DIR_TEST_ACTIVE = 0u8;
+    PREV_VU_L = 255u8;
+    PREV_VU_R = 255u8;
+    PREV_SEQ_TYPE = 255u8;
+    PREV_SEQ_STATE = 255u8;
+    PREV_BPM = 0xFFFFu16;
+    PREV_SEC = 0xFFFFu16;
+    PREV_LOOP_CNT = 255u8;
+    PREV_ACT_CNT = 255u8;
+    PREV_REV_DISP = 255u8;
+    PREV_LP_DISP = 255u8;
     for i in 0u8..9u8 { PREV_KEY_ROW[i] = 0u8; }
-    for i in 0u8..64u8 { PREV_SCOPE_Y[i] = 43u8; }
+    for i in 0u8..64u8 {
+        PREV_SCOPE_Y[i] = 43u8;
+        S2_SCOPE_Y[i] = 35u8;
+    }
     for v in 0u8..16u8 {
         PREV_V_METER[v] = 255u8;
         PREV_V_NOTE[v] = 255u8;
@@ -975,13 +1640,14 @@ pub fn main() {
         PREV_V_ACT[v] = 255u8;
     }
 
-    draw_static_chrome();
-    draw_song_header();
-    draw_playlist();
-
-    // Auto-start Song 0 on boot so music & visualizer come alive immediately!
-    if SONG_COUNT > 0u8 {
-        load_and_play_song(0u8);
+    if IS_MSX1 != 0u8 {
+        s2_draw_static_chrome();
+        s2_draw_song_header();
+        s2_draw_playlist();
+    } else {
+        draw_static_chrome();
+        draw_song_header();
+        draw_playlist();
     }
 
     // 60 Hz main loop synchronized to MSX BIOS JIFFY
@@ -992,8 +1658,14 @@ pub fn main() {
         }
         last_jiffy = JIFFY;
         handle_input();
-        update_header_telem();
-        update_voices();
-        update_scope();
+        if IS_MSX1 != 0u8 {
+            s2_update_header_telem();
+            s2_update_voices();
+            s2_update_scope();
+        } else {
+            update_header_telem();
+            update_voices();
+            update_scope();
+        }
     }
 }

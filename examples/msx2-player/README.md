@@ -1,6 +1,11 @@
-# TSC-16 MSX2 Music Player & Monitor
+# TSC-16 MSX1 / MSX2 Music Player & Monitor
 
-An MSX2 (SCREEN 5, 256×212, 16-color non-interlace) music player and real-time telemetry monitor for the RP2350B TSC-16 cartridge, written in pure Aun (`target msx2 : z80`).
+An MSX1 / MSX2 music player and real-time telemetry monitor for the RP2350B TSC-16 cartridge, written in pure Aun (`target msx2 : z80`). At startup it checks BIOS `MSXVER` (`$002D`) and automatically selects:
+
+- **MSX1 (`MSXVER == 0`)**: TMS9918A **SCREEN 2** (256×192, 16 KiB VRAM) with TMS9918A VRAM write timing waits, 4×6 bitmap font, 64-pt oscilloscope, full 128-note keyboard, 10-seg voice meters, pan indicators, and a 3-row scrolling playlist.
+- **MSX2+ (`MSXVER >= 1`)**: V9938 **SCREEN 5** (256×212, 16-color non-interlace) with a 4-row scrolling playlist.
+
+The player boots idle (`[DIR] STOP`) so live USB-MIDI playback can be monitored immediately without SMF interference; press `SPACE` or `ENTER` to load and play the selected Flash track.
 
 - Player source: `main.aun`
 - Flash ROM packer: `pack_flash.py`
@@ -54,7 +59,7 @@ python3 examples/msx2-player/pack_flash.py \
 
 | Key | Action |
 | --- | --- |
-| `UP` / `DOWN` | Move playlist cursor (4-row scrolling window, up to 32 songs) |
+| `UP` / `DOWN` | Move playlist cursor (3-row MSX1 / 4-row MSX2 scrolling window, up to 32 songs) |
 | `SPACE` / `ENTER` | Bulk-load selected bank from Flash (`XFER target=4`) and start playback |
 | `P` | Pause / Resume (`SEQ_CTRL`) |
 | `F` | Fade out |
