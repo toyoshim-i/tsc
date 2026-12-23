@@ -307,6 +307,18 @@ pub fn apply_bank() {
         release(c as u8);
         IS_MOD[c] = false;
         PROGRAM[c] = 0u8;
+        VOL[c] = 127u8;
+        EXPR[c] = 127u8;
+        PAN[c] = 0u8;
+        CUT[c] = 0u8;
+        MOD[c] = 0u8;
+        RATE[c] = 0u8;
+        SEND[c] = 127u8;
+        RPN_MSB[c] = 127u8;
+        RPN_LSB[c] = 127u8;
+        SEMIS[c] = 2u8;
+        CENTS[c] = 0u8;
+        WHEEL[c] = 0i32;
         total = total +% (HEADER[16u32 +% c] as u32);
     }
     if total > 0u32 && total <= 16u32 {
