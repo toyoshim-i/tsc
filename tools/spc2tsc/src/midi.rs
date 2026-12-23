@@ -866,7 +866,216 @@ fn trace_to_smf(
         }
     }
 
-    (encode_smf(title, &voice_tracks, smf_format), initial_prog, total_notes)
+    let loop_points = detect_loop_ticks(&voice_tracks);
+    if let Some((loop_a, loop_b)) = loop_points {
+        prepare_tracks_for_loop(&mut voice_tracks, loop_a, loop_b);
+        let a_sec = loop_a as f64 / TICKS_PER_SEC;
+        let b_sec = loop_b as f64 / TICKS_PER_SEC;
+        println!("    Loop markers: A={a_sec:.2}s -> B={b_sec:.2}s (period {:.2}s)", b_sec - a_sec);
+    }
+
+    (
+        encode_smf(title, &voice_tracks, smf_format, loop_points),
+        initial_prog,
+        total_notes,
+    )
+}
+
+/// Detect exact musical loop points `(loop_a_tick, loop_b_tick)` from the deterministic
+/// SPC700 `NoteOn` stream so emitted SMFs carry Falcom-style `"A"` / `"B"` loop markers.
+fn detect_loop_ticks(voice_tracks: &[Vec<(u64, MidiMsg)>; 8]) -> Option<(u64, u64)> {
+    #[derive(Clone, Copy)]
+    struct NoteHit {
+        tick: u64,
+        ch: u8,
+        prog: u8,
+        note: u8,
+    }
+
+    let mut hits: Vec<NoteHit> = Vec::new();
+    for (v, trk) in voice_tracks.iter().enumerate() {
+        let mut prog = 0u8;
+        for &(tick, msg) in trk {
+            match msg {
+                MidiMsg::ProgramChange(_, p) => prog = p,
+                MidiMsg::NoteOn(_, n, vel) if vel > 0 => {
+                    hits.push(NoteHit {
+                        tick,
+                        ch: v as u8,
+                        prog,
+                        note: n,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    hits.sort_by_key(|h| (h.tick, h.ch, h.note));
+    if hits.len() < 32 {
+        return None;
+    }
+
+    const MIN_LOOP_TICKS: u64 = 7_680; // >= 8.0 s at 960 ticks/s (avoids short 2-bar riffs)
+    const MIN_MATCH_EVENTS: usize = 24;
+    const TICK_TOL: u64 = 4;
+
+    let mut by_key: HashMap<(u8, u8, u8), Vec<usize>> = HashMap::new();
+    for (idx, h) in hits.iter().enumerate() {
+        by_key.entry((h.ch, h.prog, h.note)).or_default().push(idx);
+    }
+
+    let mut best: Option<(usize, u64, u64)> = None; // (match_len, a_tick, b_tick)
+    for (i, hi) in hits.iter().enumerate() {
+        if i + MIN_MATCH_EVENTS >= hits.len() {
+            break;
+        }
+        // Only need to test earliest matches; once we have a strong full-song match starting earlier, stop.
+        if let Some((best_len, best_a, _)) = best {
+            if best_len >= 64 && hi.tick > best_a + 1920 {
+                break;
+            }
+        }
+        let Some(cands) = by_key.get(&(hi.ch, hi.prog, hi.note)) else {
+            continue;
+        };
+        for &j in cands {
+            if j <= i {
+                continue;
+            }
+            let period = hits[j].tick.saturating_sub(hi.tick);
+            if period < MIN_LOOP_TICKS {
+                continue;
+            }
+            if j + MIN_MATCH_EVENTS > hits.len() {
+                break;
+            }
+            // Count consecutive matching NoteOn events with matching relative tick offsets.
+            let max_k = (hits.len() - j).min(j - i).min(128);
+            let mut matched = 0usize;
+            for k in 0..max_k {
+                let a = hits[i + k];
+                let b = hits[j + k];
+                if a.ch != b.ch || a.prog != b.prog || a.note != b.note {
+                    break;
+                }
+                let dt_a = a.tick.saturating_sub(hi.tick);
+                let dt_b = b.tick.saturating_sub(hits[j].tick);
+                if dt_a.abs_diff(dt_b) > TICK_TOL {
+                    break;
+                }
+                matched += 1;
+            }
+            if matched >= MIN_MATCH_EVENTS {
+                let better = match best {
+                    None => true,
+                    Some((blen, ba, bp)) => {
+                        matched > blen + 8
+                            || (matched + 8 >= blen && (hi.tick < ba || (hi.tick == ba && period > bp)))
+                    }
+                };
+                if better {
+                    best = Some((matched, hi.tick, hits[j].tick));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, a, b)| (a, b))
+}
+
+fn prepare_tracks_for_loop(
+    voice_tracks: &mut [Vec<(u64, MidiMsg)>; 8],
+    loop_a: u64,
+    loop_b: u64,
+) {
+    #[derive(Clone, Copy)]
+    struct ChSnap {
+        prog: u8,
+        pan: u8,
+        expr: u8,
+        send: u8,
+        pb: u16,
+        active: Option<u8>,
+    }
+    impl Default for ChSnap {
+        fn default() -> Self {
+            Self {
+                prog: 0,
+                pan: 64,
+                expr: 127,
+                send: 96,
+                pb: 8192,
+                active: None,
+            }
+        }
+    }
+    let apply = |st: &mut ChSnap, msg: MidiMsg| match msg {
+        MidiMsg::ProgramChange(_, p) => st.prog = p,
+        MidiMsg::ControlChange(_, 10, v) => st.pan = v,
+        MidiMsg::ControlChange(_, 11, v) => st.expr = v,
+        MidiMsg::ControlChange(_, 91, v) => st.send = v,
+        MidiMsg::PitchBend(_, v) => st.pb = v,
+        MidiMsg::NoteOn(_, n, vel) if vel > 0 => st.active = Some(n),
+        MidiMsg::NoteOff(_, n, _) | MidiMsg::NoteOn(_, n, 0) => {
+            if st.active == Some(n) {
+                st.active = None;
+            }
+        }
+        _ => {}
+    };
+
+    for (v, trk) in voice_tracks.iter_mut().enumerate() {
+        let ch = v as u8;
+        let mut st_a = ChSnap::default();
+        let mut st_b = ChSnap::default();
+        let mut kept: Vec<(u64, MidiMsg)> = Vec::with_capacity(trk.len() + 8);
+        for &(tick, msg) in trk.iter() {
+            if tick >= loop_b {
+                break;
+            }
+            if tick < loop_a {
+                apply(&mut st_a, msg);
+            }
+            apply(&mut st_b, msg);
+            kept.push((tick, msg));
+        }
+
+        // Only release a note held at B if the same note is NOT already sustaining across A;
+        // otherwise let sustaining chords/pads carry seamlessly across the B->A loop boundary!
+        if let Some(nb) = st_b.active {
+            if st_a.active != Some(nb) {
+                kept.push((loop_b, MidiMsg::NoteOff(ch, nb, 0)));
+            }
+        }
+
+        // Restore any channel controller/program state that drifted between A and B so the
+        // looped pass matches the original pass without triggering spurious ProgramChange releases.
+        let mut restore: Vec<(u64, MidiMsg)> = Vec::new();
+        if st_b.prog != st_a.prog && st_a.active.is_none() {
+            restore.push((loop_a, MidiMsg::ProgramChange(ch, st_a.prog)));
+        }
+        if st_b.pan != st_a.pan {
+            restore.push((loop_a, MidiMsg::ControlChange(ch, 10, st_a.pan)));
+        }
+        if st_b.expr != st_a.expr {
+            restore.push((loop_a, MidiMsg::ControlChange(ch, 11, st_a.expr)));
+        }
+        if st_b.send != st_a.send {
+            restore.push((loop_a, MidiMsg::ControlChange(ch, 91, st_a.send)));
+        }
+        if st_b.pb != st_a.pb {
+            restore.push((loop_a, MidiMsg::PitchBend(ch, st_a.pb)));
+        }
+        if !restore.is_empty() {
+            let insert_pos = kept
+                .iter()
+                .position(|&(t, _)| t >= loop_a)
+                .unwrap_or(kept.len());
+            kept.splice(insert_pos..insert_pos, restore);
+        }
+
+        *trk = kept;
+    }
 }
 
 fn cycle_to_tick(cycle: u64) -> u64 {
@@ -973,7 +1182,12 @@ fn push_midi_msg(body: &mut Vec<u8>, msg: MidiMsg) {
     }
 }
 
-fn encode_smf(title: &str, voice_tracks: &[Vec<(u64, MidiMsg)>; 8], smf_format: u8) -> Vec<u8> {
+fn encode_smf(
+    title: &str,
+    voice_tracks: &[Vec<(u64, MidiMsg)>; 8],
+    smf_format: u8,
+    loop_points: Option<(u64, u64)>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     let format: u16 = if smf_format == 1 { 1 } else { 0 };
     let ntrks: u16 = if format == 0 { 1 } else { 1 + 8 };
@@ -1007,20 +1221,34 @@ fn encode_smf(title: &str, voice_tracks: &[Vec<(u64, MidiMsg)>; 8], smf_format: 
         let mut body = Vec::new();
         push_header_meta(&mut body);
 
-        let mut merged: Vec<(u64, usize, usize, MidiMsg)> = Vec::new();
+        enum TrackItem {
+            Midi(MidiMsg),
+            Marker(u8),
+        }
+        let mut merged: Vec<(u64, usize, usize, TrackItem)> = Vec::new();
         for (v, events) in voice_tracks.iter().enumerate() {
             for (seq, &(tick, msg)) in events.iter().enumerate() {
-                merged.push((tick, v, seq, msg));
+                merged.push((tick, v + 1, seq, TrackItem::Midi(msg)));
             }
         }
-        merged.sort_by_key(|&(tick, v, seq, _)| (tick, v, seq));
+        if let Some((loop_a, loop_b)) = loop_points {
+            // Place "A" before notes at loop_a (or after tick-0 setup if loop_a == 0),
+            // and "B" after any NoteOff at loop_b.
+            let a_prio = if loop_a == 0 { 9 } else { 0 };
+            merged.push((loop_a, a_prio, 0, TrackItem::Marker(b'A')));
+            merged.push((loop_b, 10, usize::MAX, TrackItem::Marker(b'B')));
+        }
+        merged.sort_by_key(|&(tick, prio, seq, _)| (tick, prio, seq));
 
         let mut prev_tick = 0u64;
-        for (tick, _, _, msg) in merged {
+        for (tick, _, _, item) in merged {
             let delta = tick.saturating_sub(prev_tick) as u32;
             prev_tick = tick.max(prev_tick);
             write_vlq(&mut body, delta);
-            push_midi_msg(&mut body, msg);
+            match item {
+                TrackItem::Midi(msg) => push_midi_msg(&mut body, msg),
+                TrackItem::Marker(m) => body.extend_from_slice(&[0xFF, 0x06, 0x01, m]),
+            }
         }
         write_vlq(&mut body, 0);
         body.extend_from_slice(&[0xFF, 0x2F, 0x00]);
@@ -1028,9 +1256,17 @@ fn encode_smf(title: &str, voice_tracks: &[Vec<(u64, MidiMsg)>; 8], smf_format: 
         return out;
     }
 
-    // Track 0: Title + Tempo (120 BPM).
+    // Track 0: Title + Tempo (120 BPM) + optional Falcom A/B loop markers.
     let mut meta = Vec::new();
     push_header_meta(&mut meta);
+    let mut meta_tick = 0u64;
+    if let Some((loop_a, loop_b)) = loop_points {
+        write_vlq(&mut meta, loop_a.saturating_sub(meta_tick) as u32);
+        meta.extend_from_slice(&[0xFF, 0x06, 0x01, b'A']);
+        meta_tick = loop_a;
+        write_vlq(&mut meta, loop_b.saturating_sub(meta_tick) as u32);
+        meta.extend_from_slice(&[0xFF, 0x06, 0x01, b'B']);
+    }
     write_vlq(&mut meta, 0);
     meta.extend_from_slice(&[0xFF, 0x2F, 0x00]);
     out.extend_from_slice(&wrap_track(&meta));
