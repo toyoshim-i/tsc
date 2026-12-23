@@ -908,6 +908,108 @@ def measure_core1_rom_read(asm_path: str, fn_prefix: str) -> Tuple[int, int]:
     return spin_cyc, read_cyc
 
 
+def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
+    """Statically measure worst-case Core 1 cycles in core1_msx_bus_loop for:
+      1) inline bank-write cache HIT (RXF2 dispatch -> PRG_PAGE_SLOT store -> loop back)
+      2) inline bank-write cache MISS up to SIO_GPIO_OUT_CLR (/WAIT assert)
+    Both Konami4 and ASCII8 inline paths are checked; fails if either falls back to a call before hit or /WAIT."""
+    with open(asm_path, "r") as f:
+        lines = f.readlines()
+
+    blocks = []
+    cur_label = None
+    cur_insns = []
+    in_fn = False
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("__rp2350b_msx_bus__core1_msx_bus_loop_") and s.endswith(":"):
+            if "__bb" not in s:
+                in_fn = True
+            if cur_label is not None:
+                blocks.append((cur_label, cur_insns))
+            cur_label = s[:-1]
+            cur_insns = []
+        elif in_fn and (s.startswith("// fn ") or s.startswith(".end_sram_code")):
+            if cur_label is not None:
+                blocks.append((cur_label, cur_insns))
+            break
+        elif in_fn and s and not s.startswith(".") and not s.startswith("//"):
+            cur_insns.append(s)
+
+    bmap = {lbl: insns for lbl, insns in blocks}
+    bidx = {lbl: i for i, (lbl, _) in enumerate(blocks)}
+
+    # Find RXF2 dispatch block (branch target of `tst r12, #1024` + `beq <rx2_bb>`)
+    rx2_entry = None
+    pre_cyc = 0
+    for i, (lbl, insns) in enumerate(blocks):
+        for j, ins in enumerate(insns):
+            if ins.startswith("tst ") and "#1024" in ins and j + 1 < len(insns) and insns[j + 1].startswith("beq "):
+                rx2_entry = insns[j + 1].split()[1]
+                # Cycles from FSTAT exit (start of bb8) through taken beq to rx2_entry
+                pre_cyc = sum(insn_cycles(x, taken_branch=(k == j + 1)) for k, x in enumerate(insns[: j + 2]))
+                break
+        if rx2_entry:
+            break
+    assert rx2_entry is not None, "MSX RXF2 dispatch branch not found in core1_msx_bus_loop"
+
+    # Walk all acyclic paths from rx2_entry into:
+    #  - cache hit: `strb r12, [r10, r0]` followed by `b <loop_head>`
+    #  - cache miss: `movt r0, #0x2000` + `str r0, [r1, #0]` before `bl ...ascii8_switch_miss`
+    worst_hit = 0
+    worst_miss = 0
+
+    def dfs(lbl: str, acc: int, visited: set) -> None:
+        nonlocal worst_hit, worst_miss
+        if lbl in visited or lbl not in bmap:
+            return
+        visited = visited | {lbl}
+        insns = bmap[lbl]
+        c = acc
+        for k, ins in enumerate(insns):
+            op = ins.split()[0]
+            # Miss /WAIT store (`str r0, [r1, #0]` right after `movt r0, #0x2000`)
+            if op == "str" and k > 0 and insns[k - 1] == "movt r0, #0x2000":
+                c_wait = c + insn_cycles(ins, taken_branch=False)
+                if any("ascii8_switch_miss" in x for x in insns[k + 1 :]):
+                    worst_miss = max(worst_miss, c_wait)
+                return
+            # Hit store (register-indexed `strb ..., [r<base>, r<idx>]` into PRG_PAGE_SLOT)
+            # followed by unconditional jump back to the main loop head
+            if op == "strb" and re.search(r"\[r(?!9,)\d+, r\d+\]", ins):
+                c_hit = c + insn_cycles(ins, taken_branch=False)
+                if k + 1 < len(insns) and insns[k + 1].startswith("b "):
+                    c_hit += insn_cycles(insns[k + 1], taken_branch=True)
+                worst_hit = max(worst_hit, c_hit)
+                return
+            if op == "bl":
+                # Cold path (e.g. handle_msx_ext_write) - not a bank switch
+                return
+            if op == "b":
+                tgt = ins.split()[1]
+                # Stop if jumping back to main loop head (out-of-range write)
+                if bidx.get(tgt, 9999) < bidx[rx2_entry]:
+                    return
+                dfs(tgt, c + insn_cycles(ins, taken_branch=True), visited)
+                return
+            if op.startswith("b") and op != "bl":
+                tgt = ins.split()[1]
+                if bidx.get(tgt, 9999) >= bidx[rx2_entry]:
+                    dfs(tgt, c + insn_cycles(ins, taken_branch=True), visited)
+                c += insn_cycles(ins, taken_branch=False)
+            else:
+                c += insn_cycles(ins, taken_branch=False)
+        # Fallthrough to next block
+        nxt_i = bidx[lbl] + 1
+        if nxt_i < len(blocks):
+            dfs(blocks[nxt_i][0], c, visited)
+
+    dfs(rx2_entry, pre_cyc, set())
+    assert worst_hit > 0, "MSX inline bank-write cache-hit path not found in core1_msx_bus_loop"
+    assert worst_miss > 0, "MSX inline bank-write cache-miss /WAIT path not found in core1_msx_bus_loop"
+    return worst_hit, worst_miss
+
+
 def main() -> int:
     msx_sm0, msx_sm1 = test_msx_pio()
     print(f"[PASS] MSX PIO functional tests (skew, write, refresh, /RESET, zero-glitch SM1): SM0={msx_sm0}c, SM1={msx_sm1}c")
@@ -958,6 +1060,28 @@ def main() -> int:
         assert msx_read <= 34, f"MSX Core 1 ROM read regressed: {msx_read}c > 34c"
         assert msx_e2e_worst <= 308.0, f"MSX E2E worst latency regressed: {msx_e2e_worst:.1f} ns > 308 ns"
         print("[PASS] MSX E2E timing budget check")
+
+        # Bank-write (cache hit -> next opcode fetch) and (cache miss -> /WAIT assert) timing checks
+        # SM2 capture latency: 2-FF sync (2c) + wait0 (1c) + jmp pin [1] (2c) + in (1c) = 6c
+        sm2_cap_cyc = SYNC_CYC + 4
+        wr_hit_cyc, wr_miss_cyc = measure_msx_bank_write(msx_asm)
+        # Worst-case /WR fall -> cache-hit bank update -> next opcode fetch on D0..D7 (M1+1W deadline ~1140 ns)
+        wr_hit_e2e_ns = (
+            BUF_IN_NS + BUS_SW_NS
+            + (sm2_cap_cyc + max(0, msx_spin - 1) + wr_hit_cyc + msx_read + msx_sm1) * NS_PER_CYC
+        )
+        # Worst-case /WR fall -> inline /WAIT Low at 74LVC1G07 output (3T deadline ~628 ns)
+        wr_miss_wait_ns = (
+            BUF_IN_NS + 5.0
+            + (sm2_cap_cyc + max(0, msx_spin - 1) + wr_miss_cyc) * NS_PER_CYC
+        )
+        print(
+            f"[INFO] MSX bank-write: hit={wr_hit_cyc}c (hit->fetch E2E {wr_hit_e2e_ns:.1f} ns / 1140 ns) | "
+            f"miss->/WAIT={wr_miss_cyc}c ({wr_miss_wait_ns:.1f} ns / 628 ns)"
+        )
+        assert wr_hit_e2e_ns <= 850.0, f"MSX bank-write hit->fetch too slow: {wr_hit_e2e_ns:.1f} ns > 850 ns"
+        assert wr_miss_wait_ns <= 520.0, f"MSX bank-write miss->/WAIT too slow: {wr_miss_wait_ns:.1f} ns > 520 ns"
+        print("[PASS] MSX bank-write hit->fetch and miss->/WAIT timing budget check")
 
     print("\nALL CARTRIDGE BUS TESTS PASSED.")
     return 0

@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Upload an MSX ROM image (32 KiB .. 2 MiB) to the RP2350B MSX cartridge over USB.
+
+Uses libusb-1.0 directly via ctypes (no pip dependencies required).
+Supports plain .rom/.mx1/.mx2 files or 'archive.zip:FILE.ROM' entries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import pathlib
+import struct
+import time
+import zipfile
+import zlib
+
+VID = 0x16C0
+PID = 0x1618
+
+MAPPER_IDS = {
+    "ascii8": 0,
+    "tsc16": 0,
+    "plain": 0,
+    "konami4": 1,
+    "konami": 1,
+}
+
+
+def read_rom_spec(spec: str) -> tuple[str, bytes]:
+    if ":" in spec:
+        zip_part, member = spec.rsplit(":", 1)
+        zp = pathlib.Path(zip_part)
+        if zp.is_file() and zipfile.is_zipfile(zp):
+            with zipfile.ZipFile(zp) as zf:
+                return f"{zp.name}:{member}", zf.read(member)
+    p = pathlib.Path(spec)
+    return p.name, p.read_bytes()
+
+
+def guess_mapper(rom: bytes) -> str:
+    if len(rom) <= 32768:
+        return "ascii8"
+    if b"TSC16MSX" in rom[:512]:
+        return "ascii8"
+    a8 = k4 = 0
+    lim = min(len(rom), 32768) - 2
+    for i in range(lim):
+        if rom[i] == 0x32:  # LD (nn), A
+            addr = rom[i + 1] | (rom[i + 2] << 8)
+            if addr in (0x6000, 0x6800, 0x7000, 0x7800):
+                a8 += 1
+            if addr in (0x6000, 0x8000, 0xA000):
+                k4 += 1
+    if k4 > a8 and k4 >= 4:
+        return "konami4"
+    return "ascii8"
+
+
+def encode_msx(rom: bytes, mapper: str) -> tuple[bytes, bytes, str, int]:
+    if len(rom) == 0 or len(rom) > 2 * 1024 * 1024:
+        raise ValueError(f"Unsupported ROM size: {len(rom)} bytes (must be 1 B .. 2 MiB)")
+    if mapper == "auto":
+        mapper = guess_mapper(rom)
+    mapper_id = MAPPER_IDS[mapper]
+
+    # Normalize 8 KiB / 16 KiB plain ROMs to 32 KiB by mirroring
+    if len(rom) == 8192:
+        image = rom * 4
+    elif len(rom) == 16384:
+        image = rom * 2
+    elif len(rom) < 32768:
+        image = rom + b"\xFF" * (32768 - len(rom))
+    else:
+        rem = len(rom) & 0x1FFF
+        image = rom if rem == 0 else rom + b"\xFF" * (8192 - rem)
+
+    banks = len(image) // 8192
+    if not (4 <= banks <= 256):
+        raise ValueError(f"Unsupported bank count: {banks} (expected 4..256)")
+
+    opts = mapper_id | (banks << 16)
+    crc = zlib.crc32(struct.pack("<I", opts) + image) & 0xFFFFFFFF
+    header = struct.pack("<4sII52x", b"TSC1", opts, crc)
+    return header, image, mapper, crc
+
+
+class LibUsbDevice:
+    def __init__(self, vid: int, pid: int) -> None:
+        lib_name = ctypes.util.find_library("usb-1.0") or "libusb-1.0.so.0"
+        self.lib = ctypes.CDLL(lib_name)
+        self.lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.libusb_init.restype = ctypes.c_int
+        self.lib.libusb_exit.argtypes = [ctypes.c_void_p]
+        self.lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+        self.lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+        self.lib.libusb_close.argtypes = [ctypes.c_void_p]
+        self.lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_claim_interface.restype = ctypes.c_int
+        self.lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_release_interface.restype = ctypes.c_int
+        self.lib.libusb_control_transfer.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8,
+            ctypes.c_uint16, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint,
+        ]
+        self.lib.libusb_control_transfer.restype = ctypes.c_int
+        self.lib.libusb_bulk_transfer.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint8, ctypes.c_char_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+        ]
+        self.lib.libusb_bulk_transfer.restype = ctypes.c_int
+        self.lib.libusb_error_name.argtypes = [ctypes.c_int]
+        self.lib.libusb_error_name.restype = ctypes.c_char_p
+
+        self.ctx = ctypes.c_void_p()
+        rc = self.lib.libusb_init(ctypes.byref(self.ctx))
+        if rc != 0:
+            raise RuntimeError(f"libusb_init failed: {self._err(rc)}")
+        self.handle = self.lib.libusb_open_device_with_vid_pid(self.ctx, vid, pid)
+        if not self.handle:
+            self.lib.libusb_exit(self.ctx)
+            raise RuntimeError(
+                f"Could not open TSC-16 MSX USB device ({vid:04x}:{pid:04x}). "
+                "Check cable connection or USB permissions (sudo / udev rule)."
+            )
+        rc = self.lib.libusb_claim_interface(self.handle, 0)
+        if rc != 0:
+            self.lib.libusb_close(self.handle)
+            self.lib.libusb_exit(self.ctx)
+            raise RuntimeError(f"claim_interface(0) failed: {self._err(rc)}")
+
+    def _err(self, code: int) -> str:
+        name = self.lib.libusb_error_name(code)
+        return name.decode("ascii", "replace") if name else str(code)
+
+    def ctrl_in(self, bm_req_type: int, b_req: int, w_val: int, w_idx: int, length: int, timeout_ms: int = 5000) -> bytes:
+        buf = ctypes.create_string_buffer(length)
+        rc = self.lib.libusb_control_transfer(self.handle, bm_req_type, b_req, w_val, w_idx, buf, length, timeout_ms)
+        if rc < 0:
+            raise RuntimeError(f"ctrl_in(0x{b_req:02x}) failed: {self._err(rc)}")
+        return buf.raw[:rc]
+
+    def ctrl_out(self, bm_req_type: int, b_req: int, w_val: int, w_idx: int, data: bytes = b"", timeout_ms: int = 5000) -> int:
+        buf = ctypes.create_string_buffer(data, len(data)) if data else None
+        rc = self.lib.libusb_control_transfer(self.handle, bm_req_type, b_req, w_val, w_idx, buf, len(data), timeout_ms)
+        if rc < 0:
+            raise RuntimeError(f"ctrl_out(0x{b_req:02x}) failed: {self._err(rc)}")
+        return rc
+
+    def bulk_out(self, ep: int, data: bytes, timeout_ms: int = 5000) -> int:
+        buf = ctypes.create_string_buffer(data, len(data))
+        transferred = ctypes.c_int(0)
+        rc = self.lib.libusb_bulk_transfer(self.handle, ep, buf, len(data), ctypes.byref(transferred), timeout_ms)
+        if rc != 0:
+            raise RuntimeError(f"bulk_out(EP{ep}) failed: {self._err(rc)} (sent {transferred.value}/{len(data)})")
+        return transferred.value
+
+    def close(self) -> None:
+        if self.handle:
+            self.lib.libusb_release_interface(self.handle, 0)
+            self.lib.libusb_close(self.handle)
+            self.handle = None
+        if self.ctx:
+            self.lib.libusb_exit(self.ctx)
+            self.ctx = None
+
+
+def upload_rom(dev: LibUsbDevice, header: bytes, image: bytes) -> None:
+    def status() -> tuple[int, int]:
+        raw = dev.ctrl_in(0xC1, 0x51, 0, 0, 12)
+        magic, state, received = struct.unpack("<4sII", raw)
+        if magic != b"TSC1":
+            raise RuntimeError(f"Unexpected protocol magic: {magic!r}")
+        return state, received
+
+    status()
+    dev.ctrl_out(0x41, 0x52, 0, 0)
+    if dev.bulk_out(1, header) != 64:
+        raise RuntimeError("Short header write")
+
+    deadline = time.monotonic() + 5.0
+    while True:
+        state, count = status()
+        if state == 1 and count == 0:
+            break
+        if state == 3 or time.monotonic() > deadline:
+            raise RuntimeError(f"Cartridge rejected upload (state={state}, count={count})")
+        time.sleep(0.005)
+
+    t0 = time.monotonic()
+    for offset in range(0, len(image), 4096):
+        chunk = image[offset : offset + 4096]
+        if dev.bulk_out(1, chunk) != len(chunk):
+            raise RuntimeError(f"Short payload write at {offset}")
+        state, count = status()
+        if state == 3:
+            raise RuntimeError(f"Flash or CRC error at {count} bytes")
+
+    deadline = time.monotonic() + 5.0
+    while True:
+        state, count = status()
+        if state == 2 and count == len(image):
+            dt = time.monotonic() - t0
+            print(f"Committed {len(image)} bytes in {dt:.2f}s ({len(image) / max(dt, 1e-3) / 1024:.1f} KiB/s)")
+            return
+        if state == 3 or time.monotonic() > deadline:
+            raise RuntimeError(f"Commit failed (state={state}, count={count}/{len(image)})")
+        time.sleep(0.005)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("rom", nargs="?", help="ROM path or 'archive.zip:FILE.ROM'")
+    ap.add_argument(
+        "--mapper",
+        choices=["auto", "ascii8", "konami4", "plain", "tsc16"],
+        default="auto",
+        help="Mapper mode (default: auto)",
+    )
+    ap.add_argument("--check", action="store_true", help="Validate & show detected mapper without connecting")
+    ap.add_argument("--status", action="store_true", help="Read live MSX cartridge diagnostic snapshot over USB")
+    args = ap.parse_args()
+
+    if args.status:
+        dev = LibUsbDevice(VID, PID)
+        try:
+            raw_st = dev.ctrl_in(0xC1, 0x51, 0, 0, 12)
+            magic, st, rx = struct.unpack("<4sII", raw_st)
+            raw_dg = dev.ctrl_in(0xC1, 0x53, 0, 0, 64)
+            words = struct.unpack(f"<{len(raw_dg)//4}I", raw_dg)
+            hdr_w, flags_w, map_w, fstat = words[:4]
+            hdr_b = struct.pack("<I", hdr_w)
+            mapper = flags_w & 0xFF
+            sys_st = (flags_w >> 8) & 0xFF
+            paused = (flags_w >> 16) & 0xFF
+            dma_act = (flags_w >> 24) & 0xFF
+            bmask = map_w & 0xFFFF
+            slots = [(map_w >> (16 + i * 4)) & 0xF for i in range(4)]
+            print(
+                f"USB store: magic={magic!r} state={st} rx={rx}\n"
+                f"MSX bus  : PRG_CACHE[0..3]={hdr_b.hex(' ')} ({hdr_b[:2]!r}) "
+                f"mapper={mapper} bank_mask=0x{bmask:04x} sys_status=0x{sys_st:02x} "
+                f"paused={paused} dma_act={dma_act} page_slots={slots} pio_fstat=0x{fstat:08x}"
+            )
+            if len(words) >= 16:
+                wr_cnt, miss_cnt, rst_cnt, dma_cyc = words[4:8]
+                qmi_tim, qmi_rfmt, sb0, sb1 = words[8:12]
+                slot_banks = [(sb0 >> (8 * i)) & 0xFF for i in range(4)] + [
+                    (sb1 >> (8 * i)) & 0xFF for i in range(4)
+                ]
+                wr_log = [f"0x{(w >> 16) & 0xFFFF:04x}=0x{w & 0xFF:02x}" for w in words[12:16] if w]
+                print(
+                    f"MSX diag : wr={wr_cnt} miss={miss_cnt} rst={rst_cnt} "
+                    f"last_dma={dma_cyc} cyc ({dma_cyc / 150.0:.1f} us) "
+                    f"qmi_tim=0x{qmi_tim:08x} qmi_rfmt=0x{qmi_rfmt:08x}\n"
+                    f"           slot_banks[0..7]={slot_banks} wr_log={wr_log}"
+                )
+        finally:
+            dev.close()
+        return
+
+    if not args.rom:
+        ap.error("ROM path is required unless --status is given")
+
+    name, raw = read_rom_spec(args.rom)
+    header, image, mapper, crc = encode_msx(raw, args.mapper)
+    print(f"ROM: {name} | raw={len(raw)} B -> padded={len(image)} B ({len(image)//8192}x8K) | mapper={mapper} | CRC32={crc:08x}")
+    if args.check:
+        return
+
+    dev = LibUsbDevice(VID, PID)
+    try:
+        upload_rom(dev, header, image)
+    finally:
+        dev.close()
+
+
+if __name__ == "__main__":
+    main()

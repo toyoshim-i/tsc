@@ -322,3 +322,12 @@ pub fn mute_fc() {
     PWM_SLICE8_CC = 62u32;
     PWM_SLICE9_CC = 62u32;
 }
+
+#[cfg(target = "rp2350b_msx")]
+#[space(SramCode)]
+pub fn mute_msx() {
+    while (DMA_CH0_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    while (DMA_CH1_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    PWM_SLICE8_CC = 62u32 | (62u32 << 16u32);
+    PWM_SLICE9_CC = 62u32;
+}

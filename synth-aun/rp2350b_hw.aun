@@ -258,9 +258,10 @@ pub fn init_peripherals_msx() {
             IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32; // PIO0
         }
     }
-    // Keep /WAIT (GPIO 29) deasserted (output level = 0, OE = 0 -> Hi-Z)
-    SIO_GPIO_OUT_CLR = 1u32 << 29u32;
-    SIO_GPIO_OE_CLR = 1u32 << 29u32;
+    // Keep /WAIT (GPIO 29 -> 74LVC1G07 open-drain buffer) deasserted (G[29]=High -> WAIT_N=Hi-Z).
+    // Driving G[29] push-pull gives 2 ns rise/fall into 74LVC1G07 while WAIT_N stays true open-drain.
+    SIO_GPIO_OUT_SET = 1u32 << 29u32;
+    SIO_GPIO_OE_SET = 1u32 << 29u32;
 
     // 3-ch Sigma-Delta PWM audio pins (GPIO 32..=34) -> FUNCSEL = 4 (PWM)
     for pin in 32u32..35u32 {
