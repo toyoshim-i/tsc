@@ -942,11 +942,7 @@ fn optimize_patch(
             };
         }
         if optimize_filter {
-            best_patch.slots[3] = Slot {
-                eg: 3,   // LFO source!
-                dest: 3, // Filter Cutoff
-                depth: 24,
-            };
+            best_patch.lfo.cutoff_depth = 12;
         }
     }
 
@@ -1036,8 +1032,8 @@ fn optimize_patch(
                 try_u8!(best_patch.eg[2].time[0], h_lo, h_hi, (step / 2).max(1));
                 try_u8!(best_patch.eg[2].time[1], 8, 48, (step / 2).max(1));
                 if optimize_filter {
-                    // LFO -> Filter Cutoff depth (bipolar: in-phase or opposite-phase timbral sweep!)
-                    try_i8!(best_patch.slots[3].depth, -96, 96, step);
+                    // Direct LFO -> Filter Cutoff depth (replaced legacy eg=3 slot in e9e749c)
+                    try_u8!(best_patch.lfo.cutoff_depth, 0, 96, (step / 2).max(1));
                 }
             }
 

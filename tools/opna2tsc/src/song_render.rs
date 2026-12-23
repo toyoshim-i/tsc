@@ -2163,9 +2163,15 @@ pub fn export_mucom_midi_and_bank(
         };
     }
 
+    // Raise overall bank loudness (+7.5 dB + master_vol 127) to match spc2tsc while preserving
+    // relative FM / SSG / ADPCM / Rhythm mix balance.
+    for p in patches.iter_mut().flatten() {
+        p.params.level = p.params.level.saturating_sub(10);
+    }
+
     let bank = PatchSet {
         patches,
-        master_vol: 120,
+        master_vol: 127,
         rev_level: 48,
         rev_time: 56,
         rev_damp: 64,
@@ -2530,6 +2536,42 @@ pub fn export_mucom_midi_and_bank(
         if let Some(n) = cur_note[ch].take() {
             emit(end_tick, &[0x80 | (ch as u8), n, 0]);
         }
+    }
+
+    // Find MUCOM88 `L` loop point (defaults to tick 0 after initial setup CCs)
+    let mut loop_tick: Option<u32> = None;
+    for ch_events in song.channels.values() {
+        let mut t = 0u32;
+        for ev in ch_events {
+            match ev {
+                MmlEvent::LoopPoint => {
+                    loop_tick = Some(match loop_tick {
+                        Some(prev) => prev.min(t),
+                        None => t,
+                    });
+                    break;
+                }
+                MmlEvent::Note { ticks, .. } | MmlEvent::Rest { ticks } => t += *ticks,
+                _ => {}
+            }
+        }
+    }
+    let loop_a_tick = loop_tick.unwrap_or(0).min(end_tick);
+    if end_tick > loop_a_tick {
+        // Insert Falcom-style "A" loop start marker right after tick-0 setup (or at loop_a_tick)
+        let insert_idx = if loop_a_tick == 0 {
+            events
+                .iter()
+                .position(|(t, b)| *t > 0 || matches!(b.first(), Some(&s) if (s & 0xF0) == 0x90 || (s & 0xF0) == 0xC0))
+                .unwrap_or(events.len())
+        } else {
+            events
+                .iter()
+                .position(|(t, _)| *t >= loop_a_tick)
+                .unwrap_or(events.len())
+        };
+        events.insert(insert_idx, (loop_a_tick, vec![0xFF, 0x06, 0x01, b'A']));
+        events.push((end_tick, vec![0xFF, 0x06, 0x01, b'B']));
     }
 
     // Assemble SMF Format 0 or Format 1

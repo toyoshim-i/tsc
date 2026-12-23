@@ -29,6 +29,7 @@ pub enum MmlEvent {
     Rest {
         ticks: u32,
     },
+    LoopPoint,
 }
 
 /// Compiled MUCOM88 song: per-channel event streams (`'A'..'K'`).
@@ -359,6 +360,9 @@ fn compile_mml_slice(
                         count,
                     });
                 }
+            }
+            'L' => {
+                events.push(MmlEvent::LoopPoint);
             }
             'H' => {
                 let _ = parse_int(bytes, &mut i);
