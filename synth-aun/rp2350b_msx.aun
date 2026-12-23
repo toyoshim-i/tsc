@@ -53,10 +53,11 @@ fn core0_audio_loop() {
         let bs: u32 = rp2350b_msx_usb::poll_common();
         if rp2350b_msx_store::STATUS == 1u8 { continue; }
         rp2350b_msx_usb::poll_midi(bs);
-        rp2350b_msx_bus::service_xfer();
         rp2350b_msx_bus::spsc_drain_to_core();
+        rp2350b_msx_bus::service_xfer();
         rp2350_seq::seq_step();
         core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+        rp2350b_msx_bus::sync_read_mirror();
         rp2350b_sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
     }
 }

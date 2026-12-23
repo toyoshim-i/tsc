@@ -57,6 +57,32 @@ fn update_bpm() {
     BPM = if b == 0u32 { 1u16 } else if b > 65535u32 { 65535u16 } else { b as u16 };
 }
 
+// Snapshot sequencer telemetry (+$060..=+$07F) into the flat 768-byte MSX
+// SRAM read mirror on Core 0 so Core 1 serves MSX reads in O(1) without touching Flash.
+pub fn seq_sync_read_mirror(dst: &mut [u8; 768]) {
+    if STATUS != 2u8 && !PAUSED {
+        for i in 0u32..8u32 {
+            dst[0x160u32 +% i] = 0u8;
+        }
+        for v in 0u32..16u32 {
+            dst[0x170u32 +% v] = 0u8;
+        }
+        return;
+    }
+    dst[0x160u32] = 1u8; // SEQ_TYPE: 1 = SMF
+    dst[0x161u32] = if PAUSED { 3u8 } else if FADE > 0u32 { 2u8 } else { 1u8 };
+    dst[0x162u32] = (BPM & 0xFFu16) as u8;
+    dst[0x163u32] = (BPM >> 8u16) as u8;
+    dst[0x164u32] = LOOP_CNT;
+    dst[0x165u32] = (ELAPSED_CS & 0xFFu32) as u8;
+    dst[0x166u32] = ((ELAPSED_CS >> 8u32) & 0xFFu32) as u8;
+    dst[0x167u32] = ((ELAPSED_CS >> 16u32) & 0xFFu32) as u8;
+    for v in 0u8..16u8 {
+        let ch: u8 = midi::voice_owner(v);
+        dst[0x170u32 +% (v as u32)] = if ch < 16u8 { 0x80u8 | ch } else { 0u8 };
+    }
+}
+
 // Sequencer-only telemetry readback (+$060..=+$07F).
 // Returns all 0x00 when the sequencer is idle/stopped (direct-register mode).
 pub fn seq_read_reg(off: u16) -> u8 {
@@ -96,6 +122,7 @@ fn finish_dma() {
 }
 
 // Only called outside playback, before the ROM takes Flash offline.
+#[space(SramCode)]
 pub fn quiesce() {
     while FILL < 3u32 { finish_dma(); }
 }

@@ -66,7 +66,7 @@ static mut DATA_ADDR_0: u8 = 0u8;
 static mut DATA_ADDR_1: u8 = 0u8;
 static mut DATA_TGT: u8 = 0u8;
 
-static mut V_MIRROR: [u8; 256];
+pub static mut V_MIRROR: [u8; 256];
 
 // Synth core telemetry (updated at end of each 32-sample block; zero read side effects)
 static mut TELEM_ACTIVE_MASK: u16 = 0u16;
@@ -669,6 +669,30 @@ pub fn chip_write_data(tgt: u8, addr: u32, data: &[u8; 256], len: u16) {
         write_data_port_byte(data[i as u8]);
         i = i +% 1u16;
     }
+}
+
+pub fn chip_sync_read_mirror(dst: &mut [u8; 768]) {
+    dst[0x101u32] = if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE };
+    dst[0x102u32] = (TELEM_ACTIVE_MASK & 0xFFu16) as u8;
+    dst[0x103u32] = (TELEM_ACTIVE_MASK >> 8u16) as u8;
+    dst[0x104u32] = TELEM_PEAK_L;
+    dst[0x105u32] = TELEM_PEAK_R;
+    dst[0x106u32] = TELEM_PEAK_M;
+    dst[0x107u32] = TELEM_SCOPE_SEQ;
+    for i in 0u32..16u32 {
+        dst[0x180u32 +% i] = TELEM_V_METER[i];
+        dst[0x190u32 +% i] = TELEM_V_TRIG_SNAP[i];
+    }
+    for i in 0u32..64u32 {
+        dst[0x1C0u32 +% i] = TELEM_SCOPE[i];
+    }
+    for i in 0u32..256u32 {
+        dst[0x200u32 +% i] = V_MIRROR[i];
+    }
+}
+
+pub fn chip_snd_status_err_bit() -> u8 {
+    (if EV_BLOCK_OPEN { PREV_SND_STATUS } else { SND_STATUS }) & 0x80u8
 }
 
 pub fn chip_read_reg(offset: u16) -> u8 {

@@ -337,7 +337,7 @@ def build_msx_pio() -> Tuple[PioSM, PioSM, PioSM, PioSM]:
     for i, v in enumerate(parse_u32_array(src, "PIO_MSX_SM3_PROG")):
         mem[8 + i] = v
     for i, v in enumerate(parse_u32_array(src, "PIO_MSX_SM1_PROG")):
-        mem[12 + i] = v
+        mem[14 + i] = v
     return (
         configure_sm(src, mem, 0, "MSX_SM0_RD"),
         configure_sm(src, mem, 1, "MSX_SM1_OUT"),
@@ -425,7 +425,7 @@ def test_msx_pio() -> Tuple[int, int]:
             for sm in (sm0, sm1, sm2, sm3):
                 sm.step(idle)
         assert sm1.out_pindirs == 0x00, f"SM1 failed to return to Hi-Z (pindirs=0x{sm1.out_pindirs:02X})"
-        assert sm1.pc == 12, f"SM1 jumped out of loop (pc={sm1.pc}) - check 0xA063 encoding!"
+        assert sm1.pc == 14, f"SM1 jumped out of loop (pc={sm1.pc}) - check 0xA063 encoding!"
 
     # 1b. Back-to-back reads while /SLTSL stays continuously low
     for addr in (0x4100, 0x4101):
@@ -477,15 +477,24 @@ def test_msx_pio() -> Tuple[int, int]:
                 sm.step(idle)
     assert not sm0.rx_fifo and not sm2.rx_fifo and not sm3.rx_fifo
 
-    # 4. MSX /RESET with no slot activity -> SM3 pushes 1 event
+    # 4a. Short /RESET noise glitch (< 7 us) must be rejected by SM3 deglitch filter
     rst_low = msx_pins(sltsl=1, mreq=1, rd=1, wr=1, reset=0)
-    for _ in range(8):
+    for _ in range(50):
+        for sm in (sm0, sm1, sm2, sm3):
+            sm.step(rst_low)
+    for _ in range(40):
+        for sm in (sm0, sm1, sm2, sm3):
+            sm.step(idle)
+    assert len(sm3.rx_fifo) == 0, f"SM3 /RESET falsely triggered on 333 ns glitch (fifo={len(sm3.rx_fifo)})"
+
+    # 4b. Genuine MSX /RESET (> 7.04 us low) with no slot activity -> SM3 pushes 1 event
+    for _ in range(1100):
         for sm in (sm0, sm1, sm2, sm3):
             sm.step(rst_low)
     for _ in range(4):
         for sm in (sm0, sm1, sm2, sm3):
             sm.step(idle)
-    assert len(sm3.rx_fifo) == 1, f"SM3 /RESET missed (fifo={len(sm3.rx_fifo)})"
+    assert len(sm3.rx_fifo) == 1, f"SM3 /RESET missed genuine reset (fifo={len(sm3.rx_fifo)})"
     sm3.rx_fifo.pop(0)
     assert not sm0.rx_fifo and not sm2.rx_fifo
 
@@ -1010,6 +1019,258 @@ def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
     return worst_hit, worst_miss
 
 
+def check_core1_zero_flash_calls(asm_path: str, sym_path: str) -> int:
+    """Verify every function statically reachable from core1_msx_bus_loop resides in SRAM (>= 0x20000000)."""
+    sym: dict[str, int] = {}
+    with open(sym_path) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2:
+                sym[parts[1]] = int(parts[0], 16)
+
+    with open(asm_path) as f:
+        asm_lines = f.readlines()
+
+    # Collect per-function callees and flag any indirect blx (used for SRAM->Flash far calls)
+    fn_calls: dict[str, list[str]] = {}
+    fn_blx: dict[str, list[str]] = {}
+    cur_fn = None
+    for line in asm_lines:
+        s = line.strip()
+        if s.endswith(":") and not s.startswith("."):
+            lbl = s[:-1]
+            if "__bb" not in lbl:
+                cur_fn = lbl
+                fn_calls.setdefault(cur_fn, [])
+                fn_blx.setdefault(cur_fn, [])
+        elif cur_fn:
+            m_bl = re.match(r"^bl\s+([A-Za-z0-9_]+)", s)
+            if m_bl:
+                fn_calls[cur_fn].append(m_bl.group(1))
+            elif s.startswith("blx "):
+                fn_blx[cur_fn].append(s)
+
+    root = next((k for k in fn_calls if "core1_msx_bus_loop" in k), None)
+    assert root is not None, "core1_msx_bus_loop symbol not found"
+
+    visited: set[str] = set()
+    stack = [root]
+    while stack:
+        fn = stack.pop()
+        if fn in visited:
+            continue
+        visited.add(fn)
+        addr = sym.get(fn, 0)
+        assert addr >= 0x20000000, f"Core 1 reachable function {fn} is in Flash (0x{addr:08X})!"
+        assert not fn_blx.get(fn), f"Core 1 reachable function {fn} has indirect call {fn_blx[fn]} (potential Flash far call)!"
+        for callee in fn_calls.get(fn, []):
+            stack.append(callee)
+    return len(visited)
+
+
+def measure_msx_ext_io_read(asm_path: str) -> int:
+    """Measure worst-case Core 1 cycles from FSTAT spin exit to PIO0_TXF1 write for $5000..$52FF reads."""
+    with open(asm_path) as f:
+        lines = f.readlines()
+
+    in_fn = False
+    blocks = []
+    cur_lbl = None
+    cur_ins = []
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("//") or s.startswith(";"):
+            continue
+        if s.startswith(".align"):
+            if in_fn:
+                break
+            continue
+        if s.endswith(":"):
+            lbl = s[:-1]
+            if not in_fn:
+                if "core1_msx_bus_loop" in lbl and "__bb" not in lbl:
+                    in_fn = True
+                else:
+                    continue
+            if cur_lbl is not None:
+                blocks.append((cur_lbl, cur_ins))
+            cur_lbl = lbl
+            cur_ins = []
+        elif in_fn and not s.startswith("."):
+            cur_ins.append(s)
+    if cur_lbl is not None:
+        blocks.append((cur_lbl, cur_ins))
+    assert blocks, "Failed to parse core1_msx_bus_loop"
+
+    bidx = {lbl: i for i, (lbl, _) in enumerate(blocks)}
+    # Locate the zero-overhead FSTAT spin loop block (branches back to itself)
+    spin_idx = next(
+        i for i, (lbl, ins) in enumerate(blocks)
+        if any(x.startswith("beq ") and x.split()[1] == lbl for x in ins)
+    )
+    # Locate the ext-I/O range check block (`sub ..., #20480` -> 0x5000)
+    ext_chk_idx = next(
+        i for i, (_, ins) in enumerate(blocks)
+        if any("#20480" in x for x in ins)
+    )
+
+    worst_ext = 0
+
+    def dfs(lbl: str, c: int, in_ext: bool, vis: set[str]):
+        nonlocal worst_ext
+        if lbl in vis or lbl not in bidx:
+            return
+        idx = bidx[lbl]
+        vis = vis | {lbl}
+        insns = blocks[idx][1]
+        for ins in insns:
+            op = ins.split()[0]
+            # PIO0_TXF1 write (`str rX, [r4, #16]` or `#0x0014` -> `str`)
+            if op == "str" and ("#16]" in ins or in_ext):
+                if in_ext:
+                    worst_ext = max(worst_ext, c + insn_cycles(ins))
+                return
+            if op == "bl":
+                return
+            if op == "b":
+                tgt = ins.split()[1]
+                if bidx.get(tgt, 0) > spin_idx:
+                    dfs(tgt, c + insn_cycles(ins, taken_branch=True), in_ext, vis)
+                return
+            if op.startswith("b") and op != "bl":
+                tgt = ins.split()[1]
+                if idx == ext_chk_idx:
+                    # Only take the `blo` branch into the $5000..$52FF ext I/O path
+                    dfs(tgt, c + insn_cycles(ins, taken_branch=True), True, vis)
+                    return
+                if bidx.get(tgt, 0) > spin_idx and not (idx == spin_idx + 1 and op == "beq"):
+                    # Skip RX2 write branch (`beq` in bb5) and RX3 reset branch (`bne` in bb13)
+                    if idx > spin_idx + 2:
+                        dfs(tgt, c + insn_cycles(ins, taken_branch=True), in_ext, vis)
+                c += insn_cycles(ins, taken_branch=False)
+            else:
+                c += insn_cycles(ins, taken_branch=False)
+        nxt = idx + 1
+        if nxt < len(blocks):
+            dfs(blocks[nxt][0], c, in_ext, vis)
+
+    dfs(blocks[spin_idx + 1][0], 0, False, set())
+    assert worst_ext > 0, "Could not find inline $5000..$52FF ext I/O read path in core1_msx_bus_loop"
+    return worst_ext
+
+
+def measure_msx_ext_write(asm_path: str) -> int:
+    """Measure worst-case Core 1 cycles for $5100..$52FF sound write (RX2 -> handle_msx_ext_write -> loop)."""
+    with open(asm_path) as f:
+        lines = f.readlines()
+
+    def parse_fn(substr: str):
+        in_fn = False
+        blocks = []
+        cur_lbl = None
+        cur_ins = []
+        for raw in lines:
+            s = raw.strip()
+            if not s or s.startswith("//") or s.startswith(";"):
+                continue
+            if s.startswith(".align"):
+                if in_fn:
+                    break
+                continue
+            if s.endswith(":"):
+                lbl = s[:-1]
+                if not in_fn:
+                    if substr in lbl and "__bb" not in lbl:
+                        in_fn = True
+                    else:
+                        continue
+                if cur_lbl is not None:
+                    blocks.append((cur_lbl, cur_ins))
+                cur_lbl = lbl
+                cur_ins = []
+            elif in_fn and not s.startswith("."):
+                cur_ins.append(s)
+        if cur_lbl is not None:
+            blocks.append((cur_lbl, cur_ins))
+        return blocks
+
+    lb = parse_fn("core1_msx_bus_loop")
+    ew = parse_fn("handle_msx_ext_write")
+    assert lb and ew, "Failed to parse core1_msx_bus_loop / handle_msx_ext_write"
+
+    lbidx = {lbl: i for i, (lbl, _) in enumerate(lb)}
+    spin_idx = next(
+        i for i, (lbl, ins) in enumerate(lb)
+        if any(x.startswith("beq ") and x.split()[1] == lbl for x in ins)
+    )
+    pre_worst = 0
+
+    def dfs_pre(lbl: str, c: int, vis: set[str]):
+        nonlocal pre_worst
+        if lbl in vis or lbl not in lbidx:
+            return
+        vis = vis | {lbl}
+        for ins in lb[lbidx[lbl]][1]:
+            op = ins.split()[0]
+            if op == "bl" and "handle_msx_ext_write" in ins:
+                pre_worst = max(pre_worst, c + 3 + 3)  # bl + return branch back to bb1
+                return
+            if op == "bl":
+                return
+            if op == "b":
+                tgt = ins.split()[1]
+                if lbidx.get(tgt, 0) > spin_idx:
+                    dfs_pre(tgt, c + insn_cycles(ins, taken_branch=True), vis)
+                return
+            if op.startswith("b"):
+                tgt = ins.split()[1]
+                if lbidx.get(tgt, 0) > spin_idx:
+                    dfs_pre(tgt, c + insn_cycles(ins, taken_branch=True), vis)
+                c += insn_cycles(ins, taken_branch=False)
+            else:
+                c += insn_cycles(ins, taken_branch=False)
+        nxt = lbidx[lbl] + 1
+        if nxt < len(lb):
+            dfs_pre(lb[nxt][0], c, vis)
+
+    dfs_pre(lb[spin_idx + 1][0], 0, set())
+
+    ewidx = {lbl: i for i, (lbl, _) in enumerate(ew)}
+    body_worst = 0
+
+    def dfs_ew(lbl: str, c: int, vis: set[str]):
+        nonlocal body_worst
+        if lbl in vis or lbl not in ewidx:
+            return
+        vis = vis | {lbl}
+        for ins in ew[ewidx[lbl]][1]:
+            op = ins.split()[0]
+            if op == "pop" and "pc" in ins:
+                body_worst = max(body_worst, c + insn_cycles(ins))
+                return
+            if op == "bl":
+                tgt = ins.split()[1]
+                # Only cold handle_sys_write ($5000..$50FF async bank switch) may call out;
+                # hot $5100..$52FF sound/XFER writes must stay fully inlined inside handle_msx_ext_write!
+                assert "handle_sys_write" in tgt, f"handle_msx_ext_write has unexpected nested call: {ins}"
+                return
+            if op == "b":
+                dfs_ew(ins.split()[1], c + insn_cycles(ins, taken_branch=True), vis)
+                return
+            if op.startswith("b"):
+                dfs_ew(ins.split()[1], c + insn_cycles(ins, taken_branch=True), vis)
+                c += insn_cycles(ins, taken_branch=False)
+            else:
+                c += insn_cycles(ins, taken_branch=False)
+        nxt = ewidx[lbl] + 1
+        if nxt < len(ew):
+            dfs_ew(ew[nxt][0], c, vis)
+
+    dfs_ew(ew[0][0], 0, set())
+    assert pre_worst > 0 and body_worst > 0, "Failed to measure MSX ext write path"
+    return pre_worst + body_worst
+
+
 def main() -> int:
     msx_sm0, msx_sm1 = test_msx_pio()
     print(f"[PASS] MSX PIO functional tests (skew, write, refresh, /RESET, zero-glitch SM1): SM0={msx_sm0}c, SM1={msx_sm1}c")
@@ -1082,6 +1343,39 @@ def main() -> int:
         assert wr_hit_e2e_ns <= 850.0, f"MSX bank-write hit->fetch too slow: {wr_hit_e2e_ns:.1f} ns > 850 ns"
         assert wr_miss_wait_ns <= 520.0, f"MSX bank-write miss->/WAIT too slow: {wr_miss_wait_ns:.1f} ns > 520 ns"
         print("[PASS] MSX bank-write hit->fetch and miss->/WAIT timing budget check")
+
+        # Verify Core 1 never executes QSPI Flash code (0x1000xxxx) on any reachable path
+        msx_sym = "target/aun-rp2350b-msx/rp2350b_msx.sym"
+        if os.path.exists(msx_sym):
+            n_fns = check_core1_zero_flash_calls(msx_asm, msx_sym)
+            print(f"[PASS] MSX Core 1 zero-Flash call-graph check ({n_fns} reachable functions all in SRAM/ScratchY)")
+
+        # Extended I/O ($5000..$52FF) read must fit inside Z80 3T memory read deadline (450 ns)
+        ext_read_cyc = measure_msx_ext_io_read(msx_asm)
+        ext_read_e2e_ns = (
+            BUF_IN_NS + BUS_SW_NS
+            + (SYNC_CYC + msx_sm0 + max(0, msx_spin - 1) + ext_read_cyc + msx_sm1) * NS_PER_CYC
+        )
+        ext_3t_margin = (1.0 - ext_read_e2e_ns / 450.0) * 100.0
+        print(
+            f"[INFO] MSX ext I/O read ($5000..$52FF): Core1={ext_read_cyc}c | "
+            f"worst={ext_read_e2e_ns:.1f} ns / 450 ns ({ext_3t_margin:.1f}% 3T margin)"
+        )
+        assert ext_read_e2e_ns <= 420.0, f"MSX ext I/O read too slow for Z80 3T: {ext_read_e2e_ns:.1f} ns > 420 ns"
+        print("[PASS] MSX ext I/O read 3T timing budget check")
+
+        # Extended I/O ($5100..$52FF) write -> next opcode fetch must fit inside Z80 M1+1W deadline (1140 ns)
+        ext_wr_cyc = measure_msx_ext_write(msx_asm)
+        ext_wr_e2e_ns = (
+            BUF_IN_NS + BUS_SW_NS
+            + (sm2_cap_cyc + max(0, msx_spin - 1) + ext_wr_cyc + msx_read + msx_sm1) * NS_PER_CYC
+        )
+        print(
+            f"[INFO] MSX ext I/O write ($5100..$52FF): Core1={ext_wr_cyc}c | "
+            f"write->fetch E2E {ext_wr_e2e_ns:.1f} ns / 1140 ns"
+        )
+        assert ext_wr_e2e_ns <= 850.0, f"MSX ext I/O write->fetch too slow: {ext_wr_e2e_ns:.1f} ns > 850 ns"
+        print("[PASS] MSX ext I/O write->fetch timing budget check")
 
     print("\nALL CARTRIDGE BUS TESTS PASSED.")
     return 0
