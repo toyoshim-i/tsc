@@ -65,7 +65,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 ### 1.4 Programming & Debug
 
-- **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used for UF2 flashing through the BOOTSEL ROM bootloader. The MSX firmware itself does not use USB.
+- **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used both for UF2 flashing through the BOOTSEL ROM bootloader and for class-compliant **USB-MIDI 1.0 + `TSC16.BNK` SysEx** (`VID 0x16C0 / PID 0x1618`, `"TSC-16 MSX"`), polled from Core 0's 1.5 kHz audio loop so standalone bench testing and live MIDI playback work without affecting Core 1's 0-wait MSX slot bus.
 - **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, next to the USB-C receptacle. Both stay inside the closed shell; reflashing TSC itself is rare and is done with the top shell half removed (power-cycle the MSX or plug USB while holding BOOTSEL). No reset button: a full reset is an MSX power cycle.
 - **RUN**: `10 kΩ` pull-up + test pad. **Not** connected to MSX `/RESET`, so an MSX reset does not reboot the RP2350B; firmware observes `/RESET` via `GPIO 28`.
 - **SWD**: 3-pin JST-SH (Raspberry Pi Debug Probe compatible: `SWCLK`, `GND`, `SWDIO`).

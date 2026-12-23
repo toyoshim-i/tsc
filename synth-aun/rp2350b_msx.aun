@@ -31,6 +31,7 @@ mod rp2350_seq;
 mod rp2350b_hw;
 mod rp2350b_sdm;
 mod rp2350b_msx_bus;
+mod rp2350b_msx_usb;
 
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
@@ -41,6 +42,7 @@ static mut OUT_M: [i16; 32];
 fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
     loop {
+        rp2350b_msx_usb::poll();
         rp2350b_msx_bus::service_xfer();
         rp2350b_msx_bus::spsc_drain_to_core();
         rp2350_seq::seq_step();
@@ -62,9 +64,12 @@ pub fn main() {
     // 3. Load initial 32 KiB PRG ROM (banks 0..=3) into SRAM & assert READY
     rp2350b_msx_bus::load_initial_msx_rom();
 
-    // 4. Initialize sound core, MIDI router, and 1.2 MHz 2nd-order Sigma-Delta PWM (Mono -> SOUNDIN)
-    midi::reset(false);
+    // 4. Initialize sound core (with default test sine patch for USB-MIDI),
+    //    1.2 MHz 2nd-order Sigma-Delta PWM, and Core 0 polled USB-MIDI 1.0
+    midi::reset(true);
     rp2350b_sdm::init_pwm_sdm();
+    rp2350b_hw::init_usb_clock_48mhz();
+    rp2350b_msx_usb::init();
 
     // 5. Enter zero-XIP Core 0 real-time audio loop (never returns)
     core0_audio_loop();
