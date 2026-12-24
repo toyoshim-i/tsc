@@ -61,8 +61,7 @@ class Image:
                 name = name[:-len('__ovlclone_0_1')]
             self.fn[name.rsplit('__', 1)[-1]] = int(addr, 16)
         self.msx = target == 'msx'
-        if not self.msx:
-            self.call('init_luts')
+        self.call('init_luts')
         if self.msx:
             self.call('chip_reset')
         else:
