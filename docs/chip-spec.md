@@ -2,13 +2,14 @@
 
 ## Overview
 
-This document specifies the host-independent **TSC-16 sound engine core**: its synthesis constants, Sound Block register interface (`+$000..=+$1FF`), memory data formats, and bit-exact integer DSP pipeline.
+This document is the **implementer reference** for the host-independent **TSC-16 sound engine core**: its synthesis constants, Sound Block register interface (`+$000..=+$1FF`), binary memory formats, bit-exact integer DSP equations, and RP2350 SMF sequencer protocol. For a conceptual, register-free introduction to the synthesizer, see **[Sound Engine Guide](sound-guide.md)**.
 
 - **Synthesis**: 16 voices (channels) at fixed **48 kHz** internal rate (32-sample control blocks = 1.5 kHz control rate). Each voice has 1 PCM oscillator (with optional 2-operator FM phase modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 4 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
 - **Outputs**: 3 signed 16-bit PCM channels per sample — **Left (`outL`)**, **Right (`outR`)**, and **Mono (`outM`)**.
 - **Reference Implementations**: Bit-exact Rust reference (`crates/tsc-synth`) and shared Aun core (`aun/synth/{tables,math,core,midi}.aun`) targeting RP2350B ARM32, macOS/Linux AArch64, WebAssembly (`wasm32`), and M-VAVE FM-1 (`pi32v2`, 44.1 kHz).
 
 ### Related Specifications
+- **Sound Engine Guide (User-Facing Overview)**: [sound-guide.md](sound-guide.md)
 - **Famicom Cartridge Hardware & RP2350B Firmware**: [fc-cartridge-spec.md](fc-cartridge-spec.md)
 - **MSX Cartridge Hardware & RP2350B Firmware** (ASCII8 upward-compatible mapper, `$5000`/`$5100` unlock window, `/WAIT`, `SOUNDIN`): [msx-cartridge-spec.md](msx-cartridge-spec.md)
 - **Pico 2 (RP2350A) USB-MIDI Evaluation Board**: [pico2-eval-spec.md](pico2-eval-spec.md)

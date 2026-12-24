@@ -14,15 +14,12 @@ The entire synthesis pipeline runs bit-identically across the Rust reference eng
 
 ## Features
 
-- **16-Voice Integer DSP Core**: Fixed 48 kHz internal sample rate with 32-sample (1.5 kHz) control blocks for 100% bit-exact software/hardware matching.
-- **Per-Voice Synthesis**:
-  - PCM oscillator (signed 8-bit / 16-bit, loop & ping-pong, Q32.32 phase with 4-point Catmull-Rom interpolation) + built-in 32-bit xorshift noise generator (sample `255`).
-  - Adjacent-voice FM phase modulation chains (`voice n-1 → voice n`, up to ±4 cycles).
-  - TPT SVF filter (Off / LP / BP / HP / Notch) with resonance and key tracking.
-  - 3× 5-stage Time/Level envelope generators, 4 modulation routing slots, LFO, and portamento.
-- **Shared Effects & Memory**: Mono-in / stereo-out 24 kHz FDN reverb, 256 KiB PCM SRAM, 256-entry Sample Table, and 64-entry Patch Table (`64 B` per patch), plus a built-in format-0 SMF sequencer on RP2350 cartridges.
-- **3-Channel Audio Output**: Left (`L`), Right (`R`), and Mono (`M`) — rendered via 1.2 MHz 2nd-order noise-shaping ΣΔ PWM on RP2350 hardware.
-- **VST3 / CLAP Plugin**: Single-instance 16-channel multi-timbral synth (`nih-plug` + `egui`) with rotary-knob UI, standalone `.tscpatch` / `.tscbank` authoring, WAV import/processing, automatic 256 KiB SRAM packing, and Chip ROM export.
+See **[Sound Engine Guide](docs/sound-guide.md)** for a full user-facing tour of the synthesis architecture, signal flow, built-in waveforms, modulation routing, and platform comparison.
+
+- **16-Voice Integer DSP Core**: Fixed 48 kHz internal sample rate (44.1 kHz on FM-1) with 32-sample (1.5 kHz) control blocks for bit-exact software/hardware matching.
+- **Per-Voice Synthesis**: 8/16-bit PCM (4-point Catmull-Rom, loop & ping-pong), 15 built-in ROM waveforms + noise, 2-operator FM pairing (`voice n-1 → voice n`), TPT SVF filter (LP/BP/HP/Notch), 3× 5-stage EGs, 4 modulation slots, LFO, and portamento.
+- **Shared Effects & Memory**: 24 kHz stereo FDN reverb, 256 KiB PCM SRAM, 240 user samples, 64 patches, 3-channel (`L`/`R`/`M`) output, and an onboard format-0 SMF sequencer on RP2350 targets.
+- **Authoring & Hardware**: Browser Web Synth, VST3/CLAP DAW plugin (`.tscpatch`/`.tscbank` editor + automatic 256 KiB SRAM packer), standalone Pico 2 & FM-1 synths, and RP2350B Famicom / MSX cartridges.
 
 ---
 
@@ -191,7 +188,8 @@ The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's p
 
 ## Documentation
 
-- [Chip Core Specification](docs/chip-spec.md) — Registers (`+$000..=+$1FF`), sample/patch formats, and integer DSP pipeline
+- [Sound Engine Guide](docs/sound-guide.md) — User-facing overview of the synthesizer architecture, signal flow, built-in waveforms, and platform comparison
+- [Chip Core Specification](docs/chip-spec.md) — Implementer reference: registers (`+$000..=+$1FF`), binary formats, bit-exact DSP math, and RP2350 SMF playback
 - [MIDI Implementation Chart](docs/midi-implementation.md) — VAVE and VST3 / CLAP MIDI support, defaults, banks, and voice routing
 - [VST3 / CLAP Plugin Specification](docs/vst-spec.md) — Data model (`.tscpatch` / `.tscbank`), SRAM packer, MIDI mapping, and GUI
 - [Pico 2 USB-MIDI Evaluation Board](docs/pico2-eval-spec.md) — Breadboard RC LPF circuit, USB-MIDI / SysEx protocol, and flashing

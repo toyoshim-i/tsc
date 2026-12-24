@@ -2,9 +2,9 @@
 
 ## Goals & Architecture
 
-The TSC-16 VST3 plugin (`tsc-vst`) wraps the Aun-compiled bit-exact TSC-16 sound chip and unified MIDI engine (`aun/synth/{core,midi}.aun` via `tsc-synth-aun`) as a **single-instance, 16-channel multi-timbral synthesizer** for DAW composition and SMF-based cartridge music production.
+The TSC-16 VST3 plugin (`tsc-vst`) wraps the Aun-compiled bit-exact TSC-16 sound chip and unified MIDI engine (`aun/synth/{core,midi}.aun` via `tsc-synth-aun`) as a **single-instance, 16-channel multi-timbral synthesizer** for DAW composition and SMF-based cartridge music production. See **[Sound Engine Guide](sound-guide.md)** for an overview of the synthesis engine itself.
 
-- **1 Instance = 1 Chip**: A single plugin instance owns one `AunSoundChip` (16 hardware voices, shared 24 kHz FDN reverb, 256 KB PCM SRAM, 256-entry Sample Table, 64-entry Patch Table).
+- **1 Instance = 1 Chip**: A single plugin instance owns one `AunSoundChip` (16 hardware voices, shared 24 kHz FDN reverb, 256 KiB PCM SRAM, 240 user Sample Table slots + 16 built-in waveforms, 64-entry Patch Table).
 - **Audio Engine**: Renders natively in 32-sample blocks at 48 kHz using `tsc_synth_aun::AunSoundChip` (with lightweight linear resampling only if the DAW runs at a sample rate other than 48 kHz; 48 kHz is bit-exact pass-through).
 - **Framework**: Rust `nih-plug` (VST3 + CLAP) with `nih_plug_egui` for the hardware-style rotary-knob UI.
 
@@ -45,8 +45,8 @@ An independent preset that owns both its **synthesis parameters** and its **own 
 1. Walk slots `0..64` and collect all referenced `StandaloneSample` waveforms.
 2. Deduplicate identical waveforms (matching `pcm` bytes + `is_16bit` + loop flags + relative `start`/`loop_start`/`loop_end` + `rate`) so multiple patches sharing a waveform consume only one Sample Table entry and one PCM slice.
 3. Pack unique waveforms contiguously into the 256 KB PCM buffer (`0x00000..0x3FFFF`), aligning 16-bit samples to even byte offsets, and compute absolute `START`, `LOOP_START`, and `LOOP_END` byte offsets.
-4. Emit up to 255 `SampleEntry` records (`0..254`) and up to 64 hardware `Patch` records (1 entry per 1-op patch, 2 entries per 2-op FM patch for carrier + embedded modulator, each populated with its assigned `SAMPLE` index or `255` for noise).
-5. Report exact budget usage (`used_pcm_bytes / 262144`, `used_samples / 255`, `used_patches / 64`) and surface a clear status error if the 256 KB or 255-sample limit is exceeded.
+4. Emit up to 240 user `SampleEntry` records (`0..239`; `240..255` are built-in ROM waveforms and noise) and up to 64 hardware `Patch` records (1 entry per 1-op patch, 2 entries per 2-op FM patch for carrier + embedded modulator, each populated with its assigned `SAMPLE` index).
+5. Report exact budget usage (`used_pcm_bytes / 262144`, `used_samples / 240`, `used_patches / 64`) and surface a clear status error if the 256 KiB or 240-sample limit is exceeded.
 6. Upload the packed tables and PCM into `SoundChip` purely through its register interface (`DATA_TGT`, `DATA_ADDR`, `DATA`).
 
 ---
