@@ -1019,8 +1019,14 @@ def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
     return worst_hit, worst_miss
 
 
-def check_core1_zero_flash_calls(asm_path: str, sym_path: str) -> int:
-    """Verify every function statically reachable from core1_msx_bus_loop resides in SRAM (>= 0x20000000)."""
+def check_zero_flash_calls(
+    asm_path: str,
+    sym_path: str,
+    root_substr: str,
+    allowed_blx_targets: tuple[str, ...] = (),
+    skip_fns: tuple[str, ...] = (),
+) -> int:
+    """Verify every function statically reachable from root_substr resides in SRAM (>= 0x20000000)."""
     sym: dict[str, int] = {}
     with open(sym_path) as f:
         for line in f:
@@ -1035,7 +1041,7 @@ def check_core1_zero_flash_calls(asm_path: str, sym_path: str) -> int:
     fn_calls: dict[str, list[str]] = {}
     fn_blx: dict[str, list[str]] = {}
     cur_fn = None
-    for line in asm_lines:
+    for i, line in enumerate(asm_lines):
         s = line.strip()
         if s.endswith(":") and not s.startswith("."):
             lbl = s[:-1]
@@ -1048,21 +1054,23 @@ def check_core1_zero_flash_calls(asm_path: str, sym_path: str) -> int:
             if m_bl:
                 fn_calls[cur_fn].append(m_bl.group(1))
             elif s.startswith("blx "):
-                fn_blx[cur_fn].append(s)
+                ctx = " ".join(asm_lines[k].strip() for k in range(max(0, i - 3), i + 1))
+                if not any(tok in ctx for tok in allowed_blx_targets):
+                    fn_blx[cur_fn].append(ctx)
 
-    root = next((k for k in fn_calls if "core1_msx_bus_loop" in k), None)
-    assert root is not None, "core1_msx_bus_loop symbol not found"
+    root = next((k for k in fn_calls if root_substr in k), None)
+    assert root is not None, f"{root_substr} symbol not found"
 
     visited: set[str] = set()
     stack = [root]
     while stack:
         fn = stack.pop()
-        if fn in visited:
+        if fn in visited or any(tok in fn for tok in skip_fns):
             continue
         visited.add(fn)
         addr = sym.get(fn, 0)
-        assert addr >= 0x20000000, f"Core 1 reachable function {fn} is in Flash (0x{addr:08X})!"
-        assert not fn_blx.get(fn), f"Core 1 reachable function {fn} has indirect call {fn_blx[fn]} (potential Flash far call)!"
+        assert addr >= 0x20000000, f"Reachable function {fn} from {root_substr} is in Flash (0x{addr:08X})!"
+        assert not fn_blx.get(fn), f"Reachable function {fn} from {root_substr} has disallowed indirect call: {fn_blx[fn]}"
         for callee in fn_calls.get(fn, []):
             stack.append(callee)
     return len(visited)
@@ -1304,6 +1312,24 @@ def main() -> int:
         assert fc_e2e_worst <= 210.0, f"FC E2E worst latency regressed: {fc_e2e_worst:.1f} ns > 210.0 ns"
         print("[PASS] FC  static ROM body and jitter budget check")
 
+        fc_sym = "target/aun-rp2350b-fc/rp2350b_fc.sym"
+        if os.path.exists(fc_sym):
+            n_fc1 = check_zero_flash_calls(
+                fc_asm,
+                fc_sym,
+                "core1_bus_loop",
+                allowed_blx_targets=("__aun_overlay_",),
+            )
+            print(f"[PASS] FC  Core 1 zero-Flash call-graph check ({n_fc1} reachable functions all in SRAM/ScratchY)")
+            n_fc0 = check_zero_flash_calls(
+                fc_asm,
+                fc_sym,
+                "FcMode__Synth__run_audio",
+                allowed_blx_targets=("__rp2350b_fc_store__rom_call", "__core__sfx_mirror_all", "__core__chip_reset"),
+                skip_fns=("__rp2350b_fc_store__power_down", "__rp2350b_fc_usb__", "__midi__reset"),
+            )
+            print(f"[PASS] FC  Core 0 Synth zero-Flash call-graph check ({n_fc0} real-time functions all in SRAM)")
+
     if os.path.exists(msx_asm):
         msx_spin, msx_read = measure_core1_rom_read(msx_asm, "core1_msx_bus_loop")
         msx_e2e_best = BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + msx_sm0 + msx_read + msx_sm1) * NS_PER_CYC
@@ -1347,7 +1373,7 @@ def main() -> int:
         # Verify Core 1 never executes QSPI Flash code (0x1000xxxx) on any reachable path
         msx_sym = "target/aun-rp2350b-msx/rp2350b_msx.sym"
         if os.path.exists(msx_sym):
-            n_fns = check_core1_zero_flash_calls(msx_asm, msx_sym)
+            n_fns = check_zero_flash_calls(msx_asm, msx_sym, "core1_msx_bus_loop")
             print(f"[PASS] MSX Core 1 zero-Flash call-graph check ({n_fns} reachable functions all in SRAM/ScratchY)")
 
         # Extended I/O ($5000..$52FF) read must fit inside Z80 3T memory read deadline (450 ns)

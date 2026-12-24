@@ -12,6 +12,7 @@
 // - BANK_HI / XFER_CTRL mirror bit7=BUSY immediately on write.
 
 use super::core;
+use super::midi;
 use super::rp2350_seq;
 use super::core::PCM;
 use super::rp2350b_fc_loader;
@@ -67,10 +68,14 @@ volatile static mut DMA_CH4_COUNT: u32 @ 0x50000108;
 volatile static mut DMA_CH4_CTRL_TRIG: u32 @ 0x5000010C;
 static mut LAST_SEQ: u8 = 0u8;
 static mut XFER_DMA_ACTIVE: bool = false;
+static mut XFER_BNK_STAGE: u8 = 0u8;              // 0=idle, 1=HDR, 2=META, 3=PATCH, 4=SAMPLE, 5=PCM
+static mut XFER_BNK_SRC: u32 = 0u32;
+static mut XFER_BNK_PCM_LEN: u32 = 0u32;
 
 // Disable the sound register page during loader/game mode with an out-of-range tag.
 volatile static mut STATUS_ADDR: u32 = 0x10000u32;
-volatile static mut SOUND_READ: [u8; 256];
+static mut SOUND_READ: [u8; 256];
+volatile static mut REG_XFER_CTRL: u8 = 0u8;
 
 // ---------------------------------------------------------------------------
 // Lock-Free SPSC Ring Buffer (Core 1 -> Core 0 Sound Register Writes)
@@ -183,8 +188,10 @@ pub fn init_stage1_boot_stub() {
     SYS_ERRCODE = 0u8;
     SOUND_READ[0u32] = 0u8;
     SOUND_READ[35u32] = 0u8;
+    REG_XFER_CTRL = 0u8;
     PRG_PAGE_SLOT[5u8] = 0u8;
     XFER_DMA_ACTIVE = false;
+    XFER_BNK_STAGE = 0u8;
 
     SPSC_HEAD = 0u32;
     SPSC_TAIL = 0u32;
@@ -305,8 +312,10 @@ pub fn takeover() {
     SPSC_TAIL = SPSC_HEAD;
     while (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     XFER_DMA_ACTIVE = false;
+    XFER_BNK_STAGE = 0u8;
     SOUND_READ[0u32] = 0u8;
     SOUND_READ[35u32] = 0u8;
+    REG_XFER_CTRL = 0u8;
 }
 
 // Initialize game maps before publishing the mailbox. This leaves the
@@ -863,10 +872,11 @@ fn latch_sound(bus: u32) {
     if STATUS_ADDR == 0x10000u32 { return; }
     let val: u8 = (bus >> 16u32) as u8;
     if (bus & 0xFFF0u32) == 0xD120u32 {
-        if (SOUND_READ[35u32] & 128u8) == 0u8 {
+        if (REG_XFER_CTRL & 128u8) == 0u8 {
             if (bus & 15u32) == 3u32 {
                 SOUND_READ[0u32] = (SOUND_READ[0u32] & 2u8) | (val >> 7u8);
                 SOUND_READ[35u32] = val;
+                REG_XFER_CTRL = val;
             } else { XFER[bus & 15u32] = val; }
         }
     } else {
@@ -878,56 +888,129 @@ fn xfer_word(i: u32) -> u32 {
     (XFER[i] as u32) | ((XFER[i +% 1u32] as u32) << 8u32) | ((XFER[i +% 2u32] as u32) << 16u32)
 }
 
+fn hdr_word(i: u32) -> u32 {
+    (midi::HEADER[i] as u32)
+        | ((midi::HEADER[i +% 1u32] as u32) << 8u32)
+        | ((midi::HEADER[i +% 2u32] as u32) << 16u32)
+        | ((midi::HEADER[i +% 3u32] as u32) << 24u32)
+}
+
+fn start_dma_ch4(src: u32, dst: u32, len: u32) {
+    DMA_CH4_READ = FLASH_XIP_BASE +% src;
+    DMA_CH4_WRITE = dst;
+    DMA_CH4_COUNT = len;
+    XFER_DMA_ACTIVE = true;
+    DMA_CH4_CTRL_TRIG = (DMA_CTRL_MEMCPY_U8 & 0xFFFE_1FFFu32) | (4u32 << 13u32);
+}
+
+fn finish_xfer(ctrl: u8, seq: u8, err: bool) {
+    XFER_DMA_ACTIVE = false;
+    XFER_BNK_STAGE = 0u8;
+    let done: u8 = ctrl & 127u8;
+    SOUND_READ[0u32] = if err { seq | 128u8 } else { seq };
+    SOUND_READ[35u32] = done;
+    REG_XFER_CTRL = done;
+}
+
+pub fn sync_read_mirror() {
+    core::chip_sync_sound_page(&mut SOUND_READ);
+    rp2350_seq::seq_sync_sound_page(&mut SOUND_READ);
+}
+
 #[inline(never)]
-#[space(SramCode)]
 pub fn service_xfer() {
     let seq: u8 = rp2350_seq::STATUS;
     if LAST_SEQ != seq {
         LAST_SEQ = seq;
         SOUND_READ[0u32] = (SOUND_READ[0u32] & 1u8) | seq;
     }
-    let ctrl: u8 = SOUND_READ[35u32];
+    let ctrl: u8 = REG_XFER_CTRL;
     if (ctrl & 128u8) == 0u8 {
         // Only set error bits here. Never clear a concurrent Core 1 BUSY.
-        SOUND_READ[1u32] = core::chip_read_reg(1u16);
-        if (core::chip_read_reg(0u16) & 128u8) != 0u8 {
-            SOUND_READ[0u32] = 128u8 | seq | (SOUND_READ[35u32] >> 7u8);
+        SOUND_READ[1u32] = core::chip_snd_errcode();
+        if core::chip_snd_status_err_bit() != 0u8 {
+            SOUND_READ[0u32] = 128u8 | seq | (REG_XFER_CTRL >> 7u8);
         }
         return;
     }
     if XFER_DMA_ACTIVE {
         if (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 { return; }
         XFER_DMA_ACTIVE = false;
+        let tid: u8 = ctrl & 7u8;
+        if tid == 4u8 {
+            if XFER_BNK_STAGE == 1u8 {
+                let magic: u32 = hdr_word(0u32);
+                let ver: u32 = hdr_word(4u32);
+                let pcm_len: u32 = hdr_word(8u32);
+                if magic != 0x4243_5354u32 || ver != 1u32 || pcm_len > 262144u32
+                    || XFER_BNK_SRC +% 9280u32 +% pcm_len > 0x0100_0000u32
+                {
+                    midi::BANK_BLOCKED = false;
+                    finish_xfer(ctrl, seq, true);
+                    return;
+                }
+                XFER_BNK_PCM_LEN = pcm_len;
+                XFER_BNK_STAGE = 2u8;
+                start_dma_ch4(XFER_BNK_SRC +% 64u32, addr_of(midi::META), 1024u32);
+                return;
+            } else if XFER_BNK_STAGE == 2u8 {
+                XFER_BNK_STAGE = 3u8;
+                start_dma_ch4(XFER_BNK_SRC +% 1088u32, addr_of(core::PATCH_TABLE), 4096u32);
+                return;
+            } else if XFER_BNK_STAGE == 3u8 {
+                core::invalidate_patch_range(0u32, 4096u32);
+                XFER_BNK_STAGE = 4u8;
+                start_dma_ch4(XFER_BNK_SRC +% 5184u32, addr_of(core::SAMPLE_TABLE), 4096u32);
+                return;
+            } else if XFER_BNK_STAGE == 4u8 {
+                if XFER_BNK_PCM_LEN > 0u32 {
+                    XFER_BNK_STAGE = 5u8;
+                    start_dma_ch4(XFER_BNK_SRC +% 9280u32, addr_of(PCM), XFER_BNK_PCM_LEN);
+                    return;
+                }
+            }
+            midi::BANK_LOADED = true;
+            midi::BANK_BLOCKED = false;
+            midi::apply_bank();
+            finish_xfer(ctrl, seq, false);
+            return;
+        }
         // XFER registers remain latched until BUSY clears.
-        if (ctrl & 7u8) == 2u8 {
+        if tid == 2u8 {
             core::invalidate_patch_range(xfer_word(8u32), xfer_word(4u32));
         }
-        SOUND_READ[0u32] = seq;
-        SOUND_READ[35u32] = ctrl & 127u8;
+        finish_xfer(ctrl, seq, false);
         return;
     }
     let src: u32 = xfer_word(0u32);
-    let len: u32 = xfer_word(4u32);
     let target_id: u8 = ctrl & 7u8;
+    if target_id == 4u8 {
+        if src +% 9280u32 > 0x0100_0000u32 {
+            finish_xfer(ctrl, seq, true);
+            return;
+        }
+        rp2350_seq::quiesce();
+        midi::BANK_BLOCKED = true;
+        XFER_BNK_SRC = src;
+        XFER_BNK_STAGE = 1u8;
+        start_dma_ch4(src, addr_of(midi::HEADER), 64u32);
+        return;
+    }
+    let len: u32 = xfer_word(4u32);
     let offset: u32 = xfer_word(8u32);
     let dst: u32 = if target_id == 0u8 { offset & 0x3FFFFu32 } else { offset };
     let capacity: u32 = match target_id {
         0u8 => 262144u32, 1u8 => 4096u32, 2u8 => 4096u32, 3u8 => 32768u32, _ => 0u32,
     };
     if len == 0u32 || dst +% len > capacity || src +% len > 0x1000000u32 {
-        SOUND_READ[0u32] = seq | 128u8;
-        SOUND_READ[35u32] = ctrl & 127u8;
+        finish_xfer(ctrl, seq, true);
         return;
     }
     let start: u32 = match target_id {
         0u8 => addr_of(PCM), 1u8 => addr_of(core::SAMPLE_TABLE),
         2u8 => addr_of(core::PATCH_TABLE), _ => addr_of(core::SEQ_DATA),
     };
-    DMA_CH4_READ = FLASH_XIP_BASE +% src;
-    DMA_CH4_WRITE = start +% dst;
-    DMA_CH4_COUNT = len;
-    XFER_DMA_ACTIVE = true;
-    DMA_CH4_CTRL_TRIG = (DMA_CTRL_MEMCPY_U8 & 0xFFFE_1FFFu32) | (4u32 << 13u32);
+    start_dma_ch4(src, start +% dst, len);
 }
 
 #[inline(never)]
@@ -988,7 +1071,7 @@ fn handle_fc_slow_cycle(bus: u32) {
                 handle_sys_write(io_off as u8, data);
             }
         } else if is_read && io_off >= 0x200u16 && io_off < 0x300u16 {
-            PIO0_TXF1 = core::chip_read_reg(io_off -% 0x100u16) as u32;
+            PIO0_TXF1 = core::V_MIRROR[(io_off -% 0x200u16) as u32] as u32;
         }
     }
 }
