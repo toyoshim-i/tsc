@@ -1073,7 +1073,6 @@ fn trigger_sfx(snum: u8) {
     TELEM_V_TRIG[chosen] = TELEM_V_TRIG[chosen] +% 1u8;
 }
 
-#[cold]
 fn sfx_mirror_all() {
     for v in 0u8..16u8 {
         sfx_mirror(v, V_SFX_MIRROR[v]);
