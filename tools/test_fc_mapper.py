@@ -38,7 +38,11 @@ class Cartridge:
         symbols = FW.with_suffix(".sym").read_text()
 
         def address(fn):
-            return int(re.search(rf"^([0-9A-Fa-f]+) .*__{fn}_\d+$", symbols, re.M)[1], 16)
+            m = re.search(rf"^([0-9A-Fa-f]+) .*__{fn}_\d+$", symbols, re.M)
+            if m is None:
+                # Sibling overlay cloning appends __ovlclone_<m>_<s>_<id>; Game overlay (0_2) is active during USB game tests.
+                m = re.search(rf"^([0-9A-Fa-f]+) .*__{fn}__ovlclone_\d+_\d+_\d+$", symbols, re.M)
+            return int(m[1], 16)
 
         self.address = address
         cpu.reg_write(UC_ARM_REG_SP, 0x20081FFC)
