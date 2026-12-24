@@ -15,9 +15,10 @@ IMAGES = {'fc': 'rp2350b_fc', 'pico': 'pico2_eval', 'msx': 'rp2350b_msx'}
 STOP = 0x20081ff0
 OUT = 0x20081000
 CYCLES_PER_BLOCK = 150_000_000 * 32 // 48_000
-# Empirical Cortex-M33 CPI calibrated against Pico 2 hardware DWT (0 XIP, 0 SRAM contention):
-# 1.188..1.243 across all 26 scenarios; 1.217..1.221 on heavy X1/P1/P2.
-EST_CPI = 1.22
+# Empirical Cortex-M33 CPI: Pico 2 hardware DWT cycles measured at d69e8e6 divided by this
+# profiler's counts for the same source and compiler. 1.113 at idle, 1.131..1.141 on O1/16,
+# F3, X1, P1, P2, P3 and P5. Measure again after large changes to the generated code.
+EST_CPI = 1.14
 INSN_BUDGET = int(CYCLES_PER_BLOCK / EST_CPI)
 
 
@@ -93,6 +94,17 @@ class Image:
     def render(self):
         self.call('chip_render_block', OUT, OUT + 64, OUT + 128)
 
+    def sync(self):
+        # Copy the telemetry (and, on MSX, the voice registers) into the page the host reads.
+        # The page itself lives above the output buffers here.
+        page = OUT + 1024
+        if self.msx:
+            self.call('chip_sync_read_mirror', page)
+            self.call('seq_sync_read_mirror', page)
+        elif 'chip_sync_sound_page' in self.fn:
+            self.call('chip_sync_sound_page', page)
+            self.call('seq_sync_sound_page', page)
+
     def setup(self, voices, width=2, length=1024, mode=1, filt=0, heavy=False,
               link=0, pitch=69, noise=False, send=0, rate=48000):
         self.cpu.mem_write(0x20000000, self.blank)
@@ -123,6 +135,7 @@ class Image:
             if not self.msx:
                 self.call('seq_step')
             self.render()
+            self.sync()
 
     def measure(self, action):
         hits = Counter()
@@ -224,7 +237,7 @@ def run(target):
         check_reverb_tail()
     image = Image(target)
     check_release(image)
-    print(target, 'case input+seq render SDM total est% XIP-insn XIP-data-reads status')
+    print(target, 'case input+seq render sync SDM total est% XIP-insn XIP-data-reads status')
     cases = list(scenarios())
     if not image.msx:
         cases.extend([('SMF-wait', dict(voices=16)), ('SMF-8', dict(voices=8)),
@@ -286,7 +299,7 @@ def run(target):
             if not image.msx:
                 image.call('seq_step')
 
-        stages = [events, image.render, lambda: image.call('sdm_submit_block', OUT, OUT+64, OUT+128)]
+        stages = [events, image.render, image.sync, lambda: image.call('sdm_submit_block', OUT, OUT+64, OUT+128)]
         counts = [image.measure(action) for action in stages]
         if label == 'SMF-return':
             assert image.cpu.mem_read(0x50000148, 4) == bytes(4)

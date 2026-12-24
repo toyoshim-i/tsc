@@ -327,8 +327,10 @@ The input stage includes register writes and sequencer processing on FC
 and Pico 2. MSX inlines its queue, so the harness calls its event handler
 directly after opening the block snapshot. Each run includes the DSP,
 reverb and all three ΣΔ channels with the previous PWM transfer already
-complete. USB polling, Core 1, the inter-core queue and the outer loop
-are excluded. The XIP columns in the tool count instruction executions
+complete. On FC and MSX it also includes the copy of the telemetry (and,
+on MSX, the voice registers) into the page the host reads; the table in
+B.2 predates this column. USB polling, Core 1, the inter-core queue and
+the outer loop are excluded. The XIP columns in the tool count instruction executions
 and data reads separately. The harness also checks that releasing
 alternating voices clears the corresponding held flags. The FC test
 compares 512 blocks of three-channel PCM against a digest of the Rust
@@ -436,6 +438,14 @@ dump with `tools/pico2_bench_report.py`.
 
 Register writes apply inside `chip_write_reg`, so the Events column holds
 the whole cost of the P-case writes and key-ons.
+
+The table predates the later key-on work. At `d69e8e6` (2026-12-19, Aun
+`5820324`, 8 key-ons per block) all 26 scenarios measured under 100 % on
+the same board: P1 98.7 %, P2 99.3 %, X1 85.6 %, F3 71.8 %, P5 61.1 %,
+P3 61.0 %, O1/16 54.9 % and idle 24.5 %. Dividing these by the profiler
+counts of that revision gives 1.11 to 1.14 cycles per instruction, which
+is the `EST_CPI` of the profiler. The telemetry added afterwards
+(`f0b6a2d`) has not been measured on hardware.
 
 ### B.4 Findings
 
