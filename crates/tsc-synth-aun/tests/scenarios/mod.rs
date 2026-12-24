@@ -50,6 +50,7 @@ macro_rules! parity_tests {
             control_paths_fuzz,
             data_burst_matches_register_writes,
             voice_readback_around_sfx,
+            telemetry_readback,
         );
     };
     (@each $chip:ty: $($name:ident,)*) => {
@@ -876,4 +877,36 @@ pub fn voice_readback_around_sfx<C: AunChip>() {
         assert!(w.l == r.l && w.r == r.r && w.m == r.m, "block {block}: audio mismatch");
         check(&mut dual, &format!("block {block} after render"));
     }
+}
+
+/// Telemetry readback (active mask, peaks, scope, meters, trigger counters) before and after
+/// each render, over enough blocks for the scope ring to wrap many times and across a reset
+/// of every voice.
+pub fn telemetry_readback<C: AunChip>() {
+    let mut dual = Dual::<C>::new();
+    let mut rng = Rng(0x1357_9BDF);
+    dual.load_sine(0, 0);
+    dual.write_reg(reg::MASTER_VOL, 127);
+    let check = |dual: &mut Dual<C>, label: &str| {
+        for o in (0x002u16..0x008).chain(0x080..0x0A0).chain(0x0C0..0x100) {
+            assert_eq!(dual.aun.read_reg(o), dual.rust.read_reg(o), "{label}: reg {o:#x}");
+        }
+    };
+    let mut scopes = std::collections::HashSet::new();
+    for block in 0..120 {
+        for _ in 0..rng.below(4) {
+            let v = 0x100 + rng.below(16) as u16 * 16;
+            dual.write_reg(v + reg::voice::PITCH_HI, 40 + rng.below(60) as u8);
+            dual.write_reg(v + reg::voice::VOLUME, rng.below(128) as u8);
+            dual.write_reg(v, if rng.below(3) == 0 { 0 } else { 0x80 });
+        }
+        if block % 8 == 0 {
+            check(&mut dual, &format!("block {block} before render"));
+        }
+        let (r, w) = (dual.rust.render_block(), dual.aun.render_block());
+        assert!(w.l == r.l && w.r == r.r && w.m == r.m, "block {block}: audio mismatch");
+        check(&mut dual, &format!("block {block} after render"));
+        scopes.insert((0x0C0u16..0x100).map(|o| dual.rust.read_reg(o)).collect::<Vec<_>>());
+    }
+    assert!(scopes.len() > 60, "the scope must carry a changing signal");
 }
