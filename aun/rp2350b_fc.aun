@@ -1,0 +1,176 @@
+// RP2350B (A4 stepping) Famicom Cartridge Expansion Sound Chip Firmware.
+// Shares aun/synth/{tables,math,core,midi}.aun identically with macos_aarch64.aun.
+//
+// Build UF2 ready for RP2350B BOOTSEL:
+//   third_party/aun/target/release/aun build --release aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
+//
+// Memory map (RP2350B 520 KiB SRAM):
+//   0x2000_0000..0x2000_DFFF ( 56 KiB): SramCode (resident + Synth/Game overlay window)
+//   0x2000_E000..0x2007_FFFF (456 KiB): SramData (256K PCM + 72K PRG cache + 32K Seq + synth + SDM)
+//   0x2008_0000..0x2008_07FF (  2 KiB): ScratchX (Core 0 Uchiguri r9 frame)
+//   0x2008_0800..0x2008_0FFF (  2 KiB): Core 0 MSP stack
+//   0x2008_1000..0x2008_1FFF (  4 KiB): ScratchY (Core 1 Uchiguri r9 frame + Core 1 SP)
+
+target rp2350b_fc : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000DFFF;
+    space SramData : ram         @ 0x2000E000..0x2007FFFF;
+    space ScratchX     : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                        @ 0x20080800..0x20080FFF;
+    space ScratchYCode : sram_code   @ 0x20081800..0x20081DFF;
+    on_swap(ops: &const [LoadOp]) => on_sram_swap(ops);
+}
+
+mod synth;
+mod rp2350;
+mod fc;
+use synth::core;
+use synth::midi;
+
+static mut OUT_L: [i16; 32];
+static mut OUT_R: [i16; 32];
+static mut OUT_M: [i16; 32];
+static mut OVERLAY_INIT: bool = false;
+static mut OVERLAY_IS_GAME: bool = false;
+static mut FC_MODE: FcMode;
+static mut CORE1_MODE: FcMode;
+
+fn on_sram_swap(_ops: &const [LoadOp]) {}
+
+machine FcMode {
+    state Boot;
+    #[swap_boundary(SramCode)]
+    state Synth;
+    #[swap_boundary(SramCode)]
+    state Game;
+    transitions {
+        Boot -> Synth;
+        Boot -> Game;
+        Synth -> Game;
+        Game -> Synth;
+    }
+    on Synth {
+        fn run_audio(&mut self) {
+            while !fc::bus::USB_GAME && fc::store::STATUS != 1u8 {
+                if fc::chr::lost_m2() { fc::store::power_down(); }
+                fc::bus::stage_chr();
+                let bs: u32 = fc::usb::poll_common();
+                if fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
+                fc::usb::poll_midi(bs);
+                fc::bus::spsc_drain_to_core();
+                fc::bus::service_xfer();
+                rp2350::seq::seq_step();
+                core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+                fc::bus::sync_read_mirror();
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            }
+        }
+        fn midi_poll(&mut self, bs: u32) { fc::usb::poll_midi(bs); }
+        fn midi_reset(&mut self) { midi::reset(true); }
+    }
+    on Game {
+        fn run_audio(&mut self) {
+            while fc::bus::USB_GAME && fc::store::STATUS != 1u8 {
+                if fc::chr::lost_m2() { fc::store::power_down(); }
+                fc::bus::stage_chr();
+                let _bs: u32 = fc::usb::poll_common();
+                if !fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
+                if fc::vrc6::ACTIVE {
+                    fc::vrc6::render_vrc6(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+                } else {
+                    // Game PRG and RAM occupy the native PCM and waveform store.
+                    for i in 0u32..32u32 { OUT_L[i] = 0i16; OUT_R[i] = 0i16; OUT_M[i] = 0i16; }
+                }
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            }
+        }
+        fn run_mapper(&mut self, mapper: u8) {
+            if mapper == 1u8 {
+                if fc::bus::LARGE_PRG { fc::bus::mmc1_large(); } else { fc::bus::mmc1_small(); }
+            } else if mapper == 4u8 {
+                fc::bus::mmc3_irq_start();
+                fc::bus::mmc3_loop();
+            } else {
+                fc::bus::vrc6_loop();
+            }
+        }
+    }
+}
+
+pub fn sync_overlay() {
+    if !OVERLAY_INIT {
+        FC_MODE = FcMode::new();
+        CORE1_MODE = FcMode::new();
+        OVERLAY_INIT = true;
+        OVERLAY_IS_GAME = false;
+    }
+    if fc::bus::USB_GAME {
+        if !OVERLAY_IS_GAME || !fc::bus::GAME_OVERLAY_READY {
+            FC_MODE.goto(Game);
+            CORE1_MODE.goto(Game);
+            OVERLAY_IS_GAME = true;
+            unsafe { asm!("dmb"); }
+            fc::bus::GAME_OVERLAY_READY = true;
+        }
+    } else if OVERLAY_IS_GAME || fc::bus::GAME_OVERLAY_READY {
+        fc::bus::wait_core1_out_of_overlay();
+        FC_MODE.goto(Synth);
+        OVERLAY_IS_GAME = false;
+    } else {
+        FC_MODE.goto(Synth);
+    }
+}
+
+pub fn dispatch_midi(bs: u32) {
+    FC_MODE.midi_poll(bs);
+}
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn run_game_mapper(mapper: u8) {
+    CORE1_MODE.run_mapper(mapper);
+}
+
+// Core 0 zero-XIP, interrupt-free real-time synthesis & Sigma-Delta loop.
+#[space(SramCode)]
+fn core0_audio_loop() {
+    unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
+    loop {
+        if fc::store::STATUS == 1u8 {
+            rp2350::sdm::mute_fc();
+            while fc::store::STATUS == 1u8 { fc::usb::poll(); }
+            sync_overlay();
+            if !fc::bus::USB_GAME { FC_MODE.midi_reset(); }
+        } else {
+            sync_overlay();
+        }
+        FC_MODE.run_audio();
+    }
+}
+
+pub fn main() {
+    // 1. Bring up 150 MHz PLL_SYS and release GPIO/PIO/PWM/DMA resets (XIP Flash)
+    rp2350::hw::init_clocks_150mhz();
+    rp2350::luts::init_luts();
+    rp2350::hw::init_peripherals();
+
+    // 2. Start the 6502 loader before validating cartridge data.
+    fc::chr::init_chr();
+    fc::vrc6::init_vrc6();
+    fc::bus::init_stage1_boot_stub();
+    fc::bus::init_pio_fc_bus();
+    fc::bus::launch_core1();
+
+    // 3. Load the newest valid USB image or the legacy PRG pages.
+    fc::store::boot();
+
+    // 4. Initialize sound core and 1.2 MHz 2nd-order Sigma-Delta PWM
+    if !fc::bus::USB_GAME { FC_MODE.midi_reset(); }
+    rp2350::sdm::init_pwm_sdm();
+
+    rp2350::hw::init_usb_clock_48mhz();
+    fc::usb::init();
+
+    // 5. Enter zero-XIP Core 0 real-time audio loop (never returns)
+    core0_audio_loop();
+}

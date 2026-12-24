@@ -1,0 +1,482 @@
+// Two independent 128 KiB slots in the last 256 KiB of the first 4 MiB.
+// Program the header last. Read back through the uncached XIP alias.
+use super::bus;
+use crate::rp2350;
+use super::chr;
+volatile static mut LOOKUP: u16 @ 0x00000016;
+volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
+volatile static mut STORE: [u32; 65536] @ 0x143C0000;
+// Large payloads use two 768 KiB extents. Keep all TSC1 headers and
+// save records at their original offsets for in-place firmware updates.
+volatile static mut EXT: [u32; 393216] @ 0x14240000;
+const BASE: u32 = 0x1024_0000u32;
+const LEGACY: u32 = 0x180000u32;
+const STRIDE: u32 = 32768u32; // words
+const MAGIC: u32 = 0x3143_5354u32; // TSC1
+static mut PAGE: [u32; 64];
+static mut ACTIVE: u32 = 0u32;
+static mut GENERATION: u32 = 0u32;
+static mut EXPECTED: u32 = 0u32;
+static mut OPTIONS: u32 = 0u32;
+pub static mut RECEIVED: u32 = 0u32;
+pub static mut STATUS: u8 = 0u8; // idle, receiving, committed, error, saves full
+static mut FLASH_FN: u32 = 0u32;
+
+// RP2350 secure Arm ROM lookup at 0x16, code 'FO'. Both calls obey AAPCS.
+#[space(SramCode)]
+#[inline(never)]
+fn rom_call(entry: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let mut res: u32 = 0u32;
+    unsafe {
+        // Aun can push an odd number of registers in callers. Align the
+        // external call boundary and keep the original SP in callee-saved r4.
+        asm!("push {{r4, lr}}\nmov r4, sp\nlsr lr, r4, #3\nlsl lr, lr, #3\nmov sp, lr\nblx r12\nmov sp, r4\npop {{r4, lr}}",
+            in("r0") a, in("r1") b, in("r2") c, in("r3") d, in("r12") entry,
+            out("r0") res, clobbers(r0, r1, r2, r3, r12));
+    }
+    res
+}
+
+#[space(SramCode)]
+fn flash(offset: u32, erase: bool) -> bool {
+    if offset > 65536u32 { return false; }
+    flash_at(((ACTIVE ^ STRIDE) << 2u32) +% offset, erase)
+}
+
+#[space(SramCode)]
+#[inline(never)]
+fn flash_at(offset: u32, erase: bool) -> bool {
+    if offset >= 262144u32 { return false; }
+    program(LEGACY +% offset, erase)
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn program(offset: u32, erase: bool) -> bool {
+    if FLASH_FN == 0u32 || offset >= 0x1C0000u32 { return false; }
+    let addr: u32 = BASE +% offset;
+    let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
+    let len: u32 = if erase { 4096u32 } else { 256u32 };
+    rp2350::seq::quiesce();
+    if FLASH_LOCK == 0u32 { return false; }
+    let result: u32 = rom_call(FLASH_FN, flags, addr, len, addr_of(PAGE));
+    FLASH_LOCK = 1u32;
+    result == 0u32
+}
+
+fn crc_word(seed: u32, word: u32) -> u32 {
+    let mut crc: u32 = seed ^ word;
+    for bit in 0u32..32u32 {
+        let mask: u32 = 0u32 -% (crc & 1u32);
+        crc = (crc >> 1u32) ^ (mask & 0xEDB8_8320u32);
+    }
+    crc
+}
+
+fn ext_offset(slot: u32) -> u32 {
+    if slot == 0u32 { 0u32 } else { 0xC0000u32 }
+}
+
+fn payload_size(opts: u32) -> u32 {
+    if opts < 65536u32 { return 65536u32; }
+    let units: u32 = ((opts >> 15u32) & 510u32) +% (opts >> 24u32);
+    units << 13u32
+}
+
+fn checksum(slot: u32, opts: u32) -> u32 {
+    let mut crc: u32 = crc_word(0xFFFF_FFFFu32, opts);
+    if opts >= 65536u32 {
+        let base: u32 = ext_offset(slot) >> 2u32;
+        let words: u32 = payload_size(opts) >> 2u32;
+        for i in 0u32..words { crc = crc_word(crc, EXT[base +% i]); }
+    } else {
+        for i in 0u32..16384u32 { crc = crc_word(crc, STORE[slot +% 64u32 +% i]); }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+fn valid_options(opts: u32) -> bool {
+    let mapper: u32 = opts & 0xF8FFu32;
+    if opts >= 65536u32 {
+        let prg: u32 = (opts >> 16u32) & 255u32;
+        let chr: u32 = opts >> 24u32;
+        if prg < 2u32 || prg > 16u32 || (prg & (prg -% 1u32)) != 0u32 { return false; }
+        if chr < 4u32 || chr > 64u32 || (chr & (chr -% 1u32)) != 0u32 { return false; }
+        if prg == 2u32 && chr == 4u32 { return false; }
+        if mapper == 3u32 && prg > 2u32 { return false; }
+        if mapper == 1u32 && chr > 16u32 { return false; }
+        if mapper != 3u32 && chr > 32u32 { return false; }
+        if (opts & 1024u32) != 0u32 && chr != 4u32 { return false; }
+    }
+    if mapper == 3u32 && (opts & BATTERY) != 0u32 { return false; }
+    mapper == 1u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
+}
+
+fn valid(slot: u32) -> bool {
+    if STORE[slot] != MAGIC { return false; }
+    let opts: u32 = STORE[slot +% 2u32];
+    let gen: u32 = STORE[slot +% 1u32];
+    if !valid_options(opts) || gen == 0u32 || STORE[slot +% 4u32] != (gen ^ 0xFFFF_FFFFu32) {
+        return false;
+    }
+    checksum(slot, opts) == STORE[slot +% 3u32]
+}
+
+// The last 15 sectors of each image slot hold five 12 KiB records.
+// Store offsets are words. A record starts with one commit page.
+const SAVE_MAGIC: u32 = 0x3156_4153u32; // SAV1
+const BATTERY: u32 = 512u32;
+static mut SAVE_KEY: u32 = 0u32;
+static mut SAVE_ACTIVE: bool = false;
+static mut SAVED_CRC: u32 = 0u32;
+static mut CURRENT: u32 = 0u32;
+static mut SEQUENCE: u32 = 0u32;
+
+fn record(index: u32) -> u32 {
+    if index < 5u32 { 17408u32 +% index *% 3072u32 }
+    else { STRIDE +% 17408u32 +% (index -% 5u32) *% 3072u32 }
+}
+
+fn save_crc(pos: u32) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..2048u32 {
+        crc = crc_word(crc, STORE[pos +% 64u32 +% i]);
+    }
+    crc
+}
+
+fn ram_crc() -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..2048u32 {
+        crc = crc_word(crc, bus::ram_word(i));
+    }
+    crc
+}
+
+fn generation(pos: u32) -> u32 {
+    if STORE[pos] != SAVE_MAGIC { return 0u32; }
+    let seq: u32 = STORE[pos +% 1u32];
+    let key: u32 = STORE[pos +% 2u32];
+    let crc: u32 = STORE[pos +% 3u32];
+    if crc_word(crc_word(crc, key), seq) != STORE[pos +% 4u32] { return 0u32; }
+    seq
+}
+
+fn find_save() -> u32 {
+    CURRENT = latest(SAVE_KEY);
+    if CURRENT == 0u32 { return 0u32; }
+    0x143C_0100u32 +% (CURRENT << 2u32)
+}
+
+// Reuse a spare or an old revision first. Never erase the last copy
+// of any game. Keep one spare so the next save is always atomic.
+fn destination(current: u32, reserve: u32) -> u32 {
+    let mut spare: u32 = 0u32;
+    let mut free: u32 = 0u32;
+    for i in 0u32..10u32 {
+        let pos: u32 = record(i);
+        let seq: u32 = generation(pos);
+        if seq == 0u32 || (pos != current && save_crc(pos) != STORE[pos +% 3u32]) {
+            free = free +% 1u32;
+            spare = pos;
+        } else if pos != current {
+            for j in 0u32..10u32 {
+                let other: u32 = record(j);
+                if STORE[pos +% 2u32] == STORE[other +% 2u32] && generation(other) > seq {
+                    if save_crc(other) == STORE[other +% 3u32] {
+                        free = free +% 1u32;
+                        if spare == 0u32 { spare = pos; }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if current == 0u32 && free < reserve { return 0u32; }
+    spare
+}
+
+#[inline(never)]
+fn save_ram() -> bool {
+    let crc: u32 = ram_crc();
+    if crc == SAVED_CRC { return true; }
+    if !write_record(CURRENT, SAVE_KEY, crc, false) { return false; }
+    SAVED_CRC = crc;
+    true
+}
+
+#[inline(never)]
+fn write_record(current: u32, key: u32, crc: u32, importing: bool) -> bool {
+    let pos: u32 = destination(current, 2u32);
+    if pos == 0u32 || SEQUENCE == 0xFFFF_FFFFu32 { return false; }
+    let base: u32 = pos << 2u32;
+    for i in 0u32..3u32 {
+        if !flash_at(base +% (i << 12u32), true) { return false; }
+    }
+    for page in 0u32..32u32 {
+        for i in 0u32..64u32 {
+            let index: u32 = (page << 6u32) +% i;
+            PAGE[i] = if importing { IMPORT[index] } else { bus::ram_word(index) };
+        }
+        if !flash_at(base +% 256u32 +% (page << 8u32), false) { return false; }
+    }
+    if save_crc(pos) != crc { return false; }
+    for i in 0u32..64u32 { PAGE[i] = 0xFFFF_FFFFu32; }
+    let seq: u32 = SEQUENCE +% 1u32;
+    PAGE[0u32] = SAVE_MAGIC;
+    PAGE[1u32] = seq;
+    PAGE[2u32] = key;
+    PAGE[3u32] = crc;
+    PAGE[4u32] = crc_word(crc_word(crc, key), seq);
+    if !flash_at(base, false) || generation(pos) != seq { return false; }
+    SEQUENCE = seq;
+    if !importing { CURRENT = pos; }
+    true
+}
+
+#[inline(never)]
+pub fn power_down() {
+    if SAVE_ACTIVE {
+        bus::takeover();
+        if !save_ram() { STATUS = 3u8; }
+        bus::resume_game();
+    } else {
+        bus::rearm_game();
+    }
+}
+
+// The loader owns the bus while the console is off. Keep the committed
+// Flash image intact. A cold boot or another upload restores game mode.
+pub fn enter_midi() -> bool {
+    if STATUS == 1u8 || !bus::LOADING { return false; }
+    bus::takeover();
+    if SAVE_ACTIVE && !save_ram() {
+        bus::resume_game();
+        STATUS = 3u8;
+        return false;
+    }
+    SAVE_ACTIVE = false;
+    bus::USB_GAME = false;
+    true
+}
+
+fn activate() {
+    if GENERATION == 0u32 {
+        bus::load_initial_prg_rom();
+    } else {
+        let opts: u32 = STORE[ACTIVE +% 2u32];
+        let large: bool = opts >= 65536u32;
+        let pages: u32 = if large { opts >> 24u32 } else { 4u32 };
+        let prg: u32 = if large { ((opts >> 16u32) & 255u32) << 14u32 } else { 32768u32 };
+        let src: u32 = if large { 0x14240000u32 +% ext_offset(ACTIVE) } else { 0x143C0100u32 +% (ACTIVE << 2u32) };
+        chr::set_chr_pages(if (opts & 1024u32) != 0u32 { 1u32 } else { pages });
+        SAVE_ACTIVE = (opts & BATTERY) != 0u32;
+        SAVE_KEY = STORE[ACTIVE +% 3u32];
+        let save: u32 = if SAVE_ACTIVE { find_save() } else { 0u32 };
+        bus::load_game(src, ((opts >> 8u32) & 1u32) as u8, opts as u8, save, prg, pages);
+        if SAVE_ACTIVE { SAVED_CRC = ram_crc(); }
+    }
+}
+
+#[inline(never)]
+pub fn boot() {
+    FLASH_FN = rom_call(LOOKUP as u32, 0x4F46u32, 4u32, 0u32, 0u32);
+    if valid(0u32) { GENERATION = STORE[1u32]; }
+    if valid(STRIDE) && STORE[STRIDE +% 1u32] > GENERATION {
+        ACTIVE = STRIDE;
+        GENERATION = STORE[STRIDE +% 1u32];
+    }
+    activate();
+    crate::sync_overlay();
+}
+
+pub fn cancel() {
+    if STATUS == 1u8 && !RESTORING { activate(); }
+    RESTORING = false;
+    STATUS = 0u8;
+    RECEIVED = 0u32;
+}
+
+fn has_capacity(key: u32) -> bool {
+    if destination(0u32, 2u32) != 0u32 { return true; }
+    for i in 0u32..10u32 {
+        let pos: u32 = record(i);
+        if generation(pos) != 0u32 && STORE[pos +% 2u32] == key {
+            if save_crc(pos) == STORE[pos +% 3u32] { return true; }
+        }
+    }
+    false
+}
+
+pub fn begin(opts: u32, crc: u32) {
+    if !valid_options(opts) || GENERATION == 0xFFFF_FFFFu32 || FLASH_FN == 0u32 {
+        STATUS = 3u8;
+        return;
+    }
+    bus::takeover();
+    if SAVE_ACTIVE && !save_ram() {
+        bus::resume_game();
+        STATUS = 3u8;
+        return;
+    }
+    if (opts & BATTERY) != 0u32 && !has_capacity(crc) {
+        activate();
+        STATUS = 4u8;
+        return;
+    }
+    EXPECTED = crc;
+    OPTIONS = opts;
+    RECEIVED = 0u32;
+    STATUS = 1u8;
+}
+
+fn write_payload(off: u32) -> bool {
+    if OPTIONS >= 65536u32 {
+        let addr: u32 = ext_offset(ACTIVE ^ STRIDE) +% off -% 256u32;
+        if off == 256u32 && !flash(0u32, true) { return false; }
+        if (addr & 4095u32) == 0u32 && !program(addr, true) { return false; }
+        return program(addr, false);
+    }
+    let sector: u32 = off & 0xFFFF_F000u32;
+    if (off == 256u32 || off == sector) && !flash(sector, true) { return false; }
+    flash(off, false)
+}
+
+fn commit() -> bool {
+    let dest: u32 = ACTIVE ^ STRIDE;
+    if checksum(dest, OPTIONS) != EXPECTED { return false; }
+    for i in 0u32..64u32 { PAGE[i] = 0xFFFF_FFFFu32; }
+    PAGE[0u32] = MAGIC;
+    PAGE[1u32] = GENERATION +% 1u32;
+    PAGE[2u32] = OPTIONS;
+    PAGE[3u32] = EXPECTED;
+    PAGE[4u32] = PAGE[1u32] ^ 0xFFFF_FFFFu32;
+    if !flash(0u32, false) || !valid(dest) { return false; }
+    GENERATION = PAGE[1u32];
+    ACTIVE = dest;
+    true
+}
+
+pub fn receive(packet: &[u32; 16]) {
+    if STATUS != 1u8 { return; }
+    if RESTORING { import_packet(packet); return; }
+    let start: u32 = (RECEIVED & 255u32) >> 2u32;
+    for i in 0u32..16u32 { PAGE[start +% i] = packet[i]; }
+    RECEIVED = RECEIVED +% 64u32;
+    if (RECEIVED & 255u32) != 0u32 { return; }
+    // Page 0 is the commit record. Payload starts at page 1.
+    let off: u32 = RECEIVED;
+    if !write_payload(off) {
+        STATUS = 3u8;
+    } else if off == payload_size(OPTIONS) {
+        STATUS = if commit() { 2u8 } else { 3u8 };
+    }
+    if STATUS != 1u8 { activate(); }
+}
+
+// EP0 exposes validated record metadata and bounded 64-byte reads.
+// The host checks the payload CRC again after assembling a backup.
+pub fn save_info(index: u32, out: &mut [u32; 16]) {
+    let pos: u32 = record(index);
+    let seq: u32 = generation(pos);
+    out[0u32] = SAVE_MAGIC;
+    out[1u32] = 0u32;
+    out[2u32] = 0u32;
+    out[3u32] = 0u32;
+    if seq != 0u32 && save_crc(pos) == STORE[pos +% 3u32] {
+        out[1u32] = seq;
+        out[2u32] = STORE[pos +% 2u32];
+        out[3u32] = STORE[pos +% 3u32] ^ 0xFFFF_FFFFu32;
+    }
+}
+
+pub fn save_read(block: u32, out: &mut [u32; 16]) {
+    let pos: u32 = record(block >> 7u32);
+    let start: u32 = pos +% 64u32 +% ((block & 127u32) << 4u32);
+    let seq: u32 = generation(pos);
+    for i in 0u32..16u32 {
+        out[i] = if seq == 0u32 { 0u32 } else { STORE[start +% i] };
+    }
+}
+
+static mut IMPORT: [u32; 2048];
+static mut RESTORING: bool = false;
+static mut TARGET: u32 = 0u32;
+static mut REVISION: u32 = 0u32;
+
+fn latest(key: u32) -> u32 {
+    let mut pos: u32 = 0u32;
+    let mut best: u32 = 0u32;
+    for i in 0u32..10u32 {
+        let p: u32 = record(i);
+        let seq: u32 = generation(p);
+        if seq > SEQUENCE { SEQUENCE = seq; }
+        if seq > best && STORE[p +% 2u32] == key && save_crc(p) == STORE[p +% 3u32] {
+            pos = p;
+            best = seq;
+        }
+    }
+    pos
+}
+
+fn remove_save(key: u32, newest: u32) -> bool {
+    // Invalidate old revisions first so an interruption cannot resurrect one.
+    for i in 0u32..10u32 {
+        let p: u32 = record(i);
+        if p != newest && generation(p) != 0u32 && STORE[p +% 2u32] == key {
+            if !flash_at(p << 2u32, true) || generation(p) != 0u32 { return false; }
+        }
+    }
+    flash_at(newest << 2u32, true) && generation(newest) == 0u32
+}
+
+fn manage(restore: bool) -> u8 {
+    let pos: u32 = latest(TARGET);
+    let seq: u32 = if pos == 0u32 { 0u32 } else { generation(pos) };
+    if seq != REVISION { return 3u8; }
+    if restore {
+        let mut crc: u32 = 0xFFFF_FFFFu32;
+        for i in 0u32..2048u32 { crc = crc_word(crc, IMPORT[i]); }
+        if (crc ^ 0xFFFF_FFFFu32) != EXPECTED { return 3u8; }
+        // Keep room for the mounted battery game if it has no save yet.
+        if pos == 0u32 {
+            let reserve: u32 = if SAVE_ACTIVE && CURRENT == 0u32 && TARGET != SAVE_KEY { 3u32 } else { 2u32 };
+            if destination(0u32, reserve) == 0u32 { return 4u8; }
+        }
+        if !write_record(pos, TARGET, crc, true) { return 3u8; }
+    } else {
+        if pos == 0u32 || !remove_save(TARGET, pos) { return 3u8; }
+    }
+    if SAVE_ACTIVE && TARGET == SAVE_KEY {
+        bus::takeover();
+        activate();
+    }
+    2u8
+}
+
+pub fn save_command(packet: &[u32; 16]) {
+    STATUS = 3u8;
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..4u32 { crc = crc_word(crc, packet[i]); }
+    if (crc ^ 0xFFFF_FFFFu32) != packet[4u32] { return; }
+    TARGET = packet[1u32];
+    REVISION = packet[2u32];
+    EXPECTED = packet[3u32];
+    RECEIVED = 0u32;
+    if packet[0u32] == 0x3152_5354u32 {
+        RESTORING = true;
+        STATUS = 1u8;
+    } else if packet[0u32] == 0x3144_5354u32 {
+        STATUS = manage(false);
+    }
+}
+
+fn import_packet(packet: &[u32; 16]) {
+    let start: u32 = RECEIVED >> 2u32;
+    for i in 0u32..16u32 { IMPORT[start +% i] = packet[i]; }
+    RECEIVED = RECEIVED +% 64u32;
+    if RECEIVED == 8192u32 {
+        RESTORING = false;
+        STATUS = manage(true);
+    }
+}

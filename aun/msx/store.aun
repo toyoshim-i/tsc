@@ -1,0 +1,208 @@
+// RP2350B MSX Cartridge USB Flash ROM Store.
+//
+// Writes MSX ROM images (32 KiB .. 2 MiB) directly into FLASH_PRG_ROM_BASE
+// (0x1004_0000..0x1023_FFFF) via RP2350 BootROM 'FO' (flash_op), pausing Core 1
+// in SramCode while Flash is erased/programmed. A 256-byte commit record at
+// 0x103F_F000 persists the mapper mode (0=ASCII8/TSC-16, 1=Konami4) and bank
+// wrap mask across power cycles while staying 100% compatible with UF2-flashed
+// ROMs at 0x1004_0000.
+
+use crate::rp2350;
+use super::bus;
+
+volatile static mut LOOKUP: u16 @ 0x00000016;
+volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
+// Uncached XIP aliases (0x1400_0000 + Flash offset)
+volatile static mut ROM_XIP: [u32; 524288] @ 0x14040000;   // 2 MiB @ 0x1004_0000
+volatile static mut META_XIP: [u32; 64] @ 0x143FF000;      // Commit record @ 0x103F_F000
+
+const ROM_BASE: u32 = 0x1004_0000u32;
+const META_ADDR: u32 = 0x103F_F000u32;
+const META_MAGIC: u32 = 0x314D_5354u32; // "TSM1"
+
+static mut PAGE: [u32; 64];
+static mut EXPECTED: u32 = 0u32;
+static mut OPTIONS: u32 = 0u32;
+static mut TOTAL_BYTES: u32 = 0u32;
+pub static mut RECEIVED: u32 = 0u32;
+pub static mut STATUS: u8 = 0u8; // 0=idle, 1=receiving, 2=committed, 3=error
+static mut FLASH_FN: u32 = 0u32;
+static mut FLUSH_FN: u32 = 0u32;
+static mut XIP_MODE_FN: u32 = 0u32;
+
+// RP2350 secure Arm ROM lookup at 0x16, code 'FO'. Align SP to 8 bytes per AAPCS.
+#[space(SramCode)]
+#[inline(never)]
+fn rom_call(entry: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let mut res: u32 = 0u32;
+    unsafe {
+        asm!("push {{r4, lr}}\nmov r4, sp\nlsr lr, r4, #3\nlsl lr, lr, #3\nmov sp, lr\nblx r12\nmov sp, r4\npop {{r4, lr}}",
+            in("r0") a, in("r1") b, in("r2") c, in("r3") d, in("r12") entry,
+            out("r0") res, clobbers(r0, r1, r2, r3, r12));
+    }
+    res
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn flash_op(addr: u32, erase: bool) -> bool {
+    if FLASH_FN == 0u32 { return false; }
+    let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
+    let len: u32 = if erase { 4096u32 } else { 256u32 };
+    rp2350::seq::quiesce();
+    if FLASH_LOCK == 0u32 { return false; }
+    let result: u32 = rom_call(FLASH_FN, flags, addr, len, addr_of(PAGE));
+    FLASH_LOCK = 1u32;
+    result == 0u32
+}
+
+#[space(SramCode)]
+fn crc_word(seed: u32, word: u32) -> u32 {
+    let mut crc: u32 = seed ^ word;
+    for _bit in 0u32..32u32 {
+        let mask: u32 = 0u32 -% (crc & 1u32);
+        crc = (crc >> 1u32) ^ (mask & 0xEDB8_8320u32);
+    }
+    crc
+}
+
+#[space(SramCode)]
+fn valid_options(opts: u32) -> bool {
+    let mapper: u32 = opts & 0xFFu32;
+    let banks: u32 = opts >> 16u32;
+    if mapper > 1u32 { return false; }
+    if (opts & 0xFF00u32) != 0u32 { return false; }
+    banks >= 4u32 && banks <= 256u32
+}
+
+#[space(SramCode)]
+fn rom_checksum(opts: u32) -> u32 {
+    let words: u32 = (opts >> 16u32) << 11u32; // banks * 8192 / 4
+    let mut crc: u32 = crc_word(0xFFFF_FFFFu32, opts);
+    for i in 0u32..words {
+        crc = crc_word(crc, ROM_XIP[i]);
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+#[space(SramCode)]
+fn apply_options(opts: u32) {
+    let mapper: u8 = (opts & 0xFFu32) as u8;
+    let banks: u32 = opts >> 16u32;
+    bus::MAPPER_MODE = mapper;
+    if (banks & (banks -% 1u32)) == 0u32 {
+        bus::BANK_MASK = (banks -% 1u32) as u16;
+    } else {
+        bus::BANK_MASK = 0x07FFu16;
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn configure_fast_xip() {
+    if XIP_MODE_FN != 0u32 {
+        // Mode 3 = 0xEB Quad-IO read (W25Q128JVSIQ QE=1 factory default), clkdiv=3 (50 MHz @ 150 MHz sys)
+        let _r: u32 = rom_call(XIP_MODE_FN, 3u32, 3u32, 0u32, 0u32);
+    }
+    if FLUSH_FN != 0u32 {
+        let _r: u32 = rom_call(FLUSH_FN, 0u32, 0u32, 0u32, 0u32);
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn boot() {
+    FLASH_FN = rom_call(LOOKUP as u32, 0x4F46u32, 4u32, 0u32, 0u32);    // 'FO' flash_op
+    FLUSH_FN = rom_call(LOOKUP as u32, 0x4346u32, 4u32, 0u32, 0u32);    // 'FC' flash_flush_cache
+    XIP_MODE_FN = rom_call(LOOKUP as u32, 0x4D58u32, 4u32, 0u32, 0u32); // 'XM' flash_select_xip_read_mode
+    configure_fast_xip();
+    STATUS = 0u8;
+    RECEIVED = 0u32;
+    bus::MAPPER_MODE = 0u8;
+    bus::BANK_MASK = 0x07FFu16;
+
+    if META_XIP[0u32] == META_MAGIC {
+        let opts: u32 = META_XIP[1u32];
+        if valid_options(opts) && META_XIP[3u32] == (opts ^ 0xFFFF_FFFFu32) {
+            apply_options(opts);
+        }
+    }
+    bus::load_initial_msx_rom();
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn cancel() {
+    if STATUS == 1u8 {
+        configure_fast_xip();
+        bus::load_initial_msx_rom();
+        bus::resume_core1_from_flash();
+    }
+    STATUS = 0u8;
+    RECEIVED = 0u32;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn begin(opts: u32, crc: u32) {
+    if !valid_options(opts) || FLASH_FN == 0u32 {
+        STATUS = 3u8;
+        return;
+    }
+    bus::pause_core1_for_flash();
+    rp2350::seq::quiesce();
+    // Invalidate old commit header first so a partial transfer never leaves stale metadata
+    if !flash_op(META_ADDR, true) {
+        bus::resume_core1_from_flash();
+        STATUS = 3u8;
+        return;
+    }
+    OPTIONS = opts;
+    EXPECTED = crc;
+    TOTAL_BYTES = (opts >> 16u32) << 13u32;
+    RECEIVED = 0u32;
+    STATUS = 1u8;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn commit() -> bool {
+    if rom_checksum(OPTIONS) != EXPECTED { return false; }
+    for i in 0u32..64u32 { PAGE[i] = 0xFFFF_FFFFu32; }
+    PAGE[0u32] = META_MAGIC;
+    PAGE[1u32] = OPTIONS;
+    PAGE[2u32] = EXPECTED;
+    PAGE[3u32] = OPTIONS ^ 0xFFFF_FFFFu32;
+    if !flash_op(META_ADDR, false) { return false; }
+    if META_XIP[0u32] != META_MAGIC || META_XIP[1u32] != OPTIONS || META_XIP[2u32] != EXPECTED {
+        return false;
+    }
+    apply_options(OPTIONS);
+    true
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn receive(packet: &[u32; 16]) {
+    if STATUS != 1u8 { return; }
+    let start: u32 = (RECEIVED & 255u32) >> 2u32;
+    for i in 0u32..16u32 { PAGE[start +% i] = packet[i]; }
+    RECEIVED = RECEIVED +% 64u32;
+    if (RECEIVED & 255u32) != 0u32 { return; }
+
+    let page_off: u32 = RECEIVED -% 256u32;
+    let addr: u32 = ROM_BASE +% page_off;
+    if (page_off & 4095u32) == 0u32 && !flash_op(addr, true) {
+        STATUS = 3u8;
+    } else if !flash_op(addr, false) {
+        STATUS = 3u8;
+    } else if RECEIVED == TOTAL_BYTES {
+        STATUS = if commit() { 2u8 } else { 3u8 };
+    }
+
+    if STATUS != 1u8 {
+        configure_fast_xip();
+        bus::load_initial_msx_rom();
+        bus::resume_core1_from_flash();
+    }
+}

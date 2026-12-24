@@ -1,5 +1,5 @@
-//! TSC-16 VST3 / CLAP plugin wrapping the Aun-compiled sound core (`synth-aun/core.aun`)
-//! and unified MIDI engine (`synth-aun/midi.aun`) via `tsc-synth-aun`.
+//! TSC-16 VST3 / CLAP plugin wrapping the Aun-compiled sound core (`aun/synth/core.aun`)
+//! and unified MIDI engine (`aun/synth/midi.aun`) via `tsc-synth-aun`.
 //!
 //! Supported on Aun's native AArch64 targets (macOS Apple Silicon and Linux AArch64).
 

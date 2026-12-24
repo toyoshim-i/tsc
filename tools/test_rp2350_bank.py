@@ -161,7 +161,7 @@ def test():
     struct.pack_into("<I", full, 8, len(pcm))
     struct.pack_into("<I", full, 60, zlib.crc32(full[64:]))
     transfer(fc, full.ljust((len(full) + 511) & ~511, b'\0'))
-    assert pcm in bytes(fc.cpu.mem_read(0x2000F000, 0x71000))
+    assert pcm in bytes(fc.cpu.mem_read(0x2000E000, 0x72000))
     print("[PASS] Full 256 KiB PCM payload in FC SRAM")
 
 

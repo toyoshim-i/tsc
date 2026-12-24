@@ -7,7 +7,7 @@ on:
       - "crates/tsc-synth/**"
       - "crates/tsc-ui/**"
       - "crates/tsc-web/**"
-      - "synth-aun/**"
+      - "aun/**"
       - "assets/**"
       - "third_party/aun"
       - "Cargo.toml"

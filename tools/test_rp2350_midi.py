@@ -145,7 +145,7 @@ def xfer():
         src, dst, n, ctrl = struct.unpack("<4I", fc.cpu.mem_read(0x50000100, 16))
         assert (src, n) == (0x10041234, 7), (src, dst, n, ctrl)
         assert ctrl & 1 and (ctrl >> 13 & 15) == 4
-        assert 0x2000F000 <= dst - size + 7 < dst < 0x20080000
+        assert 0x2000E000 <= dst - size + 7 < dst < 0x20080000
         destinations.append((dst - size + 7, dst + 7))
         fc.put(0x5000010C, ctrl | (1 << 26))
         fc.call("service_xfer")

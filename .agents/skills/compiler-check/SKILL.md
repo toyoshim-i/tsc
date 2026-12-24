@@ -17,7 +17,7 @@ Execute the entire pipeline end-to-end whenever the user triggers **「コンパ
 ## Core Principles
 
 1. **Zero feature compromise**: Keep 48 kHz, 16 voices, 4-pt Catmull-Rom, TPT SVF, 24 kHz 8-line FDN reverb, 1.2 MHz 3-ch ΣΔ PWM on Core 0 (`<= 100,000 cyc / 32-sample block` @ 150 MHz), and 0-wait ROM emulation on Core 1 (FC `<= 350 ns / 52 cyc`, MSX `<= 280 ns / 42 cyc`).
-2. **Idiomatic Aun first**: Do not add convoluted local workarounds or inline `asm!` hacks in `synth-aun/`. Make the compiler emit ideal Thumb-2 automatically. Whenever a compiler fix makes an existing `asm!` helper (`sat16`, `read_i16_le_addr`) obsolete, verify and remove it.
+2. **Idiomatic Aun first**: Do not add convoluted local workarounds or inline `asm!` hacks in `aun/`. Make the compiler emit ideal Thumb-2 automatically. Whenever a compiler fix makes an existing `asm!` helper (`sat16`, `read_i16_le_addr`) obsolete, verify and remove it.
 3. **1 compiler pass = 1 issue**: Never bundle multiple unrelated compiler passes into a single upstream issue. File each distinct pass/bug as its own focused `p1` issue on `toyoshim-i/aun` with exact disassembly reproducers.
 
 ---
@@ -38,10 +38,10 @@ cargo build --release --bin aun
 ### Step 2: Rebuild All 4 Targets & Run Bit-Exact Parity Tests
 ```bash
 AUN=third_party/aun/target/release/aun
-$AUN build --release synth-aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
-$AUN build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
-$AUN build --release synth-aun/pico2_eval.aun -o target/aun-pico2-eval
-$AUN build --release --format darwin-s --context synth-aun/macos_aarch64.aun -o target/aun-mac
+$AUN build --release aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
+$AUN build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
+$AUN build --release aun/pico2_eval.aun -o target/aun-pico2-eval
+$AUN build --release --format darwin-s --context aun/macos_aarch64.aun -o target/aun-mac
 clang -arch arm64 -c target/aun-mac/macos_aarch64.s -o target/aun-mac/macos_aarch64.o
 size -m target/aun-mac/macos_aarch64.o
 cargo test --workspace -q
@@ -59,7 +59,7 @@ python3 .agents/skills/compiler-check/scripts/measure_rp2350.py
   - Cortex-M33 DSP & bit-op mnemonic counts (`smulwb`, `smlawb`, `ssat`, `rsb`, `tst`, `ubfx`, `ldrsh`)
 
 ### Step 4: Verify Fixes & Check for Regressions / ARM32 Miscompilations
-- Inspect the generated assembly of every function touched by recently closed issues (`core__render_voice_block` `bb45`/`bb43`, `core__render_voice_svf`, `core__render_voice_mix`, `rp2350b_sdm__modulate_ch_*`, `core__reverb_process_24k`, `rp2350b_fc_bus__core1_bus_loop`, `rp2350b_msx_bus__core1_msx_bus_loop`).
+- Inspect the generated assembly of every function touched by recently closed issues (`synth__core__render_voice_block`, `synth__core__render_voice_svf`, `synth__core__render_voice_mix`, `rp2350__sdm__modulate_ch_*`, `synth__core__reverb_process_24k`, `fc__bus__core1_bus_loop`, `msx__bus__core1_msx_bus_loop`).
 - Confirm no silent ARM32 miscompilations (e.g., clobbered operand registers) and no regressions (e.g., `ssat` count dropping, SRAM code inflating).
 - **If a miscompilation or severe regression is found**: revert `third_party/aun` to the previous safe commit (`cd third_party/aun && /usr/bin/git checkout <prev_sha>`) before Step 6.
 
@@ -69,7 +69,7 @@ python3 .agents/skills/compiler-check/scripts/measure_rp2350.py
 - For every **new or un-triggered** compiler optimization opportunity or bug found, file **individual 1-pass = 1-issue** `p1` reports on `toyoshim-i/aun` (avoiding duplicates of currently open issues) with exact disassembly and reproducer commands.
 
 ### Step 6: Commit, Push & Report
-- If `third_party/aun` is clean (no miscompilation/regression), commit and push the submodule update (plus any `synth-aun/` `asm!` removals or `docs/aun-report.md` updates) to `origin/main` using `/usr/bin/git`.
+- If `third_party/aun` is clean (no miscompilation/regression), commit and push the submodule update (plus any `aun/` `asm!` removals or docs updates) to `origin/main` using `/usr/bin/git`.
 - Present a concise Japanese summary to the user with:
   1. Closed issues verified & binary sizes
   2. Core 0 & Core 1 cycle comparison table (previous vs new vs Rust `-O3` vs budget)

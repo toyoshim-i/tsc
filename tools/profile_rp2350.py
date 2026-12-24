@@ -51,9 +51,15 @@ class Image:
                 best = max((s for s in segs if s['p_vaddr'] == v), key=lambda s: s['p_filesz'])
                 cpu.mem_write(v, best.data())
         symbols = base.with_suffix('.sym').read_text()
-        self.fn = {fn: int(addr, 16) for addr, fn in
-                   re.findall(r'^([0-9a-fA-F]+) __\w+?__(\w+)_\d+$', symbols, re.M)
-                   if '__bb' not in fn}
+        self.fn = {}
+        for addr, name in re.findall(r'^([0-9a-fA-F]+) (__\S+?)_\d+$', symbols, re.M):
+            if '__bb' in name:
+                continue
+            if '__ovlclone_' in name:
+                if not name.endswith('__ovlclone_0_1'):
+                    continue
+                name = name[:-len('__ovlclone_0_1')]
+            self.fn[name.rsplit('__', 1)[-1]] = int(addr, 16)
         self.msx = target == 'msx'
         if not self.msx:
             self.call('init_luts')

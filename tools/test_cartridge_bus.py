@@ -2,9 +2,9 @@
 """Cycle-accurate RP2350 PIO v1 & cartridge bus timing regression test suite.
 
 Parses the actual PIO machine code and register configs directly from:
-  - synth-aun/rp2350b_msx_bus.aun
-  - synth-aun/rp2350b_fc_bus.aun
-  - synth-aun/rp2350b_fc_chr.aun
+  - aun/msx/bus.aun
+  - aun/fc/bus.aun
+  - aun/fc/chr.aun
 and verifies both functional correctness (skew, writes, refresh, /RESET,
 zero-glitch SM1 output, Hi-Z release) and end-to-end timing budgets against
 the compiled ARM Thumb-2 assembly (if present in target/).
@@ -328,7 +328,7 @@ def configure_sm(src: str, mem: List[int], sm_idx: int, name: str, prefix: str =
 # Functional PIO Tests: MSX Bus
 # ---------------------------------------------------------------------------
 def build_msx_pio() -> Tuple[PioSM, PioSM, PioSM, PioSM]:
-    src = open("synth-aun/rp2350b_msx_bus.aun").read()
+    src = open("aun/msx/bus.aun").read()
     mem = [0] * 32
     for i, v in enumerate(parse_u32_array(src, "PIO_MSX_SM0_PROG")):
         mem[i] = v
@@ -505,7 +505,7 @@ def test_msx_pio() -> Tuple[int, int]:
 # Functional PIO Tests: Famicom Bus
 # ---------------------------------------------------------------------------
 def build_fc_pio() -> Tuple[PioSM, PioSM, PioSM, PioSM]:
-    src = open("synth-aun/rp2350b_fc_bus.aun").read()
+    src = open("aun/fc/bus.aun").read()
     mem = [0] * 32
     for i, v in enumerate(parse_u32_array(src, "PIO_SM0_PROG")):
         mem[i] = v
@@ -715,8 +715,8 @@ def check_m2_timeout(gate: PioSM) -> None:
 
 
 def test_fc_chr() -> None:
-    src = open("synth-aun/rp2350b_fc_chr.aun").read()
-    hw = open("synth-aun/rp2350b_hw.aun").read()
+    src = open("aun/fc/chr.aun").read()
+    hw = open("aun/rp2350/hw.aun").read()
     mem = [0] * 32
     mem[:7] = parse_u32_array(src, "DECODE")
     mem[7] = parse_reg_writes(src, r"PROGRAM\[7u32\]")[0]
@@ -771,8 +771,8 @@ def test_fc_chr() -> None:
 
 
 def test_fc_dma() -> None:
-    audio = open("synth-aun/rp2350b_sdm.aun").read()
-    bus = open("synth-aun/rp2350b_fc_bus.aun").read()
+    audio = open("aun/rp2350/sdm.aun").read()
+    bus = open("aun/fc/bus.aun").read()
     for src in (audio, bus):
         assert parse_reg_writes(src, "DMA_BUSY_BIT: u32") == [1 << 26]
     # Resolve the firmware's control words, then decode RP2350 field positions.
@@ -931,7 +931,7 @@ def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
     in_fn = False
     for raw in lines:
         s = raw.strip()
-        if s.startswith("__rp2350b_msx_bus__core1_msx_bus_loop_") and s.endswith(":"):
+        if s.startswith("__msx__bus__core1_msx_bus_loop_") and s.endswith(":"):
             if "__bb" not in s:
                 in_fn = True
             if cur_label is not None:
@@ -1325,8 +1325,8 @@ def main() -> int:
                 fc_asm,
                 fc_sym,
                 "FcMode__Synth__run_audio",
-                allowed_blx_targets=("__rp2350b_fc_store__rom_call", "__core__sfx_mirror_all", "__core__chip_reset"),
-                skip_fns=("__rp2350b_fc_store__power_down", "__rp2350b_fc_usb__", "__midi__reset"),
+                allowed_blx_targets=("__fc__store__rom_call", "__synth__core__sfx_mirror_all", "__synth__core__chip_reset"),
+                skip_fns=("__fc__store__power_down", "__fc__usb__", "__synth__midi__reset"),
             )
             print(f"[PASS] FC  Core 0 Synth zero-Flash call-graph check ({n_fc0} real-time functions all in SRAM)")
 

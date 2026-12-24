@@ -34,23 +34,25 @@ const REF_BLOCKS: usize = 160;
 const DUT_BLOCKS: usize = 147;
 const SPAN_SECS: f64 = 32.0 * REF_BLOCKS as f64 / REF_HZ;
 
-fn synth_aun() -> PathBuf {
-    aun_build::repo_root().join("synth-aun")
+fn aun_root() -> PathBuf {
+    aun_build::repo_root().join("aun")
 }
 
 static WASM_44K: LazyLock<PathBuf> = LazyLock::new(|| {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("synth-aun-44k");
-    fs::create_dir_all(&dir).unwrap();
-    for name in ["math.aun", "midi.aun", "wasm32.aun"] {
-        fs::copy(synth_aun().join(name), dir.join(name)).unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aun-44k");
+    let synth_dir = dir.join("synth");
+    fs::create_dir_all(&synth_dir).unwrap();
+    fs::copy(aun_root().join("wasm32.aun"), dir.join("wasm32.aun")).unwrap();
+    for name in ["mod.aun", "math.aun", "midi.aun"] {
+        fs::copy(aun_root().join("synth").join(name), synth_dir.join(name)).unwrap();
     }
     for name in ["core.aun", "tables.aun"] {
         // Take every pi32v2 variant, so a rate-dependent item added later is tested as well.
-        let source = fs::read_to_string(synth_aun().join(name))
+        let source = fs::read_to_string(aun_root().join("synth").join(name))
             .unwrap()
             .replace("#[cfg(arch = \"pi32v2\")]\n", "")
             .replace("#[cfg(not(arch = \"pi32v2\"))]\n", "#[cfg(any())]\n");
-        fs::write(dir.join(name), source).unwrap();
+        fs::write(synth_dir.join(name), source).unwrap();
     }
     aun_build::aun_build(
         &dir.join("wasm32.aun"),
@@ -483,7 +485,7 @@ fn reverb_decay() {
 
 /// Reads the 48 kHz and 44.1 kHz variants of a table from `tables.aun`.
 fn table_variants(name: &str) -> [Vec<f64>; 2] {
-    let source = fs::read_to_string(synth_aun().join("tables.aun")).unwrap();
+    let source = fs::read_to_string(aun_root().join("synth/tables.aun")).unwrap();
     [
         "#[cfg(not(arch = \"pi32v2\"))]\n",
         "#[cfg(arch = \"pi32v2\")]\n",

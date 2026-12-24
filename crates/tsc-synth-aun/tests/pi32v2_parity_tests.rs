@@ -1,5 +1,5 @@
 //! Bit-exact differential parity tests comparing the Aun-compiled pi32v2 core (M-VAVE FM-1,
-//! `synth-aun/fm1_pi32v2.aun`, run in Aun's pi32v2 interpreter) against the Rust reference
+//! `aun/fm1_pi32v2.aun`, run in Aun's pi32v2 interpreter) against the Rust reference
 //! implementation (`tsc_synth::SoundChip`).
 //!
 //! The FM-1 core runs at 44.1 kHz and the reference at 48 kHz, so the shipped build can never
@@ -54,21 +54,20 @@ struct Build {
 }
 
 static BUILD: LazyLock<Build> = LazyLock::new(|| {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("synth-aun-48k");
-    fs::create_dir_all(&dir).unwrap();
-    for name in ["core.aun", "math.aun", "tables.aun", "fm1_pi32v2.aun"] {
-        fs::copy(
-            aun_build::repo_root().join("synth-aun").join(name),
-            dir.join(name),
-        )
-        .unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aun-48k");
+    let synth_dir = dir.join("synth");
+    fs::create_dir_all(&synth_dir).unwrap();
+    let aun_root = aun_build::repo_root().join("aun");
+    fs::copy(aun_root.join("fm1_pi32v2.aun"), dir.join("fm1_pi32v2.aun")).unwrap();
+    for name in ["mod.aun", "core.aun", "math.aun", "tables.aun"] {
+        fs::copy(aun_root.join("synth").join(name), synth_dir.join(name)).unwrap();
     }
     use_48khz_items(
-        &dir.join("core.aun"),
+        &synth_dir.join("core.aun"),
         &["const SYNTH_FS:", "const REV_PD_PER_MS:"],
     );
     use_48khz_items(
-        &dir.join("tables.aun"),
+        &synth_dir.join("tables.aun"),
         &[
             "pub const REV_AP_M:",
             "pub const REV_FDN_N:",

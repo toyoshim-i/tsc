@@ -1,0 +1,286 @@
+// RP2350B MSX Cartridge Composite USB Device:
+//   - Interface 0: Vendor Bulk EP1 OUT (0x180, 64 B) for Flash ROM upload (TSC1 protocol)
+//   - Interfaces 1 & 2 (IAD): Class-compliant USB-MIDI 1.0 (EP2 OUT 0x1C0, EP2 IN 0x200 ACK)
+//
+// Matches fc::usb's proven Core 0 polling architecture so Core 1
+// stays 100% dedicated to 0-wait MSX slot bus emulation.
+
+use crate::synth::midi;
+use crate::rp2350;
+use crate::rp2350::hw::{RESETS_RESET, RESETS_RESET_DONE};
+use super::bus;
+use super::store;
+
+volatile static mut ADDR: u32 @ 0x50110000;
+volatile static mut MAIN_CTRL: u32 @ 0x50110040;
+volatile static mut SIE_CTRL: u32 @ 0x5011004C;
+volatile static mut SIE_STATUS: u32 @ 0x50110050;
+volatile static mut BUFF_STATUS: u32 @ 0x50110058;
+volatile static mut STALL_ARM: u32 @ 0x50110068;
+volatile static mut MUXING: u32 @ 0x50110074;
+volatile static mut USB_PWR: u32 @ 0x50110078;
+volatile static mut DPRAM: [u32; 128] @ 0x50100000;
+volatile static mut BYTES: [u8; 512] @ 0x50100000;
+
+const DEVICE: [u8; 18] = [
+    18u8, 1u8, 0u8, 2u8,            // bLength, DEVICE, USB 2.00
+    239u8, 2u8, 1u8, 64u8,          // Misc/Common/IAD composite, MaxPacket0=64
+    0xC0u8, 0x16u8, 0x18u8, 0x16u8, // VID=0x16C0, PID=0x1618 (TSC-16 MSX)
+    0u8, 1u8, 1u8, 2u8, 0u8, 1u8,   // bcdDevice 1.0, iMfr=1, iProd=2, 1 cfg
+];
+
+// Total length = 25 (Config + Vendor IF0 + EP1 OUT) + 8 (IAD) + 92 (MIDI IF1/2 + EP2) = 125
+const CONFIG: [u8; 25] = [
+    9u8, 2u8, 125u8, 0u8, 3u8, 1u8, 0u8, 0x80u8, 100u8,
+    9u8, 4u8, 0u8, 0u8, 1u8, 255u8, 0u8, 0u8, 0u8,
+    7u8, 5u8, 1u8, 2u8, 64u8, 0u8, 0u8,
+];
+
+// IAD grouping AudioControl (IF 1) and MIDIStreaming (IF 2)
+const IAD: [u8; 8] = [8u8, 11u8, 1u8, 2u8, 1u8, 1u8, 0u8, 0u8];
+
+const STR0: [u8; 4] = [4u8, 3u8, 0x09u8, 0x04u8]; // en-US
+const STR_MFR: [u8; 14] = [
+    14u8, 3u8,
+    0x54u8, 0u8, 0x53u8, 0u8, 0x43u8, 0u8, 0x2Du8, 0u8, 0x31u8, 0u8, 0x36u8, 0u8, // "TSC-16"
+];
+const STR_PROD: [u8; 22] = [
+    22u8, 3u8,
+    0x54u8, 0u8, 0x53u8, 0u8, 0x43u8, 0u8, 0x2Du8, 0u8, 0x31u8, 0u8, 0x36u8, 0u8,
+    0x20u8, 0u8, 0x4Du8, 0u8, 0x53u8, 0u8, 0x58u8, 0u8, // "TSC-16 MSX"
+];
+
+static mut CONFIGURED: u8 = 0u8;
+static mut NEXT_ADDR: u8 = 0u8;
+static mut REST: u32 = 0u32;
+static mut VENDOR_PID: u32 = 0u32;
+static mut MIDI_PID: u32 = 0u32;
+static mut POS: u32 = 0u32;
+static mut END: u32 = 0u32;
+static mut PACKET: [u32; 16];
+static mut IDLE: u32 = 0u32;
+
+#[cold]
+pub fn init() {
+    RESETS_RESET = RESETS_RESET & 0xEFFF_FFFFu32; // Release USBCTRL reset (bit 28)
+    while (RESETS_RESET_DONE & 0x1000_0000u32) == 0u32 {}
+    for i in 0u32..128u32 { DPRAM[i] = 0u32; }
+    CONFIGURED = 0u8;
+    NEXT_ADDR = 0u8;
+    REST = 0u32;
+    VENDOR_PID = 0u32;
+    MIDI_PID = 0u32;
+    POS = 0u32;
+    END = 0u32;
+    IDLE = 0u32;
+    MUXING = 9u32;              // TO_PHY | SOFTCON
+    USB_PWR = 12u32;            // VBUS_DETECT | VBUS_DETECT_OVERRIDE_EN
+    MAIN_CTRL = 1u32;           // CONTROLLER_EN (device mode)
+    SIE_CTRL = 0x2001_0000u32;  // EP0_INT_1BUF | PULLUP_EN
+}
+
+// Set AVAIL only after the other buffer fields cross to clk_usb (RP2350 USB erratum).
+#[space(SramCode)]
+fn arm(idx: u32, ctrl: u32) {
+    DPRAM[idx] = ctrl;
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop"); }
+    DPRAM[idx] = ctrl | 0x400u32;
+}
+
+#[space(SramCode)]
+fn arm_out() {
+    arm(35u32, VENDOR_PID | 64u32);
+    VENDOR_PID = VENDOR_PID ^ 0x2000u32;
+}
+
+#[space(SramCode)]
+fn arm_midi() {
+    arm(37u32, MIDI_PID | 64u32);
+    MIDI_PID = MIDI_PID ^ 0x2000u32;
+}
+
+#[space(SramCode)]
+fn setup() {
+    REST = 0u32;
+    let req: u32 = DPRAM[0u32];
+    let kind: u32 = req & 0xFFFFu32;
+    let val: u32 = req >> 16u32;
+    let length: u32 = DPRAM[1u32] >> 16u32;
+    let mut n: u32 = 0u32;
+    DPRAM[32u32] = 0u32;
+    DPRAM[33u32] = 0u32;
+    DPRAM[64u32] = 0u32;
+
+    if kind == 0x0680u32 && val == 0x0100u32 {
+        for i in 0u32..18u32 { BYTES[256u32 +% i] = DEVICE[i]; }
+        n = 18u32;
+    } else if kind == 0x0680u32 && val == 0x0200u32 {
+        for i in 0u32..25u32 { BYTES[256u32 +% i] = CONFIG[i]; }
+        for i in 0u32..8u32 { BYTES[281u32 +% i] = IAD[i]; }
+        for i in 0u32..31u32 { BYTES[289u32 +% i] = rp2350::bnk::descriptor(i, 1u8); }
+        n = 64u32;
+        if length > 64u32 {
+            REST = if length < 125u32 { length -% 64u32 } else { 61u32 };
+        }
+    } else if kind == 0x0680u32 && val == 0x0300u32 {
+        for i in 0u32..4u32 { BYTES[256u32 +% i] = STR0[i]; }
+        n = 4u32;
+    } else if kind == 0x0680u32 && val == 0x0301u32 {
+        for i in 0u32..14u32 { BYTES[256u32 +% i] = STR_MFR[i]; }
+        n = 14u32;
+    } else if kind == 0x0680u32 && val == 0x0302u32 {
+        for i in 0u32..22u32 { BYTES[256u32 +% i] = STR_PROD[i]; }
+        n = 22u32;
+    } else if kind == 0x0500u32 {
+        NEXT_ADDR = (val & 127u32) as u8;
+    } else if kind == 0x0900u32 && val <= 1u32 {
+        let was_cfg: u8 = CONFIGURED;
+        CONFIGURED = val as u8;
+        VENDOR_PID = 0u32;
+        MIDI_PID = 0u32;
+        rp2350::bnk::configure();
+        DPRAM[3u32] = 0u32;
+        DPRAM[35u32] = 0u32;
+        DPRAM[4u32] = 0u32;
+        DPRAM[36u32] = 0u32;
+        DPRAM[5u32] = 0u32;
+        DPRAM[37u32] = 0u32;
+        POS = 0u32;
+        END = 0u32;
+        if val == 1u32 {
+            DPRAM[3u32] = 0xA800_0180u32; // EP1 OUT Bulk @ DPRAM 0x180 (Vendor Flash Upload)
+            arm_out();
+            DPRAM[4u32] = 0xA800_0200u32; // EP2 IN  Bulk @ DPRAM 0x200 (MIDI ACK)
+            DPRAM[5u32] = 0xA800_01C0u32; // EP2 OUT Bulk @ DPRAM 0x1C0 (MIDI)
+            arm_midi();
+        } else if was_cfg != 0u8 {
+            midi::disconnect();
+        }
+    } else if kind == 0x0880u32 {
+        DPRAM[64u32] = CONFIGURED as u32;
+        n = 1u32;
+    } else if kind == 0x0A81u32 {
+        n = 1u32;
+    } else if kind == 0x0B01u32 && val == 0u32 {
+        // Alternate setting 0 only
+    } else if kind == 0x0080u32 || kind == 0x0081u32 || kind == 0x0082u32 {
+        n = 2u32;
+    } else if kind == 0x51C1u32 {
+        // Vendor status query: "TSC1", STATUS, RECEIVED
+        DPRAM[64u32] = 0x3143_5354u32;
+        DPRAM[65u32] = store::STATUS as u32;
+        DPRAM[66u32] = store::RECEIVED;
+        n = 12u32;
+    } else if kind == 0x53C1u32 {
+        // Vendor MSX bus diagnostic snapshot (64 B)
+        let mut snap: [u32; 16] = [0u32; 16];
+        bus::diag_snapshot(&mut snap);
+        for i in 0u32..16u32 { DPRAM[64u32 +% i] = snap[i]; }
+        n = 64u32;
+    } else if kind == 0x5241u32 {
+        // Vendor cancel / reset store state
+        store::cancel();
+    } else {
+        STALL_ARM = 3u32;
+        DPRAM[32u32] = 0x800u32;
+        DPRAM[33u32] = 0x800u32;
+        return;
+    }
+
+    if n > length { n = length; }
+    if n != 0u32 { arm(33u32, 0x2000u32); }
+    arm(32u32, 0xA000u32 | n);
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn poll_common() -> u32 {
+    let sie: u32 = SIE_STATUS;
+    if (sie & 0x80000u32) != 0u32 {
+        // BUS_RESET
+        SIE_STATUS = 0x80000u32;
+        if CONFIGURED != 0u8 { midi::disconnect(); }
+        REST = 0u32;
+        rp2350::bnk::configure();
+        DPRAM[3u32] = 0u32;
+        DPRAM[35u32] = 0u32;
+        DPRAM[4u32] = 0u32;
+        DPRAM[36u32] = 0u32;
+        DPRAM[5u32] = 0u32;
+        DPRAM[37u32] = 0u32;
+        POS = 0u32;
+        END = 0u32;
+        ADDR = 0u32;
+        NEXT_ADDR = 0u8;
+        CONFIGURED = 0u8;
+        BUFF_STATUS = 0xFFFF_FFFFu32;
+        store::cancel();
+        return 0u32;
+    }
+
+    let bs: u32 = BUFF_STATUS;
+    if bs != 0u32 { BUFF_STATUS = bs; }
+
+    if (bs & 1u32) != 0u32 && REST != 0u32 && (sie & 0x20000u32) == 0u32 {
+        for i in 0u32..REST { BYTES[256u32 +% i] = rp2350::bnk::descriptor(31u32 +% i, 1u8); }
+        arm(32u32, 0x8000u32 | REST);
+        REST = 0u32;
+    }
+    if (bs & 1u32) != 0u32 && NEXT_ADDR != 0u8 {
+        ADDR = NEXT_ADDR as u32;
+        NEXT_ADDR = 0u8;
+    }
+    if (sie & 0x20000u32) != 0u32 {
+        SIE_STATUS = 0x20000u32;
+        setup();
+    }
+
+    if (bs & 8u32) != 0u32 && CONFIGURED != 0u8 {
+        // EP1 OUT Vendor Bulk packet at DPRAM 0x180 (words 96..111)
+        IDLE = 0u32;
+        if (DPRAM[35u32] & 1023u32) != 64u32 {
+            store::cancel();
+        } else {
+            for i in 0u32..16u32 { PACKET[i] = DPRAM[96u32 +% i]; }
+            if store::STATUS == 1u8 {
+                store::receive(&PACKET);
+            } else if store::STATUS == 0u8 && PACKET[0u32] == 0x3143_5354u32 {
+                store::begin(PACKET[1u32], PACKET[2u32]);
+            }
+        }
+        arm_out();
+    } else if store::STATUS == 1u8 {
+        IDLE = IDLE +% 1u32;
+        if IDLE >= 10000000u32 { store::cancel(); }
+    }
+    bs
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn poll_midi(bs: u32) {
+    if CONFIGURED != 0u8 {
+        if (bs & 32u32) != 0u32 {
+            // EP2 OUT MIDI Bulk packet at DPRAM 0x1C0 (words 112..127)
+            let n: u32 = DPRAM[37u32] & 1023u32;
+            POS = 112u32;
+            END = if n <= 64u32 && (n & 3u32) == 0u32 { POS +% (n >> 2u32) } else { POS };
+        }
+        if POS != 0u32 {
+            let mut budget: u32 = 80u32;
+            while POS < END {
+                let event: u32 = DPRAM[POS];
+                let cost: u32 = midi::cost(event);
+                if budget < cost { break; }
+                budget = budget -% cost;
+                if event != 0u32 { midi::packet(event); }
+                POS = POS +% 1u32;
+            }
+            if POS == END {
+                POS = 0u32;
+                arm_midi();
+            }
+        }
+        rp2350::bnk::send_ack(36u32);
+    }
+}

@@ -1,0 +1,357 @@
+// Raspberry Pi Pico 2 (RP2350A) USB-MIDI 1.0 Device + SysEx Burst Engine.
+//
+// Runs on Core 1 (polled, zero-XIP) and pushes USB events
+// into a lock-free SPSC ring drained by Core 0 at 1.5 kHz (every 32 samples).
+//
+// Supported USB-MIDI features:
+// 1. Standard Class-Compliant USB-MIDI 1.0 (EP0 enumeration + EP1 Bulk OUT 64 B)
+//    - Shared RP2350 channel router, performance CCs, RPN 0 and GS Voice Reserve
+// 2. SysEx Burst Protocol (F0 7D <cmd> ... F7):
+//    - Cmd 0x01: Burst register writes: repeating 4-byte tuples
+//                [off_lo7, off_hi7, val_lo4, val_hi4] -> Sound reg (off_lo7 | off_hi7<<7)
+//    - Cmd 0x02: High-speed 7-to-8 bit packed bulk memory upload to DATA port:
+//                [target(0..3), addr0..3 (4x7bit), (msb_mask, b0..b6)*]
+//    - Cmd 0x03: System control (0x00 = chip reset, 0x01 = load built-in test sine patch)
+
+use crate::synth::midi;
+use crate::rp2350::bnk;
+use crate::rp2350::hw::{
+    SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR, SIO_GPIO_OUT_CLR, SIO_GPIO_OUT_SET,
+};
+
+
+// ---------------------------------------------------------------------------
+// RP2350 USB Device Controller MMIO (USBCTRL_REGS @ 0x5011_0000, DPSRAM @ 0x5010_0000)
+// ---------------------------------------------------------------------------
+volatile static mut USB_ADDR_ENDP: u32       @ 0x50110000;
+volatile static mut USB_MAIN_CTRL: u32       @ 0x50110040;
+volatile static mut USB_SIE_CTRL: u32        @ 0x5011004C;
+volatile static mut USB_SIE_STATUS: u32      @ 0x50110050;
+volatile static mut USB_BUFF_STATUS: u32     @ 0x50110058;
+volatile static mut USB_MUXING: u32          @ 0x50110074;
+volatile static mut USB_PWR: u32             @ 0x50110078;
+
+// USB DPSRAM (4 KiB):
+//   0x000..0x007 : Setup packet (8 bytes)
+//   0x008..0x07F : EP1..EP15 control registers
+//   0x080..0x0FF : EP0..EP15 buffer control registers
+//   0x100..0x13F : EP0 shared 64-byte data buffer
+//   0x180..0x1BF : EP1 OUT 64-byte bulk buffer
+volatile static mut USB_DPSRAM_U8: [u8; 512]   @ 0x50100000;
+volatile static mut USB_DPSRAM_U32: [u32; 128] @ 0x50100000;
+
+// DPSRAM word indices (byte_offset / 4)
+const IDX_EP1_OUT_CTRL: u32     = 3u32;  // 0x00C (EP1 OUT endpoint ctrl)
+const IDX_EP0_IN_BUF_CTRL: u32  = 32u32; // 0x080
+const IDX_EP0_OUT_BUF_CTRL: u32 = 33u32; // 0x084
+const IDX_EP1_OUT_BUF_CTRL: u32 = 35u32; // 0x08C
+
+const USB_BUF_FULL: u32  = 1u32 << 15u32;
+const USB_BUF_AVAIL: u32 = 1u32 << 10u32;
+const USB_BUF_PID1: u32  = 1u32 << 13u32;
+
+// ---------------------------------------------------------------------------
+// Standard USB-MIDI 1.0 Descriptors (AudioControl + MIDIStreaming, EP1 OUT)
+// ---------------------------------------------------------------------------
+const DESC_DEVICE: [u8; 18] = [
+    18u8, 0x01u8, 0x10u8, 0x01u8, // bLength, DEVICE, USB 1.10
+    0x00u8, 0x00u8, 0x00u8, 64u8, // Class/Sub/Proto at interface, MaxPacket0=64
+    0xC0u8, 0x16u8, 0x16u8, 0x16u8, // VID=0x16C0 (V-USB/open), PID=0x1616 (TSC-16 Eval)
+    0x00u8, 0x01u8, 0x01u8, 0x02u8, 0x00u8, 0x01u8, // bcdDevice 1.0, iMfr=1, iProd=2, 1 cfg
+];
+
+const DESC_CONFIG: [u8; 9] = [
+    9u8, 2u8, 101u8, 0u8, 2u8, 1u8, 0u8, 0x80u8, 100u8,
+];
+
+const DESC_STR0: [u8; 4] = [4u8, 0x03u8, 0x09u8, 0x04u8]; // en-US
+const DESC_STR_MFR: [u8; 14] = [
+    14u8, 0x03u8,
+    0x54u8, 0u8, 0x53u8, 0u8, 0x43u8, 0u8, 0x2Du8, 0u8, 0x31u8, 0u8, 0x36u8, 0u8, // "TSC-16"
+];
+const DESC_STR_PROD: [u8; 24] = [
+    24u8, 0x03u8,
+    0x54u8, 0u8, 0x53u8, 0u8, 0x43u8, 0u8, 0x2Du8, 0u8, 0x31u8, 0u8, 0x36u8, 0u8,
+    0x20u8, 0u8, 0x45u8, 0u8, 0x76u8, 0u8, 0x61u8, 0u8, 0x6Cu8, 0u8, // "TSC-16 Eval"
+];
+
+// ---------------------------------------------------------------------------
+// Core 1 queues whole events, so reset and DATA writes stay ordered.
+volatile static mut SPSC_HEAD: u32 = 0u32;
+volatile static mut SPSC_TAIL: u32 = 0u32;
+static mut EVENTS: [u32; 256];
+
+fn enqueue(event: u32) {
+    let head: u32 = SPSC_HEAD;
+    while (head -% SPSC_TAIL) >= 256u32 {}
+    EVENTS[head & 255u32] = event;
+    SPSC_HEAD = head +% 1u32;
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn spsc_drain_to_core() {
+    let mut tail: u32 = SPSC_TAIL;
+    let head: u32 = SPSC_HEAD;
+    let mut budget: u32 = 80u32;
+    while tail != head && budget != 0u32 {
+        let event: u32 = EVENTS[tail & 255u32];
+        let cost: u32 = midi::cost(event);
+        if cost > budget { break; }
+        tail = tail +% 1u32;
+        if event == 0u32 { midi::disconnect(); }
+        else { midi::packet(event); }
+        budget = budget -% cost;
+    }
+    SPSC_TAIL = tail;
+}
+
+static mut USB_PENDING_ADDR: u8 = 0u8;
+static mut USB_CONFIGURED: bool = false;
+static mut EP1_OUT_PID: u8 = 0u8;
+static mut EP0_TX_REM: u8 = 0u8;
+static mut EP0_TX_OFF: u8 = 0u8;
+static mut EP0_TX_PID: u8 = 1u8;
+
+// Minimal RP2350 USB Device Controller Driver (EP0 Control + EP1 Bulk OUT)
+// ---------------------------------------------------------------------------
+#[space(SramCode)]
+fn usb_ep0_send_chunk(src_kind: u8, total_len: u8, offset: u8) {
+    let mut n: u8 = total_len -% offset;
+    if n > 64u8 { n = 64u8; }
+    for i in 0u8..n {
+        let idx: u8 = offset +% i;
+        let byte: u8 = match src_kind {
+            1u8 => DESC_DEVICE[idx],
+            2u8 => if idx < 9u8 { DESC_CONFIG[idx] } else { bnk::descriptor((idx as u32) -% 9u32, 0u8) },
+            3u8 => DESC_STR0[idx],
+            4u8 => DESC_STR_MFR[idx],
+            5u8 => DESC_STR_PROD[idx],
+            _ => 0u8,
+        };
+        USB_DPSRAM_U8[0x100u16 +% (i as u16)] = byte;
+    }
+    let pid: u32 = if EP0_TX_PID != 0u8 { USB_BUF_PID1 } else { 0u32 };
+    EP0_TX_PID = EP0_TX_PID ^ 1u8;
+    USB_DPSRAM_U32[IDX_EP0_IN_BUF_CTRL] = (n as u32) | USB_BUF_FULL | USB_BUF_AVAIL | pid;
+}
+
+#[space(SramCode)]
+fn usb_ep0_ack_zlp() {
+    USB_DPSRAM_U32[IDX_EP0_IN_BUF_CTRL] = USB_BUF_FULL | USB_BUF_AVAIL | USB_BUF_PID1;
+}
+
+#[space(SramCode)]
+fn usb_arm_ep1_out() {
+    let pid: u32 = if EP1_OUT_PID != 0u8 { USB_BUF_PID1 } else { 0u32 };
+    EP1_OUT_PID = EP1_OUT_PID ^ 1u8;
+    USB_DPSRAM_U32[IDX_EP1_OUT_BUF_CTRL] = 64u32 | pid;
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop"); }
+    USB_DPSRAM_U32[IDX_EP1_OUT_BUF_CTRL] = 64u32 | USB_BUF_AVAIL | pid;
+}
+
+#[cold]
+pub fn init_usb_midi() {
+    SPSC_HEAD = 0u32;
+    SPSC_TAIL = 0u32;
+
+    USB_PENDING_ADDR = 0u8;
+    USB_CONFIGURED = false;
+    EP1_OUT_PID = 0u8;
+
+
+    // Clear USB DPSRAM
+    for i in 0u32..128u32 { USB_DPSRAM_U32[i] = 0u32; }
+
+    // Route USB PHY to controller, override VBUS detect, enable device controller
+    USB_MUXING = 0x0000_0009u32;    // TO_PHY | SOFTCON
+    USB_PWR = 0x0000_000Cu32;       // VBUS_DETECT | VBUS_DETECT_OVERRIDE_EN
+    USB_MAIN_CTRL = 0x0000_0001u32; // CONTROLLER_EN (device mode)
+    USB_SIE_CTRL = 0x2001_0000u32;  // EP0_INT_1BUF | PULLUP_EN (D+ 1.5k pull-up)
+}
+
+#[space(SramCode)]
+fn usb_handle_setup() {
+    let req: u8 = USB_DPSRAM_U8[1u16];
+    let val_lo: u8 = USB_DPSRAM_U8[2u16];
+    let val_hi: u8 = USB_DPSRAM_U8[3u16];
+    let wlen: u16 = (USB_DPSRAM_U8[6u16] as u16) | ((USB_DPSRAM_U8[7u16] as u16) << 8u16);
+    EP0_TX_PID = 1u8;
+    EP0_TX_REM = 0u8;
+
+    match req {
+        5u8 => {
+            // SET_ADDRESS: apply after status ZLP completes
+            USB_PENDING_ADDR = val_lo & 0x7Fu8;
+            usb_ep0_ack_zlp();
+        },
+        6u8 => {
+            // GET_DESCRIPTOR
+            if val_hi == 1u8 {
+                let n: u8 = if wlen < 18u16 { wlen as u8 } else { 18u8 };
+                EP0_TX_REM = 0u8;
+                usb_ep0_send_chunk(1u8, n, 0u8);
+            } else if val_hi == 2u8 {
+                let n: u8 = if wlen < 101u16 { wlen as u8 } else { 101u8 };
+                if n > 64u8 {
+                    EP0_TX_REM = n -% 64u8;
+                    EP0_TX_OFF = 64u8;
+                } else {
+                    EP0_TX_REM = 0u8;
+                }
+                usb_ep0_send_chunk(2u8, n, 0u8);
+            } else if val_hi == 3u8 {
+                if val_lo == 0u8 {
+                    usb_ep0_send_chunk(3u8, 4u8, 0u8);
+                } else if val_lo == 1u8 {
+                    let n: u8 = if wlen < 14u16 { wlen as u8 } else { 14u8 };
+                    usb_ep0_send_chunk(4u8, n, 0u8);
+                } else {
+                    let n: u8 = if wlen < 24u16 { wlen as u8 } else { 24u8 };
+                    usb_ep0_send_chunk(5u8, n, 0u8);
+                }
+                EP0_TX_REM = 0u8;
+            } else {
+                usb_ep0_ack_zlp();
+            }
+            // Arm EP0 OUT for host status ZLP
+            USB_DPSRAM_U32[IDX_EP0_OUT_BUF_CTRL] = USB_BUF_AVAIL | USB_BUF_PID1;
+        },
+        9u8 => {
+            // SET_CONFIGURATION: enable EP1 Bulk OUT (buffer at DPSRAM 0x180)
+            bnk::configure();
+            USB_DPSRAM_U32[2u32] = 0u32;
+            USB_DPSRAM_U32[34u32] = 0u32;
+            USB_CONFIGURED = val_lo == 1u8;
+            if !USB_CONFIGURED {
+                USB_DPSRAM_U32[IDX_EP1_OUT_CTRL] = 0u32;
+                enqueue(0u32);
+                usb_ep0_ack_zlp();
+                return;
+            }
+            USB_DPSRAM_U32[2u32] = 0xA800_0200u32;
+            EP1_OUT_PID = 0u8;
+            USB_DPSRAM_U32[IDX_EP1_OUT_CTRL] = 0xA800_0180u32;
+            usb_arm_ep1_out();
+            usb_ep0_ack_zlp();
+            SIO_GPIO_OUT_SET = 1u32 << 25u32; // Turn on Pico 2 LED when enumerated
+        },
+        _ => {
+            usb_ep0_ack_zlp();
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Main Loop: Zero-XIP USB-MIDI Polling
+// ---------------------------------------------------------------------------
+pub fn core1_usb_midi_loop() {
+    loop {
+        let sie: u32 = USB_SIE_STATUS;
+        if (sie & (1u32 << 19u32)) != 0u32 {
+            // BUS_RESET
+            USB_SIE_STATUS = 1u32 << 19u32;
+            USB_ADDR_ENDP = 0u32;
+            USB_PENDING_ADDR = 0u8;
+            USB_CONFIGURED = false;
+            USB_DPSRAM_U32[2u32] = 0u32;
+            USB_DPSRAM_U32[IDX_EP1_OUT_CTRL] = 0u32;
+            EP0_TX_REM = 0u8;
+            USB_BUFF_STATUS = 0xFFFF_FFFFu32;
+            enqueue(0u32);
+            SIO_GPIO_OUT_CLR = 1u32 << 25u32;
+            continue;
+        }
+        if (sie & (1u32 << 17u32)) != 0u32 {
+            // SETUP_REC
+            USB_SIE_STATUS = 1u32 << 17u32;
+            usb_handle_setup();
+        }
+
+        let bs: u32 = USB_BUFF_STATUS;
+        if (bs & 1u32) != 0u32 {
+            // EP0 IN complete
+            USB_BUFF_STATUS = 1u32;
+            if USB_PENDING_ADDR != 0u8 {
+                USB_ADDR_ENDP = USB_PENDING_ADDR as u32;
+                USB_PENDING_ADDR = 0u8;
+            } else if EP0_TX_REM != 0u8 {
+                let rem: u8 = EP0_TX_REM;
+                EP0_TX_REM = 0u8;
+                usb_ep0_send_chunk(2u8, EP0_TX_OFF +% rem, EP0_TX_OFF);
+            }
+        }
+        if (bs & 4u32) != 0u32 { USB_BUFF_STATUS = 4u32; }
+        if USB_CONFIGURED { bnk::send_ack(34u32); }
+        if (bs & 2u32) != 0u32 {
+            // EP0 OUT complete (status ZLP)
+            USB_BUFF_STATUS = 2u32;
+        }
+        if (bs & (1u32 << 3u32)) != 0u32 {
+            // EP1 OUT Bulk USB-MIDI packet received (at DPSRAM 0x180)
+            USB_BUFF_STATUS = 1u32 << 3u32;
+            let len: u16 = (USB_DPSRAM_U32[IDX_EP1_OUT_BUF_CTRL] & 0x3FFu32) as u16;
+            if USB_CONFIGURED && len <= 64u16 && (len & 3u16) == 0u16 {
+                for i in 0u16..(len >> 2u16) {
+                    let event: u32 = USB_DPSRAM_U32[96u16 +% i];
+                    if event != 0u32 { enqueue(event); }
+                }
+            }
+            usb_arm_ep1_out();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
+// ---------------------------------------------------------------------------
+pub fn core1_trampoline() {
+    unsafe {
+        asm!(
+            "movw r9, #0x1000\nmovt r9, #0x2008",
+            clobbers(r0)
+        );
+    }
+    core1_usb_midi_loop();
+}
+
+#[cold]
+fn sio_fifo_send_blocking(val: u32) {
+    while (SIO_FIFO_ST & 2u32) == 0u32 {}
+    SIO_FIFO_WR = val;
+    unsafe { asm!("sev"); }
+}
+
+#[cold]
+fn sio_fifo_recv_blocking() -> u32 {
+    while (SIO_FIFO_ST & 1u32) == 0u32 {
+        unsafe { asm!("wfe"); }
+    }
+    SIO_FIFO_RD
+}
+
+#[cold]
+pub fn launch_core1() {
+    let vtor: u32 = SCB_VTOR;
+    let core1_sp: u32 = 0x2008_1FFCu32;
+    let entry: u32 = addr_of(core1_trampoline) | 1u32;
+
+    let cmd: [u32; 6] = [0u32, 0u32, 1u32, vtor, core1_sp, entry];
+    let mut seq: u8 = 0u8;
+    while seq < 6u8 {
+        let c: u32 = cmd[seq];
+        if c == 0u32 {
+            while (SIO_FIFO_ST & 1u32) != 0u32 {
+                let _discard: u32 = SIO_FIFO_RD;
+            }
+            unsafe { asm!("sev"); }
+        }
+        sio_fifo_send_blocking(c);
+        let resp: u32 = sio_fifo_recv_blocking();
+        if resp == c {
+            seq = seq +% 1u8;
+        } else {
+            seq = 0u8;
+        }
+    }
+}

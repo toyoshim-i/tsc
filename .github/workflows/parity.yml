@@ -6,7 +6,7 @@ on:
     paths: &paths
       - "crates/tsc-synth/**"
       - "crates/tsc-synth-aun/**"
-      - "synth-aun/**"
+      - "aun/**"
       - "third_party/aun"
       - "Cargo.toml"
       - "Cargo.lock"

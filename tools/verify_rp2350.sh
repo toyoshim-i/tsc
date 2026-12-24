@@ -11,7 +11,7 @@ UV="uv run -q --with pyelftools --with unicorn --with capstone --with py65"
 fail=0
 
 for t in rp2350b_fc rp2350b_msx pico2_eval pico2_bench; do
-    if ! $AUN build --release synth-aun/$t.aun -o target/aun-${t//_/-} > "$LOG/build_$t.log" 2>&1; then
+    if ! $AUN build --release aun/$t.aun -o target/aun-${t//_/-} > "$LOG/build_$t.log" 2>&1; then
         echo "FAIL build $t: $(tail -1 "$LOG/build_$t.log")"; fail=1
     else
         echo "ok   build $(tail -1 "$LOG/build_$t.log")"

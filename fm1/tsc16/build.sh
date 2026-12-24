@@ -32,7 +32,7 @@ if [ "$DO_FWSC" -eq 1 ]; then
     fi
 
     echo "==> Compiling TSC-16 Aun core for pi32v2 (44.1 kHz native)..."
-    "$AUN_BIN" build --release --context "$ROOT/synth-aun/fm1_pi32v2.aun" -o "$AUN_OUT"
+    "$AUN_BIN" build --release --context "$ROOT/aun/fm1_pi32v2.aun" -o "$AUN_OUT"
     # Place 11.8 KiB lookup tables (.rodata) into SRAM (.data) to avoid XIP Flash stalls in reverb/DSP
     sed -i 's/\.section\t\.rodata,"a",@progbits/.section\t.data,"aw",@progbits/' "$AUN_OUT/fm1_pi32v2.s"
 

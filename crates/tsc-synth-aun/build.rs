@@ -21,17 +21,18 @@ fn main() {
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    let synth_aun_dir = repo_root.join("synth-aun");
+    let aun_dir = repo_root.join("aun");
     for file in [
-        "tables.aun",
-        "math.aun",
-        "core.aun",
-        "midi.aun",
+        "synth/mod.aun",
+        "synth/tables.aun",
+        "synth/math.aun",
+        "synth/core.aun",
+        "synth/midi.aun",
         "macos_aarch64.aun",
     ] {
         println!(
             "cargo:rerun-if-changed={}",
-            synth_aun_dir.join(file).display()
+            aun_dir.join(file).display()
         );
     }
 
@@ -62,7 +63,7 @@ fn main() {
             "--format",
             aun_format,
             "--context",
-            synth_aun_dir.join("macos_aarch64.aun").to_str().unwrap(),
+            aun_dir.join("macos_aarch64.aun").to_str().unwrap(),
             "-o",
             aun_out.to_str().unwrap(),
         ])

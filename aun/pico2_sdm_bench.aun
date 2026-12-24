@@ -1,0 +1,560 @@
+// Pico 2 ΣΔ micro-bench. Each variant runs twice (second run timed with DWT)
+// and is compared bit-for-bit against the reference modulator. Results stream
+// over USB-MIDI IN as SysEx: F0 7D 56 id cyc(3x7) mismatches(3x7) F7.
+//
+//   third_party/aun/target/release/aun build --release aun/pico2_sdm_bench.aun -o target/aun-pico2-sdm-bench
+
+target pico2_eval : arm(cortex_m33) {
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                    @ 0x20080800..0x20080FFF;
+}
+
+mod synth;
+mod rp2350;
+mod pico2;
+use synth::midi;
+
+volatile static mut DEMCR: u32 @ 0xE000EDFC;
+volatile static mut DWT_CTRL: u32 @ 0xE0001000;
+volatile static mut DWT_CYCCNT: u32 @ 0xE0001004;
+volatile static mut USBB: [u32; 144] @ 0x50100000;
+// Results for SWD readout: [0..12) cycles, [12..24) mismatches, [31] = 0xC0DE0000 | rounds.
+volatile static mut RES: [u32; 32] @ 0x2007FF00;
+
+static mut SRC_L: [i16; 32];
+static mut SRC_R: [i16; 32];
+static mut REF_LR: [u16; 1600];
+static mut REF_M: [u16; 800];
+static mut OUT_LR: [u16; 1600];
+static mut OUT_LR32: [u32; 800];
+static mut OUT_M: [u16; 800];
+static mut OUT_M32: [u32; 400];
+static mut ST: [i32; 4];
+
+const NRES: u32 = 12u32;
+static mut CYC: [u32; 12];
+static mut BAD: [u32; 12];
+
+// ---- Reference: verbatim copy of rp2350::sdm (SRAM and XIP placements) ----
+#[space(SramCode)]
+#[hot]
+fn ref_strided_sram(src: &[i16; 32], dst: &mut [u16; 1600], start_pos: u32, e1_in: i32, e2_in: i32,
+                    e1_out: &mut i32, e2_out: &mut i32) {
+    let mut e1: i32 = e1_in;
+    let mut e2: i32 = e2_in;
+    let mut pos: u32 = start_pos;
+    for n in 0u32..32u32 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u32..25u32 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 2u32;
+        }
+    }
+    *e1_out = e1;
+    *e2_out = e2;
+}
+
+#[hot]
+fn ref_strided_xip(src: &[i16; 32], dst: &mut [u16; 1600], start_pos: u32, e1_in: i32, e2_in: i32,
+                   e1_out: &mut i32, e2_out: &mut i32) {
+    let mut e1: i32 = e1_in;
+    let mut e2: i32 = e2_in;
+    let mut pos: u32 = start_pos;
+    for n in 0u32..32u32 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u32..25u32 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 2u32;
+        }
+    }
+    *e1_out = e1;
+    *e2_out = e2;
+}
+
+#[space(SramCode)]
+#[hot]
+fn ref_mono_sram(src: &[i16; 32], dst: &mut [u16; 800], e1_in: i32, e2_in: i32,
+                 e1_out: &mut i32, e2_out: &mut i32) {
+    let mut e1: i32 = e1_in;
+    let mut e2: i32 = e2_in;
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u32..25u32 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = ((u +% 32768i32) >> 16i32) as| i32 in 0..=127;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 1u32;
+        }
+    }
+    *e1_out = e1;
+    *e2_out = e2;
+}
+
+// ---- Variant A: biased error state (E = e + 32768) removes the rounding add ----
+#[space(SramCode)]
+#[hot]
+fn bias_mono_sram(src: &[i16; 32], dst: &mut [u16; 800], st: &mut [i32; 4]) {
+    let mut e1: i32 = st[0u32] +% 32768i32;
+    let mut e2: i32 = st[1u32] +% 32768i32;
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        for _os in 0u32..25u32 {
+            let u: i32 = x +% (e1 << 1i32) -% e2;
+            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
+            e2 = e1;
+            e1 = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 1u32;
+        }
+    }
+    st[0u32] = e1 -% 32768i32;
+    st[1u32] = e2 -% 32768i32;
+}
+
+// ---- Variant B: L and R in one loop, one packed 32-bit store per tick ----
+#[space(SramCode)]
+#[hot]
+fn joint_lr_sram(l: &[i16; 32], r: &[i16; 32], dst: &mut [u32; 800], st: &mut [i32; 4]) {
+    let mut e1l: i32 = st[0u32] +% 32768i32;
+    let mut e2l: i32 = st[1u32] +% 32768i32;
+    let mut e1r: i32 = st[2u32] +% 32768i32;
+    let mut e2r: i32 = st[3u32] +% 32768i32;
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
+        let xl: i32 = (62i32 << 16i32) +% ((l[n] as i32) *% 122i32);
+        let xr: i32 = (62i32 << 16i32) +% ((r[n] as i32) *% 122i32);
+        for _os in 0u32..25u32 {
+            let ul: i32 = xl +% (e1l << 1i32) -% e2l;
+            let ur: i32 = xr +% (e1r << 1i32) -% e2r;
+            let ql: i32 = (ul >> 16i32) as| i32 in 0..=127;
+            let qr: i32 = (ur >> 16i32) as| i32 in 0..=127;
+            e2l = e1l;
+            e1l = ul -% (ql << 16i32);
+            e2r = e1r;
+            e1r = ur -% (qr << 16i32);
+            dst[pos] = (ql as u32) | ((qr as u32) << 16u32);
+            pos = pos +% 1u32;
+        }
+    }
+    st[0u32] = e1l -% 32768i32;
+    st[1u32] = e2l -% 32768i32;
+    st[2u32] = e1r -% 32768i32;
+    st[3u32] = e2r -% 32768i32;
+}
+
+#[hot]
+fn joint_lr_xip(l: &[i16; 32], r: &[i16; 32], dst: &mut [u32; 800], st: &mut [i32; 4]) {
+    let mut e1l: i32 = st[0u32] +% 32768i32;
+    let mut e2l: i32 = st[1u32] +% 32768i32;
+    let mut e1r: i32 = st[2u32] +% 32768i32;
+    let mut e2r: i32 = st[3u32] +% 32768i32;
+    let mut pos: u32 = 0u32;
+    for n in 0u32..32u32 {
+        let xl: i32 = (62i32 << 16i32) +% ((l[n] as i32) *% 122i32);
+        let xr: i32 = (62i32 << 16i32) +% ((r[n] as i32) *% 122i32);
+        for _os in 0u32..25u32 {
+            let ul: i32 = xl +% (e1l << 1i32) -% e2l;
+            let ur: i32 = xr +% (e1r << 1i32) -% e2r;
+            let ql: i32 = (ul >> 16i32) as| i32 in 0..=127;
+            let qr: i32 = (ur >> 16i32) as| i32 in 0..=127;
+            e2l = e1l;
+            e1l = ul -% (ql << 16i32);
+            e2r = e1r;
+            e1r = ur -% (qr << 16i32);
+            dst[pos] = (ql as u32) | ((qr as u32) << 16u32);
+            pos = pos +% 1u32;
+        }
+    }
+    st[0u32] = e1l -% 32768i32;
+    st[1u32] = e2l -% 32768i32;
+    st[2u32] = e1r -% 32768i32;
+    st[3u32] = e2r -% 32768i32;
+}
+
+// ---- Variant C: mono, two ticks per packed 32-bit store (two samples = 50 ticks) ----
+#[space(SramCode)]
+#[hot]
+fn pair_mono_sram(src: &[i16; 32], dst: &mut [u32; 400], st: &mut [i32; 4]) {
+    let mut e1: i32 = st[0u32] +% 32768i32;
+    let mut e2: i32 = st[1u32] +% 32768i32;
+    let mut pos: u32 = 0u32;
+    for n in 0u32..16u32 {
+        let x0: i32 = (62i32 << 16i32) +% ((src[n << 1u32] as i32) *% 122i32);
+        let x1: i32 = (62i32 << 16i32) +% ((src[(n << 1u32) +% 1u32] as i32) *% 122i32);
+        for _k in 0u32..12u32 {
+            let ua: i32 = x0 +% (e1 << 1i32) -% e2;
+            let qa: i32 = (ua >> 16i32) as| i32 in 0..=127;
+            let ea: i32 = ua -% (qa << 16i32);
+            let ub: i32 = x0 +% (ea << 1i32) -% e1;
+            let qb: i32 = (ub >> 16i32) as| i32 in 0..=127;
+            e2 = ea;
+            e1 = ub -% (qb << 16i32);
+            dst[pos] = (qa as u32) | ((qb as u32) << 16u32);
+            pos = pos +% 1u32;
+        }
+        let ua: i32 = x0 +% (e1 << 1i32) -% e2;
+        let qa: i32 = (ua >> 16i32) as| i32 in 0..=127;
+        let ea: i32 = ua -% (qa << 16i32);
+        let ub: i32 = x1 +% (ea << 1i32) -% e1;
+        let qb: i32 = (ub >> 16i32) as| i32 in 0..=127;
+        e2 = ea;
+        e1 = ub -% (qb << 16i32);
+        dst[pos] = (qa as u32) | ((qb as u32) << 16u32);
+        pos = pos +% 1u32;
+        for _k in 0u32..12u32 {
+            let ua: i32 = x1 +% (e1 << 1i32) -% e2;
+            let qa: i32 = (ua >> 16i32) as| i32 in 0..=127;
+            let ea: i32 = ua -% (qa << 16i32);
+            let ub: i32 = x1 +% (ea << 1i32) -% e1;
+            let qb: i32 = (ub >> 16i32) as| i32 in 0..=127;
+            e2 = ea;
+            e1 = ub -% (qb << 16i32);
+            dst[pos] = (qa as u32) | ((qb as u32) << 16u32);
+            pos = pos +% 1u32;
+        }
+    }
+    st[0u32] = e1 -% 32768i32;
+    st[1u32] = e2 -% 32768i32;
+}
+
+// ---- Variant D: biased mono, E1/E2 roles swap every tick (no register moves) ----
+#[space(SramCode)]
+#[hot]
+fn swap_mono_sram(src: &[i16; 32], dst: &mut [u16; 800], st: &mut [i32; 4]) {
+    let mut a: i32 = st[0u32] +% 32768i32;
+    let mut b: i32 = st[1u32] +% 32768i32;
+    let mut pos: u32 = 0u32;
+    let mut odd: bool = false;
+    for n in 0u32..32u32 {
+        let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
+        // 25 ticks per sample: alternate which register holds e1.
+        if odd {
+            let u: i32 = x +% (b << 1i32) -% a;
+            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
+            a = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 1u32;
+        }
+        for _k in 0u32..12u32 {
+            let u0: i32 = x +% (a << 1i32) -% b;
+            let q0: i32 = (u0 >> 16i32) as| i32 in 0..=127;
+            b = u0 -% (q0 << 16i32);
+            dst[pos] = q0 as u16;
+            let u1: i32 = x +% (b << 1i32) -% a;
+            let q1: i32 = (u1 >> 16i32) as| i32 in 0..=127;
+            a = u1 -% (q1 << 16i32);
+            dst[pos +% 1u32] = q1 as u16;
+            pos = pos +% 2u32;
+        }
+        if !odd {
+            let u: i32 = x +% (a << 1i32) -% b;
+            let q: i32 = (u >> 16i32) as| i32 in 0..=127;
+            b = u -% (q << 16i32);
+            dst[pos] = q as u16;
+            pos = pos +% 1u32;
+        }
+        odd = !odd;
+    }
+    // After 800 ticks (even) a holds e1.
+    st[0u32] = a -% 32768i32;
+    st[1u32] = b -% 32768i32;
+}
+
+// ---- Variant E: joint L/R, role swap every tick, packed 32-bit store ----
+#[space(SramCode)]
+#[hot]
+fn swap_lr_sram(l: &[i16; 32], r: &[i16; 32], dst: &mut [u32; 800], st: &mut [i32; 4]) {
+    let mut la: i32 = st[0u32] +% 32768i32;
+    let mut lb: i32 = st[1u32] +% 32768i32;
+    let mut ra: i32 = st[2u32] +% 32768i32;
+    let mut rb: i32 = st[3u32] +% 32768i32;
+    let mut pos: u32 = 0u32;
+    let mut odd: bool = false;
+    for n in 0u32..32u32 {
+        let xl: i32 = (62i32 << 16i32) +% ((l[n] as i32) *% 122i32);
+        let xr: i32 = (62i32 << 16i32) +% ((r[n] as i32) *% 122i32);
+        if odd {
+            let ul: i32 = xl +% (lb << 1i32) -% la;
+            let ur: i32 = xr +% (rb << 1i32) -% ra;
+            let ql: i32 = (ul >> 16i32) as| i32 in 0..=127;
+            let qr: i32 = (ur >> 16i32) as| i32 in 0..=127;
+            la = ul -% (ql << 16i32);
+            ra = ur -% (qr << 16i32);
+            dst[pos] = (ql as u32) | ((qr as u32) << 16u32);
+            pos = pos +% 1u32;
+        }
+        for _k in 0u32..12u32 {
+            let ul0: i32 = xl +% (la << 1i32) -% lb;
+            let ur0: i32 = xr +% (ra << 1i32) -% rb;
+            let ql0: i32 = (ul0 >> 16i32) as| i32 in 0..=127;
+            let qr0: i32 = (ur0 >> 16i32) as| i32 in 0..=127;
+            lb = ul0 -% (ql0 << 16i32);
+            rb = ur0 -% (qr0 << 16i32);
+            dst[pos] = (ql0 as u32) | ((qr0 as u32) << 16u32);
+            let ul1: i32 = xl +% (lb << 1i32) -% la;
+            let ur1: i32 = xr +% (rb << 1i32) -% ra;
+            let ql1: i32 = (ul1 >> 16i32) as| i32 in 0..=127;
+            let qr1: i32 = (ur1 >> 16i32) as| i32 in 0..=127;
+            la = ul1 -% (ql1 << 16i32);
+            ra = ur1 -% (qr1 << 16i32);
+            dst[pos +% 1u32] = (ql1 as u32) | ((qr1 as u32) << 16u32);
+            pos = pos +% 2u32;
+        }
+        if !odd {
+            let ul: i32 = xl +% (la << 1i32) -% lb;
+            let ur: i32 = xr +% (ra << 1i32) -% rb;
+            let ql: i32 = (ul >> 16i32) as| i32 in 0..=127;
+            let qr: i32 = (ur >> 16i32) as| i32 in 0..=127;
+            lb = ul -% (ql << 16i32);
+            rb = ur -% (qr << 16i32);
+            dst[pos] = (ql as u32) | ((qr as u32) << 16u32);
+            pos = pos +% 1u32;
+        }
+        odd = !odd;
+    }
+    st[0u32] = la -% 32768i32;
+    st[1u32] = lb -% 32768i32;
+    st[2u32] = ra -% 32768i32;
+    st[3u32] = rb -% 32768i32;
+}
+
+// ---- Harness ----
+fn fill_src(seed: u32) {
+    let mut s: u32 = seed;
+    for i in 0u32..32u32 {
+        s = s *% 1664525u32 +% 1013904223u32;
+        SRC_L[i] = (s >> 16u32) as i16;
+        s = s *% 1664525u32 +% 1013904223u32;
+        SRC_R[i] = (s >> 16u32) as i16;
+    }
+    // Full-scale edges.
+    SRC_L[0u32] = 32767i16;
+    SRC_L[1u32] = (-32767i16) -% 1i16;
+    SRC_R[2u32] = (-32767i16) -% 1i16;
+    SRC_R[3u32] = 32767i16;
+}
+
+static mut RE1L: i32 = 0i32;
+static mut RE2L: i32 = 0i32;
+static mut RE1R: i32 = 0i32;
+static mut RE2R: i32 = 0i32;
+static mut RE1M: i32 = 0i32;
+static mut RE2M: i32 = 0i32;
+static mut TMP1: i32 = 0i32;
+static mut TMP2: i32 = 0i32;
+
+fn note(id: u32, t: u32, bad: u32) {
+    if t < CYC[id] { CYC[id] = t; }
+    BAD[id] = BAD[id] +% bad;
+}
+
+fn check_lr16() -> u32 {
+    let mut b: u32 = 0u32;
+    for i in 0u32..1600u32 { if OUT_LR[i] != REF_LR[i] { b = b +% 1u32; } }
+    b
+}
+
+fn check_lr32() -> u32 {
+    let mut b: u32 = 0u32;
+    for i in 0u32..800u32 {
+        let w: u32 = OUT_LR32[i];
+        if (w & 0xFFFFu32) != (REF_LR[i << 1u32] as u32) { b = b +% 1u32; }
+        if (w >> 16u32) != (REF_LR[(i << 1u32) +% 1u32] as u32) { b = b +% 1u32; }
+    }
+    b
+}
+
+fn check_m16() -> u32 {
+    let mut b: u32 = 0u32;
+    for i in 0u32..800u32 { if OUT_M[i] != REF_M[i] { b = b +% 1u32; } }
+    b
+}
+
+fn check_m32() -> u32 {
+    let mut b: u32 = 0u32;
+    for i in 0u32..400u32 {
+        let w: u32 = OUT_M32[i];
+        if (w & 0xFFFFu32) != (REF_M[i << 1u32] as u32) { b = b +% 1u32; }
+        if (w >> 16u32) != (REF_M[(i << 1u32) +% 1u32] as u32) { b = b +% 1u32; }
+    }
+    b
+}
+
+fn st_bad(e1: i32, e2: i32, i: u32) -> u32 {
+    if ST[i] != e1 || ST[i +% 1u32] != e2 { 1000u32 } else { 0u32 }
+}
+
+#[space(SramCode)]
+fn run_round(seed: u32) {
+    DEMCR = DEMCR | (1u32 << 24u32);
+    DWT_CTRL = DWT_CTRL | 1u32;
+    fill_src(seed);
+    // Carry-in state comes from the previous round's reference.
+    let e1l: i32 = RE1L;
+    let e2l: i32 = RE2L;
+    let e1r: i32 = RE1R;
+    let e2r: i32 = RE2R;
+    let e1m: i32 = RE1M;
+    let e2m: i32 = RE2M;
+    let mut t0: u32 = 0u32;
+
+    // Reference (also produces the next carry-in).
+    ref_strided_sram(&SRC_L, &mut REF_LR, 0u32, e1l, e2l, &mut RE1L, &mut RE2L);
+    ref_strided_sram(&SRC_R, &mut REF_LR, 1u32, e1r, e2r, &mut RE1R, &mut RE2R);
+    ref_mono_sram(&SRC_L, &mut REF_M, e1m, e2m, &mut RE1M, &mut RE2M);
+
+    // 0: reference L+R strided, SRAM
+    for _k in 0u32..2u32 {
+        t0 = DWT_CYCCNT;
+        ref_strided_sram(&SRC_L, &mut OUT_LR, 0u32, e1l, e2l, &mut TMP1, &mut TMP2);
+        ref_strided_sram(&SRC_R, &mut OUT_LR, 1u32, e1r, e2r, &mut TMP1, &mut TMP2);
+    }
+    note(0u32, DWT_CYCCNT -% t0, check_lr16());
+    // 1: reference L+R strided, XIP
+    for _k in 0u32..2u32 {
+        t0 = DWT_CYCCNT;
+        ref_strided_xip(&SRC_L, &mut OUT_LR, 0u32, e1l, e2l, &mut TMP1, &mut TMP2);
+        ref_strided_xip(&SRC_R, &mut OUT_LR, 1u32, e1r, e2r, &mut TMP1, &mut TMP2);
+    }
+    note(1u32, DWT_CYCCNT -% t0, check_lr16());
+    // 2: reference mono, SRAM
+    for _k in 0u32..2u32 {
+        t0 = DWT_CYCCNT;
+        ref_mono_sram(&SRC_L, &mut OUT_M, e1m, e2m, &mut TMP1, &mut TMP2);
+    }
+    note(2u32, DWT_CYCCNT -% t0, check_m16());
+    // 3: biased mono, SRAM
+    for _k in 0u32..2u32 {
+        ST[0u32] = e1m;
+        ST[1u32] = e2m;
+        t0 = DWT_CYCCNT;
+        bias_mono_sram(&SRC_L, &mut OUT_M, &mut ST);
+    }
+    note(3u32, DWT_CYCCNT -% t0, check_m16() +% st_bad(RE1M, RE2M, 0u32));
+    // 4: joint L/R packed, SRAM
+    for _k in 0u32..2u32 {
+        ST[0u32] = e1l;
+        ST[1u32] = e2l;
+        ST[2u32] = e1r;
+        ST[3u32] = e2r;
+        t0 = DWT_CYCCNT;
+        joint_lr_sram(&SRC_L, &SRC_R, &mut OUT_LR32, &mut ST);
+    }
+    note(4u32, DWT_CYCCNT -% t0, check_lr32() +% st_bad(RE1L, RE2L, 0u32) +% st_bad(RE1R, RE2R, 2u32));
+    // 5: joint L/R packed, XIP
+    for _k in 0u32..2u32 {
+        ST[0u32] = e1l;
+        ST[1u32] = e2l;
+        ST[2u32] = e1r;
+        ST[3u32] = e2r;
+        t0 = DWT_CYCCNT;
+        joint_lr_xip(&SRC_L, &SRC_R, &mut OUT_LR32, &mut ST);
+    }
+    note(5u32, DWT_CYCCNT -% t0, check_lr32() +% st_bad(RE1L, RE2L, 0u32) +% st_bad(RE1R, RE2R, 2u32));
+    // 6: mono pairs packed, SRAM
+    for _k in 0u32..2u32 {
+        ST[0u32] = e1m;
+        ST[1u32] = e2m;
+        t0 = DWT_CYCCNT;
+        pair_mono_sram(&SRC_L, &mut OUT_M32, &mut ST);
+    }
+    note(6u32, DWT_CYCCNT -% t0, check_m32() +% st_bad(RE1M, RE2M, 0u32));
+    // 7: swap mono, SRAM
+    for _k in 0u32..2u32 {
+        ST[0u32] = e1m;
+        ST[1u32] = e2m;
+        t0 = DWT_CYCCNT;
+        swap_mono_sram(&SRC_L, &mut OUT_M, &mut ST);
+    }
+    note(7u32, DWT_CYCCNT -% t0, check_m16() +% st_bad(RE1M, RE2M, 0u32));
+    // 8: swap joint L/R, SRAM
+    for _k in 0u32..2u32 {
+        ST[0u32] = e1l;
+        ST[1u32] = e2l;
+        ST[2u32] = e1r;
+        ST[3u32] = e2r;
+        t0 = DWT_CYCCNT;
+        swap_lr_sram(&SRC_L, &SRC_R, &mut OUT_LR32, &mut ST);
+    }
+    note(8u32, DWT_CYCCNT -% t0, check_lr32() +% st_bad(RE1L, RE2L, 0u32) +% st_bad(RE1R, RE2R, 2u32));
+}
+
+static mut PID: u32 = 0u32;
+static mut MSG: [u8; 12];
+
+fn send(id: u32) {
+    MSG[0u32] = 0xF0u8;
+    MSG[1u32] = 0x7Du8;
+    MSG[2u32] = 0x56u8;
+    MSG[3u32] = id as u8;
+    let c: u32 = CYC[id];
+    let b: u32 = BAD[id];
+    MSG[4u32] = (c & 127u32) as u8;
+    MSG[5u32] = ((c >> 7u32) & 127u32) as u8;
+    MSG[6u32] = ((c >> 14u32) & 127u32) as u8;
+    MSG[7u32] = (b & 127u32) as u8;
+    MSG[8u32] = ((b >> 7u32) & 127u32) as u8;
+    MSG[9u32] = ((b >> 14u32) & 127u32) as u8;
+    MSG[10u32] = 0x00u8;
+    MSG[11u32] = 0xF7u8;
+    while (USBB[34u32] & 0x400u32) != 0u32 {}
+    for i in 0u32..4u32 {
+        let cin: u32 = if i == 3u32 { 7u32 } else { 4u32 };
+        let k: u32 = i *% 3u32;
+        USBB[128u32 +% i] = cin | ((MSG[k] as u32) << 8u32)
+            | ((MSG[k +% 1u32] as u32) << 16u32) | ((MSG[k +% 2u32] as u32) << 24u32);
+    }
+    let ctrl: u32 = PID | 0x8000u32 | 16u32;
+    USBB[34u32] = ctrl;
+    unsafe { asm!("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop"); }
+    USBB[34u32] = ctrl | 0x400u32;
+    PID = PID ^ 0x2000u32;
+}
+
+pub fn main() {
+    rp2350::hw::init_clocks_150mhz();
+    rp2350::luts::init_luts();
+    rp2350::hw::init_usb_clock_48mhz();
+    rp2350::hw::init_peripherals_pico2_eval();
+    midi::reset(false);
+    pico2::usb_midi::init_usb_midi();
+    pico2::usb_midi::launch_core1();
+
+    // Let an SWD session that issued the reset detach first: it rewrites DEMCR.
+    for _i in 0u32..20_000_000u32 { unsafe { asm!("nop"); } }
+    DEMCR = DEMCR | (1u32 << 24u32);
+    DWT_CYCCNT = 0u32;
+    DWT_CTRL = DWT_CTRL | 1u32;
+    unsafe { asm!("cpsid i"); }
+    for i in 0u32..NRES {
+        CYC[i] = 0xFFFF_FFFFu32;
+        BAD[i] = 0u32;
+    }
+    RES[31u32] = 0u32;
+    for round in 0u32..64u32 { run_round(round *% 7919u32 +% 1u32); }
+    for i in 0u32..NRES {
+        RES[i] = CYC[i];
+        RES[i +% 12u32] = BAD[i];
+    }
+    RES[31u32] = 0xC0DE_0000u32 | 64u32;
+
+    while (USBB[2u32] & 0x8000_0000u32) == 0u32 {}
+    loop {
+        for i in 0u32..7u32 { send(i); }
+    }
+}

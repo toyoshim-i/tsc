@@ -41,7 +41,7 @@ unsafe extern "C" {
 }
 
 /// Multi-instance, thread-safe virtual sound chip powered by the Aun-compiled AArch64 core
-/// (`synth-aun/core.aun` + `synth-aun/midi.aun`).
+/// (`aun/synth/core.aun` + `aun/synth/midi.aun`).
 pub struct AunSoundChip {
     ptr: *mut u8,
     layout: Layout,

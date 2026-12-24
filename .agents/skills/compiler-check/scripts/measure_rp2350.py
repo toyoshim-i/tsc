@@ -101,15 +101,15 @@ def main():
 
     print("\n=== 3. Hot Function Totals (rp2350b_fc.asm) ===")
     for name in [
-        "core__update_voice_control",
-        "core__render_osc_16bit_fast",
-        "core__render_voice_block",
-        "core__render_voice_svf",
-        "core__render_voice_mix",
-        "core__reverb_process_24k",
-        "rp2350b_sdm__modulate_ch_u16_strided",
-        "rp2350b_sdm__modulate_ch_u16",
-        "rp2350b_fc_bus__core1_bus_loop",
+        "synth__core__update_voice_control",
+        "synth__core__render_osc_16bit_fast",
+        "synth__core__render_voice_block",
+        "synth__core__render_voice_svf",
+        "synth__core__render_voice_mix",
+        "synth__core__reverb_process_24k",
+        "rp2350__sdm__modulate_ch_u16_strided__ovlclone_0_1",
+        "rp2350__sdm__modulate_ch_u16__ovlclone_0_1",
+        "fc__bus__core1_bus_loop",
     ]:
         if name in fc:
             ti, tc, tr9 = fn_totals(fc[name])
@@ -122,15 +122,15 @@ def main():
     fc_spin, fc_read = _bus.measure_core1_rom_read(str(fc_path), "core1_bus_loop")
     print(f"  Famicom (<=52c / 350ns): Core1={fc_read:2d}c (+0..{fc_spin-1}c jitter) -> ~{fc_read*1000/150:3.0f} ns (body)")
     if msx_path.exists():
-        msx_spin, msx_read = _bus.measure_core1_rom_read(str(msx_path), "core1_trampoline")
+        msx_spin, msx_read = _bus.measure_core1_rom_read(str(msx_path), "core1_msx_bus_loop")
         print(f"  MSX     (<=42c / 280ns): Core1={msx_read:2d}c (+0..{msx_spin-1}c jitter) -> ~{msx_read*1000/150:3.0f} ns (body)")
 
     print("\n=== 5. Core 0 Hot Loops (per-iteration cycles) ===")
     for fn, bbs in [
-        ("core__render_osc_16bit_fast", ["bb1", "bb2", "bb6", "bb7"]),
-        ("core__render_voice_svf", ["bb4", "bb5", "bb12", "bb17"]),
-        ("core__render_voice_mix", ["bb14", "bb15"]),
-        ("core__render_voice_mix", ["bb18", "bb19"]),
+        ("synth__core__render_osc_16bit_fast", ["bb1", "bb2", "bb6", "bb7"]),
+        ("synth__core__render_voice_svf", ["bb4", "bb5", "bb12", "bb17"]),
+        ("synth__core__render_voice_mix", ["bb14", "bb15"]),
+        ("synth__core__render_voice_mix", ["bb18", "bb19"]),
     ]:
         if fn in fc:
             tc = tr9 = 0
@@ -143,7 +143,7 @@ def main():
                     parts.append(f"{bb}:{nc}c({nr9}r9)")
             print(f"  {fn:34s}: ~{tc:3d} cyc/sample ({tr9:2d}r9) -> {tc*512:7d} cyc/block | {' '.join(parts)}")
 
-    for fn in ["rp2350b_sdm__modulate_ch_u16_strided", "rp2350b_sdm__modulate_ch_u16"]:
+    for fn in ["rp2350__sdm__modulate_ch_u16_strided__ovlclone_0_1", "rp2350__sdm__modulate_ch_u16__ovlclone_0_1"]:
         if fn in fc:
             # Sum all loop-body BBs (exclude entry, bb0..bb4)
             loop_bbs = [b for b in fc[fn] if b.startswith("bb") and int(b[2:]) >= 5]

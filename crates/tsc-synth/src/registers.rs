@@ -546,7 +546,7 @@ pub fn sat16(x: i64) -> i16 {
     x.clamp(-32768, 32767) as i16
 }
 
-/// Matches the fixed-point quadratic knee in synth-aun/math.aun.
+/// Matches the fixed-point quadratic knee in aun/synth/math.aun.
 #[inline]
 pub(crate) fn soft_clip16(x: i64) -> i16 {
     let sign = x >> 63;

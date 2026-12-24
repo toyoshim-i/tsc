@@ -16,7 +16,7 @@ use tsc_synth::{
 };
 
 // ---------------------------------------------------------------------------
-// MIDI Router (matches synth-aun/midi.aun)
+// MIDI Router (matches aun/synth/midi.aun)
 // ---------------------------------------------------------------------------
 struct MidiRouter {
     header: [u8; 64],
@@ -395,7 +395,7 @@ impl MidiRouter {
 }
 
 // ---------------------------------------------------------------------------
-// Format 0 SMF Sequencer (matches synth-aun/rp2350_seq.aun)
+// Format 0 SMF Sequencer (matches aun/rp2350/seq.aun)
 // ---------------------------------------------------------------------------
 const NONE: u32 = 0xFFFF_FFFF;
 

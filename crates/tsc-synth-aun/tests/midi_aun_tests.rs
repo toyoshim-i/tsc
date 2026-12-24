@@ -1,4 +1,4 @@
-//! End-to-end verification of the unified Aun MIDI engine (`synth-aun/midi.aun`)
+//! End-to-end verification of the unified Aun MIDI engine (`aun/synth/midi.aun`)
 //! compiled to WebAssembly (`wasm32.aun`), exercising factory presets, normal/FM
 //! polyphony, note-off release, and Q8 fractional FM modulator pitch offsets.
 
@@ -14,7 +14,7 @@ fn build_wasm_once() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let dir = aun_build::aun_build(
-            &aun_build::repo_root().join("synth-aun/wasm32.aun"),
+            &aun_build::repo_root().join("aun/wasm32.aun"),
             "midi_aun_wasm",
             &[],
         );

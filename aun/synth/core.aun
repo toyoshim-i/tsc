@@ -1,0 +1,3540 @@
+// Complete bit-exact TSC-16 sound engine core in Aun.
+// Compiled identically for RP2350 (ARM Cortex-M33) and macOS (Apple Silicon AArch64).
+
+use super::math::{
+    div_q20_u32, floor_div_i32, mac_shr28_i32, mul_shr15_i32,
+    mul_shr16_i32, mul_shr28_i32, mul_shr30_u32, mul_shr31_u32, mul_shr_sat_u32, rem_euclid_i32, sat16,
+    soft_clip16,
+    svf_a1_q28, umul_hi_u32,
+};
+#[cfg(not(any(target = "rp2350b_fc", target = "rp2350b_msx", target = "pico2_eval")))]
+use super::tables::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
+    REV_PSI_INC, REV_AP_OFF, REV_AP_CAP, REV_AP_M, REV_AP_G, REV_L_OFF, REV_L_CAP, REV_FDN_N};
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx", target = "pico2_eval"))]
+use crate::rp2350::luts::{DAMPT, DECAYT, EGT, EXPG, FINE, GT, KT, LFOINC, PANL, PANR, SEMI, SINT,
+    REV_PSI_INC, REV_AP_OFF, REV_AP_CAP, REV_AP_M, REV_AP_G, REV_L_OFF, REV_L_CAP, REV_FDN_N};
+
+// Target native sample rate: 44.1 kHz on M-VAVE FM-1 (pi32v2), 48 kHz on all other targets.
+#[cfg(arch = "pi32v2")]
+const SYNTH_FS: u32 = 44100u32;
+#[cfg(not(arch = "pi32v2"))]
+const SYNTH_FS: u32 = 48000u32;
+
+#[cfg(arch = "pi32v2")]
+const REV_PD_PER_MS: u16 = 22u16;
+#[cfg(not(arch = "pi32v2"))]
+const REV_PD_PER_MS: u16 = 24u16;
+
+// ---------------------------------------------------------------------------
+// Chip SRAM Buffers (256 KB user PCM + 15,008 B hidden built-in ROM waveforms 240..=254)
+// ---------------------------------------------------------------------------
+// FC USB games reuse the first 256 KiB for resident PRG.
+pub static mut PCM: [u8; 277152];
+
+pub static mut SAMPLE_TABLE: [u8; 4096];
+pub static mut PATCH_TABLE: [u8; 4096];
+pub static mut SEQ_DATA: [u8; 32768];
+
+// ---------------------------------------------------------------------------
+// Sound Block Global State & Event Queue
+// ---------------------------------------------------------------------------
+static mut SND_STATUS: u8 = 0u8;
+static mut SND_ERRCODE: u8 = 0u8;
+static mut PREV_SND_STATUS: u8 = 0u8;
+static mut PREV_SND_ERRCODE: u8 = 0u8;
+
+static mut MASTER_VOL: u8 = 127u8;
+static mut REV_LEVEL: u8 = 0u8;
+static mut REV_TIME: u8 = 0u8;
+static mut REV_DAMP: u8 = 0u8;
+static mut REV_PREDLY: u8 = 0u8;
+
+static mut SFX_CTRL: u8 = 0u8;
+static mut SFX_VOLPAN: u8 = 0u8;
+static mut SFX_GROUP: [u16; 4];
+static mut SFX_GROUP_LO: [u8; 4];
+static mut SFX_RR: [u8; 4];
+
+pub static mut SEQ_CMD: u8 = 0u8;
+pub static mut SEQ_START: u32 = 0u32;
+static mut SEQ_FLAGS: u8 = 0u8;
+static mut SEQ_ADDR: u32 = 0u32;
+static mut SEQ_LO: u32 = 0u32;
+
+static mut DATA_ADDR: u32 = 0u32;
+static mut DATA_ADDR_0: u8 = 0u8;
+static mut DATA_ADDR_1: u8 = 0u8;
+static mut DATA_TGT: u8 = 0u8;
+
+pub static mut V_MIRROR: [u8; 256];
+
+// Synth core telemetry (updated at end of each 32-sample block; zero read side effects)
+static mut TELEM_ACTIVE_MASK: u16 = 0u16;
+static mut TELEM_PEAK_L: u8 = 0u8;
+static mut TELEM_PEAK_R: u8 = 0u8;
+static mut TELEM_PEAK_M: u8 = 0u8;
+static mut TELEM_SCOPE_SEQ: u8 = 0u8;
+static mut TELEM_TICK: u8 = 0u8;
+static mut TELEM_V_PEAK: [u8; 16];
+static mut TELEM_V_METER: [u8; 16];
+static mut TELEM_V_TRIG: [u8; 16];
+static mut TELEM_V_TRIG_SNAP: [u8; 16];
+static mut TELEM_SCOPE: [u8; 64];
+
+// Set from the first register write after a render until the next render. Writes apply at
+// once, in arrival order, which is the same as applying them at the start of the next block:
+// nothing renders in between, and status reads use the snapshot taken before the first write.
+static mut EV_BLOCK_OPEN: bool = false;
+// Readback fields an SFX reset (bit = field) that show the reset from the next render, as if
+// the SFX were applied there; a later write to the field clears its bit.
+static mut V_SFX_MIRROR: [u16; 16];
+static mut SFX_MIRROR_ANY: bool = false;
+
+// ---------------------------------------------------------------------------
+// 16-Voice SoA State
+// ---------------------------------------------------------------------------
+static mut V_KEY: [u8; 16];
+static mut V_PATCH_IDX: [u8; 16];
+static mut V_PITCH_LO: [u8; 16];
+static mut V_BEND_LO: [u8; 16];
+static mut V_LINK: [u8; 16];
+// FM roles latched at key-on: modulated by voice v-1 / modulating voice v+1.
+static mut V_FM_CAR: [bool; 16];
+
+static mut V_KEY_HELD: [bool; 16];
+
+// Latched patch index per voice (updated on key-on; sounding voices read PATCH_TABLE directly)
+// Per-patch derived slot/EG masks, invalidated on PATCH_TABLE writes and recomputed lazily.
+static mut PATCH_MASK_VALID: [bool; 64];
+static mut PATCH_VOL_MASK: [u8; 64];
+static mut PATCH_SLOT_MASK: [u8; 64];
+static mut PATCH_EG_MASK: [u8; 64];
+
+// Active sample snapshot
+static mut V_S_START: [i32; 16];
+static mut V_S_LSTART: [i32; 16];
+static mut V_S_LEND: [i32; 16];
+static mut V_FAST_LO: [i32; 16];
+static mut V_FAST_HI: [i32; 16];
+static mut V_S_FLAGS: [u8; 16];
+static mut V_IS_NOISE: [bool; 16];
+// Divide-free reduction of sample indices into the loop (or one-shot) range; see wrap_mod.
+static mut V_WRAP_M: [i32; 16];
+static mut V_WRAP_BIAS: [i32; 16];
+static mut V_WRAP_RINV: [u32; 16];
+// Per-voice unrolled loop of period <= 64 (68 entries from v * 68), built at key-on.
+static mut OSC_W: [i16; 1088];
+// Control-rate caches (invalidated via sentinel keys in chip_reset / trigger_sfx).
+
+// SFX override
+
+// Oscillator & noise
+static mut V_POS_HI: [u32; 16];
+static mut V_POS_LO: [u32; 16];
+static mut V_INC: [u32; 16];
+static mut V_ENDED: [bool; 16];
+static mut V_NOISE: [u32; 16];
+static mut V_NOISE_OSC: [i16; 16];
+
+// Portamento
+
+// EG state + embedded divide-free linear ramp (16 voices x 3 EGs = 48, 32 B power-of-2 stride).
+// Stage: 0=Idle, 1=Hold, 2=Attack, 3=Decay1, 4=Decay2, 5=Sustain, 6=Release.
+struct Eg {
+    v: i32,
+    n: u32,
+    total: u32,
+    r: u32,
+    dr: u32,
+    dq: i32,
+    stage: u8,
+    inc: i8,
+    _pad0: u16,
+    _pad1: u32,
+}
+
+// Divide-free linear ramp for portamento (16 voices, 16 B power-of-2 stride).
+struct Ramp {
+    r: u32,
+    dr: u32,
+    dq: i32,
+    inc: i8,
+    _pad0: u8,
+    _pad1: u16,
+}
+
+// Per-voice control-rate state (16 voices x 64 B = 1024 B, power-of-2 stride).
+struct VoiceCtrl {
+    base_inc: u32,
+    inc_key_base: u32,
+    svf_key: u32,
+    gain_key1: u32,
+    gain_key2: u32,
+    pg: i32,
+    p_n: u32,
+    p_total: u32,
+    lfo_phi: u32,
+    pitch: u16,
+    prev_pitch: u16,
+    bend: i16,
+    inc_key_p: i16,
+    lfo_hold: i16,
+    volume: u8,
+    pan: i8,
+    filter_ofs: i8,
+    send: u8,
+    lfo_amp: i8,
+    lfo_rate: i8,
+    active_patch: u8,
+    vol_eg_mask: u8,
+    sfx_vol: u8,
+    sfx_pan: i8,
+    fm_mod: bool,
+    active: bool,
+    was_active: bool,
+    was_held: bool,
+    pend_on: bool,
+    pend_off: bool,
+    is_sfx: bool,
+    _pad: u8,
+}
+
+static mut VOICE_CTRL: [VoiceCtrl; 16];
+
+static mut EGS: [Eg; 48];
+static mut P_RAMP: [Ramp; 16];
+
+// LFO
+
+// TPT SVF
+static mut V_IC1: [i32; 16];
+static mut V_IC2: [i32; 16];
+static mut V_SVF_K: [i32; 16];
+static mut V_SVF_A1: [i32; 16];
+static mut V_SVF_A2: [i32; 16];
+static mut V_SVF_A3: [i32; 16];
+
+// Gain ramping (Q16)
+static mut V_PREV_GL: [i32; 16];
+static mut V_PREV_GR: [i32; 16];
+static mut V_PREV_GM: [i32; 16];
+static mut V_PREV_GS: [i32; 16];
+static mut V_TGT_GL: [i32; 16];
+static mut V_TGT_GR: [i32; 16];
+static mut V_TGT_GM: [i32; 16];
+static mut V_TGT_GS: [i32; 16];
+
+// ---------------------------------------------------------------------------
+// 24 kHz FDN Reverb State
+// ---------------------------------------------------------------------------
+static mut REV_PD: [i16; 2401];
+static mut REV_PD_W: u16 = 0u16;
+
+static mut REV_AP: [i16; 733];
+static mut REV_AP_W: [u16; 4];
+
+static mut REV_L: [i16; 8176];
+static mut REV_L_W: [u16; 8];
+
+static mut REV_LP: [i32; 8];
+static mut REV_PSI0: u32 = 0u32;
+static mut REV_PSI4: u32 = 0u32;
+static mut REV_RL1: i32 = 0i32;
+static mut REV_RL2: i32 = 0i32;
+static mut REV_RR1: i32 = 0i32;
+static mut REV_RR2: i32 = 0i32;
+
+// Per-block scratch for the 16 reverb ticks of a 32-sample block. Every delay is longer than a
+// block (all-pass >= 79 ticks, FDN line reads >= 16 slots behind the write pointer), so each
+// stage runs over the whole block before the next one, with identical results.
+static mut RV_X: [i32; 16];
+static mut RV_H: [i32; 128];
+// Tap sums per tick: left (even lines) at [0..16), right (odd lines) at [16..32).
+static mut RV_S: [i32; 32];
+// RV_OL/RV_OR[t + 2] = output of tick t; [0] and [1] carry the last two ticks of the previous block.
+static mut RV_OL: [i32; 18];
+static mut RV_OR: [i32; 18];
+
+// ---------------------------------------------------------------------------
+// PCM Access Helpers (256 KB contiguous)
+// ---------------------------------------------------------------------------
+fn pcm_read_u8(addr: u32) -> u8 {
+    PCM[addr & 0x3FFFFu32]
+}
+
+fn pcm_write_u8(addr: u32, val: u8) {
+    PCM[addr & 0x3FFFFu32] = val;
+}
+
+fn pcm_read_sample(is_16bit: bool, idx: i32) -> i32 {
+    if idx < 0i32 {
+        return 0i32;
+    }
+    if is_16bit {
+        let boff: u32 = (idx as u32) << 1u32;
+        if boff >= 277151u32 {
+            return 0i32;
+        }
+        let raw: u16 = (PCM[boff] as u16) | ((PCM[boff +% 1u32] as u16) << 8u16);
+        (raw as i16) as i32
+    } else {
+        let boff: u32 = idx as u32;
+        if boff >= 277152u32 {
+            return 0i32;
+        }
+        let b: i8 = PCM[boff] as i8;
+        (b as i32) << 8i32
+    }
+}
+
+#[cold]
+fn builtin_sine_1024(i: u32) -> i16 {
+    let idx: u8 = ((i >> 2u32) & 255u32) as u8;
+    let frac: i32 = (i & 3u32) as i32;
+    let s0: i32 = SINT[idx] as i32;
+    let s1: i32 = SINT[idx +% 1u8] as i32;
+    (s0 +% (((s1 -% s0) *% frac) >> 2i32)) as i16
+}
+
+#[cold]
+fn write_builtin_i16(off: u32, i: u32, v: i16) {
+    let p: u32 = 262144u32 +% off +% (i << 1u32);
+    let u: u16 = v as u16;
+    PCM[p] = (u & 255u16) as u8;
+    PCM[p +% 1u32] = (u >> 8u16) as u8;
+}
+
+#[cold]
+fn fill_builtin_pcm() {
+    // 240..=246: OPL3 / MA-5 16-bit 1024-sample FM waveforms
+    for i in 0u32..1024u32 {
+        let s: i16 = builtin_sine_1024(i);
+        write_builtin_i16(0u32, i, s);
+        write_builtin_i16(2048u32, i, if i < 512u32 { s } else { 0i16 });
+        write_builtin_i16(4096u32, i, builtin_sine_1024(i & 511u32));
+        write_builtin_i16(
+            6144u32,
+            i,
+            if (i & 256u32) == 0u32 {
+                builtin_sine_1024(i & 255u32)
+            } else {
+                0i16
+            },
+        );
+        write_builtin_i16(
+            8192u32,
+            i,
+            if i < 512u32 {
+                builtin_sine_1024((i << 1u32) & 1023u32)
+            } else {
+                0i16
+            },
+        );
+        write_builtin_i16(
+            10240u32,
+            i,
+            if i < 512u32 {
+                builtin_sine_1024((i << 1u32) & 511u32)
+            } else {
+                0i16
+            },
+        );
+        let log_saw: i16 = if i < 512u32 {
+            let t: i32 = (511u32 -% i) as i32;
+            ((t *% t) >> 3i32) as i16
+        } else {
+            let t: i32 = (i -% 512u32) as i32;
+            (0i32 -% ((t *% t) >> 3i32)) as i16
+        };
+        write_builtin_i16(12288u32, i, log_saw);
+    }
+
+    // 247..=251, 253: Compact 8-bit 64-sample retro PSG waveforms
+    for i in 0u32..64u32 {
+        PCM[262144u32 +% 14336u32 +% i] = (if i < 32u32 { 120i8 } else { -120i8 }) as u8;
+        PCM[262144u32 +% 14400u32 +% i] = (if i < 16u32 { 120i8 } else { -120i8 }) as u8;
+        PCM[262144u32 +% 14464u32 +% i] = (if i < 8u32 { 120i8 } else { -120i8 }) as u8;
+        let ii: i32 = i as i32;
+        let tri: i32 = if i < 16u32 {
+            ii *% 8i32
+        } else if i < 48u32 {
+            127i32 -% ((ii -% 16i32) *% 8i32)
+        } else {
+            -128i32 +% ((ii -% 48i32) *% 8i32)
+        };
+        PCM[262144u32 +% 14528u32 +% i] = ((tri as| i32 in -127..=127) as i8) as u8;
+        PCM[262144u32 +% 14592u32 +% i] = (((ii *% 4i32) -% 126i32) as i8) as u8;
+        PCM[262144u32 +% 14688u32 +% i] = (if i < 4u32 { 120i8 } else { -120i8 }) as u8;
+    }
+
+    // 252: NES 2A03 4-bit 16-step triangle (32 samples)
+    for i in 0u32..32u32 {
+        let step: i32 = if i < 16u32 {
+            (15u32 -% i) as i32
+        } else {
+            (i -% 16u32) as i32
+        };
+        PCM[262144u32 +% 14656u32 +% i] = (((step *% 16i32) -% 120i32) as i8) as u8;
+    }
+
+    // 254: Short-period 256-sample metallic noise (8-bit)
+    let mut x: u32 = 0xACE11234u32;
+    for i in 0u32..256u32 {
+        x = x ^ (x << 13u32);
+        x = x ^ (x >> 17u32);
+        x = x ^ (x << 5u32);
+        PCM[262144u32 +% 14752u32 +% i] = (x >> 24u32) as u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reset & Public Register Interface
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn chip_reset() {
+    for p in 0u32..64u32 { PATCH_MASK_VALID[p] = false; }
+    fill_builtin_pcm();
+    SND_STATUS = 0u8;
+    SND_ERRCODE = 0u8;
+    PREV_SND_STATUS = 0u8;
+    PREV_SND_ERRCODE = 0u8;
+    MASTER_VOL = 127u8;
+    REV_LEVEL = 0u8;
+    REV_TIME = 0u8;
+    REV_DAMP = 0u8;
+    REV_PREDLY = 0u8;
+    SFX_CTRL = 0u8;
+    SFX_VOLPAN = 0u8;
+    SEQ_CMD = 0u8;
+    SEQ_START = 0u32;
+    SEQ_FLAGS = 0u8;
+    SEQ_ADDR = 0u32;
+    SEQ_LO = 0u32;
+    DATA_ADDR = 0u32;
+    DATA_ADDR_0 = 0u8;
+    DATA_ADDR_1 = 0u8;
+    DATA_TGT = 0u8;
+    EV_BLOCK_OPEN = false;
+    for v in 0u8..16u8 { V_SFX_MIRROR[v] = 0u16; }
+    SFX_MIRROR_ANY = false;
+
+    for g in 0u8..4u8 {
+        SFX_GROUP[g] = 0u16;
+        SFX_GROUP_LO[g] = 0u8;
+        SFX_RR[g] = 0u8;
+    }
+
+    for mi in 0u16..256u16 {
+        V_MIRROR[mi] = 0u8;
+    }
+
+    TELEM_ACTIVE_MASK = 0u16;
+    TELEM_PEAK_L = 0u8;
+    TELEM_PEAK_R = 0u8;
+    TELEM_PEAK_M = 0u8;
+    TELEM_SCOPE_SEQ = 0u8;
+    TELEM_TICK = 0u8;
+    for tv in 0u8..16u8 {
+        TELEM_V_PEAK[tv] = 0u8;
+        TELEM_V_METER[tv] = 0u8;
+        TELEM_V_TRIG[tv] = 0u8;
+        TELEM_V_TRIG_SNAP[tv] = 0u8;
+    }
+    for ts in 0u8..64u8 {
+        TELEM_SCOPE[ts] = 0u8;
+    }
+
+    for v in 0u8..16u8 {
+        V_KEY[v] = 0u8;
+        V_PATCH_IDX[v] = 0u8;
+        VOICE_CTRL[v].pitch = 0u16;
+        V_PITCH_LO[v] = 0u8;
+        VOICE_CTRL[v].volume = 127u8;
+        VOICE_CTRL[v].pan = 0i8;
+        VOICE_CTRL[v].filter_ofs = 0i8;
+        VOICE_CTRL[v].send = 127u8;
+        VOICE_CTRL[v].bend = 0i16;
+        V_BEND_LO[v] = 0u8;
+        VOICE_CTRL[v].lfo_amp = 0i8;
+        VOICE_CTRL[v].lfo_rate = 0i8;
+        V_LINK[v] = 0u8;
+        V_FM_CAR[v] = false;
+        VOICE_CTRL[v].fm_mod = false;
+
+        let base_m: u16 = (v as u16) << 4u16;
+        V_MIRROR[base_m +% 4u16] = 127u8;
+        V_MIRROR[base_m +% 7u16] = 127u8;
+
+        VOICE_CTRL[v].active = false;
+        V_KEY_HELD[v] = false;
+        VOICE_CTRL[v].was_active = false;
+        VOICE_CTRL[v].was_held = false;
+        VOICE_CTRL[v].pend_on = false;
+        VOICE_CTRL[v].pend_off = false;
+        V_IS_NOISE[v] = false;
+        VOICE_CTRL[v].base_inc = if 48000u32 == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(48000u32, SYNTH_FS) };
+        VOICE_CTRL[v].vol_eg_mask = 0u8;
+        VOICE_CTRL[v].active_patch = 0u8;
+        VOICE_CTRL[v].inc_key_p = -1i16;
+        VOICE_CTRL[v].inc_key_base = 0u32;
+        VOICE_CTRL[v].svf_key = 0xFFFF_FFFFu32;
+        VOICE_CTRL[v].gain_key1 = 0xFFFF_FFFFu32;
+        VOICE_CTRL[v].gain_key2 = 0xFFFF_FFFFu32;
+        VOICE_CTRL[v].is_sfx = false;
+        VOICE_CTRL[v].sfx_vol = 0u8;
+        VOICE_CTRL[v].sfx_pan = 0i8;
+        V_POS_HI[v] = 0u32;
+        V_POS_LO[v] = 0u32;
+        V_INC[v] = 0u32;
+        V_ENDED[v] = false;
+        V_NOISE[v] = 0x12345678u32 ^ ((v as u32) *% 0x9E3779B9u32);
+        V_NOISE_OSC[v] = 0i16;
+        VOICE_CTRL[v].prev_pitch = 0u16;
+        VOICE_CTRL[v].pg = 0i32;
+        VOICE_CTRL[v].p_n = 0u32;
+        VOICE_CTRL[v].p_total = 0u32;
+        VOICE_CTRL[v].lfo_phi = 0u32;
+        VOICE_CTRL[v].lfo_hold = 0i16;
+        V_IC1[v] = 0i32;
+        V_IC2[v] = 0i32;
+        V_SVF_K[v] = 0i32;
+        V_SVF_A1[v] = 0i32;
+        V_SVF_A2[v] = 0i32;
+        V_SVF_A3[v] = 0i32;
+        V_PREV_GL[v] = 0i32;
+        V_PREV_GR[v] = 0i32;
+        V_PREV_GM[v] = 0i32;
+        V_PREV_GS[v] = 0i32;
+        V_TGT_GL[v] = 0i32;
+        V_TGT_GR[v] = 0i32;
+        V_TGT_GM[v] = 0i32;
+        V_TGT_GS[v] = 0i32;
+    }
+
+    for e in 0u8..48u8 {
+        EGS[e] = Eg { v: 0i32, n: 0u32, total: 0u32, r: 0u32, dr: 0u32, dq: 0i32, stage: 0u8, inc: 0i8, _pad0: 0u16, _pad1: 0u32 };
+    }
+
+    reverb_reset();
+}
+
+#[cold]
+fn reverb_reset() {
+    for i in 0u16..2401u16 { REV_PD[i] = 0i16; }
+    REV_PD_W = 0u16;
+    for i in 0u16..733u16 { REV_AP[i] = 0i16; }
+    for k in 0u8..4u8 { REV_AP_W[k] = 0u16; }
+    for i in 0u16..8176u16 { REV_L[i] = 0i16; }
+    for k in 0u8..8u8 {
+        REV_L_W[k] = 0u16;
+        REV_LP[k] = 0i32;
+    }
+    REV_PSI0 = 0u32;
+    REV_PSI4 = 0u32;
+    REV_RL1 = 0i32;
+    REV_RL2 = 0i32;
+    REV_RR1 = 0i32;
+    REV_RR2 = 0i32;
+}
+
+pub fn chip_write_reg(offset: u16, value: u8) {
+    ev_begin_block();
+    // Voice registers, the common case, skip apply_event's dispatch.
+    let rel: u16 = offset -% 0x100u16;
+    if rel < 0x100u16 {
+        SND_STATUS = SND_STATUS & 0x7Fu8;
+        apply_voice_event((rel >> 4u16) as| u8 in 0..=15, (rel & 0x0Fu16) as u8, value);
+    } else {
+        apply_event(offset, value);
+    }
+}
+
+// Burst write of voice registers 1..=12 (PATCH..LINK) and optional KEY (field 0).
+// Semantically identical to writing fields 1..=12 (then field 0 if write_key) via chip_write_reg.
+pub fn chip_write_voice_regs(
+    voice: u8,
+    regs: &[u8; 12],
+    key: u8,
+    write_key: bool,
+) {
+    ev_begin_block();
+    SND_STATUS = SND_STATUS & 0x7Fu8;
+    let v: u8 in 0..=15 = (voice & 15u8) as! _;
+    let base: u16 = (v as u16) << 4u16;
+    if SFX_MIRROR_ANY {
+        let mask: u16 = if write_key { 0xE000u16 } else { 0xE001u16 };
+        V_SFX_MIRROR[v] = V_SFX_MIRROR[v] & mask;
+    }
+
+    let patch: u8 = regs[0u32] as| u8 in 0..=63;
+    V_MIRROR[base +% 1u16] = patch;
+    V_PATCH_IDX[v] = patch;
+
+    let plo: u8 = regs[1u32];
+    let phi: u8 = regs[2u32];
+    V_MIRROR[base +% 2u16] = plo;
+    V_MIRROR[base +% 3u16] = phi;
+    V_PITCH_LO[v] = plo;
+    VOICE_CTRL[v].pitch = (plo as u16) | ((phi as u16) << 8u16);
+
+    let vol: u8 = regs[3u32] as| u8 in 0..=127;
+    V_MIRROR[base +% 4u16] = vol;
+    VOICE_CTRL[v].volume = vol;
+
+    let pan: i8 = (regs[4u32] as i8) as| i8 in -64..=63;
+    V_MIRROR[base +% 5u16] = pan as u8;
+    VOICE_CTRL[v].pan = pan;
+
+    let filt: i8 = (regs[5u32] as i8) as| i8 in -64..=63;
+    V_MIRROR[base +% 6u16] = filt as u8;
+    VOICE_CTRL[v].filter_ofs = filt;
+
+    let send: u8 = regs[6u32] as| u8 in 0..=127;
+    V_MIRROR[base +% 7u16] = send;
+    VOICE_CTRL[v].send = send;
+
+    let blo: u8 = regs[7u32];
+    let bhi: u8 = regs[8u32];
+    V_MIRROR[base +% 8u16] = blo;
+    V_MIRROR[base +% 9u16] = bhi;
+    V_BEND_LO[v] = blo;
+    VOICE_CTRL[v].bend = ((blo as u16) | ((bhi as u16) << 8u16)) as i16;
+
+    let la: u8 = regs[9u32];
+    V_MIRROR[base +% 10u16] = la;
+    VOICE_CTRL[v].lfo_amp = la as i8;
+
+    let lr: u8 = regs[10u32];
+    V_MIRROR[base +% 11u16] = lr;
+    VOICE_CTRL[v].lfo_rate = lr as i8;
+
+    let lnk: u8 = if v == 0u8 { 0u8 } else { regs[11u32] & 1u8 };
+    V_MIRROR[base +% 12u16] = lnk;
+    V_LINK[v] = lnk;
+
+    if write_key {
+        V_MIRROR[base] = key;
+        V_KEY[v] = key;
+        if (key & 0x80u8) != 0u8 {
+            fm_key_on(v);
+        } else {
+            trigger_key_off_single(v);
+        }
+    }
+}
+
+// Fast key-off for voice (field 0 = 0), semantically identical to chip_write_reg(0x100 + v*16, 0).
+pub fn chip_key_off(voice: u8) {
+    ev_begin_block();
+    SND_STATUS = SND_STATUS & 0x7Fu8;
+    let v: u8 in 0..=15 = (voice & 15u8) as! _;
+    if SFX_MIRROR_ANY {
+        V_SFX_MIRROR[v] = V_SFX_MIRROR[v] & 0xFFFEu16;
+    }
+    V_MIRROR[(v as u16) << 4u16] = 0u8;
+    V_KEY[v] = 0u8;
+    trigger_key_off_single(v);
+}
+
+// The per-block snapshot taken before the first event of a block is applied: at the first
+// register write after a render, or at the render when there was none.
+fn ev_begin_block() {
+    if !EV_BLOCK_OPEN {
+        PREV_SND_STATUS = SND_STATUS;
+        PREV_SND_ERRCODE = SND_ERRCODE;
+        for v in 0u8..16u8 {
+            VOICE_CTRL[v].was_active = VOICE_CTRL[v].active;
+            VOICE_CTRL[v].was_held = V_KEY_HELD[v];
+            VOICE_CTRL[v].pend_on = false;
+            VOICE_CTRL[v].pend_off = false;
+        }
+        EV_BLOCK_OPEN = true;
+    }
+}
+
+// Burst DATA port write, for a host that calls in through one function call per register
+// write: exactly chip_write_reg(DATA_ADDR 0..2), chip_write_reg(DATA_TGT, tgt), then
+// chip_write_reg(DATA, data[i]) for i in 0..len, in that order. len is at most 256; only
+// data[0..len] is read.
+pub fn chip_write_data(tgt: u8, addr: u32, data: &[u8; 256], len: u16) {
+    ev_begin_block();
+    apply_event(0x050u16, addr as u8);
+    apply_event(0x051u16, (addr >> 8u32) as u8);
+    apply_event(0x052u16, (addr >> 16u32) as u8);
+    apply_event(0x053u16, tgt);
+    let n: u16 = if len < 256u16 { len } else { 256u16 };
+    let mut i: u16 = 0u16;
+    while i < n {
+        SND_STATUS = SND_STATUS & 0x7Fu8;
+        write_data_port_byte(data[i as u8]);
+        i = i +% 1u16;
+    }
+}
+
+pub fn chip_sync_read_mirror(dst: &mut [u8; 768]) {
+    dst[0x101u32] = if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE };
+    dst[0x102u32] = (TELEM_ACTIVE_MASK & 0xFFu16) as u8;
+    dst[0x103u32] = (TELEM_ACTIVE_MASK >> 8u16) as u8;
+    dst[0x104u32] = TELEM_PEAK_L;
+    dst[0x105u32] = TELEM_PEAK_R;
+    dst[0x106u32] = TELEM_PEAK_M;
+    dst[0x107u32] = TELEM_SCOPE_SEQ;
+    for i in 0u32..16u32 {
+        dst[0x180u32 +% i] = TELEM_V_METER[i];
+        dst[0x190u32 +% i] = TELEM_V_TRIG_SNAP[i];
+    }
+    for i in 0u32..64u32 {
+        dst[0x1C0u32 +% i] = TELEM_SCOPE[i];
+    }
+    for i in 0u32..256u32 {
+        dst[0x200u32 +% i] = V_MIRROR[i];
+    }
+}
+
+pub fn chip_sync_sound_page(dst: &mut [u8; 256]) {
+    dst[0x01u32] = if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE };
+    dst[0x02u32] = (TELEM_ACTIVE_MASK & 0xFFu16) as u8;
+    dst[0x03u32] = (TELEM_ACTIVE_MASK >> 8u16) as u8;
+    dst[0x04u32] = TELEM_PEAK_L;
+    dst[0x05u32] = TELEM_PEAK_R;
+    dst[0x06u32] = TELEM_PEAK_M;
+    dst[0x07u32] = TELEM_SCOPE_SEQ;
+    for i in 0u32..16u32 {
+        dst[0x80u32 +% i] = TELEM_V_METER[i];
+        dst[0x90u32 +% i] = TELEM_V_TRIG_SNAP[i];
+    }
+    for i in 0u32..64u32 {
+        dst[0xC0u32 +% i] = TELEM_SCOPE[i];
+    }
+}
+
+#[inline(always)]
+pub fn chip_snd_status_err_bit() -> u8 {
+    (if EV_BLOCK_OPEN { PREV_SND_STATUS } else { SND_STATUS }) & 0x80u8
+}
+
+#[inline(always)]
+pub fn chip_snd_errcode() -> u8 {
+    if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE }
+}
+
+pub fn chip_read_reg(offset: u16) -> u8 {
+    if offset == 0x000u16 {
+        if EV_BLOCK_OPEN { PREV_SND_STATUS } else { SND_STATUS }
+    } else if offset == 0x001u16 {
+        if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE }
+    } else if offset == 0x002u16 {
+        (TELEM_ACTIVE_MASK & 0xFFu16) as u8
+    } else if offset == 0x003u16 {
+        (TELEM_ACTIVE_MASK >> 8u16) as u8
+    } else if offset == 0x004u16 {
+        TELEM_PEAK_L
+    } else if offset == 0x005u16 {
+        TELEM_PEAK_R
+    } else if offset == 0x006u16 {
+        TELEM_PEAK_M
+    } else if offset == 0x007u16 {
+        TELEM_SCOPE_SEQ
+    } else if offset >= 0x080u16 && offset <= 0x08Fu16 {
+        TELEM_V_METER[(offset -% 0x080u16) as u8]
+    } else if offset >= 0x090u16 && offset <= 0x09Fu16 {
+        TELEM_V_TRIG_SNAP[(offset -% 0x090u16) as u8]
+    } else if offset >= 0x0C0u16 && offset <= 0x0FFu16 {
+        TELEM_SCOPE[(offset -% 0x0C0u16) as u8]
+    } else if offset >= 0x100u16 && offset <= 0x1FFu16 {
+        V_MIRROR[offset -% 0x100u16]
+    } else {
+        0u8
+    }
+}
+
+pub fn chip_is_voice_active(voice: u8) -> bool {
+    if voice < 16u8 {
+        if EV_BLOCK_OPEN { VOICE_CTRL[voice].was_active } else { VOICE_CTRL[voice].active }
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data Port & Event Application
+// ---------------------------------------------------------------------------
+#[inline(always)]
+pub fn write_patch_byte(addr: u32, val: u8) {
+    PATCH_TABLE[addr as u16] = val;
+    PATCH_MASK_VALID[addr >> 6u32] = false;
+}
+
+fn write_data_port_byte(val: u8) {
+    let addr: u32 = DATA_ADDR;
+    if DATA_TGT == 0u8 {
+        if addr < 262144u32 {
+            pcm_write_u8(addr, val);
+        } else {
+            SND_STATUS = SND_STATUS | 0x80u8;
+            SND_ERRCODE = 2u8;
+        }
+    } else if DATA_TGT == 1u8 {
+        if addr < 4096u32 {
+            SAMPLE_TABLE[addr as u16] = val;
+        } else {
+            SND_STATUS = SND_STATUS | 0x80u8;
+            SND_ERRCODE = 2u8;
+        }
+    } else if DATA_TGT == 2u8 {
+        if addr < 4096u32 {
+            write_patch_byte(addr, val);
+        } else {
+            SND_STATUS = SND_STATUS | 0x80u8;
+            SND_ERRCODE = 2u8;
+        }
+    } else if DATA_TGT == 3u8 {
+        if addr < 32768u32 {
+            SEQ_DATA[addr as u16] = val;
+        } else {
+            SND_STATUS = SND_STATUS | 0x80u8;
+            SND_ERRCODE = 2u8;
+        }
+    } else {
+        SND_STATUS = SND_STATUS | 0x80u8;
+        SND_ERRCODE = 1u8;
+    }
+    DATA_ADDR = (DATA_ADDR +% 1u32) & 0x00FF_FFFFu32;
+}
+
+fn next_noise(v: u8) -> i16 {
+    let mut x: u32 = V_NOISE[v];
+    x = x ^ (x << 13u32);
+    x = x ^ (x >> 17u32);
+    x = x ^ (x << 5u32);
+    V_NOISE[v] = x;
+    (x >> 16u32) as i16
+}
+
+fn load_sample_to_voice(v: u8, snum: u8, clear_loop: bool) -> bool {
+    let mut st_b: u32 = 0u32;
+    let mut ls_b: u32 = 0u32;
+    let mut le_b: u32 = 0u32;
+    let mut rate: u32 = 0u32;
+    let mut flags: u8 = 0u8;
+    if snum >= 240u8 && snum <= 254u8 {
+        let mut off: u32 = 0u32;
+        let mut len: u32 = 2048u32;
+        match snum {
+            240u8 => { off = 0u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            241u8 => { off = 2048u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            242u8 => { off = 4096u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            243u8 => { off = 6144u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            244u8 => { off = 8192u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            245u8 => { off = 10240u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            246u8 => { off = 12288u32; len = 2048u32; rate = 450560u32; flags = 5u8; },
+            247u8 => { off = 14336u32; len = 64u32; rate = 28160u32; flags = 1u8; },
+            248u8 => { off = 14400u32; len = 64u32; rate = 28160u32; flags = 1u8; },
+            249u8 => { off = 14464u32; len = 64u32; rate = 28160u32; flags = 1u8; },
+            250u8 => { off = 14528u32; len = 64u32; rate = 28160u32; flags = 1u8; },
+            251u8 => { off = 14592u32; len = 64u32; rate = 28160u32; flags = 1u8; },
+            252u8 => { off = 14656u32; len = 32u32; rate = 14080u32; flags = 1u8; },
+            253u8 => { off = 14688u32; len = 64u32; rate = 28160u32; flags = 1u8; },
+            254u8 => { off = 14752u32; len = 256u32; rate = 24000u32; flags = 1u8; },
+            _ => {},
+        }
+        st_b = 262144u32 +% off;
+        ls_b = st_b;
+        le_b = st_b +% len;
+    } else {
+        let base: u16 = (snum as u16) << 4u16;
+        st_b = ((SAMPLE_TABLE[base] as u32)
+            | ((SAMPLE_TABLE[base +% 1u16] as u32) << 8u32)
+            | ((SAMPLE_TABLE[base +% 2u16] as u32) << 16u32))
+            & 0x3FFFFu32;
+        ls_b = ((SAMPLE_TABLE[base +% 4u16] as u32)
+            | ((SAMPLE_TABLE[base +% 5u16] as u32) << 8u32)
+            | ((SAMPLE_TABLE[base +% 6u16] as u32) << 16u32))
+            & 0x3FFFFu32;
+        le_b = ((SAMPLE_TABLE[base +% 8u16] as u32)
+            | ((SAMPLE_TABLE[base +% 9u16] as u32) << 8u32)
+            | ((SAMPLE_TABLE[base +% 10u16] as u32) << 16u32))
+            & 0x3FFFFu32;
+        rate = (SAMPLE_TABLE[base +% 12u16] as u32)
+            | ((SAMPLE_TABLE[base +% 13u16] as u32) << 8u32)
+            | ((SAMPLE_TABLE[base +% 14u16] as u32) << 16u32);
+        flags = SAMPLE_TABLE[base +% 15u16];
+    }
+    if clear_loop {
+        flags = flags & 4u8; // keep FLAG_16BIT only
+    }
+    if rate == 0u32 {
+        return false;
+    }
+    let is_16: bool = (flags & 4u8) != 0u8;
+    let s: i32 = if is_16 { (st_b >> 1u32) as i32 } else { st_b as i32 };
+    let ls: i32 = if is_16 { (ls_b >> 1u32) as i32 } else { ls_b as i32 };
+    let le: i32 = if is_16 { (le_b >> 1u32) as i32 } else { le_b as i32 };
+    let is_loop: bool = (flags & 1u8) != 0u8;
+    if is_loop {
+        if le <= ls || le <= s { return false; }
+    } else if le <= s {
+        return false;
+    }
+    V_S_START[v] = s;
+    V_S_LSTART[v] = ls;
+    V_S_LEND[v] = le;
+    V_FAST_LO[v] = if is_loop { ls } else { s };
+    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
+    V_FAST_HI[v] = if le < max_fast_hi { le } else { max_fast_hi };
+    V_S_FLAGS[v] = flags;
+    VOICE_CTRL[v].base_inc = if rate == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(rate, SYNTH_FS) };
+    let wm: i32 = if is_loop { if (flags & 2u8) != 0u8 { (le -% ls) *% 2i32 } else { le -% ls } } else { le -% s };
+    V_WRAP_M[v] = wm;
+    if wm < 4100i32 {
+        V_WRAP_BIAS[v] = wm *% ((4104i32 / wm) +% 1i32);
+        V_WRAP_RINV[v] = 0x7FFF_FFFFu32 / (wm as u32);
+    } else {
+        V_WRAP_BIAS[v] = 0i32;
+        V_WRAP_RINV[v] = 0u32;
+    }
+    if is_loop && wm <= 64i32 {
+        osc_build_w(v & 15u8, ls, le -% ls, wm as u32, (flags & 2u8) != 0u8, is_16);
+    }
+    true
+}
+
+// The FC DMA writes directly to the table, bypassing the DATA port.
+// The caller has already checked that the transfer is nonempty and in bounds.
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
+#[hot]
+pub fn invalidate_patch_range(offset: u32, len: u32) {
+    let mut p: u32 = offset >> 6u32;
+    let last: u32 = (offset +% len -% 1u32) >> 6u32;
+    while p <= last {
+        PATCH_MASK_VALID[p] = false;
+        p = p +% 1u32;
+    }
+}
+
+#[inline(never)]
+fn update_patch_masks(patch: u8 in 0..=63) {
+    let pidx: u32 = (patch as u32) << 6u32;
+    let mut mask: u8 = 0u8;
+    let mut smask: u8 = 0u8;
+    let mut emask: u8 = 0u8;
+    for si in 0u32..4u32 {
+        let b0: u8 = PATCH_TABLE[pidx +% 49u32 +% (si << 1u32)];
+        let eg_i: u8 = (b0 >> 6u8) & 3u8;
+        let dst_id: u8 = b0 & 0x3Fu8;
+        if eg_i < 3u8 && dst_id >= 1u8 && dst_id <= 8u8 {
+            smask = smask | (1u8 << (si as u8));
+            emask = emask | (1u8 << eg_i);
+            if dst_id == 1u8 {
+                mask = mask | (1u8 << eg_i);
+            }
+        }
+    }
+    PATCH_VOL_MASK[patch] = mask;
+    PATCH_SLOT_MASK[patch] = smask;
+    PATCH_EG_MASK[patch] = emask;
+    PATCH_MASK_VALID[patch] = true;
+}
+
+fn trigger_key_on_single(v: u8 in 0..=15) {
+    VOICE_CTRL[v].is_sfx = false;
+    V_ENDED[v] = false;
+    let patch: u8 = V_PATCH_IDX[v] as| u8 in 0..=63;
+    VOICE_CTRL[v].active_patch = patch;
+    if !PATCH_MASK_VALID[patch] {
+        update_patch_masks(patch);
+    }
+    let pbase: u16 = (patch as u16) << 6u16;
+
+    let snum: u8 = PATCH_TABLE[pbase];
+    if snum == 255u8 {
+        V_IS_NOISE[v] = true;
+        VOICE_CTRL[v].base_inc = if 48000u32 == SYNTH_FS { 0x0010_0000u32 } else { div_q20_u32(48000u32, SYNTH_FS) };
+        V_POS_HI[v] = 0u32;
+        V_POS_LO[v] = 0u32;
+        VOICE_CTRL[v].active = true;
+    } else {
+        V_IS_NOISE[v] = false;
+        if !load_sample_to_voice(v, snum, false) {
+            VOICE_CTRL[v].active = false;
+            V_KEY_HELD[v] = false;
+            return;
+        }
+        V_POS_HI[v] = V_S_START[v] as u32;
+        V_POS_LO[v] = 0u32;
+        VOICE_CTRL[v].active = true;
+    }
+
+    VOICE_CTRL[v].vol_eg_mask = PATCH_VOL_MASK[patch];
+
+    V_IC1[v] = 0i32;
+    V_IC2[v] = 0i32;
+    V_PREV_GL[v] = 0i32;
+    V_PREV_GR[v] = 0i32;
+    V_PREV_GM[v] = 0i32;
+    V_PREV_GS[v] = 0i32;
+    V_KEY_HELD[v] = true;
+    VOICE_CTRL[v].pend_on = true;
+    VOICE_CTRL[v].pend_off = false;
+    TELEM_V_TRIG[v] = TELEM_V_TRIG[v] +% 1u8;
+}
+
+fn trigger_key_off_single(v: u8 in 0..=15) {
+    let was_held: bool = V_KEY_HELD[v];
+    V_KEY_HELD[v] = false;
+    if VOICE_CTRL[v].active {
+        if VOICE_CTRL[v].vol_eg_mask == 0u8 && (V_IS_NOISE[v] || (V_S_FLAGS[v] & 1u8) != 0u8) {
+            VOICE_CTRL[v].active = false;
+        } else if was_held {
+            VOICE_CTRL[v].pend_off = true;
+        }
+    }
+}
+
+fn trigger_sfx(snum: u8) {
+    if snum == 255u8 {
+        return;
+    }
+    let group: u8 = SFX_CTRL & 3u8;
+    let overwrite: bool = (SFX_CTRL & 0x80u8) != 0u8;
+    let mask: u16 = SFX_GROUP[group];
+    if mask == 0u16 {
+        return;
+    }
+
+    let mut chosen: u8 = 255u8;
+    for vi in 0u8..16u8 {
+        if ((mask & (1u16 << (vi as u16))) != 0u16) && !VOICE_CTRL[vi].active {
+            chosen = vi;
+            break;
+        }
+    }
+    if chosen == 255u8 && overwrite {
+        let start: u8 = SFX_RR[group];
+        for step in 0u8..16u8 {
+            let cand: u8 = (start +% step) & 15u8;
+            if (mask & (1u16 << (cand as u16))) != 0u16 {
+                chosen = cand;
+                SFX_RR[group] = (cand +% 1u8) & 15u8;
+                break;
+            }
+        }
+    }
+    if chosen == 255u8 {
+        return;
+    }
+    if !load_sample_to_voice(chosen, snum, true) {
+        return;
+    }
+
+    VOICE_CTRL[chosen].pitch = 17664u16; // A4
+    V_PITCH_LO[chosen] = 0u8;
+    VOICE_CTRL[chosen].bend = 0i16;
+    V_BEND_LO[chosen] = 0u8;
+    VOICE_CTRL[chosen].send = 0u8;
+    V_LINK[chosen] = 0u8;
+    // SFX ends any FM pairing that uses the chosen voice.
+    end_fm_pair(chosen as| u8 in 0..=15, false);
+    if chosen < 15u8 {
+        end_fm_pair((chosen +% 1u8) as| u8 in 0..=15, true);
+    }
+
+    // PITCH_LO, PITCH, SEND, BEND_LO, BEND and LINK.
+    V_SFX_MIRROR[chosen] = 0x138Cu16;
+    SFX_MIRROR_ANY = true;
+
+    V_IS_NOISE[chosen] = false;
+    VOICE_CTRL[chosen].vol_eg_mask = 0u8;
+    VOICE_CTRL[chosen].gain_key1 = 0xFFFF_FFFFu32;
+    VOICE_CTRL[chosen].is_sfx = true;
+    V_ENDED[chosen] = false;
+    VOICE_CTRL[chosen].sfx_vol = (SFX_VOLPAN >> 4u8) & 0x0Fu8;
+    let raw_p: i8 = (SFX_VOLPAN & 0x0Fu8) as i8;
+    let mut sp: i8 = if raw_p >= 8i8 { raw_p -% 16i8 } else { raw_p };
+    if sp < -7i8 { sp = -7i8; }
+    VOICE_CTRL[chosen].sfx_pan = sp;
+
+    V_POS_HI[chosen] = V_S_START[chosen] as u32;
+    V_POS_LO[chosen] = 0u32;
+    VOICE_CTRL[chosen].pg = 17664i32;
+    VOICE_CTRL[chosen].prev_pitch = 17664u16;
+    VOICE_CTRL[chosen].p_n = 0u32;
+    VOICE_CTRL[chosen].p_total = 0u32;
+    V_IC1[chosen] = 0i32;
+    V_IC2[chosen] = 0i32;
+    V_PREV_GL[chosen] = 0i32;
+    V_PREV_GR[chosen] = 0i32;
+    V_PREV_GM[chosen] = 0i32;
+    V_PREV_GS[chosen] = 0i32;
+    VOICE_CTRL[chosen].active = true;
+    V_KEY_HELD[chosen] = true;
+    VOICE_CTRL[chosen].pend_on = true;
+    VOICE_CTRL[chosen].pend_off = false;
+    TELEM_V_TRIG[chosen] = TELEM_V_TRIG[chosen] +% 1u8;
+}
+
+#[cold]
+fn sfx_mirror_all() {
+    for v in 0u8..16u8 {
+        sfx_mirror(v, V_SFX_MIRROR[v]);
+    }
+    SFX_MIRROR_ANY = false;
+}
+
+fn sfx_mirror(v: u8 in 0..=15, m: u16) {
+    let bm: u16 = (v as u16) << 4u16;
+    if (m & 0x0004u16) != 0u16 { V_MIRROR[bm +% 2u16] = 0u8; }
+    if (m & 0x0008u16) != 0u16 { V_MIRROR[bm +% 3u16] = 69u8; }
+    if (m & 0x0080u16) != 0u16 { V_MIRROR[bm +% 7u16] = 0u8; }
+    if (m & 0x0100u16) != 0u16 { V_MIRROR[bm +% 8u16] = 0u8; }
+    if (m & 0x0200u16) != 0u16 { V_MIRROR[bm +% 9u16] = 0u8; }
+    if (m & 0x1000u16) != 0u16 { V_MIRROR[bm +% 12u16] = 0u8; }
+    V_SFX_MIRROR[v] = 0u16;
+}
+
+fn stop_voice(v: u8 in 0..=15) {
+    VOICE_CTRL[v].active = false;
+    V_KEY_HELD[v] = false;
+}
+
+// Ends the FM pairing whose carrier is voice c. The modulator stops unless
+// keep_mod is set because it is being keyed on.
+fn end_fm_pair(c: u8 in 0..=15, keep_mod: bool) {
+    if c > 0u8 && V_FM_CAR[c] {
+        let m: u8 = c -% 1u8;
+        V_FM_CAR[c] = false;
+        VOICE_CTRL[m].fm_mod = false;
+        if !keep_mod {
+            stop_voice(m as| u8 in 0..=15);
+        }
+    }
+}
+
+// Key-on of voice v. FM is 2-operator only: the note is an FM note when LINK
+// of v is set and LINK of v-1 is not; voice v-1 is then keyed on first and
+// serves as its modulator until the pairing ends.
+fn fm_key_on(v: u8 in 0..=15) {
+    if v > 0u8 && (V_LINK[v] & 1u8) != 0u8 && (V_LINK[v -% 1u8] & 1u8) == 0u8 {
+        let m: u8 = v -% 1u8;
+        end_fm_pair(m as| u8 in 0..=15, false);
+        end_fm_pair(v, true);
+        trigger_key_on_single(m as| u8 in 0..=15);
+        if v < 15u8 {
+            end_fm_pair((v +% 1u8) as| u8 in 0..=15, true);
+        }
+        V_FM_CAR[v] = true;
+        VOICE_CTRL[m].fm_mod = true;
+    } else {
+        end_fm_pair(v, false);
+    }
+    trigger_key_on_single(v);
+}
+
+// Applies a voice register write and updates its readback value (fields 13..15 read 0).
+fn apply_voice_event(v: u8 in 0..=15, field: u8, val: u8) {
+    let idx: u16 = ((v as u16) << 4u16) +% (field as u16);
+    if SFX_MIRROR_ANY {
+        V_SFX_MIRROR[v] = V_SFX_MIRROR[v] & (0xFFFFu16 ^ (1u16 << (field as u16)));
+    }
+    match field {
+        0u8 => {
+            V_MIRROR[idx] = val;
+            V_KEY[v] = val;
+            if (val & 0x80u8) != 0u8 {
+                fm_key_on(v);
+            } else {
+                trigger_key_off_single(v);
+            }
+        },
+        1u8 => {
+            let patch: u8 = val as| u8 in 0..=63;
+            V_MIRROR[idx] = patch;
+            V_PATCH_IDX[v] = patch;
+        },
+        2u8 => { V_MIRROR[idx] = val; V_PITCH_LO[v] = val; },
+        3u8 => { V_MIRROR[idx] = val; VOICE_CTRL[v].pitch = (V_PITCH_LO[v] as u16) | ((val as u16) << 8u16); },
+        4u8 => { let x: u8 = val as| u8 in 0..=127; V_MIRROR[idx] = x; VOICE_CTRL[v].volume = x; },
+        5u8 => { let x: i8 = (val as i8) as| i8 in -64..=63; V_MIRROR[idx] = x as u8; VOICE_CTRL[v].pan = x; },
+        6u8 => { let x: i8 = (val as i8) as| i8 in -64..=63; V_MIRROR[idx] = x as u8; VOICE_CTRL[v].filter_ofs = x; },
+        7u8 => { let x: u8 = val as| u8 in 0..=127; V_MIRROR[idx] = x; VOICE_CTRL[v].send = x; },
+        8u8 => { V_MIRROR[idx] = val; V_BEND_LO[v] = val; },
+        9u8 => {
+            V_MIRROR[idx] = val;
+            let raw: u16 = (V_BEND_LO[v] as u16) | ((val as u16) << 8u16);
+            VOICE_CTRL[v].bend = raw as i16;
+        },
+        10u8 => { V_MIRROR[idx] = val; VOICE_CTRL[v].lfo_amp = val as i8; },
+        11u8 => { V_MIRROR[idx] = val; VOICE_CTRL[v].lfo_rate = val as i8; },
+        12u8 => {
+            let x: u8 = if v == 0u8 { 0u8 } else { val & 1u8 };
+            V_MIRROR[idx] = x;
+            V_LINK[v] = x;
+        },
+        _ => {},
+    }
+}
+
+fn apply_event(offset: u16, val: u8) {
+    SND_STATUS = SND_STATUS & 0x7Fu8;
+    if offset >= 0x100u16 && offset <= 0x1FFu16 {
+        let rel: u16 = offset -% 0x100u16;
+        let v: u8 in 0..=15 = (rel >> 4u16) as u8;
+        let f: u8 = (rel & 0x0Fu16) as u8;
+        apply_voice_event(v, f, val);
+    } else if offset >= 0x036u16 && offset <= 0x03Du16 {
+        let rel: u8 = (offset -% 0x036u16) as u8;
+        let g: u8 = rel >> 1u8;
+        if (rel & 1u8) == 0u8 {
+            SFX_GROUP_LO[g] = val;
+        } else {
+            SFX_GROUP[g] = (SFX_GROUP_LO[g] as u16) | ((val as u16) << 8u16);
+        }
+    } else {
+        match offset {
+            0x050u16 => { DATA_ADDR_0 = val; },
+            0x051u16 => { DATA_ADDR_1 = val; },
+            0x052u16 => { DATA_ADDR = (DATA_ADDR_0 as u32) | ((DATA_ADDR_1 as u32) << 8u32) | ((val as u32) << 16u32); },
+            0x053u16 => { DATA_TGT = val; },
+            0x054u16 => { write_data_port_byte(val); },
+            0x030u16 => {
+                SEQ_CMD = val;
+                if val == 1u8 { SEQ_START = SEQ_ADDR | ((SEQ_FLAGS as u32) << 24u32); }
+            },
+            0x031u16 => { SEQ_FLAGS = val; },
+            0x048u16 => { SEQ_LO = (SEQ_LO & 0xFF00u32) | (val as u32); },
+            0x049u16 => { SEQ_LO = (SEQ_LO & 255u32) | ((val as u32) << 8u32); },
+            0x04Au16 => { SEQ_ADDR = SEQ_LO | ((val as u32) << 16u32); },
+            0x032u16 => { SFX_CTRL = val; },
+            0x033u16 => { SFX_VOLPAN = val; },
+            0x034u16 => { trigger_sfx(val); },
+            0x040u16 => { MASTER_VOL = val as| u8 in 0..=127; },
+            0x041u16 => { REV_LEVEL = val as| u8 in 0..=127; },
+            0x042u16 => { REV_TIME = val as| u8 in 0..=127; },
+            0x043u16 => { REV_DAMP = val as| u8 in 0..=127; },
+            0x044u16 => { REV_PREDLY = val as| u8 in 0..=100; },
+            _ => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EG & Ramp Helpers (Step 2)
+// ---------------------------------------------------------------------------
+impl Ramp {
+    fn start(&mut self, diff: i32, total: u32) {
+        let neg: bool = diff < 0i32;
+        let ud: u32 = if neg { (0i32 -% diff) as u32 } else { diff as u32 };
+        let mut dq: u32 = 0u32;
+        let mut dr: u32 = 0u32;
+        if ud != 0u32 && total != 0u32 {
+            dq = ud / total;
+            dr = ud -% dq *% total;
+        }
+        self.r = 0u32;
+        self.dr = dr;
+        self.dq = if neg { (0u32 -% dq) as i32 } else { dq as i32 };
+        self.inc = if neg { -1i8 } else { 1i8 };
+    }
+
+    fn step(&mut self, total: u32) -> i32 {
+        let mut r: u32 = self.r +% self.dr;
+        let mut dv: i32 = self.dq;
+        if r >= total {
+            r = r -% total;
+            dv = dv +% (self.inc as i32);
+        }
+        self.r = r;
+        dv
+    }
+}
+
+// Stage time of rate c, key-scaled by kso = (KS * (note - 60)) / 6.
+fn eg_ks_time(c: u8, kso: i32) -> u32 {
+    if c == 0u8 {
+        return 0u32;
+    }
+    let cc: i32 = (c as| u8 in 0..=127) as i32;
+    let adj: u8 = (cc -% kso) as| u8 in 1..=127;
+    EGT[adj]
+}
+
+impl Eg {
+    fn start_ramp(&mut self, diff: i32, total: u32) {
+        let neg: bool = diff < 0i32;
+        let ud: u32 = if neg { (0i32 -% diff) as u32 } else { diff as u32 };
+        let mut dq: u32 = 0u32;
+        let mut dr: u32 = 0u32;
+        if ud != 0u32 && total != 0u32 {
+            dq = ud / total;
+            dr = ud -% dq *% total;
+        }
+        self.r = 0u32;
+        self.dr = dr;
+        self.dq = if neg { (0u32 -% dq) as i32 } else { dq as i32 };
+        self.inc = if neg { -1i8 } else { 1i8 };
+    }
+
+    #[hot]
+    #[inline(never)]
+    fn enter(&mut self, pbase: u32, stage_in: u8, note: i32) {
+        let mut stage: u8 = stage_in;
+        let k: i32 = (PATCH_TABLE[pbase +% 10u32] as| u8 in 0..=3) as i32;
+        let kso: i32 = (k *% (note -% 60i32)) / 6i32;
+        loop {
+            match stage {
+                1u8 => {
+                    // HOLD
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase], kso);
+                    if t == 0u32 { stage = 2u8; continue; }
+                    self.stage = 1u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    return;
+                },
+                2u8 => {
+                    // ATTACK
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 1u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 6u32] as i8) as i32) << 8i32;
+                    if t == 0u32 { self.v = tgt; stage = 3u8; continue; }
+                    self.stage = 2u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                3u8 => {
+                    // DECAY1
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 2u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 7u32] as i8) as i32) << 8i32;
+                    if t == 0u32 { self.v = tgt; stage = 4u8; continue; }
+                    self.stage = 3u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                4u8 => {
+                    // DECAY2
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 3u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 8u32] as i8) as i32) << 8i32;
+                    if t == 0u32 {
+                        self.v = tgt;
+                        self.stage = 5u8; // Sustain
+                        self.n = 0u32;
+                        self.total = 0u32;
+                        return;
+                    }
+                    self.stage = 4u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                5u8 => {
+                    self.stage = 5u8;
+                    self.n = 0u32;
+                    self.total = 0u32;
+                    return;
+                },
+                6u8 => {
+                    // RELEASE
+                    let t: u32 = eg_ks_time(PATCH_TABLE[pbase +% 4u32], kso);
+                    let tgt: i32 = ((PATCH_TABLE[pbase +% 9u32] as i8) as i32) << 8i32;
+                    if t == 0u32 {
+                        self.v = tgt;
+                        self.stage = 0u8; // Idle
+                        self.n = 0u32;
+                        self.total = 0u32;
+                        return;
+                    }
+                    self.stage = 6u8;
+                    self.n = 0u32;
+                    self.total = t;
+                    self.start_ramp(tgt -% self.v, t);
+                    return;
+                },
+                _ => {
+                    self.stage = 0u8;
+                    return;
+                },
+            }
+        }
+    }
+
+    #[hot]
+    #[inline(always)]
+    fn advance(&mut self, pbase: u32, note: i32) {
+        let st: u8 = self.stage;
+        if st == 0u8 || st == 5u8 {
+            return;
+        }
+        let n: u32 = self.n +% 1u32;
+        self.n = n;
+        let tot: u32 = self.total;
+        if st != 1u8 {
+            let mut r: u32 = self.r +% self.dr;
+            let mut dv: i32 = self.dq;
+            if r >= tot {
+                r = r -% tot;
+                dv = dv +% (self.inc as i32);
+            }
+            self.r = r;
+            self.v = self.v +% dv;
+        }
+        if n >= tot {
+            let next: u8 = match st {
+                1u8 => 2u8,
+                2u8 => 3u8,
+                3u8 => 4u8,
+                4u8 => 5u8,
+                _ => 0u8,
+            };
+            self.enter(pbase, next, note);
+        }
+    }
+}
+
+// Exact trunc(x * 32767 / 4129024) for |x| <= 2^22:
+// floor(floor(ux * 32767 / 256) / 16129) == floor(ux * 32767 / (256 * 16129)).
+fn slot_scale_32767(x: i32) -> i32 {
+    let ux: u32 = if x < 0i32 { (0i32 -% x) as u32 } else { x as u32 };
+    let lo: u32 = ux *% 32767u32;
+    let hi: u32 = umul_hi_u32(ux, 32767u32);
+    let m: u32 = ((lo >> 8u32) | (hi << 24u32)) / 16129u32;
+    if x < 0i32 { (0u32 -% m) as i32 } else { m as i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Control-Rate Update (Step 2, per voice)
+// ---------------------------------------------------------------------------
+#[hot]
+fn recalc_voice_inc(v: u8, p: i32, base: u32) {
+    // p is clamped to 0..=32767; p - 17664 = (p + 768) - 6 * 3072, with (p + 768) >> 10 in 0..=32.
+    let ps: u32 = (p as u32) +% 768u32;
+    let qu: u32 = ((ps >> 10u32) *% 21846u32) >> 16u32;
+    let q: i32 = (qu as i32) -% 6i32;
+    let r: u32 = ps -% (qu *% 3072u32);
+    let e_q30: u32 = mul_shr30_u32(SEMI[(r >> 8u32) as u8], FINE[(r & 255u32) as u8]);
+    let shift: u32 = (28i32 -% q) as u32;
+    V_INC[v] = mul_shr_sat_u32(base, e_q30, shift);
+}
+
+fn recalc_voice_svf(v: u8, fc: i32, ridx: u8) {
+    let idx: u32 = (fc >> 6i32) as u32;
+    let frac: i32 = fc & 63i32;
+    let g0: i32 = GT[idx];
+    let g1: i32 = GT[idx +% 1u32];
+    let dg: i32 = g1 -% g0;
+    let g: i32 = g0 +% ((dg >> 6i32) *% frac) +% (((dg & 63i32) *% frac) >> 6i32);
+    let k: i32 = KT[ridx];
+    let a1: i32 = svf_a1_q28(g, k);
+    let a2: i32 = mul_shr28_i32(g, a1);
+    let a3: i32 = mul_shr28_i32(g, a2);
+    V_SVF_K[v] = k;
+    V_SVF_A1[v] = a1;
+    V_SVF_A2[v] = a2;
+    V_SVF_A3[v] = a3;
+}
+
+fn recalc_voice_gain(v: u8, att_eff: i32, pi: u8, satt_eff: i32, fm_mod: bool) {
+    let gain: i32 = if att_eff >= 4096i32 {
+        0i32
+    } else {
+        (EXPG[(att_eff & 255i32) as u8] >> ((att_eff >> 8i32) as u32)) as i32
+    };
+    V_TGT_GM[v] = gain;
+    if fm_mod {
+        // A modulator only feeds its carrier: no pan, no send.
+        V_TGT_GL[v] = 0i32;
+        V_TGT_GR[v] = 0i32;
+        V_TGT_GS[v] = 0i32;
+        return;
+    }
+    V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
+    V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
+    V_TGT_GS[v] = if satt_eff >= 4096i32 {
+        0i32
+    } else {
+        let sg: i32 = (EXPG[(satt_eff & 255i32) as u8] >> ((satt_eff >> 8i32) as u32)) as i32;
+        mul_shr16_i32(gain, sg)
+    };
+}
+
+impl VoiceCtrl {
+    #[inline(never)]
+    fn update_portamento(&mut self, v: u8, pbase: u32) {
+        let pt_raw: u8 = PATCH_TABLE[pbase +% 9u32];
+        let pt: u8 = if pt_raw > 127u8 { 127u8 } else { pt_raw };
+        let pm: u8 = PATCH_TABLE[pbase +% 10u32];
+        if self.pitch != self.prev_pitch {
+            let legato: bool = (pm & 1u8) != 0u8;
+            let can: bool = self.was_active && pt > 0u8 && (!legato || self.was_held);
+            if can {
+                self.p_total = EGT[pt];
+                self.p_n = 0u32;
+                P_RAMP[v].start((self.pitch as i32) -% self.pg, EGT[pt]);
+            } else {
+                self.pg = self.pitch as i32;
+                self.p_n = 0u32;
+                self.p_total = 0u32;
+            }
+        } else if self.pend_on && (!self.was_active || pt == 0u8) {
+            self.pg = self.pitch as i32;
+            self.p_n = 0u32;
+            self.p_total = 0u32;
+        }
+        if self.p_n < self.p_total {
+            let pn: u32 = self.p_n +% 1u32;
+            self.p_n = pn;
+            self.pg = self.pg +% P_RAMP[v].step(self.p_total);
+        }
+    }
+
+    #[inline(never)]
+    fn update_sfx_gain(&mut self, v: u8) {
+        let sv: i32 = self.sfx_vol as i32;
+        let att: i32 = (15i32 -% sv) *% 128i32;
+        let gain: i32 = if sv == 0i32 || att >= 4096i32 {
+            0i32
+        } else {
+            (EXPG[(att & 255i32) as u8] >> ((att >> 8i32) as u32)) as i32
+        };
+        let pi: u8 = ((((self.sfx_pan as i32) *% 9i32) as| i32 in -64..=63) +% 64i32) as u8;
+        V_TGT_GL[v] = mul_shr16_i32(gain, PANL[pi] as i32);
+        V_TGT_GR[v] = mul_shr16_i32(gain, PANR[pi] as i32);
+        V_TGT_GM[v] = gain;
+        V_TGT_GS[v] = 0i32;
+    }
+
+    fn update_control(&mut self, v: u8) {
+        let patch: u8 = self.active_patch as| u8 in 0..=63;
+        let pbase: u32 = (patch as u32) << 6u32;
+        let is_sfx: bool = self.is_sfx;
+        if !is_sfx && !PATCH_MASK_VALID[patch] {
+            update_patch_masks(patch);
+        }
+
+        // 1. Portamento
+        if is_sfx {
+            self.pg = self.pitch as i32;
+            self.p_n = 0u32;
+            self.p_total = 0u32;
+        } else if self.pitch != self.prev_pitch || self.pend_on || self.p_n < self.p_total {
+            self.update_portamento(v, pbase);
+        }
+        self.prev_pitch = self.pitch;
+
+        let pk: i32 = self.pg +% (self.bend as i32);
+        let note: i32 = pk >> 8i32;
+
+        // 2. EG (skip entirely when no slot references any EG)
+        let emask: u8 = if is_sfx { 0u8 } else { PATCH_EG_MASK[patch] };
+        let eg_base: u8 = v *% 3u8;
+        if emask != 0u8 {
+            let mut eb: u32 = pbase +% 16u32;
+            if !self.pend_on && !self.pend_off {
+                let mut em: u8 = emask;
+                let mut e: u8 = 0u8;
+                while em != 0u8 {
+                    if (em & 1u8) != 0u8 {
+                        EGS[eg_base +% e].advance(eb, note);
+                    }
+                    eb = eb +% 11u32;
+                    em = em >> 1u8;
+                    e = e +% 1u8;
+                }
+            } else {
+                let pon: bool = self.pend_on;
+                let poff: bool = self.pend_off;
+                for e in 0u8..3u8 {
+                    let ei: u8 = eg_base +% e;
+                    if pon {
+                        EGS[ei].v = ((PATCH_TABLE[eb +% 5u32] as i8) as i32) << 8i32;
+                        EGS[ei].enter(eb, 1u8, note);
+                        if poff {
+                            let st: u8 = EGS[ei].stage;
+                            if st != 0u8 && st != 6u8 { EGS[ei].enter(eb, 6u8, note); }
+                        }
+                    } else if poff && EGS[ei].stage != 6u8 && EGS[ei].stage != 0u8 {
+                        EGS[ei].enter(eb, 6u8, note);
+                    } else {
+                        EGS[ei].advance(eb, note);
+                    }
+                    eb = eb +% 11u32;
+                }
+            }
+        }
+
+        // Voice release check (short-circuits on EG0 in the common case)
+        let vmask: u8 = self.vol_eg_mask;
+        if vmask != 0u8 {
+            let alive: bool =
+                ((vmask & 1u8) != 0u8 && EGS[eg_base].stage != 0u8)
+                || ((vmask & 2u8) != 0u8 && EGS[eg_base +% 1u8].stage != 0u8)
+                || ((vmask & 4u8) != 0u8 && EGS[eg_base +% 2u8].stage != 0u8);
+            if !alive {
+                self.active = false;
+                return;
+            }
+        }
+
+        // 3. Slots (skip entirely when patch has no active slots)
+        let mut s1: i32 = 0i32;
+        let mut s2: i32 = 0i32;
+        let mut s3: i32 = 0i32;
+        let mut s4: i32 = 0i32;
+        let mut s5: i32 = 0i32;
+        let mut s6: i32 = 0i32;
+        let mut s7: i32 = 0i32;
+        let mut s8: i32 = 0i32;
+        let mut has_s8: bool = false;
+
+        let smask: u8 = if is_sfx { 0u8 } else { PATCH_SLOT_MASK[patch] };
+        if smask != 0u8 {
+            let mut sm: u8 = smask;
+            let mut si: u32 = 0u32;
+            while sm != 0u8 {
+                if (sm & 1u8) != 0u8 {
+                    let b0: u8 = PATCH_TABLE[pbase +% 49u32 +% (si << 1u32)];
+                    let eg_i: u8 = (b0 >> 6u8) & 3u8;
+                    let dst: u8 = b0 & 0x3Fu8;
+                    let dep: i32 = (PATCH_TABLE[pbase +% 50u32 +% (si << 1u32)] as i8) as i32;
+                    let ev: i32 = EGS[eg_base +% eg_i].v;
+                    match dst {
+                        // Depth scale = 4129024 = 256 * 127^2; each term cancels the
+                        // common factor so the product fits in 32 bits and one
+                        // hardware divide gives the exact truncated quotient.
+                        1u8 => {
+                            let vc: i32 = ev as| i32 in 0..=32512;
+                            let dc: i32 = dep as| i32 in 0..=127;
+                            s1 = s1 +% (4096i32 -% (vc *% dc *% 16i32) / 16129i32);
+                        },
+                        6u8 => {
+                            let vc: i32 = ev as| i32 in 0..=32512;
+                            let dc: i32 = dep as| i32 in 0..=127;
+                            s6 = s6 +% (4096i32 -% (vc *% dc *% 16i32) / 16129i32);
+                        },
+                        2u8 => { s2 = s2 +% (ev *% dep *% 48i32) / 16129i32; },
+                        3u8 => { s3 = s3 +% (ev *% dep *% 96i32) / 16129i32; },
+                        4u8 => { s4 = s4 +% (ev *% dep) / 32512i32; },
+                        5u8 => { s5 = s5 +% (ev *% dep) / 32512i32; },
+                        7u8 => { s7 = s7 +% (ev *% dep *% 3i32) / 129032i32; },
+                        8u8 => {
+                            has_s8 = true;
+                            s8 = s8 +% slot_scale_32767(ev *% dep);
+                        },
+                        _ => {},
+                    }
+                }
+                sm = sm >> 1u8;
+                si = si +% 1u32;
+            }
+        }
+
+        // 4. LFO (skipped entirely when all target depths are 0)
+        let mut lfo_pitch: i32 = 0i32;
+        let mut lfo_att: i32 = 0i32;
+        if !is_sfx {
+            let lp_raw: u8 = PATCH_TABLE[pbase +% 13u32];
+            let la_raw: u8 = PATCH_TABLE[pbase +% 14u32];
+            let lc_raw: u8 = PATCH_TABLE[pbase +% 15u32];
+            if (lp_raw | la_raw | lc_raw) != 0u8 {
+                let lpdep: i32 = (lp_raw as| u8 in 0..=127) as i32;
+                let ladep: i32 = (la_raw as| u8 in 0..=127) as i32;
+                let lcdep: i32 = (lc_raw as| u8 in 0..=127) as i32;
+                let lmode: u8 = PATCH_TABLE[pbase +% 11u32];
+                let lrate: i32 = (PATCH_TABLE[pbase +% 12u32] as| u8 in 0..=127) as i32;
+
+                let lc: u8 = (lrate +% (self.lfo_rate as i32) +% s7) as| u8 in 0..=127;
+                if self.pend_on && (lmode & 8u8) != 0u8 {
+                    self.lfo_phi = 0u32;
+                }
+                let old: u32 = self.lfo_phi;
+                let phi: u32 = old +% LFOINC[lc];
+                self.lfo_phi = phi;
+
+                let wf: u8 = lmode & 7u8;
+                let w: i32 = match wf {
+                    0u8 => SINT[(phi >> 24u32) as u8] as i32,
+                    1u8 => {
+                        let u: i32 = (phi >> 16u32) as i32;
+                        if u < 32768i32 { (u *% 2i32) -% 32768i32 } else { 98303i32 -% (u *% 2i32) }
+                    },
+                    2u8 => ((phi >> 16u32) as i32) -% 32768i32,
+                    3u8 => 32767i32 -% ((phi >> 16u32) as i32),
+                    4u8 => if phi < 0x80000000u32 { 32767i32 } else { -32768i32 },
+                    5u8 => {
+                        if phi < old || self.pend_on {
+                            self.lfo_hold = next_noise(v);
+                        }
+                        self.lfo_hold as i32
+                    },
+                    _ => 0i32,
+                };
+
+                let mut a: i32 = 32767i32;
+                let mut o: i32 = w;
+                if has_s8 {
+                    a = (((self.lfo_amp as i32) *% 258i32) +% s8) as| i32 in 0..=32767;
+                    o = (w *% a) >> 15i32;
+                }
+                if lpdep != 0i32 {
+                    lfo_pitch = (o *% lpdep) >> 10i32;
+                }
+                if ladep != 0i32 {
+                    lfo_att = ((a -% o) *% (ladep << 4i32)) >> 16i32;
+                }
+                if lcdep != 0i32 {
+                    s3 = s3 +% ((o *% lcdep *% 3i32) >> 9i32);
+                }
+            }
+        }
+
+        // 5. Oscillator increment (Q10.22), cached on (p, self.base_inc)
+        let p: i32 = (pk +% s2 +% lfo_pitch) as| i32 in 0..=32767;
+        let base_inc: u32 = self.base_inc;
+        if (p as i16) != self.inc_key_p || base_inc != self.inc_key_base {
+            self.inc_key_p = p as i16;
+            self.inc_key_base = base_inc;
+            recalc_voice_inc(v, p, base_inc);
+        }
+
+        // 6. TPT SVF coefficients (a modulator has no filter), cached on (fc, ridx)
+        let fmode: u8 = PATCH_TABLE[pbase +% 4u32];
+        if !is_sfx && !self.fm_mod && fmode != 0u8 {
+            let fcut_raw: u16 = (PATCH_TABLE[pbase +% 2u32] as u16) | ((PATCH_TABLE[pbase +% 3u32] as u16) << 8u16);
+            let fkt: i32 = (PATCH_TABLE[pbase +% 5u32] as i8) as i32;
+            let freso: i32 = (PATCH_TABLE[pbase +% 6u32] as| u8 in 0..=127) as i32;
+
+            let fc: i32 = ((fcut_raw as i32) +% (((pk -% 15360i32) *% fkt) >> 6i32) +% ((self.filter_ofs as i32) *% 64i32) +% s3) as| i32 in 0..=34815;
+            let ridx: u8 = (freso +% s4) as| u8 in 0..=127;
+            let skey: u32 = ((fc as u32) << 8u32) | (ridx as u32);
+            if skey != self.svf_key {
+                self.svf_key = skey;
+                recalc_voice_svf(v, fc, ridx);
+            }
+        }
+
+        // 7. Volume, Pan, Send gains (Q16)
+        if is_sfx {
+            self.update_sfx_gain(v);
+        } else {
+            let plev: i32 = (PATCH_TABLE[pbase +% 1u32] as| u8 in 0..=127) as i32;
+            let ppan: i32 = ((PATCH_TABLE[pbase +% 7u32] as i8) as| i8 in -64..=63) as i32;
+            let psend: i32 = (PATCH_TABLE[pbase +% 8u32] as| u8 in 0..=127) as i32;
+            let vvol: i32 = self.volume as i32;
+            let vsend: i32 = self.send as i32;
+
+            let att_raw: i32 = (((plev << 1i32) +% 127i32 -% vvol) << 4i32) +% s1 +% lfo_att;
+            let att_eff: i32 = if vvol == 0i32 { 4096i32 } else { att_raw as| i32 in 0..=4096 };
+            let fm_mod: bool = self.fm_mod;
+            let pi: u8 = if fm_mod {
+                0u8
+            } else {
+                (((ppan +% (self.pan as i32) +% s5) as| i32 in -64..=63) +% 64i32) as u8
+            };
+            let satt_eff: i32 = if fm_mod || psend == 0i32 || vsend == 0i32 {
+                4096i32
+            } else {
+                (((254i32 -% psend -% vsend) << 4i32) +% s6) as| i32 in 0..=4096
+            };
+            let gk1: u32 = ((att_eff as u32) << 8u32) | (pi as u32);
+            let gk2: u32 = ((satt_eff as u32) << 1u32) | (if fm_mod { 1u32 } else { 0u32 });
+            if gk1 != self.gain_key1 || gk2 != self.gain_key2 {
+                self.gain_key1 = gk1;
+                self.gain_key2 = gk2;
+                recalc_voice_gain(v, att_eff, pi, satt_eff, fm_mod);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Sample Oscillator + SVF (Step 3)
+// ---------------------------------------------------------------------------
+#[hot]
+// x mod m for the sample index offsets the oscillator can produce: x in [-m, 2m) costs one compare
+// and add; FM moves a tap at most 4100 samples, so a farther x only occurs when m < 4100 and is
+// reduced with a Barrett multiply (V_WRAP_BIAS makes it non-negative, below 2^15).
+#[hot]
+fn wrap_mod(v: u8 in 0..=15, x: i32, m: i32) -> i32 {
+    if x >= 0i32 {
+        if x < m {
+            return x;
+        }
+        if x < m *% 2i32 {
+            return x -% m;
+        }
+    } else if x >= 0i32 -% m {
+        return x +% m;
+    }
+    let bias: i32 = V_WRAP_BIAS[v];
+    if bias == 0i32 {
+        return rem_euclid_i32(x, m);
+    }
+    let xp: u32 = (x +% bias) as u32;
+    let q: u32 = mul_shr31_u32(xp, V_WRAP_RINV[v]);
+    let r: u32 = xp -% q *% (m as u32);
+    if r >= (m as u32) { (r -% (m as u32)) as i32 } else { r as i32 }
+}
+
+fn fetch_sample(v: u8 in 0..=15, j: i32, pos_int: i32, fm_zero: bool) -> i32 {
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_16: bool = (fl & 4u8) != 0u8;
+
+    if (fl & 1u8) != 0u8 {
+        let l: i32 = le -% ls;
+        if pos_int < ls && j < ls {
+            let idx: i32 = if j < s { s } else { j };
+            return pcm_read_sample(is_16, idx);
+        }
+        if (fl & 2u8) != 0u8 {
+            let k: i32 = wrap_mod(v, j -% ls, l *% 2i32);
+            let idx: i32 = if k < l { ls +% k } else { ls +% (l *% 2i32) -% 1i32 -% k };
+            pcm_read_sample(is_16, idx)
+        } else {
+            let idx: i32 = ls +% wrap_mod(v, j -% ls, l);
+            pcm_read_sample(is_16, idx)
+        }
+    } else if fm_zero {
+        if j < s {
+            pcm_read_sample(is_16, s)
+        } else if j >= le {
+            0i32
+        } else {
+            pcm_read_sample(is_16, j)
+        }
+    } else {
+        let idx: i32 = s +% wrap_mod(v, j -% s, le -% s);
+        pcm_read_sample(is_16, idx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Voice 32-Sample Block Synthesis (Voice-Outer Loop + Contiguous 4-Pt Fast Path)
+// ---------------------------------------------------------------------------
+#[hot]
+fn load_pcm_i16(byte_off: u32) -> i32 {
+    (((PCM[byte_off] as u16) | ((PCM[byte_off +% 1u32] as u16) << 8u16)) as i16) as i32
+}
+
+static mut VOICE_OSC: [i16; 32];
+static mut BUS_L: [i32; 32];
+static mut BUS_R: [i32; 32];
+static mut BUS_M: [i32; 32];
+static mut BUS_S: [i32; 32];
+static mut PREV_Y: [i16; 32];
+
+#[hot]
+fn render_voice_svf(
+    v: u8 in 0..=15,
+    fmode: u8,
+    len: u32,
+) {
+    let mut ic1: i32 = V_IC1[v];
+    let mut ic2: i32 = V_IC2[v];
+    let svf_a1: i32 = V_SVF_A1[v];
+    let svf_a2: i32 = V_SVF_A2[v];
+    let svf_a3: i32 = V_SVF_A3[v];
+
+    if fmode == 1u8 {
+        for n in 0u32..len {
+            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+            let v3: i32 = x -% ic2;
+            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+            VOICE_OSC[n] = sat16(v2 >> 8i32);
+        }
+    } else if fmode == 2u8 {
+        for n in 0u32..len {
+            let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+            let v3: i32 = x -% ic2;
+            let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+            let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+            ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+            ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+            VOICE_OSC[n] = sat16(v1 >> 8i32);
+        }
+    } else {
+        // One loop per mode: the output select is loop-invariant.
+        let svf_k: i32 = V_SVF_K[v];
+        if fmode == 3u8 {
+            for n in 0u32..len {
+                let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                let kv: i32 = mul_shr28_i32(svf_k, v1);
+                VOICE_OSC[n] = sat16((x -% kv -% v2) >> 8i32);
+            }
+        } else if fmode == 4u8 {
+            for n in 0u32..len {
+                let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                let kv: i32 = mul_shr28_i32(svf_k, v1);
+                VOICE_OSC[n] = sat16((x -% kv) >> 8i32);
+            }
+        } else {
+            // Modes 5..=255 run the filter state but pass the input through.
+            for n in 0u32..len {
+                let x: i32 = (VOICE_OSC[n] as i32) << 8i32;
+                let v3: i32 = x -% ic2;
+                let v1: i32 = mac_shr28_i32(svf_a1, ic1, svf_a2, v3);
+                let v2: i32 = ic2 +% mac_shr28_i32(svf_a2, ic1, svf_a3, v3);
+                ic1 = ((v1 *% 2i32) -% ic1) as| i32 in -1073741824..=1073741823;
+                ic2 = ((v2 *% 2i32) -% ic2) as| i32 in -1073741824..=1073741823;
+                VOICE_OSC[n] = sat16(x >> 8i32);
+            }
+        }
+    }
+
+    V_IC1[v] = ic1;
+    V_IC2[v] = ic2;
+}
+
+#[hot]
+#[inline(never)]
+fn render_voice_mix_ramp(
+    v: u8 in 0..=15,
+    len: u32,
+    is_mod_voice: bool,
+) {
+    let p_gm: i32 in 0..=65536 = V_PREV_GM[v] as! _;
+    let d_gm: i32 = V_TGT_GM[v] -% p_gm;
+    if is_mod_voice {
+        let mut gm_q5: i32 = p_gm << 5i32;
+        for n in 0u32..len {
+            gm_q5 = gm_q5 +% d_gm;
+            let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
+            PREV_Y[n] = sat16(((VOICE_OSC[n] as i32) *% gm_n) >> 16i32);
+        }
+        return;
+    }
+    let p_gl: i32 in 0..=65536 = V_PREV_GL[v] as! _;
+    let p_gr: i32 in 0..=65536 = V_PREV_GR[v] as! _;
+    let p_gs: i32 in 0..=65536 = V_PREV_GS[v] as! _;
+    let d_gl: i32 = V_TGT_GL[v] -% p_gl;
+    let d_gr: i32 = V_TGT_GR[v] -% p_gr;
+    let d_gs: i32 = V_TGT_GS[v] -% p_gs;
+    let mut gl_q5: i32 = p_gl << 5i32;
+    let mut gr_q5: i32 = p_gr << 5i32;
+    let mut gm_q5: i32 = p_gm << 5i32;
+    if (p_gs | d_gs) == 0i32 {
+        for n in 0u32..len {
+            let filt: i32 = VOICE_OSC[n] as i32;
+            gl_q5 = gl_q5 +% d_gl;
+            let gl_n: i32 in 0..=65536 = (gl_q5 >> 5i32) as! _;
+            BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+            gr_q5 = gr_q5 +% d_gr;
+            let gr_n: i32 in 0..=65536 = (gr_q5 >> 5i32) as! _;
+            BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
+            gm_q5 = gm_q5 +% d_gm;
+            let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
+            BUS_M[n] = BUS_M[n] +% ((filt *% gm_n) >> 16i32);
+        }
+    } else {
+        let mut gs_q5: i32 = p_gs << 5i32;
+        for n in 0u32..len {
+            let filt: i32 = VOICE_OSC[n] as i32;
+            gl_q5 = gl_q5 +% d_gl;
+            let gl_n: i32 in 0..=65536 = (gl_q5 >> 5i32) as! _;
+            BUS_L[n] = BUS_L[n] +% ((filt *% gl_n) >> 16i32);
+            gr_q5 = gr_q5 +% d_gr;
+            let gr_n: i32 in 0..=65536 = (gr_q5 >> 5i32) as! _;
+            BUS_R[n] = BUS_R[n] +% ((filt *% gr_n) >> 16i32);
+            gm_q5 = gm_q5 +% d_gm;
+            let gm_n: i32 in 0..=65536 = (gm_q5 >> 5i32) as! _;
+            BUS_M[n] = BUS_M[n] +% ((filt *% gm_n) >> 16i32);
+            gs_q5 = gs_q5 +% d_gs;
+            let gs_n: i32 in 0..=65536 = (gs_q5 >> 5i32) as! _;
+            BUS_S[n] = BUS_S[n] +% ((filt *% gs_n) >> 16i32);
+        }
+    }
+}
+
+#[hot]
+fn render_voice_mix(
+    v: u8 in 0..=15,
+    len: u32,
+    is_mod_voice: bool,
+) {
+    // Gains are EXPG (<= 65536) scaled by PANL/PANR/EXPG (<= 65536) in Q16, so they stay in
+    // 0..=65536. Stating the range lets VRP prove i16 * gain cannot wrap, so ARM lowers
+    // (filt *% g) >> 16 to smulwb/smlawb.
+    let p_gl: i32 in 0..=65536 = V_PREV_GL[v] as! _;
+    let p_gr: i32 in 0..=65536 = V_PREV_GR[v] as! _;
+    let p_gm: i32 in 0..=65536 = V_PREV_GM[v] as! _;
+    let p_gs: i32 in 0..=65536 = V_PREV_GS[v] as! _;
+    let d_gl: i32 = V_TGT_GL[v] -% p_gl;
+    let d_gr: i32 = V_TGT_GR[v] -% p_gr;
+    let d_gm: i32 = V_TGT_GM[v] -% p_gm;
+    let d_gs: i32 = V_TGT_GS[v] -% p_gs;
+
+    if (d_gm | d_gl | d_gr | d_gs) == 0i32 {
+        // Steady-state gain fast path (most blocks): zero per-sample ramp math
+        if is_mod_voice {
+            for n in 0u32..len {
+                PREV_Y[n] = sat16(((VOICE_OSC[n] as i32) *% p_gm) >> 16i32);
+            }
+        } else if p_gs == 0i32 {
+            for n in 0u32..len {
+                let filt: i32 = VOICE_OSC[n] as i32;
+                BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
+                BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
+                BUS_M[n] = BUS_M[n] +% ((filt *% p_gm) >> 16i32);
+            }
+        } else {
+            for n in 0u32..len {
+                let filt: i32 = VOICE_OSC[n] as i32;
+                BUS_L[n] = BUS_L[n] +% ((filt *% p_gl) >> 16i32);
+                BUS_R[n] = BUS_R[n] +% ((filt *% p_gr) >> 16i32);
+                BUS_M[n] = BUS_M[n] +% ((filt *% p_gm) >> 16i32);
+                BUS_S[n] = BUS_S[n] +% ((filt *% p_gs) >> 16i32);
+            }
+        }
+    } else {
+        render_voice_mix_ramp(v, len, is_mod_voice);
+    }
+    if is_mod_voice {
+        for n in len..32u32 {
+            PREV_Y[n] = 0i16;
+        }
+    }
+}
+
+// Dedicated 16-bit PCM Catmull-Rom fast path for blocks guaranteed in-bounds with
+// no loop wrap, no FM, and no noise (99%+ of blocks): only 5 loop-live values.
+#[hot]
+#[inline(never)]
+fn render_osc_16bit_fast(
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_hi: u32,
+    inc_lo: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in 0u32..32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = (pos_hi -% 1u32) << 1u32;
+        let a: i32 = load_pcm_i16(b0);
+        let b: i32 = load_pcm_i16(b0 +% 2u32);
+        let c: i32 = load_pcm_i16(b0 +% 4u32);
+        let d: i32 = load_pcm_i16(b0 +% 6u32);
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+// Contiguous Catmull-Rom over `cnt` samples from VOICE_OSC[n0]; the caller guarantees every tap
+// stays inside the sample and that the phase never reaches a loop or one-shot end.
+#[hot]
+#[inline(never)]
+fn osc_run16(
+    n0: u32,
+    cnt: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_hi: u32,
+    inc_lo: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = (pos_hi -% 1u32) << 1u32;
+        let a: i32 = load_pcm_i16(b0);
+        let b: i32 = load_pcm_i16(b0 +% 2u32);
+        let c: i32 = load_pcm_i16(b0 +% 4u32);
+        let d: i32 = load_pcm_i16(b0 +% 6u32);
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+// 8-bit form of osc_run16.
+#[hot]
+#[inline(never)]
+fn osc_run8(
+    n0: u32,
+    cnt: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    inc_hi: u32,
+    inc_lo: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let b0: u32 = pos_hi -% 1u32;
+        let a: i32 = ((PCM[b0] as i8) as i32) << 8i32;
+        let b: i32 = ((PCM[b0 +% 1u32] as i8) as i32) << 8i32;
+        let c: i32 = ((PCM[b0 +% 2u32] as i8) as i32) << 8i32;
+        let d: i32 = ((PCM[b0 +% 3u32] as i8) as i32) << 8i32;
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+// Unrolls one loop period into voice v's OSC_W: OSC_W[wb + k] is the sample at loop offset
+// (k - 1) mod p (ping-pong reflected), for k in 0..p+3, so the four taps of offset r are
+// OSC_W[wb + r..wb + r + 4]. Built at key-on: PCM rewritten under a sounding note is undefined
+// (chip spec), so the table stays valid for the note.
+fn osc_build_w(v: u8 in 0..=15, ls: i32, l: i32, p: u32, is_pp: bool, is_16: bool) {
+    let wb: u32 = (v as u32) *% 68u32;
+    let mut c: u32 = p -% 1u32;
+    for k in 0u32..(p +% 3u32) {
+        let off: i32 = if is_pp && (c as i32) >= l { (l *% 2i32) -% 1i32 -% (c as i32) } else { c as i32 };
+        let idx: u32 = (ls +% off) as u32;
+        OSC_W[wb +% k] = if is_16 { load_pcm_i16(idx << 1u32) as i16 } else { (((PCM[idx] as i8) as i32) << 8i32) as i16 };
+        c = c +% 1u32;
+        if c >= p {
+            c = 0u32;
+        }
+    }
+}
+
+// Loop of period p <= 64 from OSC_W, for VOICE_OSC[n0..32]. r is the loop offset of the phase,
+// step = inc_hi mod p, so one subtraction keeps r in 0..p.
+#[hot]
+#[inline(never)]
+fn osc_run_w(
+    n0: u32,
+    wb: u32,
+    r_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    p: u32,
+    r_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let mut r: u32 = r_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let w: u32 = wb +% r;
+        let a: i32 = OSC_W[w] as i32;
+        let b: i32 = OSC_W[w +% 1u32] as i32;
+        let c: i32 = OSC_W[w +% 2u32] as i32;
+        let d: i32 = OSC_W[w +% 3u32] as i32;
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r = r +% step +% carry;
+        if r >= p {
+            r = r -% p;
+        }
+        pos_lo = lo1;
+    }
+    *r_out = r;
+    *pos_lo_out = pos_lo;
+}
+
+// One tap at loop offset k in 0..p (ping-pong reflected).
+#[hot]
+#[inline(always)]
+fn loop_tap(ls: i32, l: i32, k: i32, is_pp: bool, is_16: bool) -> i32 {
+    let off: i32 = if is_pp && k >= l { (l *% 2i32) -% 1i32 -% k } else { k };
+    let idx: u32 = (ls +% off) as u32;
+    if is_16 { load_pcm_i16(idx << 1u32) } else { ((PCM[idx] as i8) as i32) << 8i32 }
+}
+
+// Loop of period p > 64 across its seam, from VOICE_OSC[n0]: each tap needs at most one wrap,
+// and step = inc_hi mod p. Stops at the end of the block, or (with stop_clear) once the phase
+// is back where a contiguous run can take over (1 <= r and r + 2 < l). Returns the next index.
+#[hot]
+#[inline(never)]
+fn osc_run_wrap(
+    n0: u32,
+    stop_clear: bool,
+    r_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    ls: i32,
+    l: i32,
+    p: u32,
+    is_pp: bool,
+    is_16: bool,
+    r_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let mut r: u32 = r_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let pi: i32 = p as i32;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let t: i32 = (pos_lo >> 17u32) as i32;
+        let ri: i32 = r as i32;
+        let ka: i32 = if ri == 0i32 { pi -% 1i32 } else { ri -% 1i32 };
+        let kc0: i32 = ri +% 1i32;
+        let kc: i32 = if kc0 >= pi { kc0 -% pi } else { kc0 };
+        let kd0: i32 = ri +% 2i32;
+        let kd: i32 = if kd0 >= pi { kd0 -% pi } else { kd0 };
+        let a: i32 = loop_tap(ls, l, ka, is_pp, is_16);
+        let b: i32 = loop_tap(ls, l, ri, is_pp, is_16);
+        let c: i32 = loop_tap(ls, l, kc, is_pp, is_16);
+        let d: i32 = loop_tap(ls, l, kd, is_pp, is_16);
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r = r +% step +% carry;
+        if r >= p {
+            r = r -% p;
+        }
+        pos_lo = lo1;
+        if stop_clear && r >= 1u32 && ((r +% 2u32) as i32) < l {
+            break;
+        }
+    }
+    *r_out = r;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// How many samples osc_run16/osc_run8 may render from phase (j0, pos_lo) so that every tap of
+// every rendered sample, and of the phase after the last one, lies inside (lo, hi): j > lo and
+// j + 2 < hi. Positions only grow, so checking the first and the last phase suffices.
+#[hot]
+fn osc_run_len(j0: i32, pos_lo: u32, inc: u32, inc_hi: u32, lo: i32, hi: i32, max_n: u32) -> u32 {
+    if j0 <= lo {
+        return 0u32;
+    }
+    let d: i32 = hi -% 3i32 -% j0;
+    if d < 0i32 {
+        return 0u32;
+    }
+    if inc == 0u32 {
+        return max_n;
+    }
+    // m steps move the phase by floor((frac + m * inc) / 2^22) samples, at most m * (inc_hi + 1).
+    let m: u32 = if d < 1023i32 {
+        ((((d +% 1i32) as u32) << 22u32) -% 1u32 -% (pos_lo >> 10u32)) / inc
+    } else {
+        (d as u32) / (inc_hi +% 1u32)
+    };
+    if m < max_n { m } else { max_n }
+}
+
+static mut FM_TAPS: [i32; 4];
+
+// Taps of an FM sample that leave the contiguous range, into FM_TAPS. One reduction of the
+// center tap places all four: inside the loop (or a whole one-shot) the others are at most one
+// period away, so a compare fixes them.
+#[inline(never)]
+fn osc_fm_taps_slow(v: u8 in 0..=15, j0: i32, pos_hi: u32, fm_zero: bool, use_w: bool, p: u32) {
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_pp: bool = (fl & 2u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    if is_loop && (pos_hi as i32) < ls {
+        // Lead-in: taps before the loop read the sample (clamped to its start), others wrap.
+        for k in 0u32..4u32 {
+            let j: i32 = j0 -% 1i32 +% (k as i32);
+            FM_TAPS[k] = if j < ls {
+                pcm_read_sample(is_16, if j < s { s } else { j })
+            } else {
+                loop_tap(ls, le -% ls, wrap_mod(v, j -% ls, p as i32), is_pp, is_16)
+            };
+        }
+        return;
+    }
+    if !is_loop && fm_zero {
+        for k in 0u32..4u32 {
+            let j: i32 = j0 -% 1i32 +% (k as i32);
+            FM_TAPS[k] = if j < s { pcm_read_sample(is_16, s) } else if j >= le { 0i32 } else { pcm_read_sample(is_16, j) };
+        }
+        return;
+    }
+    let base: i32 = if is_loop { ls } else { s };
+    let m: i32 = if is_loop { p as i32 } else { le -% s };
+    let r: i32 = wrap_mod(v, j0 -% base, m);
+    if use_w {
+        let ru: u32 = (v as u32) *% 68u32 +% (r as u32);
+        FM_TAPS[0u32] = OSC_W[ru] as i32;
+        FM_TAPS[1u32] = OSC_W[ru +% 1u32] as i32;
+        FM_TAPS[2u32] = OSC_W[ru +% 2u32] as i32;
+        FM_TAPS[3u32] = OSC_W[ru +% 3u32] as i32;
+        return;
+    }
+    let l: i32 = if is_loop { le -% ls } else { m };
+    let pp: bool = is_loop && is_pp;
+    for k in 0u32..4u32 {
+        let mut kk: i32 = r -% 1i32 +% (k as i32);
+        if kk < 0i32 {
+            kk = kk +% m;
+        } else if kk >= m {
+            kk = kk -% m;
+            if kk >= m {
+                kk = wrap_mod(v, kk, m);
+            }
+        }
+        FM_TAPS[k] = loop_tap(base, l, kk, pp, is_16);
+    }
+}
+
+// FM carrier samples VOICE_OSC[n0..32] while one phase rule holds: hi += step + carry, minus p
+// at wrap_at (a second wrap, only possible before the loop, takes the full modulo), and stop
+// after the sample whose new phase reaches stop_at. Returns the next sample index.
+#[hot]
+#[inline(never)]
+fn osc_fm(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    wrap_at: u32,
+    p: u32,
+    stop_at: u32,
+    fast_lo: i32,
+    fast_hi: i32,
+    use_w: bool,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let is_16: bool = (V_S_FLAGS[v] & 4u8) != 0u8;
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let j0: i32 = (pos_hi as i32) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if j0 > fast_lo && (j0 +% 2i32) < fast_hi {
+            if is_16 {
+                let b0: u32 = ((j0 -% 1i32) as u32) << 1u32;
+                a = load_pcm_i16(b0);
+                b = load_pcm_i16(b0 +% 2u32);
+                c = load_pcm_i16(b0 +% 4u32);
+                d = load_pcm_i16(b0 +% 6u32);
+            } else {
+                let b0: u32 = (j0 -% 1i32) as u32;
+                a = ((PCM[b0] as i8) as i32) << 8i32;
+                b = ((PCM[b0 +% 1u32] as i8) as i32) << 8i32;
+                c = ((PCM[b0 +% 2u32] as i8) as i32) << 8i32;
+                d = ((PCM[b0 +% 3u32] as i8) as i32) << 8i32;
+            }
+        } else {
+            osc_fm_taps_slow(v, j0, pos_hi, fm_i == 0i32, use_w, p);
+            a = FM_TAPS[0u32];
+            b = FM_TAPS[1u32];
+            c = FM_TAPS[2u32];
+            d = FM_TAPS[3u32];
+        }
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        let mut hi1: u32 = pos_hi +% step +% carry;
+        if hi1 >= wrap_at {
+            hi1 = hi1 -% p;
+            if hi1 >= wrap_at {
+                hi1 = (V_S_LSTART[v] as u32) +% ((hi1 -% wrap_at) % p);
+            }
+        }
+        pos_hi = hi1;
+        pos_lo = lo1;
+        if hi1 >= stop_at {
+            break;
+        }
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// FM carrier inside the loop (or a whole one-shot of m >= 3 samples), 16-bit PCM: the center tap
+// offset x is reduced into 0..m once (compare, or a Barrett multiply past one period), the other
+// taps are one compare away, and offsets at or past l reflect (ping-pong; l = m otherwise).
+// One-shots stop after the sample whose phase reaches stop_at; a zero FM offset there clamps
+// instead of wrapping, so those taps go to osc_fm_taps_slow.
+#[hot]
+#[inline(never)]
+fn osc_fm_r16(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    base: i32,
+    m: i32,
+    l: i32,
+    stop_at: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let bias: i32 = V_WRAP_BIAS[v];
+    let rinv: u32 = V_WRAP_RINV[v];
+    let oneshot: bool = stop_at != 0xFFFF_FFFFu32;
+    let l2: i32 = (l *% 2i32) -% 1i32;
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let x: i32 = ((pos_hi as i32) -% base) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if oneshot && fm_i == 0i32 && (x < 1i32 || x +% 2i32 >= m) {
+            osc_fm_taps_slow(v, base +% x, pos_hi, true, false, m as u32);
+            a = FM_TAPS[0u32];
+            b = FM_TAPS[1u32];
+            c = FM_TAPS[2u32];
+            d = FM_TAPS[3u32];
+        } else {
+            let mut r: i32 = x;
+            if r < 0i32 {
+                r = r +% m;
+            } else if r >= m {
+                r = r -% m;
+            }
+            if r < 0i32 || r >= m {
+                let xp: u32 = (x +% bias) as u32;
+                let q: u32 = mul_shr31_u32(xp, rinv);
+                let rr: u32 = xp -% q *% (m as u32);
+                r = (if rr >= (m as u32) { rr -% (m as u32) } else { rr }) as i32;
+            }
+            if r >= 1i32 && r +% 2i32 < l {
+                // All four taps inside the forward span: contiguous.
+                let ib: u32 = ((base +% r) as u32) << 1u32;
+                a = load_pcm_i16(ib -% 2u32);
+                b = load_pcm_i16(ib);
+                c = load_pcm_i16(ib +% 2u32);
+                d = load_pcm_i16(ib +% 4u32);
+            } else {
+                let ka0: i32 = r -% 1i32;
+                let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
+                let kc0: i32 = r +% 1i32;
+                let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
+                let kd0: i32 = r +% 2i32;
+                let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
+                let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
+                let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
+                let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
+                let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
+                a = load_pcm_i16(ia << 1u32);
+                b = load_pcm_i16(ib << 1u32);
+                c = load_pcm_i16(ic << 1u32);
+                d = load_pcm_i16(id << 1u32);
+            }
+        }
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        let mut hi1: u32 = pos_hi +% step +% carry;
+        if !oneshot && hi1 >= (base as u32) +% (m as u32) {
+            hi1 = hi1 -% (m as u32);
+        }
+        pos_hi = hi1;
+        pos_lo = lo1;
+        if hi1 >= stop_at {
+            break;
+        }
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// FM carrier inside the loop (or a whole one-shot of m >= 3 samples), 8-bit PCM: the center tap
+// offset x is reduced into 0..m once (compare, or a Barrett multiply past one period), the other
+// taps are one compare away, and offsets at or past l reflect (ping-pong; l = m otherwise).
+// One-shots stop after the sample whose phase reaches stop_at; a zero FM offset there clamps
+// instead of wrapping, so those taps go to osc_fm_taps_slow.
+#[hot]
+#[inline(never)]
+fn osc_fm_r8(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    base: i32,
+    m: i32,
+    l: i32,
+    stop_at: u32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) -> u32 {
+    let bias: i32 = V_WRAP_BIAS[v];
+    let rinv: u32 = V_WRAP_RINV[v];
+    let oneshot: bool = stop_at != 0xFFFF_FFFFu32;
+    let l2: i32 = (l *% 2i32) -% 1i32;
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    let mut n: u32 = n0;
+    while n < 32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let x: i32 = ((pos_hi as i32) -% base) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut a: i32 = 0i32;
+        let mut b: i32 = 0i32;
+        let mut c: i32 = 0i32;
+        let mut d: i32 = 0i32;
+        if oneshot && fm_i == 0i32 && (x < 1i32 || x +% 2i32 >= m) {
+            osc_fm_taps_slow(v, base +% x, pos_hi, true, false, m as u32);
+            a = FM_TAPS[0u32];
+            b = FM_TAPS[1u32];
+            c = FM_TAPS[2u32];
+            d = FM_TAPS[3u32];
+        } else {
+            let mut r: i32 = x;
+            if r < 0i32 {
+                r = r +% m;
+            } else if r >= m {
+                r = r -% m;
+            }
+            if r < 0i32 || r >= m {
+                let xp: u32 = (x +% bias) as u32;
+                let q: u32 = mul_shr31_u32(xp, rinv);
+                let rr: u32 = xp -% q *% (m as u32);
+                r = (if rr >= (m as u32) { rr -% (m as u32) } else { rr }) as i32;
+            }
+            if r >= 1i32 && r +% 2i32 < l {
+                // All four taps inside the forward span: contiguous.
+                let ib: u32 = (base +% r) as u32;
+                a = ((PCM[ib -% 1u32] as i8) as i32) << 8i32;
+                b = ((PCM[ib] as i8) as i32) << 8i32;
+                c = ((PCM[ib +% 1u32] as i8) as i32) << 8i32;
+                d = ((PCM[ib +% 2u32] as i8) as i32) << 8i32;
+            } else {
+                let ka0: i32 = r -% 1i32;
+                let ka: i32 = if ka0 < 0i32 { ka0 +% m } else { ka0 };
+                let kc0: i32 = r +% 1i32;
+                let kc: i32 = if kc0 >= m { kc0 -% m } else { kc0 };
+                let kd0: i32 = r +% 2i32;
+                let kd: i32 = if kd0 >= m { kd0 -% m } else { kd0 };
+                let ia: u32 = (base +% (if ka >= l { l2 -% ka } else { ka })) as u32;
+                let ib: u32 = (base +% (if r >= l { l2 -% r } else { r })) as u32;
+                let ic: u32 = (base +% (if kc >= l { l2 -% kc } else { kc })) as u32;
+                let id: u32 = (base +% (if kd >= l { l2 -% kd } else { kd })) as u32;
+                a = ((PCM[ia] as i8) as i32) << 8i32;
+                b = ((PCM[ib] as i8) as i32) << 8i32;
+                c = ((PCM[ic] as i8) as i32) << 8i32;
+                d = ((PCM[id] as i8) as i32) << 8i32;
+            }
+        }
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+        n = n +% 1u32;
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        let mut hi1: u32 = pos_hi +% step +% carry;
+        if !oneshot && hi1 >= (base as u32) +% (m as u32) {
+            hi1 = hi1 -% (m as u32);
+        }
+        pos_hi = hi1;
+        pos_lo = lo1;
+        if hi1 >= stop_at {
+            break;
+        }
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+    n
+}
+
+// FM carrier inside a loop of period p <= 64, from OSC_W.
+#[hot]
+#[inline(never)]
+fn osc_fm_w(
+    v: u8 in 0..=15,
+    n0: u32,
+    pos_hi_in: u32,
+    pos_lo_in: u32,
+    step: u32,
+    inc_lo: u32,
+    ls: i32,
+    p: i32,
+    pos_hi_out: &mut u32,
+    pos_lo_out: &mut u32,
+) {
+    let bias: i32 = V_WRAP_BIAS[v];
+    let rinv: u32 = V_WRAP_RINV[v];
+    let wb: u32 = (v as u32) *% 68u32;
+    let mut r_ph: u32 = pos_hi_in -% (ls as u32);
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..32u32 {
+        let fm_i: i32 = PREV_Y[n] as i32;
+        let m_lo: u32 = pos_lo +% ((fm_i as u32) << 29u32);
+        let m_carry: i32 = if m_lo < pos_lo { 1i32 } else { 0i32 };
+        let x: i32 = (r_ph as i32) +% (fm_i >> 3i32) +% m_carry;
+        let t: i32 = (m_lo >> 17u32) as i32;
+        let mut r: i32 = x;
+        if r < 0i32 {
+            r = r +% p;
+        } else if r >= p {
+            r = r -% p;
+        }
+        if r < 0i32 || r >= p {
+            let xp: u32 = (x +% bias) as u32;
+            let q: u32 = mul_shr31_u32(xp, rinv);
+            let rr: u32 = xp -% q *% (p as u32);
+            r = (if rr >= (p as u32) { rr -% (p as u32) } else { rr }) as i32;
+        }
+        let ru: u32 = wb +% (r as u32);
+        let a: i32 = OSC_W[ru] as i32;
+        let b: i32 = OSC_W[ru +% 1u32] as i32;
+        let c: i32 = OSC_W[ru +% 2u32] as i32;
+        let d: i32 = OSC_W[ru +% 3u32] as i32;
+
+        let c1: i32 = c -% a;
+        let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+        let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+        let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+        let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+        VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r_ph = r_ph +% step +% carry;
+        if r_ph >= (p as u32) {
+            r_ph = r_ph -% (p as u32);
+        }
+        pos_lo = lo1;
+    }
+    *pos_hi_out = (ls as u32) +% r_ph;
+    *pos_lo_out = pos_lo;
+}
+
+// Every block render_osc_16bit_fast cannot take whole: 8-bit samples, loop seams, short loops,
+// lead-in, one-shot ends, FM carriers, noise and ended voices. Returns the active length.
+#[hot]
+#[inline(never)]
+fn osc_general(v: u8 in 0..=15, is_fm_carrier: bool) -> u32 {
+    let mut pos_hi: u32 = V_POS_HI[v];
+    let mut pos_lo: u32 = V_POS_LO[v];
+    let inc: u32 = V_INC[v];
+    let inc_lo: u32 = inc << 10u32;
+    let inc_hi: u32 = inc >> 22u32;
+
+    if V_ENDED[v] {
+        for n in 0u32..32u32 {
+            VOICE_OSC[n] = 0i16;
+        }
+        return 32u32;
+    }
+
+    if V_IS_NOISE[v] {
+        for n in 0u32..32u32 {
+            let lo1: u32 = pos_lo +% inc_lo;
+            let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+            let hi1: u32 = pos_hi +% inc_hi +% carry;
+            if hi1 != pos_hi {
+                V_NOISE_OSC[v] = next_noise(v);
+            }
+            pos_lo = lo1;
+            pos_hi = hi1;
+            VOICE_OSC[n] = V_NOISE_OSC[v];
+        }
+        V_POS_LO[v] = pos_lo;
+        V_POS_HI[v] = pos_hi;
+        return 32u32;
+    }
+
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_pp: bool = (fl & 2u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
+    let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
+    let l: i32 = le -% ls;
+    let p: u32 = (if is_pp { l *% 2i32 } else { l }) as u32;
+    let loop_limit: u32 = (ls as u32) +% p;
+    // Inside the loop the phase only matters modulo p.
+    let step: u32 = if !is_loop || inc_hi < p { inc_hi } else { inc_hi % p };
+    let small: bool = is_loop && p <= 64u32;
+
+    let mut ended: bool = false;
+    let mut n: u32 = 0u32;
+    if is_fm_carrier {
+        let fast_lo: i32 = if is_loop { ls } else { s };
+        while n < 32u32 && !ended {
+            if !is_loop {
+                let m1: i32 = le -% s;
+                if m1 >= 3i32 {
+                    if is_16 {
+                        n = osc_fm_r16(v, n, pos_hi, pos_lo, inc_hi, inc_lo, s, m1, m1, le as u32, &mut pos_hi, &mut pos_lo);
+                    } else {
+                        n = osc_fm_r8(v, n, pos_hi, pos_lo, inc_hi, inc_lo, s, m1, m1, le as u32, &mut pos_hi, &mut pos_lo);
+                    }
+                } else {
+                    n = osc_fm(v, n, pos_hi, pos_lo, inc_hi, inc_lo, 0xFFFF_FFFFu32, p, le as u32, fast_lo, fast_hi, false, &mut pos_hi, &mut pos_lo);
+                }
+                if pos_hi >= (le as u32) {
+                    ended = true;
+                }
+            } else if (pos_hi as i32) >= ls {
+                if small {
+                    osc_fm_w(v, n, pos_hi, pos_lo, step, inc_lo, ls, p as i32, &mut pos_hi, &mut pos_lo);
+                    n = 32u32;
+                } else {
+                    let lh: i32 = if is_pp { l } else { p as i32 };
+                    if is_16 {
+                        n = osc_fm_r16(v, n, pos_hi, pos_lo, step, inc_lo, ls, p as i32, lh, 0xFFFF_FFFFu32, &mut pos_hi, &mut pos_lo);
+                    } else {
+                        n = osc_fm_r8(v, n, pos_hi, pos_lo, step, inc_lo, ls, p as i32, lh, 0xFFFF_FFFFu32, &mut pos_hi, &mut pos_lo);
+                    }
+                }
+            } else {
+                n = osc_fm(v, n, pos_hi, pos_lo, inc_hi, inc_lo, loop_limit, p, ls as u32, fast_lo, fast_hi, false, &mut pos_hi, &mut pos_lo);
+            }
+        }
+    } else {
+        while n < 32u32 {
+            let j0: i32 = pos_hi as i32;
+            if is_loop && j0 >= ls {
+                let r0: u32 = (j0 -% ls) as u32;
+                if small {
+                    let mut r: u32 = 0u32;
+                    osc_run_w(n, (v as u32) *% 68u32, r0, pos_lo, step, inc_lo, p, &mut r, &mut pos_lo);
+                    pos_hi = (ls as u32) +% r;
+                    n = 32u32;
+                } else {
+                    let m: u32 = osc_run_len(j0, pos_lo, inc, inc_hi, ls, fast_hi, 32u32 -% n);
+                    if m != 0u32 {
+                        if is_16 {
+                            osc_run16(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                        } else {
+                            osc_run8(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                        }
+                        n = n +% m;
+                    } else {
+                        // At the seam. With a step that is small against the period, contiguous
+                        // runs resume once the taps clear it.
+                        let clear: bool = (inc_hi +% 1u32) *% 4u32 < p;
+                        let mut r: u32 = 0u32;
+                        n = osc_run_wrap(n, clear, r0, pos_lo, step, inc_lo, ls, l, p, is_pp, is_16, &mut r, &mut pos_lo);
+                        pos_hi = (ls as u32) +% r;
+                    }
+                }
+            } else {
+                // Lead-in (before the loop) or one-shot.
+                let hi: i32 = if is_loop && ls < fast_hi { ls } else { fast_hi };
+                let m: u32 = osc_run_len(j0, pos_lo, inc, inc_hi, s, hi, 32u32 -% n);
+                if m != 0u32 {
+                    if is_16 {
+                        osc_run16(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                    } else {
+                        osc_run8(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+                    }
+                    n = n +% m;
+                } else {
+                    let t: i32 = (pos_lo >> 17u32) as i32;
+                    let a: i32 = fetch_sample(v, j0 -% 1i32, j0, true);
+                    let b: i32 = fetch_sample(v, j0, j0, true);
+                    let c: i32 = fetch_sample(v, j0 +% 1i32, j0, true);
+                    let d: i32 = fetch_sample(v, j0 +% 2i32, j0, true);
+                    let c1: i32 = c -% a;
+                    let c2: i32 = (a *% 2i32) -% (b *% 5i32) +% (c *% 4i32) -% d;
+                    let c3: i32 = (d -% a) +% ((b -% c) *% 3i32);
+                    let u0: i32 = mul_shr16_i32(c3 << 1i32, t);
+                    let u1: i32 = mul_shr16_i32((u0 +% c2) << 1i32, t);
+                    VOICE_OSC[n] = sat16(b +% mul_shr16_i32(u1 +% c1, t));
+                    n = n +% 1u32;
+
+                    let lo1: u32 = pos_lo +% inc_lo;
+                    let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+                    let mut hi1: u32 = pos_hi +% inc_hi +% carry;
+                    if is_loop {
+                        if hi1 >= loop_limit {
+                            hi1 = hi1 -% p;
+                            if hi1 >= loop_limit {
+                                hi1 = (ls as u32) +% ((hi1 -% loop_limit) % p);
+                            }
+                        }
+                    } else if hi1 >= (le as u32) {
+                        ended = true;
+                    }
+                    pos_hi = hi1;
+                    pos_lo = lo1;
+                    if ended {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    V_POS_LO[v] = pos_lo;
+    V_POS_HI[v] = pos_hi;
+    if ended {
+        V_ENDED[v] = true;
+        if VOICE_CTRL[v].vol_eg_mask == 0u8 {
+            VOICE_CTRL[v].active = false;
+            return n;
+        }
+        while n < 32u32 {
+            VOICE_OSC[n] = 0i16;
+            n = n +% 1u32;
+        }
+    }
+    32u32
+}
+
+#[hot]
+#[inline(never)]
+fn osc_near16(n0: u32, cnt: u32, pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32,
+    pos_hi_out: &mut u32, pos_lo_out: &mut u32) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        VOICE_OSC[n] = load_pcm_i16(pos_hi << 1u32) as i16;
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+#[hot]
+#[inline(never)]
+fn osc_near8(n0: u32, cnt: u32, pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32,
+    pos_hi_out: &mut u32, pos_lo_out: &mut u32) {
+    let mut pos_hi: u32 = pos_hi_in;
+    let mut pos_lo: u32 = pos_lo_in;
+    for n in n0..(n0 +% cnt) {
+        VOICE_OSC[n] = (((PCM[pos_hi] as i8) as i32) << 8i32) as i16;
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        pos_hi = pos_hi +% inc_hi +% carry;
+        pos_lo = lo1;
+    }
+    *pos_hi_out = pos_hi;
+    *pos_lo_out = pos_lo;
+}
+
+#[hot]
+#[inline(never)]
+fn osc_near_w(n0: u32, wb: u32, r_in: u32, pos_lo_in: u32, step: u32, inc_lo: u32, p: u32) {
+    let mut r: u32 = r_in +% 1u32;
+    let mut pos_lo: u32 = pos_lo_in;
+    let p1: u32 = p +% 1u32;
+    for n in n0..32u32 {
+        VOICE_OSC[n] = OSC_W[wb +% r];
+        let lo1: u32 = pos_lo +% inc_lo;
+        let carry: u32 = if lo1 < pos_lo { 1u32 } else { 0u32 };
+        r = r +% step +% carry;
+        if r >= p1 { r = r -% p; }
+        pos_lo = lo1;
+    }
+    V_POS_LO_TMP = pos_lo;
+    V_R_TMP = r -% 1u32;
+}
+
+static mut V_POS_LO_TMP: u32;
+static mut V_R_TMP: u32;
+
+// One modulator sample at a loop seam or the one-shot end. Rare, so it lives in XIP.
+// Returns true when a one-shot ends.
+#[inline(never)]
+fn osc_mod_step(v: u8 in 0..=15, n: u32, pos_hi_in: u32, pos_lo_in: u32) -> bool {
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_pp: bool = (fl & 2u8) != 0u8;
+    let l: i32 = le -% ls;
+    let p: u32 = (if is_pp { l *% 2i32 } else { l }) as u32;
+    let loop_limit: u32 = (ls as u32) +% p;
+    let inc: u32 = V_INC[v];
+    let j: i32 = pos_hi_in as i32;
+    let idx: i32 = if is_loop && j >= ls {
+        let k: i32 = j -% ls;
+        if is_pp && k >= l { ls +% (l *% 2i32) -% 1i32 -% k } else { j }
+    } else if j < s { s } else { j };
+    VOICE_OSC[n] = pcm_read_sample((fl & 4u8) != 0u8, idx) as i16;
+    let lo1: u32 = pos_lo_in +% (inc << 10u32);
+    let carry: u32 = if lo1 < pos_lo_in { 1u32 } else { 0u32 };
+    let mut hi1: u32 = pos_hi_in +% (inc >> 22u32) +% carry;
+    V_POS_LO[v] = lo1;
+    if is_loop {
+        if hi1 >= loop_limit {
+            hi1 = hi1 -% p;
+            if hi1 >= loop_limit {
+                hi1 = (ls as u32) +% ((hi1 -% loop_limit) % p);
+            }
+        }
+    } else if hi1 >= (le as u32) {
+        V_POS_HI[v] = hi1;
+        return true;
+    }
+    V_POS_HI[v] = hi1;
+    false
+}
+
+// A modulator reads the nearest sample without interpolation (chip spec, FM Linking).
+// Runs once per modulator and block; only the per-sample kernels need SRAM.
+#[inline(never)]
+fn osc_mod_nearest(v: u8 in 0..=15) -> u32 {
+    let inc: u32 = V_INC[v];
+    let inc_lo: u32 = inc << 10u32;
+    let inc_hi: u32 = inc >> 22u32;
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let le: i32 = V_S_LEND[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    let l: i32 = le -% ls;
+    let p: u32 = (if (fl & 2u8) != 0u8 { l *% 2i32 } else { l }) as u32;
+    if is_loop && p <= 64u32 && (V_POS_HI[v] as i32) >= ls {
+        let step: u32 = if inc_hi < p { inc_hi } else { inc_hi % p };
+        osc_near_w(0u32, (v as u32) *% 68u32, V_POS_HI[v] -% (ls as u32), V_POS_LO[v], step, inc_lo, p);
+        V_POS_LO[v] = V_POS_LO_TMP;
+        V_POS_HI[v] = (ls as u32) +% V_R_TMP;
+        return 32u32;
+    }
+    let max_fast_hi: i32 = if is_16 { 138576i32 } else { 277152i32 };
+    let fast_hi: i32 = if le < max_fast_hi { le } else { max_fast_hi };
+    let mut pos_hi: u32 = V_POS_HI[v];
+    let mut pos_lo: u32 = V_POS_LO[v];
+    let mut n: u32 = 0u32;
+    while n < 32u32 {
+        let j: i32 = pos_hi as i32;
+        let lo: i32 = if is_loop && j >= ls { ls } else { s };
+        let hi: i32 = if is_loop && j < ls && ls < fast_hi { ls } else { fast_hi };
+        let m: u32 = osc_run_len(j, pos_lo, inc, inc_hi, lo, hi, 32u32 -% n);
+        if m != 0u32 {
+            if is_16 {
+                osc_near16(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+            } else {
+                osc_near8(n, m, pos_hi, pos_lo, inc_hi, inc_lo, &mut pos_hi, &mut pos_lo);
+            }
+            n = n +% m;
+        } else {
+            let ended: bool = osc_mod_step(v, n, pos_hi, pos_lo);
+            n = n +% 1u32;
+            pos_hi = V_POS_HI[v];
+            pos_lo = V_POS_LO[v];
+            if ended {
+                V_ENDED[v] = true;
+                if VOICE_CTRL[v].vol_eg_mask == 0u8 {
+                    VOICE_CTRL[v].active = false;
+                    return n;
+                }
+                while n < 32u32 { VOICE_OSC[n] = 0i16; n = n +% 1u32; }
+                return 32u32;
+            }
+        }
+    }
+    V_POS_LO[v] = pos_lo;
+    V_POS_HI[v] = pos_hi;
+    32u32
+}
+
+#[hot]
+fn render_voice_block(
+    v: u8 in 0..=15,
+    is_fm_carrier: bool,
+    is_mod_voice: bool,
+) {
+    let pos_hi: u32 = V_POS_HI[v];
+    let pos_lo: u32 = V_POS_LO[v];
+    let inc: u32 = V_INC[v];
+    let inc_lo: u32 = inc << 10u32;
+    let inc_hi: u32 = inc >> 22u32;
+
+    let s: i32 = V_S_START[v];
+    let ls: i32 = V_S_LSTART[v];
+    let fl: u8 = V_S_FLAGS[v];
+    let is_loop: bool = (fl & 1u8) != 0u8;
+    let is_16: bool = (fl & 4u8) != 0u8;
+    let fast_lo: i32 = V_FAST_LO[v];
+    let fast_hi: i32 = V_FAST_HI[v];
+
+    let is_noise: bool = V_IS_NOISE[v];
+    let is_sfx: bool = VOICE_CTRL[v].is_sfx;
+    let ended: bool = V_ENDED[v];
+    let fmode: u8 = if is_sfx { 0u8 } else { PATCH_TABLE[((VOICE_CTRL[v].active_patch as u32) << 6u32) +% 4u32] };
+
+    // Pass 1: Oscillator + 4-pt Catmull-Rom + phase advance -> VOICE_OSC[0..active_len].
+    // Whole 16-bit blocks inside the sample take the contiguous kernel; osc_general covers the rest.
+    let mut active_len: u32 = 32u32;
+    let max_adv: u32 = (inc >> 17u32) +% 2u32;
+    // Before the loop, fetch_sample reads straight from the sample start.
+    // Keep all four interpolation taps strictly inside that region.
+    let in_lead_in: bool = is_loop && (pos_hi as i32) < ls;
+    let block_lo: i32 = if in_lead_in { s } else { fast_lo };
+    let block_hi: i32 = if in_lead_in && ls < fast_hi { ls } else { fast_hi };
+    if is_mod_voice && !ended && !is_noise {
+        // A modulator reads the nearest sample without interpolation.
+        active_len = osc_mod_nearest(v);
+    } else if likely(
+        !ended
+            && !is_noise
+            && !is_fm_carrier
+            && is_16
+            && (pos_hi as i32) > block_lo
+            && (pos_hi as i32) < block_hi
+            && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
+    ) {
+        render_osc_16bit_fast(pos_hi, pos_lo, inc_hi, inc_lo, &mut V_POS_HI[v], &mut V_POS_LO[v]);
+    } else if !ended
+        && !is_noise
+        && !is_fm_carrier
+        && is_16
+        && pos_lo == 0u32
+        && inc_hi >= 1u32
+        && (pos_hi as i32) == block_lo
+        && (pos_hi as i32) < block_hi
+        && ((pos_hi +% max_adv) as i32) +% 2i32 < block_hi
+    {
+        // Key-on at block_lo with zero fractional phase (t == 0): Catmull-Rom reduces to tap b,
+        // and inc_hi >= 1 advances pos_hi past block_lo for the remaining 31 contiguous samples.
+        VOICE_OSC[0u32] = load_pcm_i16(pos_hi << 1u32) as i16;
+        osc_run16(1u32, 31u32, pos_hi +% inc_hi, inc_lo, inc_hi, inc_lo, &mut V_POS_HI[v], &mut V_POS_LO[v]);
+    } else {
+        active_len = osc_general(v, is_fm_carrier);
+    }
+
+    // Pass 2: TPT SVF (skipped entirely when bypassed)
+    // A modulator has no filter.
+    if !is_mod_voice && fmode != 0u8 && active_len != 0u32 {
+        render_voice_svf(v, fmode, active_len);
+    }
+
+    // Pass 3: Gain ramp + 4-bus accumulate + PREV_Y update
+    render_voice_mix(v, active_len, is_mod_voice);
+}
+
+// ---------------------------------------------------------------------------
+// 24 kHz FDN Reverb Helpers
+// ---------------------------------------------------------------------------
+fn dl_idx(w: u16, cap: u16, delay: u16) -> u16 {
+    if w >= delay { w -% delay } else { w +% cap -% delay }
+}
+
+// Each reverb stage is its own small function so the per-tick loop keeps its state in registers.
+#[hot]
+#[inline(never)]
+fn rv_predelay() {
+    let dp: u16 = (REV_PREDLY as u16) *% REV_PD_PER_MS;
+    let mut pw: u32 = REV_PD_W as u32;
+    let mut pr: u32 = dl_idx(REV_PD_W, 2401u16, dp) as u32;
+    if pw +% 16u32 < 2401u32 && pr +% 16u32 < 2401u32 {
+        let pw1: u32 = pw +% 1u32;
+        let pr1: u32 = pr +% 1u32;
+        for k in 0u32..16u32 {
+            let n: u32 = k << 1u32;
+            let x: i32 = soft_clip16((BUS_S[n] +% BUS_S[n +% 1u32]) >> 1i32) as i32;
+            REV_PD[pw1 +% k] = x as i16;
+            RV_X[k] = REV_PD[pr1 +% k] as i32;
+        }
+        REV_PD_W = (pw +% 16u32) as u16;
+        return;
+    }
+    for k in 0u32..16u32 {
+        let n: u32 = k << 1u32;
+        let x: i32 = soft_clip16((BUS_S[n] +% BUS_S[n +% 1u32]) >> 1i32) as i32;
+        pw = pw +% 1u32;
+        if pw >= 2401u32 { pw = 0u32; }
+        pr = pr +% 1u32;
+        if pr >= 2401u32 { pr = 0u32; }
+        REV_PD[pw] = x as i16;
+        RV_X[k] = REV_PD[pr] as i32;
+    }
+    REV_PD_W = pw as u16;
+}
+
+// All-pass i over the block (g <= 22938, x/y in i16 => 32-bit mul is 100% bit-exact)
+#[hot]
+#[inline(never)]
+fn rv_allpass(i: u8 in 0..=3) {
+    let off: u32 = REV_AP_OFF[i] as u32;
+    let cap: u16 = REV_AP_CAP[i];
+    let end: u32 = off +% (cap as u32);
+    let g: i32 = REV_AP_G[i];
+    let w0: u16 = REV_AP_W[i];
+    let mut w: u32 = off +% (w0 as u32);
+    let mut r: u32 = off +% (dl_idx(w0, cap, REV_AP_M[i] -% 1u16) as u32);
+    if w +% 16u32 < end && r +% 16u32 <= end {
+        let w1: u32 = w +% 1u32;
+        for k in 0u32..16u32 {
+            let x: i32 = RV_X[k];
+            let y: i32 = (REV_AP[r +% k] as i32) -% ((g *% x) >> 15i32);
+            REV_AP[w1 +% k] = sat16(x +% ((g *% y) >> 15i32));
+            RV_X[k] = y;
+        }
+        REV_AP_W[i] = (w +% 16u32 -% off) as u16;
+        return;
+    }
+    #[unroll(0%)]
+    for k in 0u32..16u32 {
+        let x: i32 = RV_X[k];
+        let y: i32 = (REV_AP[r] as i32) -% ((g *% x) >> 15i32);
+        w = w +% 1u32;
+        if w >= end { w = off; }
+        r = r +% 1u32;
+        if r >= end { r = off; }
+        REV_AP[w] = sat16(x +% ((g *% y) >> 15i32));
+        RV_X[k] = y;
+    }
+    REV_AP_W[i] = (w -% off) as u16;
+}
+
+// Unmodulated FDN line j: read, damp, decay -> RV_H[j * 16 + k]; add the tap to its side's sum.
+#[hot]
+#[inline(never)]
+fn rv_line_read(j: u8 in 0..=7, damp_c: i32, decay: i32) {
+    let off: u32 = REV_L_OFF[j] as u32;
+    let cap: u16 = REV_L_CAP[j];
+    let end: u32 = off +% (cap as u32);
+    let mut r: u32 = off +% (dl_idx(REV_L_W[j], cap, REV_FDN_N[j] -% 1u16) as u32);
+    let hb: u32 = (j as u32) << 4u32;
+    let sb: u32 = ((j as u32) & 1u32) << 4u32;
+    let mut lp: i32 = REV_LP[j];
+    if r +% 16u32 <= end {
+        for k in 0u32..16u32 {
+            let oj: i32 = REV_L[r +% k] as i32;
+            RV_S[sb +% k] = RV_S[sb +% k] +% oj;
+            // damp_c <= 32767, (oj - lp) in [-65535, 65535], DECAYT <= 32767 => 32-bit mul is 100% bit-exact
+            lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+            RV_H[hb +% k] = (lp *% decay) >> 15i32;
+        }
+    } else {
+        #[unroll(0%)]
+        for k in 0u32..16u32 {
+            let oj: i32 = REV_L[r] as i32;
+            r = r +% 1u32;
+            if r >= end { r = off; }
+            RV_S[sb +% k] = RV_S[sb +% k] +% oj;
+            lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+            RV_H[hb +% k] = (lp *% decay) >> 15i32;
+        }
+    }
+    REV_LP[j] = lp;
+}
+
+// Modulated FDN line j (0 or 4) with linear interpolation; both feed the left sum.
+#[hot]
+#[inline(never)]
+fn rv_line_read_mod(j: u8 in 0..=7, damp_c: i32, decay: i32) {
+    let m: u8 = j >> 2u8;
+    let inc: u32 = REV_PSI_INC[m];
+    let mut psi: u32 = if m == 0u8 { REV_PSI0 } else { REV_PSI4 };
+    let nq8: i32 = (REV_FDN_N[j] as i32) << 8i32;
+    let off: u32 = REV_L_OFF[j] as u32;
+    let cap: u32 = REV_L_CAP[j] as u32;
+    let mut w: u32 = REV_L_W[j] as u32;
+    let hb: u32 = (j as u32) << 4u32;
+    let mut lp: i32 = REV_LP[j];
+    #[unroll(0%)]
+    for k in 0u32..16u32 {
+        psi = psi +% inc;
+        let mod_q8: i32 = ((SINT[(psi >> 24u32) as u8] as i32) *% 8i32) >> 7i32;
+        let pos: i32 = nq8 +% mod_q8;
+        let delay: u32 = ((pos >> 8i32) as u32) -% 1u32;
+        let frac: i32 = pos & 255i32;
+        let idx0: u32 = if w >= delay { w -% delay } else { w +% cap -% delay };
+        let idx1: u32 = if idx0 == 0u32 { cap -% 1u32 } else { idx0 -% 1u32 };
+        let a: i32 = REV_L[off +% idx0] as i32;
+        let b: i32 = REV_L[off +% idx1] as i32;
+        let oj: i32 = a +% (((b -% a) *% frac) >> 8i32);
+        w = w +% 1u32;
+        if w >= cap { w = 0u32; }
+        RV_S[k] = RV_S[k] +% oj;
+        lp = lp +% (((oj -% lp) *% damp_c) >> 15i32);
+        RV_H[hb +% k] = (lp *% decay) >> 15i32;
+    }
+    if m == 0u8 { REV_PSI0 = psi; } else { REV_PSI4 = psi; }
+    REV_LP[j] = lp;
+}
+
+// Fast Hadamard 8 per tick + input injection; RV_H then holds the values to write.
+#[hot]
+#[inline(never)]
+fn rv_mix(rev_w: i32) {
+    for k in 0u32..16u32 {
+        let h0: i32 = RV_H[k]; let h1: i32 = RV_H[k +% 16u32];
+        let t0: i32 = h0 +% h1; let t1: i32 = h0 -% h1;
+        let h2: i32 = RV_H[k +% 32u32]; let h3: i32 = RV_H[k +% 48u32];
+        let t2: i32 = h2 +% h3; let t3: i32 = h2 -% h3;
+        let u0: i32 = t0 +% t2; let u2: i32 = t0 -% t2;
+        let u1: i32 = t1 +% t3; let u3: i32 = t1 -% t3;
+
+        let h4: i32 = RV_H[k +% 64u32]; let h5: i32 = RV_H[k +% 80u32];
+        let t4: i32 = h4 +% h5; let t5: i32 = h4 -% h5;
+        let h6: i32 = RV_H[k +% 96u32]; let h7: i32 = RV_H[k +% 112u32];
+        let t6: i32 = h6 +% h7; let t7: i32 = h6 -% h7;
+
+        let x: i32 = RV_X[k];
+        let u4: i32 = t4 +% t6;
+        RV_H[k] = sat16(mul_shr15_i32(u0 +% u4, 11585i32) +% x) as i32;
+        RV_H[k +% 64u32] = sat16(mul_shr15_i32(u0 -% u4, 11585i32) +% x) as i32;
+        let u6: i32 = t4 -% t6;
+        RV_H[k +% 32u32] = sat16(mul_shr15_i32(u2 +% u6, 11585i32) +% x) as i32;
+        RV_H[k +% 96u32] = sat16(mul_shr15_i32(u2 -% u6, 11585i32) +% x) as i32;
+
+        let nx: i32 = 0i32 -% x;
+        let u5: i32 = t5 +% t7;
+        RV_H[k +% 16u32] = sat16(mul_shr15_i32(u1 +% u5, 11585i32) +% nx) as i32;
+        RV_H[k +% 80u32] = sat16(mul_shr15_i32(u1 -% u5, 11585i32) +% nx) as i32;
+        let u7: i32 = t5 -% t7;
+        RV_H[k +% 48u32] = sat16(mul_shr15_i32(u3 +% u7, 11585i32) +% nx) as i32;
+        RV_H[k +% 112u32] = sat16(mul_shr15_i32(u3 -% u7, 11585i32) +% nx) as i32;
+
+        RV_OL[k +% 2u32] = mul_shr16_i32(RV_S[k], rev_w);
+        RV_OR[k +% 2u32] = mul_shr16_i32(RV_S[k +% 16u32], rev_w);
+    }
+}
+
+#[hot]
+#[inline(never)]
+fn rv_line_write(j: u8 in 0..=7) {
+    let off: u32 = REV_L_OFF[j] as u32;
+    let end: u32 = off +% (REV_L_CAP[j] as u32);
+    let hb: u32 = (j as u32) << 4u32;
+    let mut w: u32 = off +% (REV_L_W[j] as u32);
+    if w +% 16u32 < end {
+        let w1: u32 = w +% 1u32;
+        for k in 0u32..16u32 {
+            REV_L[w1 +% k] = RV_H[hb +% k] as i16;
+        }
+        REV_L_W[j] = (w +% 16u32 -% off) as u16;
+        return;
+    }
+    #[unroll(0%)]
+    for k in 0u32..16u32 {
+        w = w +% 1u32;
+        if w >= end { w = off; }
+        REV_L[w] = RV_H[hb +% k] as i16;
+    }
+    REV_L_W[j] = (w -% off) as u16;
+}
+
+#[hot]
+fn reverb_block_24k(rev_w: i32) {
+    rv_predelay();
+    for i in 0u8..4u8 {
+        rv_allpass(i);
+    }
+    let damp_c: i32 = DAMPT[REV_DAMP];
+    let tbase: u16 = (REV_TIME as u16) << 3u16;
+    for k in 0u32..32u32 {
+        RV_S[k] = 0i32;
+    }
+    for j in 0u8..8u8 {
+        let decay: i32 = DECAYT[tbase +% (j as u16)];
+        if (j & 3u8) == 0u8 {
+            rv_line_read_mod(j, damp_c, decay);
+        } else {
+            rv_line_read(j, damp_c, decay);
+        }
+    }
+    rv_mix(rev_w);
+    for j in 0u8..8u8 {
+        rv_line_write(j);
+    }
+}
+
+// Master output mix + 2x reverb upsampling (2 samples per 24 kHz tick).
+#[hot]
+#[inline(never)]
+fn output_mix_block(
+    out_l: &mut [i16; 32],
+    out_r: &mut [i16; 32],
+    out_m: &mut [i16; 32],
+    mg: i32,
+) {
+    let mut rl0: i32 = RV_OL[0u32];
+    let mut rr0: i32 = RV_OR[0u32];
+    if mg == 65536i32 {
+        for t in 0u32..16u32 {
+            let rl1: i32 = RV_OL[t +% 1u32];
+            let rr1: i32 = RV_OR[t +% 1u32];
+            let n0: u32 = t << 1u32;
+            let rev_l0: i32 = (rl1 +% rl0) >> 1i32;
+            let rev_r0: i32 = (rr1 +% rr0) >> 1i32;
+            out_l[n0] = soft_clip16(BUS_L[n0] +% rev_l0);
+            out_r[n0] = soft_clip16(BUS_R[n0] +% rev_r0);
+            out_m[n0] = soft_clip16(BUS_M[n0] +% ((rev_l0 +% rev_r0) >> 1i32));
+
+            let n1: u32 = n0 | 1u32;
+            out_l[n1] = soft_clip16(BUS_L[n1] +% rl1);
+            out_r[n1] = soft_clip16(BUS_R[n1] +% rr1);
+            out_m[n1] = soft_clip16(BUS_M[n1] +% ((rl1 +% rr1) >> 1i32));
+            rl0 = rl1;
+            rr0 = rr1;
+        }
+        return;
+    }
+    for t in 0u32..16u32 {
+        let rl1: i32 = RV_OL[t +% 1u32];
+        let rr1: i32 = RV_OR[t +% 1u32];
+        let n0: u32 = t << 1u32;
+        let rev_l0: i32 = (rl1 +% rl0) >> 1i32;
+        let rev_r0: i32 = (rr1 +% rr0) >> 1i32;
+        out_l[n0] = soft_clip16(mul_shr16_i32(BUS_L[n0] +% rev_l0, mg));
+        out_r[n0] = soft_clip16(mul_shr16_i32(BUS_R[n0] +% rev_r0, mg));
+        out_m[n0] = soft_clip16(mul_shr16_i32(BUS_M[n0] +% ((rev_l0 +% rev_r0) >> 1i32), mg));
+
+        let n1: u32 = n0 | 1u32;
+        out_l[n1] = soft_clip16(mul_shr16_i32(BUS_L[n1] +% rl1, mg));
+        out_r[n1] = soft_clip16(mul_shr16_i32(BUS_R[n1] +% rr1, mg));
+        out_m[n1] = soft_clip16(mul_shr16_i32(BUS_M[n1] +% ((rl1 +% rr1) >> 1i32), mg));
+        rl0 = rl1;
+        rr0 = rr1;
+    }
+}
+
+// End-of-block telemetry snapshot (master peak-hold, voice active/meters, 24 kHz mono scope).
+#[inline(never)]
+fn update_telem_end(
+    out_l: &[i16; 32],
+    out_r: &[i16; 32],
+    out_m: &[i16; 32],
+    decay: bool,
+) {
+    let mut amask: u16 = 0u16;
+    for v in 0u8..16u8 {
+        TELEM_V_TRIG_SNAP[v] = TELEM_V_TRIG[v];
+        if VOICE_CTRL[v].active {
+            V_PREV_GL[v] = V_TGT_GL[v];
+            V_PREV_GR[v] = V_TGT_GR[v];
+            V_PREV_GM[v] = V_TGT_GM[v];
+            V_PREV_GS[v] = V_TGT_GS[v];
+            amask = amask | (1u16 << (v as u16));
+            TELEM_V_METER[v] = 0x80u8 | TELEM_V_PEAK[v];
+        } else {
+            TELEM_V_METER[v] = TELEM_V_PEAK[v];
+        }
+    }
+    TELEM_ACTIVE_MASK = amask;
+
+    let mut blk_l: i32 = 0i32;
+    let mut blk_r: i32 = 0i32;
+    let mut blk_m: i32 = 0i32;
+    for n in 0u8..32u8 {
+        let sl: i32 = out_l[n] as i32;
+        let al: i32 = if sl < 0i32 { 0i32 -% sl } else { sl };
+        if al > blk_l { blk_l = al; }
+        let sr: i32 = out_r[n] as i32;
+        let ar: i32 = if sr < 0i32 { 0i32 -% sr } else { sr };
+        if ar > blk_r { blk_r = ar; }
+        let sm: i32 = out_m[n] as i32;
+        let am: i32 = if sm < 0i32 { 0i32 -% sm } else { sm };
+        if am > blk_m { blk_m = am; }
+    }
+    let pl_i: i32 = blk_l >> 8i32;
+    let pr_i: i32 = blk_r >> 8i32;
+    let pm_i: i32 = blk_m >> 8i32;
+    let pl: u8 = if pl_i >= 127i32 { 127u8 } else { pl_i as u8 };
+    let pr: u8 = if pr_i >= 127i32 { 127u8 } else { pr_i as u8 };
+    let pm: u8 = if pm_i >= 127i32 { 127u8 } else { pm_i as u8 };
+
+    if decay {
+        if TELEM_PEAK_L > 0u8 { TELEM_PEAK_L = TELEM_PEAK_L -% 1u8; }
+        if TELEM_PEAK_R > 0u8 { TELEM_PEAK_R = TELEM_PEAK_R -% 1u8; }
+        if TELEM_PEAK_M > 0u8 { TELEM_PEAK_M = TELEM_PEAK_M -% 1u8; }
+    }
+    if pl > TELEM_PEAK_L { TELEM_PEAK_L = pl; }
+    if pr > TELEM_PEAK_R { TELEM_PEAK_R = pr; }
+    if pm > TELEM_PEAK_M { TELEM_PEAK_M = pm; }
+
+    for i in 0u8..48u8 {
+        TELEM_SCOPE[i] = TELEM_SCOPE[i +% 16u8];
+    }
+    for i in 0u8..16u8 {
+        TELEM_SCOPE[48u8 +% i] = ((out_m[i << 1u8] >> 8i16) as i8) as u8;
+    }
+    TELEM_SCOPE_SEQ = TELEM_SCOPE_SEQ +% 1u8;
+    TELEM_TICK = TELEM_TICK +% 1u8;
+}
+
+// ---------------------------------------------------------------------------
+// Main 32-Sample Block Synthesis Entry Point
+// ---------------------------------------------------------------------------
+#[hot]
+pub fn chip_render_block(
+    out_l: &mut [i16; 32],
+    out_r: &mut [i16; 32],
+    out_m: &mut [i16; 32],
+) {
+    // Step 1: Register writes since the last render are already applied, in arrival order.
+    ev_begin_block();
+    EV_BLOCK_OPEN = false;
+    if SFX_MIRROR_ANY {
+        sfx_mirror_all();
+    }
+
+    // Step 2: Control-rate processing for voices 0..15
+    let decay: bool = (TELEM_TICK & 1u8) == 0u8;
+    for v in 0u8..16u8 {
+        let mut cur_v: u8 = 0u8;
+        if VOICE_CTRL[v].active {
+            VOICE_CTRL[v].update_control(v);
+            let g: i32 = V_TGT_GM[v] >> 9i32;
+            cur_v = if g <= 0i32 { 0u8 } else if g >= 127i32 { 127u8 } else { g as u8 };
+        } else {
+            VOICE_CTRL[v].prev_pitch = VOICE_CTRL[v].pitch;
+        }
+        if decay && TELEM_V_PEAK[v] > 0u8 {
+            TELEM_V_PEAK[v] = TELEM_V_PEAK[v] -% 1u8;
+        }
+        if cur_v > TELEM_V_PEAK[v] {
+            TELEM_V_PEAK[v] = cur_v;
+        }
+    }
+
+    let matt: u16 = ((127u8 -% MASTER_VOL) as u16) << 4u16;
+    let mg: i32 = if MASTER_VOL == 0u8 {
+        0i32
+    } else {
+        (EXPG[(matt & 255u16) as u8] >> ((matt >> 8u16) as u32)) as i32
+    };
+
+    // Step 3: Process 32 samples (voice-outer loop for zero per-sample voice setup)
+    for n in 0u8..32u8 {
+        BUS_L[n] = 0i32;
+        BUS_R[n] = 0i32;
+        BUS_M[n] = 0i32;
+        BUS_S[n] = 0i32;
+    }
+
+    for v in 0u8..16u8 {
+        if VOICE_CTRL[v].active {
+            render_voice_block(v, V_FM_CAR[v], VOICE_CTRL[v].fm_mod);
+        } else if VOICE_CTRL[v].fm_mod {
+            for n in 0u8..32u8 { PREV_Y[n] = 0i16; }
+        }
+    }
+
+    // 24 kHz FDN reverb (every 2 samples) + master mix
+    let watt: u16 = ((127u8 -% REV_LEVEL) as u16) << 4u16;
+    let rev_w: i32 = if REV_LEVEL == 0u8 {
+        0i32
+    } else {
+        (EXPG[(watt & 255u16) as u8] >> ((watt >> 8u16) as u32)) as i32
+    };
+    RV_OL[0u8] = REV_RL2;
+    RV_OL[1u8] = REV_RL1;
+    RV_OR[0u8] = REV_RR2;
+    RV_OR[1u8] = REV_RR1;
+    reverb_block_24k(rev_w);
+    REV_RL2 = RV_OL[16u8];
+    REV_RL1 = RV_OL[17u8];
+    REV_RR2 = RV_OR[16u8];
+    REV_RR1 = RV_OR[17u8];
+    output_mix_block(out_l, out_r, out_m, mg);
+
+    // Commit gain targets & end-of-block telemetry snapshot
+    update_telem_end(out_l, out_r, out_m, decay);
+}

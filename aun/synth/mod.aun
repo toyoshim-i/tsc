@@ -1,0 +1,5 @@
+pub mod tables;
+pub mod math;
+pub mod core;
+#[cfg(not(any(arch = "pi32v2", target = "pico2")))]
+pub mod midi;

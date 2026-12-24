@@ -1,0 +1,48 @@
+// Cold copy shared constants once per boot, before synthesis starts.
+use crate::synth::tables;
+
+pub static mut SEMI: [u32; 12];
+pub static mut FINE: [u32; 256];
+pub static mut GT: [i32; 545];
+pub static mut KT: [i32; 128];
+pub static mut EXPG: [u32; 256];
+pub static mut PANL: [u32; 128];
+pub static mut PANR: [u32; 128];
+pub static mut EGT: [u32; 128];
+pub static mut LFOINC: [u32; 128];
+pub static mut SINT: [i16; 256];
+pub static mut DAMPT: [i32; 128];
+pub static mut DECAYT: [i32; 1024];
+pub static mut REV_PSI_INC: [u32; 2];
+pub static mut REV_AP_OFF: [u16; 4];
+pub static mut REV_AP_CAP: [u16; 4];
+pub static mut REV_AP_M: [u16; 4];
+pub static mut REV_AP_G: [i32; 4];
+pub static mut REV_L_OFF: [u16; 8];
+pub static mut REV_L_CAP: [u16; 8];
+pub static mut REV_FDN_N: [u16; 8];
+
+#[cold]
+#[inline(never)]
+pub fn init_luts() {
+    for i in 0u32..12u32 { SEMI[i] = tables::SEMI[i]; }
+    for i in 0u32..256u32 { FINE[i] = tables::FINE[i]; }
+    for i in 0u32..545u32 { GT[i] = tables::GT[i]; }
+    for i in 0u32..128u32 { KT[i] = tables::KT[i]; }
+    for i in 0u32..256u32 { EXPG[i] = tables::EXPG[i]; }
+    for i in 0u32..128u32 { PANL[i] = tables::PANL[i]; }
+    for i in 0u32..128u32 { PANR[i] = tables::PANR[i]; }
+    for i in 0u32..128u32 { EGT[i] = tables::EGT[i]; }
+    for i in 0u32..128u32 { LFOINC[i] = tables::LFOINC[i]; }
+    for i in 0u32..256u32 { SINT[i] = tables::SINT[i]; }
+    for i in 0u32..128u32 { DAMPT[i] = tables::DAMPT[i]; }
+    for i in 0u32..1024u32 { DECAYT[i] = tables::DECAYT[i]; }
+    for i in 0u32..2u32 { REV_PSI_INC[i] = tables::REV_PSI_INC[i]; }
+    for i in 0u32..4u32 { REV_AP_OFF[i] = tables::REV_AP_OFF[i]; }
+    for i in 0u32..4u32 { REV_AP_CAP[i] = tables::REV_AP_CAP[i]; }
+    for i in 0u32..4u32 { REV_AP_M[i] = tables::REV_AP_M[i]; }
+    for i in 0u32..4u32 { REV_AP_G[i] = tables::REV_AP_G[i]; }
+    for i in 0u32..8u32 { REV_L_OFF[i] = tables::REV_L_OFF[i]; }
+    for i in 0u32..8u32 { REV_L_CAP[i] = tables::REV_L_CAP[i]; }
+    for i in 0u32..8u32 { REV_FDN_N[i] = tables::REV_FDN_N[i]; }
+}

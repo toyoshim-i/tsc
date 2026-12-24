@@ -1,0 +1,1234 @@
+// RP2350B Famicom Cartridge Bus, 2-Stage Boot, 72 KiB PRG Bank Cache,
+// XFER DMA, Lock-Free Core1->Core0 Sound Event Ring, and Core 1 Launcher.
+//
+// Spec (docs/chip-spec.md):
+// - CPU space:
+//     $5000..$50FF : System block (STATUS, ERRCODE, BANK_LO/HI/PAGE, CHR)
+//     $5100..$52FF : Sound block  (SND_STATUS, XFER_*, SEQ_*, SFX_*, MASTER/REV, DATA, VOICE[16])
+//     $6000..$7FFF : Native PRG ROM page 3 or USB mapper RAM (8 KiB)
+//     $8000..$DFFF : Switchable PRG ROM pages 4..=6 (8 KiB each)
+//     $E000..$FFFF : Fixed PRG ROM page 7 (8 KiB; 2-stage boot stub -> real ROM)
+// - PRG writes select CHR in CNROM mode or clock the USB MMC1 serial port.
+// - BANK_HI / XFER_CTRL mirror bit7=BUSY immediately on write.
+
+use crate::synth::core;
+use crate::synth::midi;
+use crate::rp2350;
+use crate::synth::core::PCM;
+use super::loader;
+use super::chr;
+use super::vrc6;
+use crate::rp2350::hw::{
+    DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
+    FLASH_PRG_ROM_BASE, FLASH_XIP_BASE,
+    PIO0_CTRL, PIO0_FSTAT, PIO0_INSTR_MEM, PIO0_RXF0, PIO0_TXF1,
+    PIO0_SM0_CLKDIV, PIO0_SM0_EXECCTRL, PIO0_SM0_INSTR, PIO0_SM0_PINCTRL, PIO0_SM0_SHIFTCTRL,
+    PIO0_SM1_CLKDIV, PIO0_SM1_EXECCTRL, PIO0_SM1_INSTR, PIO0_SM1_PINCTRL, PIO0_SM1_SHIFTCTRL,
+    PIO0_SM2_CLKDIV, PIO0_SM2_EXECCTRL, PIO0_SM2_INSTR, PIO0_SM2_PINCTRL, PIO0_SM2_SHIFTCTRL,
+    PIO0_SM3_CLKDIV, PIO0_SM3_EXECCTRL, PIO0_SM3_INSTR, PIO0_SM3_PINCTRL, PIO0_SM3_SHIFTCTRL,
+    SCB_VTOR, SIO_FIFO_RD, SIO_FIFO_ST, SIO_FIFO_WR,
+};
+
+// ---------------------------------------------------------------------------
+// 72 KiB PRG cache (slots 0..7 for images, 8 for loader)
+// ---------------------------------------------------------------------------
+
+static mut CNROM_MASK: u32 = 0x0003_0000u32;
+static mut MAPPER_ID: u8 = 0u8;
+static mut PRG_CACHE: [u8; 73728];
+// Volatile game RAM survives a loader restart, never a new image.
+// USB games reuse the native synth waveform area following PRG.
+const RAM_BASE: u32 = 262144u32;
+// With inverted /ROMSEL, only $E000 matches the masked RAM window.
+// A disabled mapper sets a low bit outside the mask or starts at zero.
+
+// Index pages 4..7 by A14:A13. Entry 4 maps page 3. Entry 5 is the
+// bank DMA busy flag, sharing the table base in the FIFO polling loop.
+volatile static mut PRG_PAGE_SLOT: [u8; 6];
+static mut PRG_SPARE_SLOT: u8 = 5u8;
+
+// ---------------------------------------------------------------------------
+// System & XFER Registers (Core 1 owned, volatile for immediate visibility)
+// ---------------------------------------------------------------------------
+volatile static mut SYS_STATUS: u8 = 0u8;      // bit0=READY, bit1=BANK_BUSY, bit7=ERROR
+volatile static mut SYS_ERRCODE: u8 = 0u8;
+static mut REG_BANK_LO: u8 = 0u8;
+static mut REG_BANK_HI: u8 = 0u8;              // bit7=BUSY mirror
+static mut REG_BANK_PAGE: u8 = 3u8;            // 3..=6
+static mut BANK_DMA_TARGET_PAGE: u8 = 3u8;
+static mut BANK_DMA_SLOT: u8 = 5u8;
+
+// Sound XFER registers ($5120..$512A)
+// Ch0/1/3 drive PWM and Ch2 handles PRG. Core 1 latches byte writes,
+// Core 0 dispatches Ch4 between audio blocks while CTRL.bit7 is set.
+volatile static mut XFER: [u8; 16];
+volatile static mut DMA_CH4_READ: u32 @ 0x50000100;
+volatile static mut DMA_CH4_WRITE: u32 @ 0x50000104;
+volatile static mut DMA_CH4_COUNT: u32 @ 0x50000108;
+volatile static mut DMA_CH4_CTRL_TRIG: u32 @ 0x5000010C;
+static mut LAST_SEQ: u8 = 0u8;
+static mut XFER_DMA_ACTIVE: bool = false;
+static mut XFER_BNK_STAGE: u8 = 0u8;              // 0=idle, 1=HDR, 2=META, 3=PATCH, 4=SAMPLE, 5=PCM
+static mut XFER_BNK_SRC: u32 = 0u32;
+static mut XFER_BNK_PCM_LEN: u32 = 0u32;
+
+// Disable the sound register page during loader/game mode with an out-of-range tag.
+volatile static mut STATUS_ADDR: u32 = 0x10000u32;
+static mut SOUND_READ: [u8; 256];
+volatile static mut REG_XFER_CTRL: u8 = 0u8;
+
+// ---------------------------------------------------------------------------
+// Lock-Free SPSC Ring Buffer (Core 1 -> Core 0 Sound Register Writes)
+// ---------------------------------------------------------------------------
+static mut SPSC_OFF: [u16; 256];
+static mut SPSC_VAL: [u8; 256];
+volatile static mut SPSC_HEAD: u32 = 0u32;     // Written by Core 1
+volatile static mut SPSC_TAIL: u32 = 0u32;     // Written by Core 0
+
+// DMA Ch2: 8-bit Flash->SRAM copy (EN | SIZE=BYTE | INCR_READ | INCR_WRITE | TREQ=0x3F unpaced)
+const DMA_CTRL_MEMCPY_U8: u32 = 1u32 | (0u32 << 2u32) | (1u32 << 4u32) | (1u32 << 6u32) | (2u32 << 13u32) | (0x3Fu32 << 17u32);
+const DMA_BUSY_BIT: u32 = 1u32 << 26u32;
+const FC_PRG_READ_VAL: u32 = 1u32 << 24u32; // R/W=1 (read), /ROMSEL=0 ($8000..$FFFF)
+
+// ---------------------------------------------------------------------------
+// PIO0 Programs (RP2350 16-bit PIO instructions)
+// ---------------------------------------------------------------------------
+// SM0 (addr 0..=5): Capture one Famicom bus cycle per M2 high phase (GPIO 25).
+// Reads (R/W = GPIO 24 high, JMP_PIN) are captured right after M2 rises so
+// the data can be returned within the same M2 phase. On writes the 2A03 puts
+// D0..D7 on the bus well after M2 rises (~180-200 ns), so the sample is
+// delayed by 36 PIO cycles (~240 ns; ~267 ns incl. sync), leaving ~80 ns
+// margin before M2 falls (~349 ns).
+//   0: wait 1 gpio 25      -> 0x2099  (M2 rising)
+//   1: jmp pin, 4          -> 0x00C4  (R/W=1: read, capture now)
+//   2: nop [31]            -> 0xBF42  (write: 32 cycles)
+//   3: nop [3]             -> 0xA342  (+4 cycles = 36 cycles total)
+//   4: in pins, 26         -> 0x401A  (auto-push 26 bits: A0..14, /ROMSEL, D0..7, R/W, M2)
+//   5: wait 0 gpio 25      -> 0x2019
+const PIO_SM0_PROG: [u32; 6] = [
+    0x2099u32,
+    0x00C4u32,
+    0xBF42u32,
+    0xA342u32,
+    0x401Au32,
+    0x2019u32,
+];
+
+// SM1 (addr 8..=12): Drive D0..D7 (GPIO 16..23) while M2 is high, then Hi-Z.
+// The byte is written to the output latch before the pins are enabled, so no
+// stale data is driven. Y is preset to all ones at init (mov y, !null).
+//   8: pull block          -> 0x80A0
+//   9: out pins, 8         -> 0x6008  (OUT_SHIFTDIR=right: low byte)
+//  10: mov pindirs, y      -> 0xA062  (enable D0..D7 outputs)
+//  11: wait 0 gpio 25      -> 0x2019  (hold until M2 falls)
+//  12: mov pindirs, null   -> 0xA063  (return D0..D7 to Hi-Z input; RP2350 MOV dest 3)
+const PIO_SM1_PROG: [u32; 5] = [
+    0x80A0u32,
+    0x6008u32,
+    0xA062u32,
+    0x2019u32,
+    0xA063u32,
+];
+
+// SM2: qualify A12 rises after three M2 falling edges with A12 low.
+// JMP_PIN samples A12 while OUT X reads M2 from IN_BASE. Keep polling
+// both levels so an intervening A12 pulse restarts the count even if
+// M2 stalls. IRQ 0 is internal to PIO0 and does not drive the CPU /IRQ.
+const PIO_SM2_PROG: [u32; 12] = [
+    0xE042u32, // 13 set y, 2
+    0x00CDu32, // 14 jmp pin, 13
+    0xA0E0u32, // 15 mov osr, pins
+    0x6021u32, // 16 out x, 1
+    0x002Eu32, // 17 jmp !x, 14
+    0x00CDu32, // 18 jmp pin, 13
+    0xA0E0u32, // 19 mov osr, pins
+    0x6021u32, // 20 out x, 1
+    0x0052u32, // 21 jmp x--, 18
+    0x008Eu32, // 22 jmp y--, 14
+    0x209Eu32, // 23 wait 1 gpio 30
+    0xC000u32, // 24 irq set 0, wrap to 13
+];
+
+// SM3 wraps from 31 into the two unused words between SM0 and SM1.
+// ISR holds the IRQ enable mask. The output latch stays low, and only
+// the pin direction changes. Enabling IRQ cannot assert a past event.
+const PIO_SM3_OUTPUT: [u32; 2] = [
+    0xA066u32, // 6 mov pindirs, isr
+    0x0019u32, // 7 jmp 25
+];
+
+// SM3: MMC3B-style counter. X is the count and Y the reload latch.
+// WAIT consumes IRQ 0 from SM2. IRQ 1 records zero after either operation.
+const PIO_SM3_PROG: [u32; 7] = [
+    0x20C0u32, // 25 wait 1 irq 0
+    0x003Cu32, // 26 jmp !x, 28
+    0x005Du32, // 27 jmp x--, 29
+    0xA022u32, // 28 mov x, y
+    0x003Fu32, // 29 jmp !x, 31
+    0x0019u32, // 30 jmp 25
+    0xC001u32, // 31 irq set 1, wrap to 6
+];
+
+// ---------------------------------------------------------------------------
+// Stage-1 Minimal 6502 Boot Page ($E000..$FFFF -> PRG_CACHE slot 8)
+// ---------------------------------------------------------------------------
+// Slot 8 is zero-filled (BRK) by startup. It is never a DMA destination.
+const BOOT: u32 = 65536u32;
+const MAIL: u32 = 65792u32;
+pub volatile static mut LOADING: bool = true;
+pub volatile static mut USB_GAME: bool = false;
+pub volatile static mut CORE1_IN_OVERLAY: bool = false;
+pub volatile static mut GAME_OVERLAY_READY: bool = false;
+
+#[cold]
+pub fn init_stage1_boot_stub() {
+    CNROM_MASK = 0x0003_0000u32;
+    MAPPER_ID = 0u8;
+    SYS_STATUS = 0u8;
+    SYS_ERRCODE = 0u8;
+    SOUND_READ[0u32] = 0u8;
+    SOUND_READ[35u32] = 0u8;
+    REG_XFER_CTRL = 0u8;
+    PRG_PAGE_SLOT[5u8] = 0u8;
+    XFER_DMA_ACTIVE = false;
+    XFER_BNK_STAGE = 0u8;
+
+    SPSC_HEAD = 0u32;
+    SPSC_TAIL = 0u32;
+
+    for p in 0u8..5u8 {
+        PRG_PAGE_SLOT[p] = 8u8;
+    }
+    PRG_SPARE_SLOT = 5u8;
+
+    STATUS_ADDR = 0x10000u32;
+    LOADING = true;
+    USB_GAME = false;
+    for i in 0u32..loader::LENGTH {
+        PRG_CACHE[BOOT +% i] = loader::LOADER[i];
+    }
+    PRG_CACHE[BOOT +% 0x1FFBu32] = 0xE0u8;
+    PRG_CACHE[BOOT +% 0x1FFDu32] = 0xE0u8;
+    PRG_CACHE[BOOT +% 0x1FFFu32] = 0xE0u8;
+}
+
+#[cold]
+pub fn init_pio_fc_bus() {
+    // Disable all state machines while configuring
+    PIO0_CTRL = 0u32;
+
+    // Load capture, drive and A12 filter programs into shared instruction memory.
+    for i in 0u32..6u32 {
+        PIO0_INSTR_MEM[i] = PIO_SM0_PROG[i];
+    }
+    for i in 0u32..2u32 {
+        PIO0_INSTR_MEM[6u32 +% i] = PIO_SM3_OUTPUT[i];
+    }
+    for i in 0u32..5u32 {
+        PIO0_INSTR_MEM[8u32 +% i] = PIO_SM1_PROG[i];
+    }
+
+    for i in 0u32..12u32 {
+        PIO0_INSTR_MEM[13u32 +% i] = PIO_SM2_PROG[i];
+    }
+
+    for i in 0u32..7u32 {
+        PIO0_INSTR_MEM[25u32 +% i] = PIO_SM3_PROG[i];
+    }
+
+    // SM0: full 150 MHz, wrap 0..5, JMP_PIN = GPIO 24 (R/W), IN base = GPIO 0, autopush threshold = 26
+    PIO0_SM0_CLKDIV = 0x0001_0000u32;
+    PIO0_SM0_EXECCTRL = (24u32 << 24u32) | (5u32 << 12u32) | (0u32 << 7u32);
+    PIO0_SM0_SHIFTCTRL = (1u32 << 16u32) | (26u32 << 20u32); // AUTOPUSH=1, PUSH_THRESH=26
+    PIO0_SM0_PINCTRL = 0u32; // IN_BASE = GPIO 0
+    PIO0_SM0_INSTR = 0x0000u32; // jmp 0
+
+    // SM1: full 150 MHz, wrap 8..12, OUT base = GPIO 16 (D0..D7), count = 8
+    PIO0_SM1_CLKDIV = 0x0001_0000u32;
+    PIO0_SM1_EXECCTRL = (12u32 << 12u32) | (8u32 << 7u32);
+    PIO0_SM1_SHIFTCTRL = 1u32 << 19u32; // OUT_SHIFTDIR=right
+    PIO0_SM1_PINCTRL = (8u32 << 20u32) | (16u32 << 0u32); // OUT_COUNT=8, OUT_BASE=16
+    PIO0_SM1_INSTR = 0xA04Bu32; // mov y, !null (D0..D7 output-enable mask)
+    PIO0_SM1_INSTR = 0x0008u32; // jmp 8
+
+    PIO0_SM2_CLKDIV = 0x0001_0000u32;
+    PIO0_SM2_EXECCTRL = (30u32 << 24u32) | (24u32 << 12u32) | (13u32 << 7u32);
+    PIO0_SM2_SHIFTCTRL = 1u32 << 19u32;
+    PIO0_SM2_PINCTRL = 25u32 << 15u32;
+    PIO0_SM2_INSTR = 13u32;
+
+    PIO0_SM3_CLKDIV = 0x0001_0000u32;
+    PIO0_SM3_EXECCTRL = (31u32 << 12u32) | (6u32 << 7u32);
+    PIO0_SM3_SHIFTCTRL = 0u32;
+    PIO0_SM3_PINCTRL = (1u32 << 20u32) | 26u32;
+    PIO0_SM3_INSTR = 0xA063u32; // mov pindirs, null
+    PIO0_SM3_INSTR = 0xA003u32; // mov pins, null
+    PIO0_SM3_INSTR = 0xE020u32; // set x, 0
+    PIO0_SM3_INSTR = 0xE040u32; // set y, 0
+    PIO0_SM3_INSTR = 25u32;
+
+    // Leave the IRQ pipeline disabled until a mapper 4 session owns it.
+    PIO0_CTRL = 3u32;
+}
+
+// ---------------------------------------------------------------------------
+// Stage-2 Boot: Load Initial 5 PRG Pages (40 KiB) from QSPI Flash -> SRAM
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn load_initial_prg_rom() {
+    // Load banks 0..=4 (5 x 8 KiB) into PRG_CACHE slots 0..=4 via DMA Ch2
+    let dst_base: u32 = addr_of(PRG_CACHE);
+    for page in 0u32..5u32 {
+        let src: u32 = FLASH_PRG_ROM_BASE +% (page << 13u32);
+        let dst: u32 = dst_base +% (page << 13u32);
+        DMA_CH2_READ = src;
+        DMA_CH2_WRITE = dst;
+        DMA_CH2_COUNT = 8192u32;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    }
+    PRG_SPARE_SLOT = 5u8;
+    CNROM_MASK = 0x0003_0000u32;
+    MAPPER_ID = 0u8;
+    USB_GAME = false;
+    PRG_CACHE[MAIL] = 1u8;
+}
+
+// ---------------------------------------------------------------------------
+// Core 0 enters the loader before touching flash. The final PRG swap
+// is performed by Core 1 only after the 6502 jumps into internal RAM.
+pub fn takeover() {
+    STATUS_ADDR = 0x10000u32;
+    LOADING = true;
+    REQUEST = 255u8;
+    if vrc6::ACTIVE { vrc6::stop(); }
+    // M2 can already be stopped, so Core 0 must release /IRQ itself.
+    PIO0_CTRL = 3u32;
+    PIO0_SM3_INSTR = 0xA063u32;
+    PRG_CACHE[MAIL] = 0u8;
+    SYS_STATUS = 0u8;
+    for i in 0u32..5u32 { PRG_PAGE_SLOT[i] = 8u8; }
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    SPSC_TAIL = SPSC_HEAD;
+    while (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    XFER_DMA_ACTIVE = false;
+    XFER_BNK_STAGE = 0u8;
+    SOUND_READ[0u32] = 0u8;
+    SOUND_READ[35u32] = 0u8;
+    REG_XFER_CTRL = 0u8;
+}
+
+// Initialize game maps before publishing the mailbox. This leaves the
+// RAM stub handoff enough time to enter the specialized Core 1 loop.
+#[space(SramCode)]
+fn reset_game_maps() {
+    MMC3_PRG[0u32] = 0u8;
+    MMC3_PRG[1u32] = 1u8;
+    MMC3_PRG[2u32] = 30u8;
+    MMC3_PRG[3u32] = 31u8;
+    MMC3_PRG[4u32] = 0u8;
+    MMC3_PRG[5u32] = 0u8;
+    MMC3_PRG[6u32] = 0u8;
+    VRC6_PRG[0u32] = 0u8;
+    VRC6_PRG[1u32] = 1u8;
+    VRC6_PRG[2u32] = 30u8;
+    VRC6_PRG[3u32] = 31u8;
+    VRC6_RAM_PAGE = 0u32;
+    MMC1_REGS[0u32] = 12u8;
+    MMC1_REGS[1u32] = 0u8;
+    MMC1_REGS[2u32] = 0u8;
+    MMC1_REGS[3u32] = 0u8;
+}
+
+pub fn ram_word(index: u32) -> u32 {
+    let p: u32 = RAM_BASE +% (index << 2u32);
+    (PCM[p] as u32) | ((PCM[p +% 1u32] as u32) << 8u32)
+        | ((PCM[p +% 2u32] as u32) << 16u32) | ((PCM[p +% 3u32] as u32) << 24u32)
+}
+
+static mut CHR_SRC: u32 = 0u32;
+volatile static mut REQUEST: u8 = 255u8;
+
+// The loader waits in the fixed boot window for a 32 KiB group.
+// Only Core 0 waits for DMA, so Core 1 continues to answer every read.
+#[inline(never)]
+#[space(SramCode)]
+pub fn stage_chr() {
+    let page: u8 = REQUEST;
+    if page == 255u8 { return; }
+    REQUEST = 255u8;
+    if !LOADING || !USB_GAME || page >= PRG_CACHE[MAIL +% 3u32] || (page & 3u8) != 0u8 { return; }
+    DMA_CH2_READ = CHR_SRC +% ((page as u32) << 13u32);
+    DMA_CH2_WRITE = addr_of(PRG_CACHE) +% 32768u32;
+    DMA_CH2_COUNT = 32768u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    PRG_CACHE[MAIL +% 4u32] = page;
+}
+
+pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32, prg: u32, pages: u32) {
+    // Slots 0..3 hold PRG, 4..7 hold CHR data for CPU-driven $2007 upload.
+    if save == 0u32 {
+        for i in 0u32..8192u32 { PCM[RAM_BASE +% i] = 0u8; }
+    } else {
+        DMA_CH2_READ = save;
+        DMA_CH2_WRITE = addr_of(PCM) +% RAM_BASE;
+        DMA_CH2_COUNT = 8192u32;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    }
+    // Repeat smaller power-of-two images so fixed last banks and
+    // unconnected PRG address lines need no checks in the bus loop.
+    let mut offset: u32 = 0u32;
+    while offset < 262144u32 {
+        DMA_CH2_READ = src;
+        DMA_CH2_WRITE = addr_of(PCM) +% offset;
+        DMA_CH2_COUNT = prg;
+        DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+        while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+        offset = offset +% prg;
+    }
+    DMA_CH2_READ = src;
+    DMA_CH2_WRITE = addr_of(PRG_CACHE);
+    DMA_CH2_COUNT = 32768u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    CHR_SRC = src +% prg;
+    PRG_CACHE[MAIL +% 3u32] = pages as u8;
+    PRG_CACHE[MAIL +% 4u32] = 255u8;
+    if mapper == 1u8 {
+        LARGE_PRG = prg > 32768u32;
+        for i in 0u32..16u32 {
+            let pair: u32 = i & 14u32;
+            MMC1_MAP[i] = (pair << 14u32) | 1u32;
+            MMC1_MAP[i +% 16u32] = MMC1_MAP[i];
+            MMC1_MAP[i +% 32u32] = i;
+            MMC1_MAP[i +% 48u32] = (i << 14u32) | (15u32 -% i);
+            if !LARGE_PRG {
+                MMC1_MAP[i] = 0x7FFFu32;
+                MMC1_MAP[i +% 16u32] = 0x7FFFu32;
+                MMC1_MAP[i +% 32u32] = if (i & 1u32) == 0u32 { 0x3FFFu32 } else { 0x7FFFu32 };
+                MMC1_MAP[i +% 48u32] = if (i & 1u32) == 0u32 { 0x7FFFu32 } else { 0x4000_3FFFu32 };
+            }
+        }
+    }
+    USB_GAME = true;
+    REQUEST = 0u8;
+    stage_chr();
+    if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
+    reset_game_maps();
+    PRG_CACHE[MAIL +% 1u32] = if mapper == 1u8 { 2u8 } else { mirror };
+    CNROM_MASK = (pages -% 1u32) << 16u32;
+    PRG_CACHE[MAIL +% 2u32] = mapper;
+    GAME_OVERLAY_READY = false;
+    PRG_CACHE[MAIL] = 2u8;
+}
+
+pub fn wait_core1_out_of_overlay() {
+    GAME_OVERLAY_READY = false;
+    unsafe { asm!("dmb"); }
+    if CORE1_IN_OVERLAY {
+        LOADING = true;
+        unsafe { asm!("dmb"); }
+        // Wake Core 1 if M2 stopped while waiting on PIO0 RX FIFO.
+        // 0x0000_8000 has /ROMSEL=1 and does not match any PRG-RAM window.
+        PIO0_SM0_INSTR = 0xE021u32; // set x, 1
+        PIO0_SM0_INSTR = 0xA0C1u32; // mov isr, x
+        PIO0_SM0_INSTR = 0x406Fu32; // in null, 15 -> isr = 0x8000
+        PIO0_SM0_INSTR = 0x8000u32; // push noblock
+        while CORE1_IN_OVERLAY {}
+    }
+}
+
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn rearm_game() {
+    if USB_GAME && PRG_CACHE[MAIL] == 2u8 {
+        takeover();
+        resume_game();
+    }
+}
+
+pub fn resume_game() {
+    if PRG_CACHE[MAIL +% 3u32] > 4u8 { REQUEST = 0u8; stage_chr(); }
+    reset_game_maps();
+    let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
+    if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
+    PRG_CACHE[MAIL] = 2u8;
+}
+
+// Large images encode the low bank offset plus the bank delta in bits 0..3.
+pub static mut LARGE_PRG: bool = false;
+static mut MMC1_MAP: [u32; 64];
+static mut MMC1_NEXT: [u32; 4];
+
+// Bit five cannot affect A14. Predict all possible destinations after bit four.
+#[inline(always)]
+#[space(SramCode)]
+fn mmc1_predict_control(bits: u32, pages: u32) {
+    MMC1_NEXT[1u32] = pages;
+    MMC1_NEXT[2u32] = pages;
+    let prg: u32 = (MMC1_REGS[3u32] as u32) & 15u32;
+    MMC1_NEXT[0u32] = MMC1_MAP[((bits << 1u32) & 48u32) | prg];
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn mmc1_predict_prg(bits: u32) {
+    let mode: u32 = ((MMC1_REGS[0u32] as u32) << 2u32) & 48u32;
+    MMC1_NEXT[3u32] = MMC1_MAP[mode | ((bits >> 1u32) & 15u32)];
+}
+
+pub static mut MMC1_REGS: [u8; 4];
+
+// USB MMC1 uses resident PRG. Keep its serial state local to
+// this session. Check takeover after responding, outside the FIFO spin.
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc1_small() { mmc1_loop(false); }
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc1_large() { mmc1_loop(true); }
+
+#[inline(always)]
+#[space(SramCode)]
+fn mmc1_loop(large: bool) {
+    let mut pages: u32 = MMC1_MAP[48u32];
+    let mut shift: u32 = 16u32;
+    let mut inhibit: bool = false;
+    // 5,4 predict after bit four. 3,2,1 publish mirroring and the
+    // two CHR halves after bit five, one step per intervening CPU read.
+    let mut pending: u32 = 0u32;
+    let mut ram_page: u32 = 0xE000u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+                if large {
+                    let base: u32 = (pages +% (bus & 0x4000u32) *% pages) & 0x3C000u32;
+                    PIO0_TXF1 = PCM[base | (bus & 0x3FFFu32)] as u32;
+                } else {
+                    let ofs: u32 = (bus & pages & 0x7FFFu32) | (pages >> 16u32);
+                    PIO0_TXF1 = PCM[ofs] as u32;
+                }
+            } else {
+                if (bus & 0x0080_0000u32) != 0u32 {
+                    shift = 16u32;
+                    MMC1_REGS[0u32] = MMC1_REGS[0u32] | 12u8;
+                } else {
+                    if inhibit { continue; }
+                    inhibit = true;
+                    let next: u32 = (shift >> 1u32) | ((bus >> 12u32) & 16u32);
+                    if (shift & 1u32) == 0u32 {
+                        shift = next;
+                        if (next & 1u32) != 0u32 { pending = 5u32; }
+                        continue;
+                    }
+                    shift = 16u32;
+                    let reg: u32 = (bus >> 13u32) & 3u32;
+                    MMC1_REGS[reg] = next as u8;
+                    pages = MMC1_NEXT[reg];
+                    if likely(reg == 3u32) { ram_page = 0xE000u32 | (next & 16u32); }
+                    pending = 3u32;
+                    continue;
+                }
+                inhibit = true;
+                pages = MMC1_MAP[48u32 | ((MMC1_REGS[3u32] as u32) & 15u32)];
+                continue;
+            }
+        } else if (bus & 0xE000u32) == ram_page {
+            ram_cycle(bus);
+        }
+        // A stopped M2 resumes with dummy reads before the RESET vector.
+        // Exit even if a CHR update or PRG prediction was interrupted.
+        if LOADING { return; }
+        inhibit = false;
+        if pending != 0u32 {
+            if pending == 1u32 {
+                chr::mmc1_high();
+                pending = 0u32;
+                continue;
+            }
+            if pending == 2u32 {
+                chr::mmc1_low();
+                pending = 1u32;
+                continue;
+            }
+            if pending == 5u32 {
+                mmc1_predict_control(shift, pages);
+                pending = 4u32;
+                continue;
+            }
+            if pending == 4u32 {
+                mmc1_predict_prg(shift);
+                pending = 0u32;
+                continue;
+            }
+            chr::mmc1_mirror(MMC1_REGS[0u32] as u32);
+            pending = 2u32;
+        }
+    }
+}
+
+volatile static mut PIO0_IRQ_FLAGS: u32 @ 0x50200030;
+volatile static mut PIO0_TXF3: u32 @ 0x5020001C;
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn mmc3_irq_start() {
+    // Restart only SM2/3, clearing ISR and any stalled WAIT. Restore the
+    // PCs and X/Y explicitly. SM0/1 continue serving the CPU throughout.
+    PIO0_CTRL = 0xC3u32;
+    PIO0_IRQ_FLAGS = 3u32;
+    PIO0_SM2_INSTR = 13u32;
+    PIO0_SM3_INSTR = 0xA063u32;
+    PIO0_SM3_INSTR = 0xE020u32;
+    PIO0_SM3_INSTR = 0xE040u32;
+    PIO0_SM3_INSTR = 25u32;
+    PIO0_CTRL = 15u32;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn mmc3_irq_write(bus: u32) {
+    if (bus & 0x2000u32) == 0u32 {
+        if (bus & 1u32) == 0u32 {
+            PIO0_TXF3 = (bus >> 16u32) & 255u32;
+            PIO0_SM3_INSTR = 0x80A0u32; // pull block
+            PIO0_SM3_INSTR = 0xA047u32; // mov y, osr
+        } else {
+            PIO0_SM3_INSTR = 0xE020u32; // set x, 0 (reload on next edge)
+        }
+    } else if (bus & 1u32) == 0u32 {
+        PIO0_SM3_INSTR = 0xA0C3u32; // mov isr, null
+        PIO0_SM3_INSTR = 0xA063u32; // mov pindirs, null (acknowledge)
+    } else {
+        PIO0_SM3_INSTR = 0xA0CBu32; // mov isr, !null
+    }
+}
+
+// Entries 0..3 map CPU windows, 4 retains R6, 5 holds bank select and 6 holds RAM protection.
+static mut MMC3_PRG: [u8; 7];
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn mmc3_loop() {
+    let mut pending: u32 = 0u32;
+    let mut ram_page: u32 = 0u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+                let slot: u32 = MMC3_PRG[(bus >> 13u32) & 3u32] as u32;
+                let ofs: u32 = bus & 0x1FFFu32;
+                PIO0_TXF1 = PCM[(slot << 13u32) +% ofs] as u32;
+            } else {
+                pending = 0u32;
+                if (bus & 0x4000u32) != 0u32 {
+                    mmc3_irq_write(bus);
+                    continue;
+                }
+                let address: u32 = bus & 0x2001u32;
+                let data: u32 = bus >> 16u32;
+                if address == 0u32 {
+                    let window: u32 = (data >> 5u32) & 2u32;
+                    MMC3_PRG[window] = MMC3_PRG[4u32];
+                    MMC3_PRG[window ^ 2u32] = 30u8;
+                    MMC3_PRG[5u32] = data as u8;
+                    pending = 2u32;
+                } else if address == 1u32 {
+                    let reg: u32 = (MMC3_PRG[5u32] as u32) & 7u32;
+                    if reg == 6u32 {
+                        MMC3_PRG[4u32] = (data & 31u32) as u8;
+                        MMC3_PRG[((MMC3_PRG[5u32] as u32) >> 5u32) & 2u32] = MMC3_PRG[4u32];
+                    } else if reg == 7u32 {
+                        MMC3_PRG[1u32] = (data & 31u32) as u8;
+                    } else {
+                        pending = (bus & 0xFFFF_0000u32) | reg;
+                    }
+                } else if address == 0x2000u32 {
+                    pending = bus;
+                } else {
+                    MMC3_PRG[6u32] = data as u8;
+                    ram_page = 0xE000u32 | ((data & 128u32) ^ 128u32);
+                }
+                continue;
+            }
+        } else if (bus & 0xE000u32) == ram_page {
+            let ofs: u32 = bus & 0x1FFFu32;
+            if (bus & FC_PRG_READ_VAL) != 0u32 {
+                PIO0_TXF1 = PCM[RAM_BASE +% ofs] as u32;
+            } else if (MMC3_PRG[6u32] & 64u8) == 0u8 {
+                PCM[RAM_BASE +% ofs] = (bus >> 16u32) as u8;
+            }
+        }
+        if LOADING { return; }
+        // Apply CHR writes after the next response, then publish one
+        // 4 KiB half per CPU cycle. A12 inversion swaps the source pairs.
+        if pending != 0u32 {
+            if pending > 2u32 {
+                if (pending & 0x2000u32) != 0u32 {
+                    chr::mmc3_mirror(pending >> 16u32);
+                } else {
+                    chr::mmc3_prepare(pending);
+                }
+                pending = 2u32;
+            } else if pending == 2u32 {
+                chr::publish_high((((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32) ^ 2u32);
+                pending = 1u32;
+            } else {
+                chr::publish_low(((MMC3_PRG[5u32] as u32) >> 6u32) & 2u32);
+                pending = 0u32;
+            }
+        }
+    }
+}
+
+// VRC6 mode 0. Slots 0..3 are the resident 8 KiB PRG map. The two
+// variants differ only in the wiring of register address bits A0/A1.
+static mut VRC6_PRG: [u8; 4];
+static mut VRC6_RAM_PAGE: u32 = 0u32;
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn vrc6_loop() {
+    let mut pending: u32 = 0u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+                let slot: u32 = VRC6_PRG[(bus >> 13u32) & 3u32] as u32;
+                let ofs: u32 = bus & 0x1FFFu32;
+                PIO0_TXF1 = PCM[(slot << 13u32) +% ofs] as u32;
+            } else {
+                pending = 0u32;
+                let page: u32 = bus & 0x7000u32;
+                if page == 0u32 {
+                    let first: u8 = ((bus >> 15u32) & 30u32) as u8;
+                    VRC6_PRG[0u32] = first;
+                    VRC6_PRG[1u32] = first | 1u8;
+                } else if page == 0x4000u32 {
+                    VRC6_PRG[2u32] = ((bus >> 16u32) & 31u32) as u8;
+                } else if page == 0x7000u32 {
+                    pending = (bus & 0xFFFF_FFFCu32) | (chr::VRC6_SUB[bus & 3u32] as u32);
+                    if (pending & 3u32) == 1u32 { vrc6::AFTER_ACK = bus; }
+                } else {
+                    if (bus & 0x7003u32) == 0x3003u32 {
+                        VRC6_RAM_PAGE = 0xE000u32 | (((bus >> 16u32) & 128u32) ^ 128u32);
+                    }
+                    pending = bus;
+                }
+                continue;
+            }
+        } else if (bus & 0xE000u32) == VRC6_RAM_PAGE {
+            ram_cycle(bus);
+        }
+        if LOADING { return; }
+        if pending != 0u32 {
+            if pending > 2u32 {
+                if (pending & 0x4000u32) == 0u32 {
+                    if (pending & 0x7003u32) != 0x3003u32 {
+                        vrc6::audio_write(pending);
+                        pending = 0u32;
+                        continue;
+                    }
+                    if (pending & 0x0033_0000u32) != 0x0020_0000u32 {
+                        pending = 0u32;
+                        continue;
+                    }
+                    chr::vrc6_mirror(pending);
+                } else if (pending & 0x7000u32) == 0x7000u32 {
+                    vrc6::irq_write(pending);
+                    pending = 0u32;
+                    continue;
+                } else {
+                    chr::vrc6_chr(pending);
+                }
+                pending = 2u32;
+            } else if pending == 2u32 {
+                chr::publish_high(2u32);
+                pending = 1u32;
+            } else {
+                chr::publish_low(0u32);
+                pending = 0u32;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot the producer cursor once per audio block. Keep this load
+// separate from the array bases hoisted by the Thumb backend.
+#[inline(never)]
+#[space(SramCode)]
+fn queued_head() -> u32 { SPSC_HEAD }
+
+// Core 0 Helper: Drain Lock-Free SPSC Queue into Sound Core
+// ---------------------------------------------------------------------------
+#[hot]
+#[inline(never)]
+pub fn spsc_drain_to_core() {
+    let mut tail: u32 = SPSC_TAIL;
+    let head: u32 = queued_head();
+    while tail != head {
+        let idx: u8 = (tail & 0xFFu32) as u8;
+        core::chip_write_reg(SPSC_OFF[idx], SPSC_VAL[idx]);
+        tail = tail +% 1u32;
+    }
+    SPSC_TAIL = tail;
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Helpers: SPSC Push, Bank Switch & XFER DMA Management
+// ---------------------------------------------------------------------------
+#[space(ScratchYCode)]
+fn spsc_push_reg(offset: u16, val: u8) {
+    let head: u32 = SPSC_HEAD;
+    let next: u32 = head +% 1u32;
+    if (next -% SPSC_TAIL) <= 256u32 {
+        let idx: u8 = (head & 0xFFu32) as u8;
+        SPSC_OFF[idx] = offset;
+        SPSC_VAL[idx] = val;
+        SPSC_HEAD = next;
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn poll_dma_completions() {
+    if PRG_PAGE_SLOT[5u8] != 0u8 && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
+        let p_idx: u8 = if BANK_DMA_TARGET_PAGE == 3u8 { 4u8 } else { BANK_DMA_TARGET_PAGE & 3u8 };
+        let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
+        if !LOADING { PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT; }
+        PRG_SPARE_SLOT = old_slot;
+        PRG_PAGE_SLOT[5u8] = 0u8;
+        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
+        SYS_STATUS = SYS_STATUS & 0xFDu8; // Clear BANK_BUSY (bit 1)
+    }
+}
+
+#[space(SramCode)]
+fn start_bank_switch(bank_num: u16, page: u8) {
+    if page < 3u8 || page > 6u8 {
+        SYS_STATUS = SYS_STATUS | 0x80u8; // ERROR
+        SYS_ERRCODE = 1u8;
+        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
+        return;
+    }
+    // Wait for any previous DMA Ch2 transfer
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+    poll_dma_completions();
+
+    let slot: u8 = PRG_SPARE_SLOT;
+    let src: u32 = FLASH_PRG_ROM_BASE +% ((bank_num as u32) << 13u32);
+    let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
+
+    PRG_PAGE_SLOT[5u8] = 1u8;
+
+    BANK_DMA_TARGET_PAGE = page;
+    BANK_DMA_SLOT = slot;
+    SYS_STATUS = SYS_STATUS | 0x02u8; // BANK_BUSY
+
+    DMA_CH2_READ = src;
+    DMA_CH2_WRITE = dst;
+    DMA_CH2_COUNT = 8192u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+}
+
+#[space(SramCode)]
+fn handle_sys_read(off: u8) -> u8 {
+    match off {
+        0x00u8 => SYS_STATUS,
+        0x01u8 => SYS_ERRCODE,
+        0x11u8 => REG_BANK_HI, // bit7 = BUSY immediately visible
+        _ => 0u8,
+    }
+}
+
+#[space(SramCode)]
+fn handle_sys_write(off: u8, val: u8) {
+    match off {
+        0x10u8 => { REG_BANK_LO = val; },
+        0x11u8 => {
+            REG_BANK_HI = val;
+            if (val & 0x80u8) != 0u8 {
+                let bnum: u16 = (REG_BANK_LO as u16) | (((val & 0x7Fu8) as u16) << 8u16);
+                start_bank_switch(bnum, REG_BANK_PAGE);
+            }
+        },
+        0x12u8 => { REG_BANK_PAGE = val; },
+        _ => {},
+    }
+}
+
+#[inline(always)]
+#[space(ScratchYCode)]
+fn latch_sound(bus: u32) {
+    if STATUS_ADDR == 0x10000u32 { return; }
+    let val: u8 = (bus >> 16u32) as u8;
+    if (bus & 0xFFF0u32) == 0xD120u32 {
+        if (REG_XFER_CTRL & 128u8) == 0u8 {
+            if (bus & 15u32) == 3u32 {
+                SOUND_READ[0u32] = (SOUND_READ[0u32] & 2u8) | (val >> 7u8);
+                SOUND_READ[35u32] = val;
+                REG_XFER_CTRL = val;
+            } else { XFER[bus & 15u32] = val; }
+        }
+    } else {
+        spsc_push_reg(((bus & 0xFFFu32) -% 256u32) as u16, val);
+    }
+}
+
+fn xfer_word(i: u32) -> u32 {
+    (XFER[i] as u32) | ((XFER[i +% 1u32] as u32) << 8u32) | ((XFER[i +% 2u32] as u32) << 16u32)
+}
+
+fn hdr_word(i: u32) -> u32 {
+    (midi::HEADER[i] as u32)
+        | ((midi::HEADER[i +% 1u32] as u32) << 8u32)
+        | ((midi::HEADER[i +% 2u32] as u32) << 16u32)
+        | ((midi::HEADER[i +% 3u32] as u32) << 24u32)
+}
+
+fn start_dma_ch4(src: u32, dst: u32, len: u32) {
+    DMA_CH4_READ = FLASH_XIP_BASE +% src;
+    DMA_CH4_WRITE = dst;
+    DMA_CH4_COUNT = len;
+    XFER_DMA_ACTIVE = true;
+    DMA_CH4_CTRL_TRIG = (DMA_CTRL_MEMCPY_U8 & 0xFFFE_1FFFu32) | (4u32 << 13u32);
+}
+
+fn finish_xfer(ctrl: u8, seq: u8, err: bool) {
+    XFER_DMA_ACTIVE = false;
+    XFER_BNK_STAGE = 0u8;
+    let done: u8 = ctrl & 127u8;
+    SOUND_READ[0u32] = if err { seq | 128u8 } else { seq };
+    SOUND_READ[35u32] = done;
+    REG_XFER_CTRL = done;
+}
+
+pub fn sync_read_mirror() {
+    core::chip_sync_sound_page(&mut SOUND_READ);
+    rp2350::seq::seq_sync_sound_page(&mut SOUND_READ);
+}
+
+#[inline(never)]
+pub fn service_xfer() {
+    let seq: u8 = rp2350::seq::STATUS;
+    if LAST_SEQ != seq {
+        LAST_SEQ = seq;
+        SOUND_READ[0u32] = (SOUND_READ[0u32] & 1u8) | seq;
+    }
+    let ctrl: u8 = REG_XFER_CTRL;
+    if (ctrl & 128u8) == 0u8 {
+        // Only set error bits here. Never clear a concurrent Core 1 BUSY.
+        SOUND_READ[1u32] = core::chip_snd_errcode();
+        if core::chip_snd_status_err_bit() != 0u8 {
+            SOUND_READ[0u32] = 128u8 | seq | (REG_XFER_CTRL >> 7u8);
+        }
+        return;
+    }
+    if XFER_DMA_ACTIVE {
+        if (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 { return; }
+        XFER_DMA_ACTIVE = false;
+        let tid: u8 = ctrl & 7u8;
+        if tid == 4u8 {
+            if XFER_BNK_STAGE == 1u8 {
+                let magic: u32 = hdr_word(0u32);
+                let ver: u32 = hdr_word(4u32);
+                let pcm_len: u32 = hdr_word(8u32);
+                if magic != 0x4243_5354u32 || ver != 1u32 || pcm_len > 262144u32
+                    || XFER_BNK_SRC +% 9280u32 +% pcm_len > 0x0100_0000u32
+                {
+                    midi::BANK_BLOCKED = false;
+                    finish_xfer(ctrl, seq, true);
+                    return;
+                }
+                XFER_BNK_PCM_LEN = pcm_len;
+                XFER_BNK_STAGE = 2u8;
+                start_dma_ch4(XFER_BNK_SRC +% 64u32, addr_of(midi::META), 1024u32);
+                return;
+            } else if XFER_BNK_STAGE == 2u8 {
+                XFER_BNK_STAGE = 3u8;
+                start_dma_ch4(XFER_BNK_SRC +% 1088u32, addr_of(core::PATCH_TABLE), 4096u32);
+                return;
+            } else if XFER_BNK_STAGE == 3u8 {
+                core::invalidate_patch_range(0u32, 4096u32);
+                XFER_BNK_STAGE = 4u8;
+                start_dma_ch4(XFER_BNK_SRC +% 5184u32, addr_of(core::SAMPLE_TABLE), 4096u32);
+                return;
+            } else if XFER_BNK_STAGE == 4u8 {
+                if XFER_BNK_PCM_LEN > 0u32 {
+                    XFER_BNK_STAGE = 5u8;
+                    start_dma_ch4(XFER_BNK_SRC +% 9280u32, addr_of(PCM), XFER_BNK_PCM_LEN);
+                    return;
+                }
+            }
+            midi::BANK_LOADED = true;
+            midi::BANK_BLOCKED = false;
+            midi::apply_bank();
+            finish_xfer(ctrl, seq, false);
+            return;
+        }
+        // XFER registers remain latched until BUSY clears.
+        if tid == 2u8 {
+            core::invalidate_patch_range(xfer_word(8u32), xfer_word(4u32));
+        }
+        finish_xfer(ctrl, seq, false);
+        return;
+    }
+    let src: u32 = xfer_word(0u32);
+    let target_id: u8 = ctrl & 7u8;
+    if target_id == 4u8 {
+        if src +% 9280u32 > 0x0100_0000u32 {
+            finish_xfer(ctrl, seq, true);
+            return;
+        }
+        rp2350::seq::quiesce();
+        midi::BANK_BLOCKED = true;
+        XFER_BNK_SRC = src;
+        XFER_BNK_STAGE = 1u8;
+        start_dma_ch4(src, addr_of(midi::HEADER), 64u32);
+        return;
+    }
+    let len: u32 = xfer_word(4u32);
+    let offset: u32 = xfer_word(8u32);
+    let dst: u32 = if target_id == 0u8 { offset & 0x3FFFFu32 } else { offset };
+    let capacity: u32 = match target_id {
+        0u8 => 262144u32, 1u8 => 4096u32, 2u8 => 4096u32, 3u8 => 32768u32, _ => 0u32,
+    };
+    if len == 0u32 || dst +% len > capacity || src +% len > 0x1000000u32 {
+        finish_xfer(ctrl, seq, true);
+        return;
+    }
+    let start: u32 = match target_id {
+        0u8 => addr_of(PCM), 1u8 => addr_of(core::SAMPLE_TABLE),
+        2u8 => addr_of(core::PATCH_TABLE), _ => addr_of(core::SEQ_DATA),
+    };
+    start_dma_ch4(src, start +% dst, len);
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn loader_handoff() {
+    if !LOADING || PRG_CACHE[MAIL] == 0u8 { return; }
+    if USB_GAME {
+        SYS_STATUS = 1u8;
+        LOADING = false;
+        let mapper: u8 = MAPPER_ID;
+        if mapper != 0u8 && mapper != 3u8 {
+            CORE1_IN_OVERLAY = true;
+            crate::run_game_mapper(mapper);
+            CORE1_IN_OVERLAY = false;
+            return;
+        }
+    }
+    if !USB_GAME {
+        STATUS_ADDR = 0xD100u32;
+    }
+    let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
+    PRG_PAGE_SLOT[0u8] = base;
+    PRG_PAGE_SLOT[1u8] = base +% 1u8;
+    PRG_PAGE_SLOT[2u8] = base +% 2u8;
+    PRG_PAGE_SLOT[3u8] = base +% 3u8;
+    PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
+    SYS_STATUS = 1u8;
+    LOADING = false;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn handle_fc_slow_cycle(bus: u32) {
+    // /ROMSEL high: $6000..$7FFF (PRG page 3) or $5000..$52FF (I/O).
+    if LOADING {
+        if (bus & 0x0100_FFFFu32) == 0x0000_D027u32 {
+            REQUEST = (bus >> 16u32) as u8;
+        }
+        return;
+    }
+    if USB_GAME { return; }
+    let a14_0: u16 = (bus & 0x7FFFu32) as u16;
+    let is_read: bool = (bus & (1u32 << 24u32)) != 0u32;
+    let hi3: u16 = a14_0 & 0xE000u16;
+    if hi3 == 0x6000u16 {
+        if is_read {
+            let slot: u32 = PRG_PAGE_SLOT[4u8] as u32;
+            let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
+            PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        }
+    } else if (a14_0 & 0xF000u16) == 0x5000u16 {
+        let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+        let io_off: u16 = a14_0 & 0x0FFFu16;
+        if io_off < 0x100u16 {
+            if is_read {
+                PIO0_TXF1 = handle_sys_read(io_off as u8) as u32;
+            } else {
+                handle_sys_write(io_off as u8, data);
+            }
+        } else if is_read && io_off >= 0x200u16 && io_off < 0x300u16 {
+            PIO0_TXF1 = core::V_MIRROR[(io_off -% 0x200u16) as u32] as u32;
+        }
+    }
+}
+
+// Keep mode state off the PRG read path. Translate a CNROM write to
+// the same deferred command as $5020, independent of CPU address bits.
+#[inline(always)]
+fn prg_write(bus: u32) -> u32 {
+    if MAPPER_ID == 3u8 {
+        0x0200_D020u32 | (bus & CNROM_MASK)
+    } else {
+        0u32
+    }
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn set_mapper(bus: u32) {
+    if (bus & 2u32) == 0u32 {
+        MAPPER_ID = (bus >> 16u32) as u8;
+    } else if LOADING && USB_GAME {
+        PRG_PAGE_SLOT[0u8] = 4u8 +% (((bus >> 16u32) as u8) & 3u8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Main Loop: Zero-XIP Famicom Bus Service + DMA Polling
+// ---------------------------------------------------------------------------
+#[space(ScratchYCode)]
+pub fn core1_bus_loop() {
+    // Late M2 sample: latch the write, prepare after the next CPU response,
+    // publish after the second. A 6502 store has at least two intervening
+    // reads before another mapper store. For RMW only the final write wins.
+    // 0 = idle, 1 = publish, otherwise a captured CHR or sound write.
+    // Sound stores latch after the next opcode fetch, before the next operand.
+    let mut pending_write: u32 = 0u32;
+    loop {
+        if likely(PRG_PAGE_SLOT[5u8] == 0u8) {
+            while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
+        } else {
+            poll_dma_completions();
+            if (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {
+                continue;
+            }
+        }
+
+        let bus: u32 = PIO0_RXF0;
+        if likely((bus & 0x8000u32) == 0u32) {
+            if unlikely((bus & FC_PRG_READ_VAL) == 0u32) {
+                pending_write = prg_write(bus);
+                continue;
+            }
+            // Fast path: $8000..$FFFF PRG ROM read (/ROMSEL=0, R/W=1)
+            let page_idx: u32 = (bus >> 13u32) & 3u32;
+            let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
+            let ofs: u32 = bus & 0x1FFFu32;
+            PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
+        } else if (bus & FC_PRG_READ_VAL) != 0u32 {
+            if (bus & 0xFF00u32) == STATUS_ADDR {
+                PIO0_TXF1 = SOUND_READ[bus & 255u32] as u32;
+            } else if (bus & 0x7000u32) >= 0x5000u32 { handle_fc_slow_cycle(bus); }
+        } else if (bus & 0x01FF_FFFFu32) == 0x00A5_D025u32 {
+            loader_handoff();
+            continue;
+        } else if (bus & 0xFFFDu32) == 0x0000_D024u32 {
+            // $5024 mapper select or $5026 loader source window.
+            set_mapper(bus);
+            continue;
+        } else if (bus & 0xFFFCu32) == 0x0000_D020u32 {
+            // Writes to $5020..$5023: /ROMSEL high, R/W low. The next
+            // opcode fetch follows immediately after the late write sample.
+            pending_write = bus;
+            continue;
+        } else if (bus & 0xFF00u32) == 0xD100u32 || (bus & 0xFF00u32) == 0xD200u32 {
+            pending_write = bus;
+            continue;
+        } else if (bus & 0x7000u32) >= 0x5000u32 {
+            handle_fc_slow_cycle(bus);
+        }
+        if unlikely(pending_write != 0u32) {
+            if pending_write == 1u32 {
+                chr::publish();
+                pending_write = 0u32;
+            } else {
+                if (pending_write & 0x300u32) != 0u32 {
+                    latch_sound(pending_write);
+                    pending_write = 0u32;
+                } else { pending_write = chr::prepare(pending_write); }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 1 Trampoline & RP2350 SIO FIFO Boot Handshake
+// ---------------------------------------------------------------------------
+// Sets Core 1's dedicated Uchiguri static base `r9` to ScratchY (0x2008_1000)
+// so Core 1 never collides with Core 0's ScratchX (0x2008_0000).
+#[space(ScratchYCode)]
+pub fn core1_trampoline() {
+    unsafe {
+        asm!(
+            "movw r9, #0x1000\nmovt r9, #0x2008",
+            clobbers(r0)
+        );
+    }
+    core1_bus_loop();
+}
+
+#[cold]
+fn sio_fifo_send_blocking(val: u32) {
+    while (SIO_FIFO_ST & 2u32) == 0u32 {} // Wait RDY (bit 1)
+    SIO_FIFO_WR = val;
+    unsafe { asm!("sev"); }
+}
+
+#[cold]
+fn sio_fifo_recv_blocking() -> u32 {
+    while (SIO_FIFO_ST & 1u32) == 0u32 {
+        unsafe { asm!("wfe"); }
+    }
+    SIO_FIFO_RD
+}
+
+#[cold]
+pub fn launch_core1() {
+    // RP2350 Core 1 bootrom FIFO handshake: [0, 0, 1, VTOR, SP, ENTRY]
+    let vtor: u32 = SCB_VTOR;
+    let core1_sp: u32 = 0x2008_1FFCu32; // Top of ScratchY (4 KiB shared by Core 1 r9 + SP)
+    let entry: u32 = addr_of(core1_trampoline) | 1u32;
+
+    let cmd: [u32; 6] = [0u32, 0u32, 1u32, vtor, core1_sp, entry];
+    let mut seq: u8 = 0u8;
+    while seq < 6u8 {
+        let c: u32 = cmd[seq];
+        if c == 0u32 {
+            // Drain stale FIFO words
+            while (SIO_FIFO_ST & 1u32) != 0u32 {
+                let _discard: u32 = SIO_FIFO_RD;
+            }
+            unsafe { asm!("sev"); }
+        }
+        sio_fifo_send_blocking(c);
+        let resp: u32 = sio_fifo_recv_blocking();
+        if resp == c {
+            seq = seq +% 1u8;
+        } else {
+            seq = 0u8;
+        }
+    }
+}
+
+#[inline(always)]
+fn ram_cycle(bus: u32) {
+    if (bus & FC_PRG_READ_VAL) != 0u32 {
+        PIO0_TXF1 = PCM[RAM_BASE +% (bus & 0x1FFFu32)] as u32;
+    } else {
+        PCM[RAM_BASE +% (bus & 0x1FFFu32)] = (bus >> 16u32) as u8;
+    }
+}

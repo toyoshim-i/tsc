@@ -1,0 +1,644 @@
+// Shared MIDI performance engine and streaming SysEx decoder.
+// Runs identically across RP2350 (USB-MIDI & internal SMF), WebAssembly (Web), and AArch64 (VST).
+use super::core;
+#[cfg(arch = "arm")]
+use crate::rp2350::bnk;
+#[cfg(arch = "arm")]
+use crate::rp2350::luts::SINT;
+#[cfg(not(arch = "arm"))]
+use super::tables::SINT;
+
+// Shared TSC16.BNK header (64 B) and 64-slot patch metadata (64 x 16 B = 1024 B).
+pub static mut HEADER: [u8; 64];
+pub static mut META: [u8; 1024];
+pub static mut BANK_BLOCKED: bool = false;
+pub static mut BANK_LOADED: bool = false;
+
+// SysEx streaming state
+static mut SYSEX_ACTIVE: bool = false;
+static mut SYSEX_HDR_POS: u8 = 0u8; // 0=expect 0x7D, 1=expect cmd, 2=payload
+static mut SYSEX_CMD: u8 = 0u8;
+static mut SYSEX_BUF: [u8; 23];
+static mut SYSEX_BLEN: u8 = 0u8;
+static mut SYSEX_ADDR_GOT: u8 = 0u8;
+static mut SYSEX_BULK_ADDR: u32 = 0u32;
+static mut SYSEX_PACK_POS: u8 = 0u8;
+static mut SYSEX_PACK_MSB: u8 = 0u8;
+
+// Built-In Test Sine Patch Loader (Immediate Sound Out-of-the-Box)
+// ---------------------------------------------------------------------------
+#[cold]
+pub fn load_builtin_test_patch() {
+    // 1. Write 1024-sample 16-bit sine wave into PCM offset 0 (2048 bytes)
+    core::chip_write_reg(0x053u16, 0u8); // DATA_TGT = PCM
+    core::chip_write_reg(0x050u16, 0u8);
+    core::chip_write_reg(0x051u16, 0u8);
+    core::chip_write_reg(0x052u16, 0u8);
+    for i in 0u16..1024u16 {
+        let s: i16 = SINT[(i >> 2u16) as u8];
+        let u: u16 = s as u16;
+        core::chip_write_reg(0x054u16, (u & 0xFFu16) as u8);
+        core::chip_write_reg(0x054u16, (u >> 8u16) as u8);
+    }
+
+    // 2. Write Sample Table entry 0: START=0, LOOP_START=0, LOOP_END=2048, RATE=450560 (440*1024), FLAGS=Loop|16bit (5)
+    core::chip_write_reg(0x053u16, 1u8); // DATA_TGT = Sample Table
+    core::chip_write_reg(0x050u16, 0u8);
+    core::chip_write_reg(0x051u16, 0u8);
+    core::chip_write_reg(0x052u16, 0u8);
+    for _z in 0u8..8u8 { core::chip_write_reg(0x054u16, 0u8); }
+    // LOOP_END = 2048 (0x00000800 LE)
+    core::chip_write_reg(0x054u16, 0x00u8);
+    core::chip_write_reg(0x054u16, 0x08u8);
+    core::chip_write_reg(0x054u16, 0x00u8);
+    core::chip_write_reg(0x054u16, 0x00u8);
+    // RATE = 450560 = 0x06E000 (24-bit LE)
+    core::chip_write_reg(0x054u16, 0x00u8);
+    core::chip_write_reg(0x054u16, 0xE0u8);
+    core::chip_write_reg(0x054u16, 0x06u8);
+    // FLAGS = 0x05 (bit0 Loop | bit2 16-bit)
+    core::chip_write_reg(0x054u16, 0x05u8);
+
+    // 3. Write Patch 0 (64 bytes): clean sine with fast attack, medium decay/release, gentle reverb send
+    core::chip_write_reg(0x053u16, 2u8); // DATA_TGT = Patch Table
+    core::chip_write_reg(0x050u16, 0u8);
+    core::chip_write_reg(0x051u16, 0u8);
+    core::chip_write_reg(0x052u16, 0u8);
+    core::chip_write_reg(0x054u16, 0u8);   // SAMPLE = 0
+    core::chip_write_reg(0x054u16, 8u8);   // LEVEL = 8 (slight headroom)
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_CUTOFF lo
+    core::chip_write_reg(0x054u16, 0x70u8); // FILTER_CUTOFF hi
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_MODE = Through
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_KEYTRACK
+    core::chip_write_reg(0x054u16, 0u8);   // FILTER_RESO
+    core::chip_write_reg(0x054u16, 0u8);   // PAN = center
+    core::chip_write_reg(0x054u16, 40u8);  // SEND = 40
+    core::chip_write_reg(0x054u16, 0u8);   // PORTA_TIME
+    core::chip_write_reg(0x054u16, 0u8);   // PORTA_MODE
+    for _l in 0u8..5u8 { core::chip_write_reg(0x054u16, 0u8); } // LFO off
+    // EG0: TIME=[0, 4, 32, 0, 28], LEVEL=[0, 127, 96, 96, 0], KS=0
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 4u8);
+    core::chip_write_reg(0x054u16, 32u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 28u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 127u8);
+    core::chip_write_reg(0x054u16, 96u8);
+    core::chip_write_reg(0x054u16, 96u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    core::chip_write_reg(0x054u16, 0u8);
+    // EG1 & EG2 unused (22 bytes)
+    for _e in 0u8..22u8 { core::chip_write_reg(0x054u16, 0u8); }
+    // Slot 0: EG0 -> Volume (dest=1), depth=127; Slots 1..3 unused (0xC0, 0) + 7 bytes reserved
+    core::chip_write_reg(0x054u16, 0x01u8);
+    core::chip_write_reg(0x054u16, 127u8);
+    for _s in 1u8..4u8 {
+        core::chip_write_reg(0x054u16, 0xC0u8);
+        core::chip_write_reg(0x054u16, 0u8);
+    }
+    for _r in 0u8..7u8 { core::chip_write_reg(0x054u16, 0u8); }
+
+    // Light default reverb
+    core::chip_write_reg(0x041u16, 48u8); // REV_LEVEL
+    core::chip_write_reg(0x042u16, 56u8); // REV_TIME
+    core::chip_write_reg(0x043u16, 40u8); // REV_DAMP
+}
+
+#[cfg(arch = "arm")]
+fn bank_cancel() { bnk::cancel(); }
+#[cfg(not(arch = "arm"))]
+fn bank_cancel() { BANK_BLOCKED = false; BANK_LOADED = false; }
+
+#[cfg(arch = "arm")]
+fn bank_start(cmd: u8) { bnk::start(cmd); }
+#[cfg(not(arch = "arm"))]
+fn bank_start(_cmd: u8) {}
+
+#[cfg(arch = "arm")]
+fn bank_push(b: u8) { bnk::push(b); }
+#[cfg(not(arch = "arm"))]
+fn bank_push(_b: u8) {}
+
+#[cfg(arch = "arm")]
+fn bank_finish() -> u8 { bnk::finish() }
+#[cfg(not(arch = "arm"))]
+fn bank_finish() -> u8 { 255u8 }
+
+#[hot]
+fn handle_sysex_byte(b: u8) {
+    if b == 0xF0u8 {
+        SYSEX_ACTIVE = true;
+        SYSEX_HDR_POS = 0u8;
+        SYSEX_BLEN = 0u8;
+        SYSEX_ADDR_GOT = 0u8;
+        SYSEX_PACK_POS = 0u8;
+        return;
+    }
+    if b == 0xF7u8 {
+        if SYSEX_ACTIVE && SYSEX_HDR_POS == 6u8 {
+            let result: u8 = bank_finish();
+            if result == 3u8 { apply_bank(); }
+        }
+        if SYSEX_ACTIVE && SYSEX_HDR_POS == 3u8 && SYSEX_BLEN == 23u8 { gs_reserve(); }
+        SYSEX_ACTIVE = false;
+        return;
+    }
+    if !SYSEX_ACTIVE || (b & 0x80u8) != 0u8 {
+        return;
+    }
+
+    if SYSEX_HDR_POS == 0u8 {
+        if b == 0x41u8 {
+            SYSEX_HDR_POS = 3u8;
+        } else if b == 0x7Du8 {
+            SYSEX_HDR_POS = 1u8;
+        } else {
+            SYSEX_ACTIVE = false;
+        }
+        return;
+    }
+    if SYSEX_HDR_POS == 3u8 {
+        if SYSEX_BLEN >= 23u8 { SYSEX_ACTIVE = false; return; }
+        SYSEX_BUF[SYSEX_BLEN] = b;
+        SYSEX_BLEN = SYSEX_BLEN +% 1u8;
+        return;
+    }
+    if SYSEX_HDR_POS == 1u8 {
+        if b == 84u8 { SYSEX_HDR_POS = 4u8; return; }
+        if BANK_BLOCKED && b != 3u8 { SYSEX_ACTIVE = false; return; }
+        SYSEX_CMD = b;
+        SYSEX_HDR_POS = 2u8;
+        return;
+    }
+
+    if SYSEX_HDR_POS == 4u8 {
+        if b == 83u8 { SYSEX_HDR_POS = 5u8; } else { SYSEX_ACTIVE = false; }
+        return;
+    }
+    if SYSEX_HDR_POS == 5u8 {
+        bank_start(b);
+        SYSEX_HDR_POS = 6u8;
+        return;
+    }
+    if SYSEX_HDR_POS == 6u8 { bank_push(b); return; }
+
+    match SYSEX_CMD {
+        1u8 => {
+            // Cmd 0x01: Burst register writes [off_lo7, off_hi7, val_lo4, val_hi4]
+            SYSEX_BUF[SYSEX_BLEN] = b;
+            SYSEX_BLEN = SYSEX_BLEN +% 1u8;
+            if SYSEX_BLEN >= 4u8 {
+                let off: u16 = (SYSEX_BUF[0u8] as u16) | (((SYSEX_BUF[1u8] & 3u8) as u16) << 7u16);
+                let val: u8 = (SYSEX_BUF[2u8] & 0x0Fu8) | ((SYSEX_BUF[3u8] & 0x0Fu8) << 4u8);
+                core::chip_write_reg(off, val);
+                SYSEX_BLEN = 0u8;
+            }
+        },
+        2u8 => {
+            // Cmd 0x02: 7->8 bit packed bulk DATA port upload
+            // Header: [target(0..3), a0(7b), a1(7b), a2(7b), a3(7b)]
+            if SYSEX_ADDR_GOT == 0u8 {
+                core::chip_write_reg(0x053u16, b & 3u8); // DATA_TGT
+                SYSEX_BULK_ADDR = 0u32;
+                SYSEX_ADDR_GOT = 1u8;
+            } else if SYSEX_ADDR_GOT <= 4u8 {
+                let sh: u32 = ((SYSEX_ADDR_GOT -% 1u8) as u32) *% 7u32;
+                SYSEX_BULK_ADDR = SYSEX_BULK_ADDR | ((b as u32) << sh);
+                SYSEX_ADDR_GOT = SYSEX_ADDR_GOT +% 1u8;
+                if SYSEX_ADDR_GOT == 5u8 {
+                    core::chip_write_reg(0x050u16, (SYSEX_BULK_ADDR & 0xFFu32) as u8);
+                    core::chip_write_reg(0x051u16, ((SYSEX_BULK_ADDR >> 8u32) & 0xFFu32) as u8);
+                    core::chip_write_reg(0x052u16, ((SYSEX_BULK_ADDR >> 16u32) & 0xFFu32) as u8);
+                }
+            } else {
+                // 7->8 bit unpack: first byte is MSB mask (bits 0..6 for next 7 data bytes)
+                if SYSEX_PACK_POS == 0u8 {
+                    SYSEX_PACK_MSB = b;
+                    SYSEX_PACK_POS = 1u8;
+                } else {
+                    let bit: u8 = (SYSEX_PACK_MSB >> (SYSEX_PACK_POS -% 1u8)) & 1u8;
+                    core::chip_write_reg(0x054u16, b | (bit << 7u8));
+                    if SYSEX_PACK_POS >= 7u8 {
+                        SYSEX_PACK_POS = 0u8;
+                    } else {
+                        SYSEX_PACK_POS = SYSEX_PACK_POS +% 1u8;
+                    }
+                }
+            }
+        },
+        3u8 => {
+            // Cmd 0x03: System control (0=reset, 1=reset + load built-in test patch)
+            if b == 0u8 { reset(false); }
+            else if b == 1u8 { reset(true); }
+            SYSEX_ACTIVE = false;
+        },
+        _ => {},
+    }
+}
+
+static mut OWNER: [u8; 16];
+static mut NOTE: [u8; 16];
+static mut VELOCITY: [u8; 16];
+static mut AGE: [u32; 16];
+static mut SERIAL: u32 = 0u32;
+static mut SEQUENCED: [bool; 16];
+static mut FROM_SMF: bool = false;
+static mut SEQ_GAIN: u32 = 127u32;
+static mut IS_MOD: [bool; 16];
+static mut PROGRAM: [u8; 16];
+static mut VOL: [u8; 16];
+static mut EXPR: [u8; 16];
+static mut PAN: [u8; 16];
+static mut CUT: [u8; 16];
+static mut MOD: [u8; 16];
+static mut RATE: [u8; 16];
+static mut SEND: [u8; 16];
+static mut RPN_MSB: [u8; 16];
+static mut RPN_LSB: [u8; 16];
+static mut SEMIS: [u8; 16];
+static mut CENTS: [u8; 16];
+static mut WHEEL: [i32; 16];
+
+fn base(v: u8) -> u16 { 256u16 +% ((v as u16) << 4u16) }
+
+fn release(v: u8) {
+    if NOTE[v] != 255u8 { core::chip_key_off(v); }
+    NOTE[v] = 255u8;
+    SEQUENCED[v] = false;
+}
+
+pub fn disconnect() {
+    SYSEX_ACTIVE = false;
+    for v in 0u8..16u8 { release(v); }
+}
+
+pub fn reset(patch: bool) {
+    bank_cancel();
+    core::chip_reset();
+    if patch { load_builtin_test_patch(); }
+    SYSEX_ACTIVE = false;
+    SERIAL = 0u32;
+    for c in 0u8..16u8 {
+        OWNER[c] = if c < 8u8 { c } else { 15u8 };
+        NOTE[c] = 255u8;
+        SEQUENCED[c] = false;
+        PROGRAM[c] = 0u8;
+        IS_MOD[c] = false;
+        VOL[c] = 127u8;
+        EXPR[c] = 127u8;
+        PAN[c] = 0u8;
+        CUT[c] = 0u8;
+        MOD[c] = 0u8;
+        RATE[c] = 0u8;
+        SEND[c] = 127u8;
+        RPN_MSB[c] = 127u8;
+        RPN_LSB[c] = 127u8;
+        SEMIS[c] = 2u8;
+        CENTS[c] = 0u8;
+        WHEEL[c] = 0i32;
+    }
+}
+
+#[inline(never)]
+pub fn apply_bank() {
+    let mut total: u32 = 0u32;
+    for c in 0u32..16u32 {
+        release(c as u8);
+        IS_MOD[c] = false;
+        PROGRAM[c] = 0u8;
+        VOL[c] = 127u8;
+        EXPR[c] = 127u8;
+        PAN[c] = 0u8;
+        CUT[c] = 0u8;
+        MOD[c] = 0u8;
+        RATE[c] = 0u8;
+        SEND[c] = 127u8;
+        RPN_MSB[c] = 127u8;
+        RPN_LSB[c] = 127u8;
+        SEMIS[c] = 2u8;
+        CENTS[c] = 0u8;
+        WHEEL[c] = 0i32;
+        total = total +% (HEADER[16u32 +% c] as u32);
+    }
+    if total > 0u32 && total <= 16u32 {
+        let mut v: u32 = 0u32;
+        for c in 0u32..16u32 {
+            let n: u32 = HEADER[16u32 +% c] as u32;
+            for i in 0u32..n { OWNER[v] = c as u8; v = v +% 1u32; }
+        }
+        while v < 16u32 { OWNER[v] = 255u8; v = v +% 1u32; }
+    }
+    for i in 0u32..4u32 {
+        core::chip_write_reg(65u16 +% (i as u16), HEADER[12u32 +% i]);
+    }
+}
+
+pub fn set_bank_header_byte(i: u32, val: u8) {
+    if i < 64u32 { HEADER[i] = val; }
+}
+
+pub fn set_bank_meta_byte(i: u32, val: u8) {
+    if i < 1024u32 { META[i] = val; }
+}
+
+pub fn set_bank_loaded(loaded: bool) {
+    BANK_LOADED = loaded;
+    BANK_BLOCKED = false;
+}
+
+pub fn set_channel_program(c: u8, prog: u8) {
+    PROGRAM[c & 15u8] = prog as| u8 in 0..=63;
+}
+
+pub fn has_channel_voices(c: u8) -> bool {
+    let ch: u8 = c & 15u8;
+    for v in 0u8..16u8 {
+        if OWNER[v] == ch { return true; }
+    }
+    false
+}
+
+pub fn voice_owner(v: u8) -> u8 {
+    if v < 16u8 { OWNER[v] } else { 255u8 }
+}
+
+// Audition a patch (0..=63) directly on voice 15 (or 14->15 for FM 2-op) for GUI preview.
+pub fn trigger_audition_note(prog: u8, note: u8, vel: u8, key_on: bool) {
+    let car_v: u8 = 15u8;
+    let mod_v: u8 = 14u8;
+    if !key_on {
+        core::chip_key_off(car_v);
+        core::chip_key_off(mod_v);
+        return;
+    }
+    let p: u8 = prog as| u8 in 0..=63;
+    let meta: u32 = (p as u32) << 4u32;
+    let pair: bool = BANK_LOADED && META[meta +% 12u32] == 1u8;
+    if pair {
+        let ratio_hi: i32 = (META[meta +% 13u32] as i8) as i32;
+        let ratio_lo: i32 = (core::PATCH_TABLE[((p as u32) << 6u32) +% 57u32] as i8) as i32;
+        let pitch_q8: i32 = (((note as i32) << 8i32) +% (ratio_hi << 8i32) +% ratio_lo) as| i32 in 0..=32767;
+        let mregs: [u8; 12] = [
+            META[meta +% 14u32] & 63u8,
+            (pitch_q8 & 255i32) as u8,
+            (pitch_q8 >> 8i32) as u8,
+            127u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
+        core::chip_write_voice_regs(mod_v, &mregs, 0u8, false);
+    }
+    let cregs: [u8; 12] = [
+        p,
+        0u8,
+        note as| u8 in 0..=127,
+        vel as| u8 in 0..=127,
+        0u8,
+        0u8,
+        32u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        if pair { 1u8 } else { 0u8 },
+    ];
+    core::chip_write_voice_regs(car_v, &cregs, 128u8, true);
+}
+
+fn gs_reserve() {
+    let dev: u8 = SYSEX_BUF[0u8];
+    if dev != 127u8 && (dev & 240u8) != 16u8 { return; }
+    if SYSEX_BUF[1u8] != 66u8 || SYSEX_BUF[2u8] != 18u8 || SYSEX_BUF[3u8] != 64u8
+        || SYSEX_BUF[4u8] != 1u8 || SYSEX_BUF[5u8] != 16u8 { return; }
+    let mut sum: u8 = 0u8;
+    for i in 3u8..23u8 { sum = sum +% SYSEX_BUF[i]; }
+    if (sum & 127u8) != 0u8 { return; }
+    disconnect();
+    let mut v: u8 = 0u8;
+    for c in 0u8..16u8 {
+        let part: u8 = if c == 9u8 { 0u8 } else if c < 9u8 { c +% 1u8 } else { c };
+        let n: u8 = SYSEX_BUF[6u8 +% part];
+        let mut i: u8 = 0u8;
+        while i < n && v < 16u8 {
+            OWNER[v] = c;
+            i = i +% 1u8;
+            v = v +% 1u8;
+        }
+    }
+    while v < 16u8 { OWNER[v] = 255u8; v = v +% 1u8; }
+}
+
+fn bend(c: u8) -> u16 {
+    let range: i32 = (SEMIS[c] as i32) *% 256i32 +% ((CENTS[c] as i32) *% 256i32 +% 50i32) / 100i32;
+    let scaled: i32 = WHEEL[c] *% range;
+    let bias: i32 = if scaled < 0i32 { -4096i32 } else { 4096i32 };
+    ((scaled +% bias) / 8192i32) as u16
+}
+
+#[inline(never)]
+fn scaled_velocity(c: u8, v: u8) -> u8 {
+    let level: u32 = (VELOCITY[v] as u32) *% (VOL[c] as u32) *% (EXPR[c] as u32);
+    let val: u32 = level / 16129u32;
+    if SEQUENCED[v] { ((val *% SEQ_GAIN) / 127u32) as u8 } else { val as u8 }
+}
+
+fn performance(c: u8, v: u8, cc: u8) {
+    let b: u16 = base(v);
+    if IS_MOD[v] {
+        if cc == 255u8 || cc == 6u8 || cc == 38u8 {
+            let u: u16 = bend(c);
+            core::chip_write_reg(b +% 8u16, u as u8);
+            core::chip_write_reg(b +% 9u16, (u >> 8u16) as u8);
+        }
+        return;
+    }
+    if cc == 255u8 || cc == 7u8 || cc == 11u8 {
+        core::chip_write_reg(b +% 4u16, scaled_velocity(c, v));
+    }
+    if cc == 255u8 || cc == 10u8 { core::chip_write_reg(b +% 5u16, PAN[c]); }
+    if cc == 255u8 || cc == 74u8 { core::chip_write_reg(b +% 6u16, CUT[c]); }
+    if cc == 255u8 || cc == 91u8 { core::chip_write_reg(b +% 7u16, SEND[c]); }
+    if cc == 255u8 || cc == 6u8 || cc == 38u8 {
+        let u: u16 = bend(c);
+        core::chip_write_reg(b +% 8u16, u as u8);
+        core::chip_write_reg(b +% 9u16, (u >> 8u16) as u8);
+    }
+    if cc == 255u8 || cc == 1u8 { core::chip_write_reg(b +% 10u16, MOD[c]); }
+    if cc == 255u8 || cc == 76u8 { core::chip_write_reg(b +% 11u16, RATE[c]); }
+}
+
+#[inline(never)]
+fn note_on(c: u8, key: u8, vel: u8) {
+    let prog: u8 = PROGRAM[c];
+    let meta: u32 = (prog as u32) << 4u32;
+    let pair: bool = BANK_LOADED && META[meta +% 12u32] == 1u8;
+    let mut best: u8 = 255u8;
+    let mut oldest: u32 = 0u32;
+    let mut i: u8 = 0u8;
+    while i < 16u8 {
+        let v: u8 = i;
+        i = i +% 1u8;
+        if OWNER[v] == c {
+            if pair {
+                if i >= 16u8 || OWNER[i] != c { break; }
+                i = i +% 1u8;
+            }
+            if NOTE[v] == 255u8 { best = v; break; }
+            let age: u32 = SERIAL -% AGE[v];
+            if best == 255u8 || age > oldest { best = v; oldest = age; }
+        }
+    }
+    if best == 255u8 { return; }
+    SERIAL = SERIAL +% 1u32;
+    let u: u16 = bend(c);
+    if pair {
+        // Modulator pitch in Q8 semitones: integer part in META[+13] (i8) plus
+        // signed 1/256-semitone fractional offset in carrier PATCH_TABLE[+57] (i8).
+        let ratio_hi: i32 = (META[meta +% 13u32] as i8) as i32;
+        let ratio_lo: i32 = (core::PATCH_TABLE[((prog as u32) << 6u32) +% 57u32] as i8) as i32;
+        let pitch_q8: i32 = (((key as i32) << 8i32) +% (ratio_hi << 8i32) +% ratio_lo) as| i32 in 0..=32767;
+        SEQUENCED[best] = FROM_SMF;
+        IS_MOD[best] = true;
+        AGE[best] = SERIAL;
+        NOTE[best] = key;
+        let mregs: [u8; 12] = [
+            META[meta +% 14u32] & 63u8,
+            (pitch_q8 & 255i32) as u8,
+            (pitch_q8 >> 8i32) as u8,
+            127u8,
+            0u8,
+            0u8,
+            0u8,
+            u as u8,
+            (u >> 8u16) as u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
+        core::chip_write_voice_regs(best, &mregs, 0u8, false);
+        best = best +% 1u8;
+    }
+    SEQUENCED[best] = FROM_SMF;
+    IS_MOD[best] = false;
+    AGE[best] = SERIAL;
+    NOTE[best] = key;
+    VELOCITY[best] = vel;
+    let regs: [u8; 12] = [
+        prog,
+        0u8,
+        key,
+        scaled_velocity(c, best),
+        PAN[c],
+        CUT[c],
+        SEND[c],
+        u as u8,
+        (u >> 8u16) as u8,
+        MOD[c],
+        RATE[c],
+        if pair { 1u8 } else { 0u8 },
+    ];
+    core::chip_write_voice_regs(best, &regs, 128u8, true);
+}
+
+fn control(c: u8, cc: u8, value: u8) {
+    match cc {
+        1u8 => { MOD[c] = value; },
+        7u8 => { VOL[c] = value; },
+        10u8 => { PAN[c] = value -% 64u8; },
+        11u8 => { EXPR[c] = value; },
+        74u8 => { CUT[c] = value -% 64u8; },
+        76u8 => { RATE[c] = value -% 64u8; },
+        91u8 => { SEND[c] = value; },
+        101u8 => { RPN_MSB[c] = value; return; },
+        100u8 => { RPN_LSB[c] = value; return; },
+        98u8 | 99u8 => { RPN_MSB[c] = 127u8; RPN_LSB[c] = 127u8; return; },
+        6u8 | 38u8 => {
+            if RPN_MSB[c] != 0u8 || RPN_LSB[c] != 0u8 { return; }
+            if cc == 6u8 { SEMIS[c] = value; } else { CENTS[c] = value as| u8 in 0..=99; }
+        },
+        120u8 | 123u8 => {},
+        _ => { return; },
+    }
+    for v in 0u8..16u8 {
+        if OWNER[v] == c && NOTE[v] != 255u8 {
+            if cc == 120u8 || cc == 123u8 { release(v); }
+            else { performance(c, v, cc); }
+        }
+    }
+}
+
+// Bound work between 32-sample renders.
+// Heavy events (Note-On with vel > 0, CC, Pitch Bend) cost 9; lightweight events
+// (Note-Off, Note-On vel 0, Program Change, pressure, SysEx packet) cost 1.
+pub fn cost(event: u32) -> u32 {
+    let cin: u32 = event & 15u32;
+    if cin == 11u32 || cin == 14u32 {
+        9u32
+    } else if cin == 9u32 && (event >> 24u32) != 0u32 {
+        9u32
+    } else {
+        1u32
+    }
+}
+
+#[hot]
+#[inline(never)]
+pub fn packet(event: u32) {
+    let cin: u8 = event as u8;
+    let status: u8 = (event >> 8u32) as u8;
+    let a: u8 = (event >> 16u32) as u8;
+    let b: u8 = (event >> 24u32) as u8;
+    if cin >= 4u8 && cin <= 7u8 {
+        handle_sysex_byte(status);
+        if cin != 5u8 { handle_sysex_byte(a); }
+        if cin == 4u8 || cin == 7u8 { handle_sysex_byte(b); }
+        return;
+    }
+    if BANK_BLOCKED { return; }
+    if cin != (status >> 4u8) || a >= 128u8 || b >= 128u8 { return; }
+    let c: u8 = status & 15u8;
+    if cin == 8u8 || (cin == 9u8 && b == 0u8) {
+        for v in 0u8..16u8 { if OWNER[v] == c && NOTE[v] == a { release(v); } }
+    } else if cin == 9u8 { note_on(c, a, b); }
+    else if cin == 11u8 { control(c, a, b); }
+    else if cin == 12u8 {
+        if BANK_LOADED {
+            for v in 0u8..16u8 { if OWNER[v] == c { release(v); } }
+        }
+        PROGRAM[c] = a as| u8 in 0..=63;
+    }
+    else if cin == 14u8 {
+        WHEEL[c] = ((a as i32) | ((b as i32) << 7i32)) -% 8192i32;
+        for v in 0u8..16u8 {
+            if OWNER[v] == c && NOTE[v] != 255u8 { performance(c, v, 6u8); }
+        }
+    }
+}
+
+pub fn smf_event(event: u32) {
+    FROM_SMF = true;
+    packet(event);
+    FROM_SMF = false;
+}
+
+pub fn smf_gain(gain: u32) {
+    SEQ_GAIN = gain;
+    for v in 0u8..16u8 {
+        if SEQUENCED[v] && !IS_MOD[v] { performance(OWNER[v], v, 7u8); }
+    }
+}
+
+#[inline(never)]
+pub fn smf_stop() {
+    for v in 0u8..16u8 {
+        if SEQUENCED[v] { release(v); }
+    }
+    SEQ_GAIN = 127u32;
+}

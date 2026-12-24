@@ -75,7 +75,7 @@ def peripherals(fc, mapper):
     from test_cartridge_bus import configure_sm, parse_u32_array
     from unicorn import UC_HOOK_MEM_WRITE
 
-    src = (Path(__file__).resolve().parents[1] / "synth-aun/rp2350b_fc_vrc6.aun").read_text()
+    src = (Path(__file__).resolve().parents[1] / "aun/fc/vrc6.aun").read_text()
     mem = parse_u32_array(src, "CLOCK") + parse_u32_array(src, "COUNTER")
     init = src.split("pub fn init_vrc6() {")[1].split("\n}")[0]
     clock, counter = [configure_sm(init, mem, i, name, "")

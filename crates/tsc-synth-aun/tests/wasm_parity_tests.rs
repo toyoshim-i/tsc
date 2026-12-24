@@ -1,5 +1,5 @@
 //! Bit-exact differential parity tests comparing the Aun-compiled WebAssembly
-//! (`synth-aun/wasm32.aun` executed in Node.js V8) against the Rust reference
+//! (`aun/wasm32.aun` executed in Node.js V8) against the Rust reference
 //! implementation (`tsc_synth::SoundChip`).
 
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use scenarios::AunChip;
 use wasm_chip::WasmChip;
 
 static WASM: LazyLock<PathBuf> = LazyLock::new(|| {
-    let source = aun_build::repo_root().join("synth-aun/wasm32.aun");
+    let source = aun_build::repo_root().join("aun/wasm32.aun");
     aun_build::aun_build(&source, "aun-wasm", &["--format", "wasm"]).join("wasm32.wasm")
 });
 
