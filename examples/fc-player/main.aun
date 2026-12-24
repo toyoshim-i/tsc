@@ -1,0 +1,1425 @@
+// TSC-16 Famicom Music Player & Real-Time Telemetry Monitor (RP2A03 / 6502).
+//
+// Runs natively on the RP2350B Famicom cartridge ($5000-$52FF TSC-16 bus,
+// 512 KiB CHR-RAM, Flash XFER target=4 .tscbnk bulk load, Flash SMF playback).
+//
+// Memory map (set up by RP2350B FC native boot):
+//   $6000..$7FFF (Page 0, 8 KiB): Song Directory ($6000..$680F) + CHR Tiles ($6810..$710F)
+//   $8000..$FFFF (Pages 1..4, 32 KiB): This compiled 6502 program
+//   $5000..$50FF: TSC-16 System & CHR control registers
+//   $5100..$51FF: TSC-16 Sound & Telemetry registers (zero-XIP SRAM mirror)
+//   $5200..$52FF: TSC-16 Voice[0..15] mirror registers
+//
+// Layout (32x30 NTSC tiles, safe area Col 1..30 x Row 1..28, zero attribute clash):
+//   Row  1    : Header bar (TSC-16 [SMF/DIR] STATE BPM:xxx MM:SS)
+//   Row  2    : Active song title
+//   Row  3    : Master L/R 64-step smooth VU meters + Loop count
+//   Row  4..5 : 64x16 double-buffered pixel Oscilloscope + ACT/REV/LOOP/MODE panel
+//   Row  6    : Composer name
+//   Row  7    : Voice monitor column header
+//   Row  8..23: 16 Voices (0..F): Ch, FM*, Note, 10-oct Keyboard (16 HW sprites), 32-step Level, 16-step Pan
+//   Row 24..27: 4-row scrolling Playlist (up to 32 songs) with sprite cursor
+//   Row 28    : Controller guide
+//
+// Controls (Famicom Controller I & Expansion Port):
+//   Up / Down    : Select track
+//   A            : Load bank & play selected track
+//   Start        : Pause / Resume (or Play if stopped)
+//   B            : Stop (Select + B = Fadeout)
+//   Select       : Toggle A/B loop
+//   Left / Right : Adjust Reverb level (-4 / +4)
+
+target famicom : mos6502(rp2a03) {
+    space ZeroPage @ 0x0000..0x00FF;
+    stack HwStack  @ 0x0100..0x01FF;
+    space OamRam   @ 0x0200..0x02FF;
+    space NmiBuf   @ 0x0300..0x0407;
+    space Ram      @ 0x0408..0x07FF;
+    space PrgRom   @ 0x8000..0xFFFF;
+
+    interrupt_controller NesInt {
+        disable => asm!("sei");
+        enable  => asm!("cli");
+        source Nmi @ vector(0xFFFA);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Registers (PPU, APU, Controller, TSC-16 Cartridge)
+// ---------------------------------------------------------------------------
+volatile static mut PPUCTRL:   u8 @ 0x2000;
+volatile static mut PPUMASK:   u8 @ 0x2001;
+volatile static mut PPUSTATUS: u8 @ 0x2002;
+volatile static mut OAMADDR:   u8 @ 0x2003;
+volatile static mut PPUSCROLL: u8 @ 0x2005;
+volatile static mut PPUADDR:   u8 @ 0x2006;
+volatile static mut PPUDATA:   u8 @ 0x2007;
+volatile static mut OAMDMA:    u8 @ 0x4014;
+volatile static mut APU_SND:   u8 @ 0x4015;
+volatile static mut JOY1:      u8 @ 0x4016;
+volatile static mut APU_FRAME: u8 @ 0x4017;
+
+// FC Cartridge CHR / System Registers
+volatile static mut FC_CHR_PAGE:   u8 @ 0x5020;
+volatile static mut FC_CHR_MIRROR: u8 @ 0x5021;
+volatile static mut FC_MAPPER:     u8 @ 0x5024;
+
+// TSC-16 Sound Block ($5100..$51FF) & Voice Mirror ($5200..$52FF)
+volatile static mut TSC_SND:   [u8; 256] @ 0x5100;
+volatile static mut TSC_VOICE: [u8; 256] @ 0x5200;
+
+// Native Page 0 ($6000..$7FFF): Song Directory + Pre-baked CHR Tileset
+volatile static mut DIR_HDR:  [u8; 16]   @ 0x6000;
+volatile static mut DIR_LIST: [u8; 2048] @ 0x6010; // 32 entries x 64 bytes
+volatile static mut CHR_BG:   [u8; 2048] @ 0x6810; // 128 BG tiles x 16 bytes ($0000..$07FF)
+volatile static mut CHR_SPR:  [u8; 256]  @ 0x7010; // 16 Sprite tiles x 16 bytes ($1000..$10FF)
+
+// ---------------------------------------------------------------------------
+// OAM Shadow ($0200..$02FF)
+// ---------------------------------------------------------------------------
+#[space(OamRam)]
+static mut OAM: [u8; 256] @ 0x0200;
+
+// ---------------------------------------------------------------------------
+// ZeroPage Hot Variables ($0000..$00FF)
+// ---------------------------------------------------------------------------
+#[space(ZeroPage)] static mut NT_LEN:      u8 = 0u8; // Bytes queued in NT_BUF
+#[space(ZeroPage)] static mut NT_PAYLOAD:  u8 = 0u8; // Payload bytes queued in NT_BUF (cap <= 32)
+#[space(ZeroPage)] static mut SONG_COUNT:  u8 = 1u8;
+#[space(ZeroPage)] static mut CUR_SONG:    u8 = 0u8;
+#[space(ZeroPage)] static mut PLAY_SONG:   u8 = 0u8;
+#[space(ZeroPage)] static mut LIST_TOP:    u8 = 0u8;
+#[space(ZeroPage)] static mut LOOP_ON:     u8 = 1u8;
+#[space(ZeroPage)] static mut REV_LVL:     u8 = 48u8;
+#[space(ZeroPage)] static mut PAD_CUR:     u8 = 0u8;
+#[space(ZeroPage)] static mut PAD_PREV:    u8 = 0u8;
+#[space(ZeroPage)] static mut PAD_REP:     u8 = 0u8;
+#[space(ZeroPage)] static mut VOICE_SCAN:  u8 = 0u8;
+#[space(ZeroPage)] static mut DIRTY_HDR:   u8 = 5u8; // bit0=title, bit1=playlist, bit2=composer
+#[space(ZeroPage)] static mut DISP_MIN:    u8 = 0u8;
+#[space(ZeroPage)] static mut DISP_SEC:    u8 = 0u8;
+#[space(ZeroPage)] static mut ELAP_N_LO:   u8 = 100u8;
+#[space(ZeroPage)] static mut ELAP_N_MD:   u8 = 0u8;
+#[space(ZeroPage)] static mut ELAP_N_HI:   u8 = 0u8;
+#[space(ZeroPage)] static mut ELAP_L_LO:   u8 = 0u8;
+#[space(ZeroPage)] static mut ELAP_L_MD:   u8 = 0u8;
+#[space(ZeroPage)] static mut ELAP_L_HI:   u8 = 0u8;
+
+// ---------------------------------------------------------------------------
+// Fixed-Address Internal RAM Buffers ($0300..$0407) shared with 6502 NMI asm!
+// ---------------------------------------------------------------------------
+// $0300..$037F: Nametable command buffer: [hi, lo, len, d0..d(len-1)]..., terminated by hi=0x00.
+#[space(NmiBuf)]
+volatile static mut NT_BUF: [u8; 128] @ 0x0300;
+
+// $0380..$03FF: Oscilloscope 64x16 plane-0 bitmap (16 tiles x 8 bytes).
+#[space(NmiBuf)]
+volatile static mut SCOPE_BUF: [u8; 128] @ 0x0380;
+
+// $0400..$0407: NMI shared control flags:
+//   [0]=NMI_DONE, [1]=FRAME, [2]=NT_READY, [3]=SCOPE_BLIT, [4]=SCOPE_PHASE, [5]=SCOPE_FRONT
+#[space(NmiBuf)]
+volatile static mut NMI_CTL: [u8; 8] @ 0x0400;
+
+// Per-voice cached display state (dirty-checked to minimize VBlank nametable bandwidth)
+static mut V_PREV_NOTE: [u8; 16];
+static mut V_PREV_CH:   [u8; 16];
+static mut V_PREV_LVL:  [u8; 16];
+static mut V_PREV_PAN:  [u8; 16];
+static mut V_PREV_TRIG: [u8; 16];
+static mut V_FLASH:     [u8; 16];
+
+// Cached top-bar state
+static mut PREV_MODE:   u8 = 255u8;
+static mut PREV_STATE:  u8 = 255u8;
+static mut PREV_BPM_LO: u8 = 255u8;
+static mut PREV_BPM_HI: u8 = 255u8;
+static mut PREV_SEC:    u8 = 255u8;
+static mut PREV_MIN:    u8 = 255u8;
+static mut PREV_PK_L:   u8 = 255u8;
+static mut PREV_PK_R:   u8 = 255u8;
+static mut PREV_LP:     u8 = 255u8;
+static mut PREV_ACT:    u8 = 255u8;
+static mut PREV_REV:    u8 = 255u8;
+static mut PREV_LOOP:   u8 = 255u8;
+
+// ---------------------------------------------------------------------------
+// Constant Tables (ROM $8000..$FFFF)
+// ---------------------------------------------------------------------------
+// Cyber Dark palette (zero attribute clash across 2x2 zones)
+//   BG Pal 0: Warm White / Amber / Dim Gray   (Track Title, Composer, Ch/Note text)
+//   BG Pal 1: Bright Cyan / Sky Blue / Navy   (Header, Status panel, Voice #, Pan bar, Help)
+//   BG Pal 2: Neon Green / Yellow / Dark Grn  (Oscilloscope, Master VU, Voice Level meters)
+//   BG Pal 3: Crisp White / Mid Gray / Dark   (10-Octave Piano Keyboard)
+//   SPR Pal 0: Bright Coral Red / Orange      (Normal key-on marker)
+//   SPR Pal 1: Electric Cyan / White          (FM carrier key-on marker)
+//   SPR Pal 2: Bright Yellow / White          (Fresh trigger flash & playlist cursor)
+//   SPR Pal 3: Magenta / Pink                 (Reserved / highlight)
+const PALETTE_DATA: [u8; 32] = [
+    // Background palettes
+    0x0Fu8, 0x30u8, 0x28u8, 0x00u8, // BG0: Black, White, Amber, Dark Gray
+    0x0Fu8, 0x2Cu8, 0x11u8, 0x01u8, // BG1: Black, Cyan, Blue, Deep Navy
+    0x0Fu8, 0x2Au8, 0x28u8, 0x0Au8, // BG2: Black, Bright Green, Yellow, Dark Green
+    0x0Fu8, 0x00u8, 0x30u8, 0x10u8, // BG3: Black, Dark Gray, White, Mid Gray
+    // Sprite palettes
+    0x0Fu8, 0x16u8, 0x27u8, 0x30u8, // SPR0: Coral Red / Orange
+    0x0Fu8, 0x2Cu8, 0x3Cu8, 0x30u8, // SPR1: Electric Cyan
+    0x0Fu8, 0x28u8, 0x38u8, 0x30u8, // SPR2: Bright Yellow
+    0x0Fu8, 0x24u8, 0x34u8, 0x30u8, // SPR3: Magenta
+];
+
+// Tile indices (ASCII 0x20..0x5F maps directly via ch - 0x20 -> 0x00..0x3F)
+const T_BAR0:  u8 = 0x40u8; // 0x40..0x48 = 0..8px smooth level bar
+const T_PAN0:  u8 = 0x49u8; // 0x49 = empty rail, 0x4A..0x51 = pan dot at px 0..7
+const T_KB0:   u8 = 0x54u8; // 0x54..0x56 = 3-tile (2-octave) repeating keyboard
+const T_DIV:   u8 = 0x57u8; // Horizontal divider line
+const T_SCOPE_A: u8 = 0x80u8; // 0x80..0x8F (top 8 = 0x80..0x87, bot 8 = 0x88..0x8F)
+const T_SCOPE_B: u8 = 0x90u8; // 0x90..0x9F (top 8 = 0x90..0x97, bot 8 = 0x98..0x9F)
+
+const SPR_KEY_W: u8 = 0x01u8; // White key press bar (2x7px)
+const SPR_KEY_B: u8 = 0x02u8; // Black key press bar (2x4px top)
+const SPR_ARROW: u8 = 0x03u8; // Playlist cursor '>'
+
+// Semitone (0..11) -> note letter tile & accidental tile ('-' or '#')
+const NOTE_CH1: [u8; 12] = [
+    0x23u8, 0x23u8, 0x24u8, 0x24u8, 0x25u8, 0x26u8, // C, C, D, D, E, F
+    0x26u8, 0x27u8, 0x27u8, 0x21u8, 0x21u8, 0x22u8, // F, G, G, A, A, B
+];
+const NOTE_CH2: [u8; 12] = [
+    0x0Du8, 0x03u8, 0x0Du8, 0x03u8, 0x0Du8, 0x0Du8, // -, #, -, #, -, -
+    0x03u8, 0x0Du8, 0x03u8, 0x0Du8, 0x03u8, 0x0Du8, // #, -, #, -, #, -
+];
+const IS_BLACK_KEY: [u8; 12] = [
+    0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+];
+const HEX_TILE: [u8; 16] = [
+    0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+    0x18u8, 0x19u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8,
+];
+const BIT_MASK: [u8; 8] = [
+    0x80u8, 0x40u8, 0x20u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8, 0x01u8,
+];
+
+// Nametable row base addresses ($2000 + row * 32) for rows 0..29
+const ROW_HI: [u8; 30] = [
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x21u8, 0x21u8, 0x21u8, 0x21u8, 0x21u8, 0x21u8, 0x21u8, 0x21u8,
+    0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+    0x23u8, 0x23u8, 0x23u8, 0x23u8, 0x23u8, 0x23u8,
+];
+const ROW_LO: [u8; 30] = [
+    0x00u8, 0x20u8, 0x40u8, 0x60u8, 0x80u8, 0xA0u8, 0xC0u8, 0xE0u8,
+    0x00u8, 0x20u8, 0x40u8, 0x60u8, 0x80u8, 0xA0u8, 0xC0u8, 0xE0u8,
+    0x00u8, 0x20u8, 0x40u8, 0x60u8, 0x80u8, 0xA0u8, 0xC0u8, 0xE0u8,
+    0x00u8, 0x20u8, 0x40u8, 0x60u8, 0x80u8, 0xA0u8,
+];
+
+// Static UI strings (ASCII bytes; translated via ascii_to_tile)
+const STR_HDR_L:   [u8; 6]  = [84u8, 83u8, 67u8, 49u8, 54u8, 32u8]; // "TSC16 "
+const STR_BPM:     [u8; 4]  = [66u8, 80u8, 77u8, 58u8]; // "BPM:"
+const STR_LP:      [u8; 3]  = [76u8, 80u8, 58u8];       // "LP:"
+const STR_ACT:     [u8; 4]  = [65u8, 67u8, 84u8, 58u8]; // "ACT:"
+const STR_SLASH16: [u8; 3]  = [47u8, 49u8, 54u8];       // "/16"
+const STR_REV:     [u8; 4]  = [82u8, 69u8, 86u8, 58u8]; // "REV:"
+const STR_LOOP:    [u8; 5]  = [76u8, 79u8, 79u8, 80u8, 58u8]; // "LOOP:"
+const STR_BY:      [u8; 3]  = [66u8, 89u8, 58u8];       // "BY:"
+// Row 7 voice table header (Cols 1..30 = 30 chars, C0/C2/C4/C6/C8 aligned to exact 3-tile octave grid!):
+// Col: 123456789012345678901234567890
+//      V CH NT  C0 C2 C4 C6 C8 LVL PN
+const STR_VHDR: [u8; 30] = [
+    86u8, 32u8, 67u8, 72u8, 32u8, 78u8, 84u8, 32u8,
+    67u8, 48u8, 32u8, 67u8, 50u8, 32u8, 67u8, 52u8, 32u8,
+    67u8, 54u8, 32u8, 67u8, 56u8, 32u8, 76u8, 86u8, 76u8, 32u8, 80u8, 78u8, 32u8,
+];
+// Row 28 controller help (Cols 1..30 = 30 chars):
+// "A:PLY B:STP ST:PAU SE:LP <>RV"
+const STR_HELP: [u8; 29] = [
+    65u8, 58u8, 80u8, 76u8, 89u8, 32u8,
+    66u8, 58u8, 83u8, 84u8, 80u8, 32u8,
+    83u8, 84u8, 58u8, 80u8, 65u8, 85u8, 32u8,
+    83u8, 69u8, 58u8, 76u8, 80u8, 32u8,
+    60u8, 62u8, 82u8, 86u8,
+];
+
+// ---------------------------------------------------------------------------
+// Low-Level PPU & Utility Helpers
+// ---------------------------------------------------------------------------
+fn wait_vblank_poll() {
+    while (PPUSTATUS & 0x80u8) == 0u8 {}
+}
+
+fn set_ppu_addr(hi: u8, lo: u8) {
+    let _r: u8 = PPUSTATUS;
+    PPUADDR = hi;
+    PPUADDR = lo;
+}
+
+fn ascii_to_tile(ch: u8) -> u8 {
+    let mut c: u8 = ch;
+    if c >= 97u8 && c <= 122u8 {
+        c = c -% 32u8; // lowercase -> uppercase
+    }
+    if c < 32u8 || c > 95u8 {
+        return 0u8;
+    }
+    c -% 32u8
+}
+
+// Compute 2-byte PPU attribute value for 4 quadrants (tl, tr, bl, br each 0..3)
+fn pack_attr(tl: u8, tr: u8, bl: u8, br: u8) -> u8 {
+    (tl & 3u8) | ((tr & 3u8) << 2u8) | ((bl & 3u8) << 4u8) | ((br & 3u8) << 6u8)
+}
+
+// Queue a short contiguous nametable run into NT_BUF if payload budget (<= 28 B, or 29 B when single-run) remains.
+fn nt_begin(row: u8, col: u8, len: u8) -> bool {
+    let cur: u8 = NT_LEN;
+    if (NT_PAYLOAD > 0u8 && NT_PAYLOAD +% len > 28u8) || cur +% len +% 4u8 > 126u8 {
+        return false;
+    }
+    NT_BUF[cur as u16] = ROW_HI[row as u16];
+    NT_BUF[(cur +% 1u8) as u16] = ROW_LO[row as u16] +% col;
+    NT_BUF[(cur +% 2u8) as u16] = len;
+    NT_LEN = cur +% 3u8;
+    NT_PAYLOAD = NT_PAYLOAD +% len;
+    true
+}
+
+fn nt_push(tile: u8) {
+    let cur: u8 = NT_LEN;
+    NT_BUF[cur as u16] = tile;
+    NT_LEN = cur +% 1u8;
+}
+
+fn nt_finish() {
+    NT_BUF[NT_LEN as u16] = 0u8;
+    NMI_CTL[2] = 1u8; // NT_READY = 1
+}
+
+fn push_dec2(val: u8) {
+    let mut v: u8 = val;
+    let mut tens: u8 = 0u8;
+    while v >= 10u8 {
+        v = v -% 10u8;
+        tens = tens +% 1u8;
+    }
+    nt_push(0x10u8 +% tens);
+    nt_push(0x10u8 +% v);
+}
+
+fn push_dec3_u8(val: u8) {
+    let mut v: u8 = val;
+    let mut h: u8 = 0u8;
+    while v >= 100u8 {
+        v = v -% 100u8;
+        h = h +% 1u8;
+    }
+    let mut t: u8 = 0u8;
+    while v >= 10u8 {
+        v = v -% 10u8;
+        t = t +% 1u8;
+    }
+    nt_push(0x10u8 +% h);
+    nt_push(0x10u8 +% t);
+    nt_push(0x10u8 +% v);
+}
+
+fn push_dec3_u16(val: u16) {
+    let mut v: u16 = val;
+    if v > 999u16 { v = 999u16; }
+    let mut h: u8 = 0u8;
+    while v >= 100u16 {
+        v = v -% 100u16;
+        h = h +% 1u8;
+    }
+    let mut t: u8 = 0u8;
+    while v >= 10u16 {
+        v = v -% 10u16;
+        t = t +% 1u8;
+    }
+    nt_push(0x10u8 +% h);
+    nt_push(0x10u8 +% t);
+    nt_push(0x10u8 +% (v as u8));
+}
+
+// Push `tiles` wide smooth bar for `px` pixels filled (0..tiles*8)
+fn push_bar(px: u8, tiles: u8) {
+    let mut rem: u8 = px;
+    let mut i: u8 = 0u8;
+    while i < tiles {
+        if rem >= 8u8 {
+            nt_push(T_BAR0 +% 8u8);
+            rem = rem -% 8u8;
+        } else {
+            nt_push(T_BAR0 +% rem);
+            rem = 0u8;
+        }
+        i = i +% 1u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Controller 1 Reader (supports both built-in Famicom pad & expansion port)
+// ---------------------------------------------------------------------------
+// Keep #[inline(never)] so Aun's range/known-bits pass does not mis-fold bits 6..7 of `bits`.
+#[inline(never)]
+fn read_joypad() -> u8 {
+    JOY1 = 1u8;
+    JOY1 = 0u8;
+    let mut bits: u8 = 0u8;
+    let mut i: u8 = 0u8;
+    while i < 8u8 {
+        bits = bits << 1u8;
+        if (JOY1 & 3u8) != 0u8 {
+            bits = bits | 1u8;
+        }
+        i = i +% 1u8;
+    }
+    bits
+}
+
+// ---------------------------------------------------------------------------
+// NMI (VBlank) Handler — Cycle-Exact 6502 PPU Flush (< 1,950 cyc / 2,273 max)
+// ---------------------------------------------------------------------------
+#[interrupt(Nmi)]
+fn on_vblank() {
+    // Runs inside Aun's NMI wrapper (~470 cyc save/restore of A/X/Y + ZP $00..$0F).
+    // Uses ZP $00/$01/$02 as scratch (already saved by wrapper).
+    //   $0400=NMI_DONE, $0401=FRAME, $0402=NT_READY,
+    //   $0403=SCOPE_BLIT, $0404=SCOPE_PHASE, $0405=SCOPE_FRONT
+    unsafe {
+        asm!("
+    lda #$00
+    sta $2003
+    lda #$02
+    sta $4014
+    lda $0403
+    bne __nmi_sc_go
+    jmp __nmi_nt
+__nmi_sc_go:
+    lda $0404
+    cmp #$04
+    bcc __nmi_sc_draw
+    jmp __nmi_sc_flip
+__nmi_sc_draw:
+    asl a
+    asl a
+    sta $00
+    lda $0405
+    bne __nmi_sc_use_a
+    lda #$90
+    bne __nmi_sc_got_b
+__nmi_sc_use_a:
+    lda #$80
+__nmi_sc_got_b:
+    clc
+    adc $00
+    sta $01
+    lda $0404
+    asl a
+    asl a
+    asl a
+    asl a
+    asl a
+    tax
+    lda #$04
+    sta $02
+__nmi_sc_tile:
+    bit $2002
+    lda $01
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    sta $2006
+    lda $01
+    asl a
+    asl a
+    asl a
+    asl a
+    sta $2006
+    ldy #$08
+__nmi_sc_row:
+    lda $0380,x
+    sta $2007
+    inx
+    dey
+    bne __nmi_sc_row
+    inc $01
+    dec $02
+    bne __nmi_sc_tile
+    inc $0404
+    lda $0404
+    cmp #$04
+    beq __nmi_nt
+    lda #$00
+    sta $0403
+    jmp __nmi_nt
+__nmi_sc_flip:
+    lda $0405
+    eor #$01
+    sta $0405
+    bne __nmi_fl_b
+    lda #$80
+    bne __nmi_fl_go
+__nmi_fl_b:
+    lda #$90
+__nmi_fl_go:
+    tax
+    bit $2002
+    lda #$20
+    sta $2006
+    lda #$82
+    sta $2006
+    ldy #$08
+__nmi_fl_r1:
+    stx $2007
+    inx
+    dey
+    bne __nmi_fl_r1
+    bit $2002
+    lda #$20
+    sta $2006
+    lda #$A2
+    sta $2006
+    ldy #$08
+__nmi_fl_r2:
+    stx $2007
+    inx
+    dey
+    bne __nmi_fl_r2
+    lda #$00
+    sta $0404
+    sta $0403
+__nmi_nt:
+    lda $0402
+    beq __nmi_done
+    ldx #$00
+__nmi_nt_cmd:
+    lda $0300,x
+    beq __nmi_nt_end
+    bit $2002
+    sta $2006
+    inx
+    lda $0300,x
+    sta $2006
+    inx
+    ldy $0300,x
+    inx
+__nmi_nt_lp:
+    lda $0300,x
+    sta $2007
+    inx
+    dey
+    bne __nmi_nt_lp
+    beq __nmi_nt_cmd
+__nmi_nt_end:
+    lda #$00
+    sta $0402
+__nmi_done:
+    bit $2002
+    lda #$88
+    sta $2000
+    lda #$00
+    sta $2005
+    sta $2005
+    inc $0401
+    lda #$01
+    sta $0400
+");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initial Screen Setup (Runs with PPU Rendering Disabled)
+// ---------------------------------------------------------------------------
+fn write_str_direct(row: u8, col: u8, s: &const [u8], len: u8) {
+    set_ppu_addr(ROW_HI[row as u16], ROW_LO[row as u16] +% col);
+    let mut i: u8 = 0u8;
+    while i < len {
+        PPUDATA = ascii_to_tile(s[i as u16]);
+        i = i +% 1u8;
+    }
+}
+
+fn init_chr_and_screen() {
+    // 1. Reset FC CHR mapper to identity banks 0..7, vertical mirroring
+    FC_MAPPER = 0u8;
+    FC_CHR_PAGE = 0u8;
+    FC_CHR_MIRROR = 0u8;
+
+    // 2. Upload BG CHR tiles ($0000..$07FF, 2048 B from Page 0 $6810)
+    set_ppu_addr(0x00u8, 0x00u8);
+    let mut i: u16 = 0u16;
+    while i < 2048u16 {
+        PPUDATA = CHR_BG[i];
+        i = i +% 1u16;
+    }
+
+    // 3. Initialize Oscilloscope CHR tiles 0x80..0x9F ($0800..$09FF):
+    //    Plane 0 = 0x00 (waveform), Plane 1 = subtle horizontal center line on row 7 of top tiles
+    set_ppu_addr(0x08u8, 0x00u8);
+    let mut t: u8 = 0u8;
+    while t < 32u8 {
+        // Plane 0: 8 zeros
+        let mut z: u8 = 0u8;
+        while z < 8u8 { PPUDATA = 0x00u8; z = z +% 1u8; }
+        // Plane 1: top row tiles (t & 8 == 0) have center axis on row 7 (dotted 0xAA)
+        let is_top: bool = (t & 8u8) == 0u8;
+        let mut r: u8 = 0u8;
+        while r < 8u8 {
+            if is_top && r == 7u8 {
+                PPUDATA = 0xAAu8;
+            } else {
+                PPUDATA = 0x00u8;
+            }
+            r = r +% 1u8;
+        }
+        t = t +% 1u8;
+    }
+
+    // 4. Upload Sprite CHR tiles ($1000..$10FF, 256 B from Page 0 $7010)
+    set_ppu_addr(0x10u8, 0x00u8);
+    let mut s: u16 = 0u16;
+    while s < 256u16 {
+        PPUDATA = CHR_SPR[s];
+        s = s +% 1u16;
+    }
+
+    // 5. Upload BG + Sprite Palettes ($3F00..$3F1F)
+    set_ppu_addr(0x3Fu8, 0x00u8);
+    let mut p: u8 = 0u8;
+    while p < 32u8 {
+        PPUDATA = PALETTE_DATA[p as u16];
+        p = p +% 1u8;
+    }
+
+    // 6. Clear Nametable 0 ($2000..$23BF = 960 bytes)
+    set_ppu_addr(0x20u8, 0x00u8);
+    let mut n: u16 = 0u16;
+    while n < 960u16 {
+        PPUDATA = 0x00u8;
+        n = n +% 1u16;
+    }
+
+    // 7. Program Attribute Table ($23C0..$23FF, 64 bytes = 8x8 blocks of 4x4 tiles)
+    //    Block row y_blk covers rows (4*y_blk .. 4*y_blk+3):
+    //      Top half    (tl, tr) = rows 4*y_blk .. 4*y_blk+1
+    //      Bottom half (bl, br) = rows 4*y_blk+2 .. 4*y_blk+3
+    //    Block col x_blk covers cols (4*x_blk .. 4*x_blk+3):
+    //      Left half   (tl, bl) = cols 4*x_blk .. 4*x_blk+1
+    //      Right half  (tr, br) = cols 4*x_blk+2 .. 4*x_blk+3
+    set_ppu_addr(0x23u8, 0xC0u8);
+    // y_blk = 0 (Rows 0..1 = Header Pal 1; Rows 2..3 = Title/VU: cols 0..23 Pal 2/0, cols 24..31 Pal 1)
+    // For Row 2..3: Col 0..23 = Pal 2 (Title in White=c1, VU bars in Green/Yellow=c1/c2!), Col 24..31 = Pal 1 (LP:00 Cyan)
+    // Wait: BG Pal 2 is (Black, Green, Yellow, DarkGreen), BG Pal 0 is (Black, White, Amber, DarkGray).
+    // Let's use Pal 0 for Row 2..3 Col 0..1 ("L "), Pal 2 for VU bars (Col 2..21), Pal 1 for LP:00 (Col 22..31)!
+    // Wait: Row 2 is Track Title across Col 1..29! If Row 2 shares attr with Row 3, Pal 0 gives White+Amber for BOTH Title AND Master VU (amber/white bars!), OR Pal 2 gives bright Green Title + Green/Yellow VU! Actually Green/Yellow VU + White Title looks even better if Row 2 is Pal 0 and Row 3 is VU — wait: Row 2 and Row 3 share the same 2-row attr!
+    // Solution: Pal 0 (White + Amber) for Row 2..3 gives crisp White Title + crisp Amber/White Master VU bars, while Oscilloscope (Row 4..5) is bright Neon Green (Pal 2)!
+    let mut x: u8 = 0u8;
+    while x < 8u8 {
+        // Row 0..1 = Pal 1 (Header Cyan), Row 2..3 = Pal 0 (Title + Master L/R VU White/Amber)
+        PPUDATA = pack_attr(1u8, 1u8, 0u8, 0u8);
+        x = x +% 1u8;
+    }
+    // y_blk = 1 (Rows 4..5 = Scope Col 0..11 Pal 2, Status Col 12..31 Pal 1; Rows 6..7 = Composer & VHDR Pal 1)
+    x = 0u8;
+    while x < 8u8 {
+        let tl: u8 = if x < 3u8 { 2u8 } else { 1u8 };
+        let tr: u8 = if x < 3u8 { 2u8 } else { 1u8 };
+        // Special case x=2 covers cols 8..11: cols 8..9 = Scope (Pal 2), cols 10..11 = gap/Status (Pal 1)
+        let tr2: u8 = if x == 2u8 { 1u8 } else { tr };
+        PPUDATA = pack_attr(tl, tr2, 1u8, 1u8);
+        x = x +% 1u8;
+    }
+    // y_blk = 2..5 (Rows 8..23 = 16 Voices! Exact 2-col alignment!)
+    //   x=0: Col 0..1 = Pal 1 (Voice 0..F Cyan), Col 2..3 = Pal 0 (Ch 01..16 White/Amber)
+    //   x=1: Col 4..7 = Pal 0 (FM* + Note C-4 White)
+    //   x=2..5: Col 8..23 = Pal 3 (10-Octave Piano Keyboard White/Gray/Black)
+    //   x=6: Col 24..27 = Pal 2 (4-tile 32-step Level Meter Green/Yellow)
+    //   x=7: Col 28..29 = Pal 1 (2-tile Pan Bar Cyan), Col 30..31 = Pal 1
+    let mut yb: u8 = 2u8;
+    while yb < 6u8 {
+        PPUDATA = pack_attr(1u8, 0u8, 1u8, 0u8); // x=0
+        PPUDATA = pack_attr(0u8, 0u8, 0u8, 0u8); // x=1
+        PPUDATA = pack_attr(3u8, 3u8, 3u8, 3u8); // x=2
+        PPUDATA = pack_attr(3u8, 3u8, 3u8, 3u8); // x=3
+        PPUDATA = pack_attr(3u8, 3u8, 3u8, 3u8); // x=4
+        PPUDATA = pack_attr(3u8, 3u8, 3u8, 3u8); // x=5
+        PPUDATA = pack_attr(2u8, 2u8, 2u8, 2u8); // x=6
+        PPUDATA = pack_attr(1u8, 1u8, 1u8, 1u8); // x=7
+        yb = yb +% 1u8;
+    }
+    // y_blk = 6 (Rows 24..27 = 4-row Playlist: Pal 0 White/Amber)
+    x = 0u8;
+    while x < 8u8 {
+        PPUDATA = pack_attr(0u8, 0u8, 0u8, 0u8);
+        x = x +% 1u8;
+    }
+    // y_blk = 7 (Rows 28..29 = Help bar: Pal 1 Cyan)
+    x = 0u8;
+    while x < 8u8 {
+        PPUDATA = pack_attr(1u8, 1u8, 1u8, 1u8);
+        x = x +% 1u8;
+    }
+
+    // 8. Draw static chrome directly into Nametable 0
+    write_str_direct(1u8, 1u8, &STR_HDR_L, 6u8);       // "TSC16 "
+    write_str_direct(1u8, 17u8, &STR_BPM, 4u8);        // "BPM:"
+    // Row 3: Master L (10 tiles @ Col 2..11) & R (10 tiles @ Col 16..25)
+    set_ppu_addr(ROW_HI[3], ROW_LO[3] +% 1u8);
+    PPUDATA = ascii_to_tile(76u8); // 'L'
+    set_ppu_addr(ROW_HI[3], ROW_LO[3] +% 15u8);
+    PPUDATA = ascii_to_tile(82u8); // 'R'
+
+    // Row 4..5: Initial Oscilloscope tiles 0x80..0x8F at Col 2..9
+    set_ppu_addr(ROW_HI[4], ROW_LO[4] +% 2u8);
+    let mut sc: u8 = 0u8;
+    while sc < 8u8 { PPUDATA = T_SCOPE_A +% sc; sc = sc +% 1u8; }
+    set_ppu_addr(ROW_HI[5], ROW_LO[5] +% 2u8);
+    sc = 8u8;
+    while sc < 16u8 { PPUDATA = T_SCOPE_A +% sc; sc = sc +% 1u8; }
+
+    // Row 4..5 right status labels
+    write_str_direct(4u8, 12u8, &STR_ACT, 4u8);
+    write_str_direct(4u8, 18u8, &STR_SLASH16, 3u8);
+    write_str_direct(4u8, 23u8, &STR_REV, 4u8);
+    write_str_direct(5u8, 12u8, &STR_LOOP, 5u8);
+    write_str_direct(5u8, 23u8, &STR_LP, 3u8);
+
+    // Row 6: Composer prefix "BY:"
+    write_str_direct(6u8, 1u8, &STR_BY, 3u8);
+
+    // Row 7: Voice monitor column header
+    write_str_direct(7u8, 1u8, &STR_VHDR, 30u8);
+
+    // Rows 8..23: Static Voice # (0..F) + 15-tile (10-octave) Piano Keyboard + empty meters/pan
+    let mut v: u8 = 0u8;
+    while v < 16u8 {
+        let row: u8 = 8u8 +% v;
+        set_ppu_addr(ROW_HI[row as u16], ROW_LO[row as u16] +% 1u8);
+        PPUDATA = HEX_TILE[v as u16]; // Col 1: Voice 0..F
+        PPUDATA = 0x0Du8; // Col 2: '-'
+        PPUDATA = 0x0Du8; // Col 3: '-'
+        PPUDATA = 0x00u8; // Col 4: ' ' (FM link slot)
+        PPUDATA = 0x0Du8; // Col 5: '-'
+        PPUDATA = 0x0Du8; // Col 6: '-'
+        PPUDATA = 0x0Du8; // Col 7: '-'
+        PPUDATA = 0x00u8; // Col 8: gap
+        // Col 9..23: 5x (KB0, KB1, KB2) = 15 tiles = 10 octaves (C0..B9)
+        let mut oct2: u8 = 0u8;
+        while oct2 < 5u8 {
+            PPUDATA = T_KB0;
+            PPUDATA = T_KB0 +% 1u8;
+            PPUDATA = T_KB0 +% 2u8;
+            oct2 = oct2 +% 1u8;
+        }
+        // Col 24..27: 4 empty level bar tiles
+        PPUDATA = T_BAR0; PPUDATA = T_BAR0; PPUDATA = T_BAR0; PPUDATA = T_BAR0;
+        // Col 28..29: 2 empty pan rail tiles
+        PPUDATA = T_PAN0; PPUDATA = T_PAN0;
+        v = v +% 1u8;
+    }
+
+    // Row 28: Controller help
+    write_str_direct(28u8, 1u8, &STR_HELP, 29u8);
+
+    // 9. Hide all 64 OAM sprites off-screen
+    let mut o: u8 = 0u8;
+    while o < 255u8 {
+        OAM[o as u16] = 0xFFu8;
+        o = o +% 1u8;
+    }
+    OAM[255] = 0xFFu8;
+
+    // 10. Initialize per-voice caches
+    v = 0u8;
+    while v < 16u8 {
+        V_PREV_NOTE[v as u16] = 255u8;
+        V_PREV_CH[v as u16] = 255u8;
+        V_PREV_LVL[v as u16] = 255u8;
+        V_PREV_PAN[v as u16] = 255u8;
+        V_PREV_TRIG[v as u16] = TSC_SND[(0x90u8 +% v) as u16];
+        V_FLASH[v as u16] = 0u8;
+        v = v +% 1u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Song Directory & TSC-16 Playback Control
+// ---------------------------------------------------------------------------
+fn song_entry_offset(idx: u8) -> u16 {
+    (idx as u16) << 6u16 // idx * 64
+}
+
+fn load_and_play_song(idx: u8) {
+    // 1. Stop current sequencer playback cleanly before swapping bank
+    TSC_SND[0x30] = 0u8; // SEQ_CMD = Stop
+
+    // Wait 1 frame so Core 0 processes Stop cleanly
+    NMI_CTL[0] = 0u8;
+    while NMI_CTL[0] == 0u8 {}
+
+    let base: u16 = song_entry_offset(idx);
+    let bnk0: u8 = DIR_LIST[base +% 48u16];
+    let bnk1: u8 = DIR_LIST[base +% 49u16];
+    let bnk2: u8 = DIR_LIST[base +% 50u16];
+    let smf0: u8 = DIR_LIST[base +% 51u16];
+    let smf1: u8 = DIR_LIST[base +% 52u16];
+    let smf2: u8 = DIR_LIST[base +% 53u16];
+    let flags: u8 = DIR_LIST[base +% 54u16];
+    let def_rev: u8 = DIR_LIST[base +% 55u16];
+
+    // 2. Bulk-load .tscbnk from physical Flash offset via XFER target=4
+    TSC_SND[0x20] = bnk0;
+    TSC_SND[0x21] = bnk1;
+    TSC_SND[0x22] = bnk2;
+    TSC_SND[0x23] = 0x84u8; // start=1, target=4 (.tscbnk)
+
+    // Wait for XFER_BUSY to clear (bounded wait across VBlanks so NMI stays alive)
+    let mut guard: u8 = 0u8;
+    while ((TSC_SND[0x23] & 0x80u8) != 0u8 || (TSC_SND[0x00] & 0x01u8) != 0u8) && guard < 180u8 {
+        NMI_CTL[0] = 0u8;
+        while NMI_CTL[0] == 0u8 {}
+        guard = guard +% 1u8;
+    }
+
+    // 3. Apply reverb default & master volume
+    REV_LVL = def_rev;
+    TSC_SND[0x40] = 127u8; // MASTER_VOL
+    TSC_SND[0x41] = REV_LVL;
+
+    // 4. Program SEQ_ADDR (latches on +$4A), SEQ_FLAGS, and SEQ_CMD = Play
+    let eff_flags: u8 = if LOOP_ON != 0u8 { flags } else { flags & 0x01u8 };
+    TSC_SND[0x48] = smf0;
+    TSC_SND[0x49] = smf1;
+    TSC_SND[0x4A] = smf2;
+    TSC_SND[0x31] = eff_flags;
+    TSC_SND[0x30] = 1u8; // Play
+
+    PLAY_SONG = idx;
+    DISP_MIN = 0u8;
+    DISP_SEC = 0u8;
+    ELAP_N_LO = 100u8; ELAP_N_MD = 0u8; ELAP_N_HI = 0u8;
+    ELAP_L_LO = 0u8;   ELAP_L_MD = 0u8; ELAP_L_HI = 0u8;
+    DIRTY_HDR = 7u8;
+    PREV_REV = 255u8;
+    PREV_SEC = 255u8;
+}
+
+// ---------------------------------------------------------------------------
+// Oscilloscope 64x16 Software Rasterizer (~4,500 cyc in 6502, outside VBlank!)
+// ---------------------------------------------------------------------------
+fn render_scope_buf() {
+    // Rasterizes TSC_SND[$51C0..$51FF] (64 signed i8 samples) into SCOPE_BUF ($0380..$03FF).
+    // Uses ZP $00..$06 as scratch; preserves nothing needed by caller (Aun reloads locals).
+    //   $00=x (0..63), $01=prev_y, $02=cur_y, $03=lo_y, $04=hi_y, $05=mask, $06=col_base (tile_col*8)
+    unsafe {
+        asm!("
+    ldx #$7F
+    lda #$00
+__sc_clr:
+    sta $0380,x
+    dex
+    bpl __sc_clr
+
+    lda #$00
+    sta $00
+__sc_x:
+    ldx $00
+    lda $51C0,x
+    eor #$7F
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    sta $02
+    cpx #$00
+    bne __sc_has_p
+    sta $01
+__sc_has_p:
+    cmp $01
+    bcc __sc_ylt
+    lda $01
+    sta $03
+    lda $02
+    sta $04
+    jmp __sc_mask
+__sc_ylt:
+    sta $03
+    lda $01
+    sta $04
+__sc_mask:
+    txa
+    and #$07
+    tay
+    lda #$80
+    cpy #$00
+    beq __sc_mgot
+__sc_msh:
+    lsr a
+    dey
+    bne __sc_msh
+__sc_mgot:
+    sta $05
+    txa
+    and #$38
+    sta $06
+    ldy $03
+__sc_ylp:
+    tya
+    cmp #$08
+    bcc __sc_top
+    sec
+    sbc #$08
+    clc
+    adc #$40
+__sc_top:
+    clc
+    adc $06
+    tax
+    lda $0380,x
+    ora $05
+    sta $0380,x
+    cpy $04
+    beq __sc_ydone
+    iny
+    jmp __sc_ylp
+__sc_ydone:
+    lda $02
+    sta $01
+    inc $00
+    lda $00
+    cmp #$40
+    bcc __sc_x
+");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elapsed Time Incremental Update (Zero 24-bit Division!)
+// ---------------------------------------------------------------------------
+fn elap_ge(a_lo: u8, a_md: u8, a_hi: u8, b_lo: u8, b_md: u8, b_hi: u8) -> bool {
+    if a_hi != b_hi { return a_hi > b_hi; }
+    if a_md != b_md { return a_md > b_md; }
+    a_lo >= b_lo
+}
+
+fn update_elapsed_time() {
+    let lo: u8 = TSC_SND[0x65];
+    let md: u8 = TSC_SND[0x66];
+    let hi: u8 = TSC_SND[0x67];
+
+    if (lo | md | hi) == 0u8 || !elap_ge(lo, md, hi, ELAP_L_LO, ELAP_L_MD, ELAP_L_HI) {
+        DISP_MIN = 0u8;
+        DISP_SEC = 0u8;
+        ELAP_N_LO = 100u8;
+        ELAP_N_MD = 0u8;
+        ELAP_N_HI = 0u8;
+    }
+    ELAP_L_LO = lo;
+    ELAP_L_MD = md;
+    ELAP_L_HI = hi;
+
+    let mut steps: u8 = 0u8;
+    while elap_ge(lo, md, hi, ELAP_N_LO, ELAP_N_MD, ELAP_N_HI) && steps < 8u8 {
+        let nlo: u8 = ELAP_N_LO +% 100u8;
+        let c0: u8 = if nlo < ELAP_N_LO { 1u8 } else { 0u8 };
+        let nmd: u8 = ELAP_N_MD +% c0;
+        let c1: u8 = if c0 != 0u8 && nmd == 0u8 { 1u8 } else { 0u8 };
+        ELAP_N_LO = nlo;
+        ELAP_N_MD = nmd;
+        ELAP_N_HI = ELAP_N_HI +% c1;
+
+        DISP_SEC = DISP_SEC +% 1u8;
+        if DISP_SEC >= 60u8 {
+            DISP_SEC = 0u8;
+            if DISP_MIN < 99u8 { DISP_MIN = DISP_MIN +% 1u8; }
+        }
+        steps = steps +% 1u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 60 Hz Sprite Update (All 16 Voice Keyboard Markers + Playlist Cursor)
+// ---------------------------------------------------------------------------
+fn update_sprites() {
+    let mut v: u8 = 0u8;
+    while v < 16u8 {
+        let oam_off: u8 = v << 2u8;
+        let meter: u8 = TSC_SND[(0x80u8 +% v) as u16];
+        let trig: u8 = TSC_SND[(0x90u8 +% v) as u16];
+        if trig != V_PREV_TRIG[v as u16] {
+            V_PREV_TRIG[v as u16] = trig;
+            V_FLASH[v as u16] = 5u8;
+        } else if V_FLASH[v as u16] > 0u8 {
+            V_FLASH[v as u16] = V_FLASH[v as u16] -% 1u8;
+        }
+
+        let vbase: u8 = v << 4u8;
+        let active: bool = (meter & 0x80u8) != 0u8;
+        let note: u8 = TSC_VOICE[(vbase +% 3u8) as u16];
+        if active && note >= 12u8 && note < 132u8 {
+            let link: u8 = TSC_VOICE[(vbase +% 12u8) as u16] & 1u8;
+            // Semitone = note % 12 via fast subtract
+            let mut st: u8 = note;
+            while st >= 60u8 { st = st -% 60u8; }
+            while st >= 12u8 { st = st -% 12u8; }
+
+            let spr_y: u8 = ((8u8 +% v) << 3u8) -% 1u8;
+            let spr_x: u8 = 72u8 +% (note -% 12u8); // Col 9 = x=72
+            let spr_t: u8 = if IS_BLACK_KEY[st as u16] != 0u8 { SPR_KEY_B } else { SPR_KEY_W };
+            let spr_p: u8 = if V_FLASH[v as u16] != 0u8 {
+                2u8 // Bright yellow trigger flash
+            } else if link != 0u8 {
+                1u8 // Electric cyan FM carrier
+            } else {
+                0u8 // Coral red normal voice
+            };
+            OAM[oam_off as u16] = spr_y;
+            OAM[(oam_off +% 1u8) as u16] = spr_t;
+            OAM[(oam_off +% 2u8) as u16] = spr_p;
+            OAM[(oam_off +% 3u8) as u16] = spr_x;
+        } else {
+            OAM[oam_off as u16] = 0xFFu8; // Hide sprite
+        }
+        v = v +% 1u8;
+    }
+
+    // Sprite 16 (OAM[64..67]): Playlist cursor '>' on Row 24..27, Col 1 (x=8)
+    let rel: u8 = CUR_SONG -% LIST_TOP;
+    OAM[64] = ((24u8 +% rel) << 3u8) -% 1u8;
+    OAM[65] = SPR_ARROW;
+    OAM[66] = 2u8; // Yellow cursor
+    OAM[67] = 8u8;
+}
+
+// ---------------------------------------------------------------------------
+// Dirty-Checked Nametable Queue Builders (Budget <= 56 bytes/frame)
+// ---------------------------------------------------------------------------
+fn queue_title() {
+    let base: u16 = song_entry_offset(PLAY_SONG);
+    // Row 2, Col 1..29 (29 chars): "01:TITLE..."
+    if nt_begin(2u8, 1u8, 29u8) {
+        push_dec2(PLAY_SONG +% 1u8);
+        nt_push(0x1Au8); // ':'
+        let mut i: u8 = 0u8;
+        while i < 26u8 {
+            nt_push(ascii_to_tile(DIR_LIST[base +% (i as u16)]));
+            i = i +% 1u8;
+        }
+    }
+}
+
+fn queue_composer() {
+    let base: u16 = song_entry_offset(PLAY_SONG);
+    // Row 6, Col 4..19 (16 chars): Composer
+    if nt_begin(6u8, 4u8, 16u8) {
+        let mut j: u8 = 0u8;
+        while j < 16u8 {
+            nt_push(ascii_to_tile(DIR_LIST[base +% 32u16 +% (j as u16)]));
+            j = j +% 1u8;
+        }
+    }
+}
+
+fn queue_playlist_row(slot: u8) {
+    let idx: u8 = LIST_TOP +% slot;
+    let row: u8 = 24u8 +% slot;
+    if !nt_begin(row, 2u8, 28u8) { return; }
+    if idx >= SONG_COUNT {
+        let mut z: u8 = 0u8;
+        while z < 28u8 { nt_push(0u8); z = z +% 1u8; }
+        return;
+    }
+    let base: u16 = song_entry_offset(idx);
+    // "01. TITLE (17ch) COMPOSER(7)" = 4 + 17 + 1 + 6 = 28? Better: "01. " (4) + 24 chars title = 28!
+    push_dec2(idx +% 1u8);
+    nt_push(if idx == PLAY_SONG && (TSC_SND[0x00] & 0x02u8) != 0u8 { 0x0Au8 } else { 0x0Eu8 }); // '*' playing else '.'
+    nt_push(0x00u8);
+    let mut i: u8 = 0u8;
+    while i < 24u8 {
+        nt_push(ascii_to_tile(DIR_LIST[base +% (i as u16)]));
+        i = i +% 1u8;
+    }
+}
+
+fn queue_status_updates() {
+    let seq_type: u8 = TSC_SND[0x60];
+    let seq_state: u8 = TSC_SND[0x61];
+    let bpm_lo: u8 = TSC_SND[0x62];
+    let bpm_hi: u8 = TSC_SND[0x63];
+    let lp: u8 = TSC_SND[0x64];
+
+    // Mode + State on Row 1 Col 7..15 ("[SMF]PLAY" = 9 chars, 1-space gap before BPM:)
+    if seq_type != PREV_MODE || seq_state != PREV_STATE {
+        if nt_begin(1u8, 7u8, 9u8) {
+            PREV_MODE = seq_type;
+            PREV_STATE = seq_state;
+            nt_push(0x3Bu8); // '['
+            if seq_type == 1u8 {
+                nt_push(0x33u8); nt_push(0x2Du8); nt_push(0x26u8); // SMF
+            } else {
+                nt_push(0x24u8); nt_push(0x29u8); nt_push(0x32u8); // DIR
+            }
+            nt_push(0x3Du8); // ']'
+            if seq_state == 1u8 {
+                nt_push(0x30u8); nt_push(0x2Cu8); nt_push(0x21u8); nt_push(0x39u8); // PLAY
+            } else if seq_state == 2u8 {
+                nt_push(0x26u8); nt_push(0x21u8); nt_push(0x24u8); nt_push(0x25u8); // FADE
+            } else if seq_state == 3u8 {
+                nt_push(0x30u8); nt_push(0x21u8); nt_push(0x35u8); nt_push(0x33u8); // PAUS
+            } else {
+                nt_push(0x33u8); nt_push(0x34u8); nt_push(0x2Fu8); nt_push(0x30u8); // STOP
+            }
+        }
+    }
+
+    // BPM on Row 1 Col 21..23 (3 chars)
+    if bpm_lo != PREV_BPM_LO || bpm_hi != PREV_BPM_HI {
+        if nt_begin(1u8, 21u8, 3u8) {
+            PREV_BPM_LO = bpm_lo;
+            PREV_BPM_HI = bpm_hi;
+            if seq_type == 1u8 {
+                push_dec3_u16((bpm_lo as u16) | ((bpm_hi as u16) << 8u16));
+            } else {
+                nt_push(0x0Du8); nt_push(0x0Du8); nt_push(0x0Du8);
+            }
+        }
+    }
+
+    // Time MM:SS on Row 1 Col 25..29 (5 chars)
+    if DISP_SEC != PREV_SEC || DISP_MIN != PREV_MIN {
+        if nt_begin(1u8, 25u8, 5u8) {
+            PREV_SEC = DISP_SEC;
+            PREV_MIN = DISP_MIN;
+            push_dec2(DISP_MIN);
+            nt_push(0x1Au8); // ':'
+            push_dec2(DISP_SEC);
+        }
+    }
+
+    // Loop count on Row 5 Col 26..27
+    if lp != PREV_LP {
+        if nt_begin(5u8, 26u8, 2u8) {
+            PREV_LP = lp;
+            push_dec2(lp);
+        }
+    }
+
+    // Active voice count (Row 4 Col 16..17)
+    let act_lo: u8 = TSC_SND[0x02];
+    let act_hi: u8 = TSC_SND[0x03];
+    let mut act_cnt: u8 = 0u8;
+    let mut b: u8 = 0u8;
+    while b < 8u8 {
+        if (act_lo & BIT_MASK[b as u16]) != 0u8 { act_cnt = act_cnt +% 1u8; }
+        if (act_hi & BIT_MASK[b as u16]) != 0u8 { act_cnt = act_cnt +% 1u8; }
+        b = b +% 1u8;
+    }
+    if act_cnt != PREV_ACT {
+        if nt_begin(4u8, 16u8, 2u8) {
+            PREV_ACT = act_cnt;
+            push_dec2(act_cnt);
+        }
+    }
+
+    // Reverb level (Row 4 Col 27..29)
+    if REV_LVL != PREV_REV {
+        if nt_begin(4u8, 27u8, 3u8) {
+            PREV_REV = REV_LVL;
+            push_dec3_u8(REV_LVL);
+        }
+    }
+
+    // Loop flag ON/OFF (Row 5 Col 17..19)
+    if LOOP_ON != PREV_LOOP {
+        if nt_begin(5u8, 17u8, 3u8) {
+            PREV_LOOP = LOOP_ON;
+            if LOOP_ON != 0u8 {
+                nt_push(0x2Fu8); nt_push(0x2Eu8); nt_push(0x00u8); // "ON "
+            } else {
+                nt_push(0x2Fu8); nt_push(0x26u8); nt_push(0x26u8); // "OFF"
+            }
+        }
+    }
+
+    // Master L/R VU bars on Row 3 (10 tiles each = 80px: scale 0..127 -> 0..79)
+    let pk_l_raw: u8 = TSC_SND[0x04];
+    let pk_l: u8 = (pk_l_raw >> 1u8) +% (pk_l_raw >> 3u8); // 0..79
+    if pk_l != PREV_PK_L {
+        if nt_begin(3u8, 2u8, 10u8) {
+            PREV_PK_L = pk_l;
+            push_bar(pk_l, 10u8);
+        }
+    }
+    let pk_r_raw: u8 = TSC_SND[0x05];
+    let pk_r: u8 = (pk_r_raw >> 1u8) +% (pk_r_raw >> 3u8); // 0..79
+    if pk_r != PREV_PK_R {
+        if nt_begin(3u8, 16u8, 10u8) {
+            PREV_PK_R = pk_r;
+            push_bar(pk_r, 10u8);
+        }
+    }
+}
+
+fn queue_voice_updates() {
+    // Scan 4 voices per frame (round-robin = all 16 voices at 15 Hz) so main loop stays < 18,000 cyc.
+    let mut checked: u8 = 0u8;
+    while checked < 4u8 {
+        let v: u8 = (VOICE_SCAN +% checked) & 15u8;
+        let row: u8 = 8u8 +% v;
+        let vbase: u8 = v << 4u8;
+        let meter: u8 = TSC_SND[(0x80u8 +% v) as u16];
+        let active: bool = (meter & 0x80u8) != 0u8;
+
+        // 1. Ch + FM* + Note (Cols 2..7 = 6 bytes)
+        let ch_raw: u8 = TSC_SND[(0x70u8 +% v) as u16];
+        let link: u8 = TSC_VOICE[(vbase +% 12u8) as u16] & 1u8;
+        let note_key: u8 = if active { TSC_VOICE[(vbase +% 3u8) as u16] & 0x7Fu8 } else { 0xFEu8 };
+        let ch_key: u8 = (ch_raw & 0x8Fu8) | (link << 4u8);
+
+        if note_key != V_PREV_NOTE[v as u16] || ch_key != V_PREV_CH[v as u16] {
+            if !nt_begin(row, 2u8, 6u8) { break; }
+            V_PREV_NOTE[v as u16] = note_key;
+            V_PREV_CH[v as u16] = ch_key;
+            if (ch_raw & 0x80u8) != 0u8 {
+                push_dec2((ch_raw & 0x0Fu8) +% 1u8);
+            } else {
+                nt_push(0x0Du8); nt_push(0x0Du8);
+            }
+            nt_push(if link != 0u8 { 0x0Au8 } else { 0x00u8 }); // '*' for FM carrier else ' '
+            if active && note_key < 128u8 {
+                let mut st: u8 = note_key;
+                let mut oct: u8 = 0u8;
+                while st >= 12u8 {
+                    st = st -% 12u8;
+                    oct = oct +% 1u8;
+                }
+                nt_push(NOTE_CH1[st as u16]);
+                nt_push(NOTE_CH2[st as u16]);
+                if oct == 0u8 {
+                    nt_push(0x0Du8); // '-' for octave -1
+                } else {
+                    nt_push(0x10u8 +% (oct -% 1u8));
+                }
+            } else {
+                nt_push(0x0Du8); nt_push(0x0Du8); nt_push(0x0Du8);
+            }
+        }
+
+        // 2. Level Meter (Cols 24..27 = 4 bytes, 32-step smooth) + Pan Bar (Cols 28..29 = 2 bytes)
+        let lvl: u8 = (meter & 0x7Fu8) >> 2u8; // 0..31 (4 tiles x 8px = 32 steps)
+        let pan_raw: u8 = TSC_VOICE[(vbase +% 5u8) as u16];
+        let pan_pos: u8 = (pan_raw +% 64u8) >> 3u8; // signed -64..+63 -> 0..127 -> 0..15
+        if lvl != V_PREV_LVL[v as u16] || pan_pos != V_PREV_PAN[v as u16] {
+            if !nt_begin(row, 24u8, 6u8) { break; }
+            V_PREV_LVL[v as u16] = lvl;
+            V_PREV_PAN[v as u16] = pan_pos;
+            push_bar(lvl, 4u8);
+            if pan_pos < 8u8 {
+                nt_push(T_PAN0 +% 1u8 +% pan_pos);
+                nt_push(T_PAN0);
+            } else {
+                nt_push(T_PAN0);
+                nt_push(T_PAN0 +% 1u8 +% (pan_pos -% 8u8));
+            }
+        }
+
+        checked = checked +% 1u8;
+    }
+    VOICE_SCAN = (VOICE_SCAN +% checked) & 15u8;
+}
+
+// ---------------------------------------------------------------------------
+// Controller Input Handling
+// ---------------------------------------------------------------------------
+fn handle_input() {
+    let cur: u8 = read_joypad();
+    let mut trig: u8 = cur & (cur ^ PAD_PREV);
+    PAD_PREV = cur;
+    PAD_CUR = cur;
+
+    // Auto-repeat for Up/Down/Left/Right when held
+    if (cur & 0x0Fu8) != 0u8 {
+        if PAD_REP < 20u8 {
+            PAD_REP = PAD_REP +% 1u8;
+        } else if (NMI_CTL[1] & 3u8) == 0u8 {
+            trig = trig | (cur & 0x0Fu8);
+        }
+    } else {
+        PAD_REP = 0u8;
+    }
+
+    // Up (0x08) / Down (0x04): Move playlist cursor
+    if (trig & 0x08u8) != 0u8 {
+        if CUR_SONG > 0u8 {
+            CUR_SONG = CUR_SONG -% 1u8;
+            if CUR_SONG < LIST_TOP {
+                LIST_TOP = CUR_SONG;
+                DIRTY_HDR = DIRTY_HDR | 2u8;
+            }
+        }
+    } else if (trig & 0x04u8) != 0u8 {
+        if CUR_SONG +% 1u8 < SONG_COUNT {
+            CUR_SONG = CUR_SONG +% 1u8;
+            if CUR_SONG >= LIST_TOP +% 4u8 {
+                LIST_TOP = CUR_SONG -% 3u8;
+                DIRTY_HDR = DIRTY_HDR | 2u8;
+            }
+        }
+    }
+
+    // Left (0x02) / Right (0x01): Reverb level -4 / +4
+    if (trig & 0x02u8) != 0u8 {
+        REV_LVL = if REV_LVL >= 4u8 { REV_LVL -% 4u8 } else { 0u8 };
+        TSC_SND[0x41] = REV_LVL;
+    } else if (trig & 0x01u8) != 0u8 {
+        REV_LVL = if REV_LVL <= 123u8 { REV_LVL +% 4u8 } else { 127u8 };
+        TSC_SND[0x41] = REV_LVL;
+    }
+
+    // A (0x80): Load & Play selected song
+    if (trig & 0x80u8) != 0u8 {
+        load_and_play_song(CUR_SONG);
+        return;
+    }
+
+    // B (0x40): Stop (Select + B = Fadeout)
+    if (trig & 0x40u8) != 0u8 {
+        if (cur & 0x20u8) != 0u8 {
+            TSC_SND[0x30] = 2u8; // Fadeout
+        } else {
+            TSC_SND[0x30] = 0u8; // Stop
+            DIRTY_HDR = DIRTY_HDR | 2u8;
+        }
+    }
+
+    // Start (0x10): Pause / Resume (or Play selected song if stopped)
+    if (trig & 0x10u8) != 0u8 {
+        let st: u8 = TSC_SND[0x61];
+        if st == 1u8 {
+            TSC_SND[0x30] = 3u8; // Pause
+        } else if st == 3u8 {
+            TSC_SND[0x30] = 1u8; // Resume
+        } else {
+            load_and_play_song(CUR_SONG);
+        }
+    }
+
+    // Select (0x20, without B): Toggle A/B Loop
+    if (trig & 0x20u8) != 0u8 && (cur & 0x40u8) == 0u8 {
+        LOOP_ON = LOOP_ON ^ 1u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Entry Point
+// ---------------------------------------------------------------------------
+pub fn main() {
+    // 1. Standard RP2A03 / PPU cold boot (2 VBlanks)
+    PPUCTRL = 0x00u8;
+    PPUMASK = 0x00u8;
+    APU_SND = 0x00u8;
+    APU_FRAME = 0x40u8; // Disable APU frame IRQ
+    let _r0: u8 = PPUSTATUS;
+    wait_vblank_poll();
+    wait_vblank_poll();
+
+    // 2. Read song directory count from Page 0 ($6000)
+    let cnt: u8 = DIR_HDR[8];
+    SONG_COUNT = if cnt >= 1u8 && cnt <= 32u8 { cnt } else { 1u8 };
+    CUR_SONG = 0u8;
+    PLAY_SONG = 0u8;
+    LIST_TOP = 0u8;
+    LOOP_ON = 1u8;
+    REV_LVL = DIR_LIST[55];
+
+    // 3. Upload CHR-RAM, palettes, attributes, and static UI chrome
+    init_chr_and_screen();
+
+    // 4. Initialize NMI control flags and draw initial playlist while rendering is off
+    let mut c: u8 = 0u8;
+    while c < 8u8 { NMI_CTL[c as u16] = 0u8; c = c +% 1u8; }
+
+    let mut slot: u8 = 0u8;
+    while slot < 4u8 {
+        NT_LEN = 0u8;
+        NT_PAYLOAD = 0u8;
+        queue_playlist_row(slot);
+        let hi: u8 = NT_BUF[0];
+        let lo: u8 = NT_BUF[1];
+        let len: u8 = NT_BUF[2];
+        set_ppu_addr(hi, lo);
+        let mut k: u8 = 0u8;
+        while k < len {
+            PPUDATA = NT_BUF[(3u8 +% k) as u16];
+            k = k +% 1u8;
+        }
+        slot = slot +% 1u8;
+    }
+    NT_LEN = 0u8;
+    NT_PAYLOAD = 0u8;
+    DIRTY_HDR = 5u8; // Queue title (bit0) then composer (bit2)
+
+    // 5. Boot idle ([DIR] STOP) so live USB-MIDI can be monitored immediately
+    TSC_SND[0x40] = 127u8; // MASTER_VOL = max
+
+    // 6. Enable NMI + Background + Sprites (BG=$0000, SPR=$1000)
+    let _r1: u8 = PPUSTATUS;
+    PPUSCROLL = 0x00u8;
+    PPUSCROLL = 0x00u8;
+    PPUCTRL = 0x88u8;
+    PPUMASK = 0x1Eu8;
+
+    // 7. Main 60 Hz frame loop
+    let mut pl_row: u8 = 0u8;
+    loop {
+        NMI_CTL[0] = 0u8;
+        while NMI_CTL[0] == 0u8 {}
+
+        // Handle controller input
+        handle_input();
+
+        // Update elapsed MM:SS counter
+        update_elapsed_time();
+
+        // Update all 16 voice keyboard sprites + playlist cursor at 60 Hz
+        update_sprites();
+
+        // Interleave Scope CHR blit (even frames) and Nametable flush (odd frames)
+        // so worst-case NMI stays well below 1,800 cycles (NTSC VBlank = 2,273 cycles).
+        if (NMI_CTL[1] & 1u8) == 0u8 {
+            if NMI_CTL[3] == 0u8 {
+                if NMI_CTL[4] == 0u8 {
+                    render_scope_buf();
+                }
+                NMI_CTL[3] = 1u8;
+            }
+        } else if NMI_CTL[2] == 0u8 {
+            NT_LEN = 0u8;
+            NT_PAYLOAD = 0u8;
+            if (DIRTY_HDR & 1u8) != 0u8 {
+                queue_title();
+                DIRTY_HDR = DIRTY_HDR & 0xFEu8;
+            } else if (DIRTY_HDR & 4u8) != 0u8 {
+                queue_composer();
+                DIRTY_HDR = DIRTY_HDR & 0xFBu8;
+            } else if (DIRTY_HDR & 2u8) != 0u8 {
+                queue_playlist_row(pl_row);
+                pl_row = pl_row +% 1u8;
+                if pl_row >= 4u8 {
+                    pl_row = 0u8;
+                    DIRTY_HDR = DIRTY_HDR & 0xFDu8;
+                }
+            } else if (NMI_CTL[1] & 2u8) == 0u8 {
+                queue_status_updates();
+                queue_voice_updates();
+            } else {
+                queue_voice_updates();
+            }
+            if NT_LEN > 0u8 {
+                nt_finish();
+            }
+        }
+    }
+}
