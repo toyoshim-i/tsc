@@ -96,9 +96,9 @@ Use ordinary 6502 stores. Core 1 latches the late write sample, prepares the sha
 
 ---
 
-## 3. Famicom 60-Pin Cartridge Connector ↔ RP2350B Pinout (`synth-aun/rp2350b_hw.aun`)
+## 3. Famicom 60-Pin Cartridge Connector ↔ RP2350B Pinout (`aun/rp2350/hw.aun`)
 
-All pin constants are centralized in `synth-aun/rp2350b_hw.aun` for easy adjustment to final PCB routing.
+All pin constants are centralized in `aun/rp2350/hw.aun` for easy adjustment to final PCB routing.
 
 | RP2350B GPIO | Signal | Famicom 60-Pin Edge | Direction (at RP2350B) | Level Shift / Peripheral |
 | --- | --- | --- | --- | --- |
@@ -213,7 +213,7 @@ The simulation substitutes ROM flash calls and USB registers.
 
 ---
 
-## 5. Audio Sigma-Delta PWM Pipeline (`synth-aun/rp2350b_sdm.aun`)
+## 5. Audio Sigma-Delta PWM Pipeline (`aun/rp2350/sdm.aun`)
 
 - **Clocks**: 12 MHz `XOSC` → `PLL_SYS` (`150 MHz`), `CLK_PERI = 150 MHz`.
 - **Modulator**: 48 kHz 32-sample blocks from `render_vrc6` for VRC6 games or `core::chip_render_block` ([chip-spec.md](chip-spec.md)) oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
@@ -231,40 +231,48 @@ The simulation substitutes ROM flash calls and USB registers.
 
 ### Source Modules
 ```text
-synth-aun/
-├── tables.aun          # Shared with macOS (chip-spec.md LUTs)
-├── math.aun            # Shared with macOS
-├── core.aun            # Shared with macOS (chip-spec.md sound engine)
-├── rp2350b_hw.aun      # RP2350B MMIO, GPIO 0..=47 pinout, 150 MHz PLL_SYS
-├── rp2350b_sdm.aun     # 1.2 MHz 2nd-order Sigma-Delta PWM + DMA Ch0/Ch1/Ch3
-├── rp2350b_fc_chr.aun  # PIO1 CHR decode, mapper and M2 output gating
-├── rp2350b_fc_loader.aun # Generated 6502 bootstrap
-├── rp2350b_fc_store.aun  # Dual-slot flash storage and CRC
-├── rp2350b_fc_usb.aun    # USB device and upload protocol
-├── rp2350b_fc_bus.aun  # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, SPSC, Core 1 boot
-└── rp2350b_fc.aun      # Top-level target, memory layout and main()
+aun/
+├── synth/
+│   ├── tables.aun      # Shared lookup tables (chip-spec.md)
+│   ├── math.aun        # Fixed-point math primitives
+│   ├── core.aun        # Bit-exact TSC-16 DSP sound engine
+│   └── midi.aun        # Unified MIDI router & SysEx decoder
+├── rp2350/
+│   ├── hw.aun          # RP2350B MMIO, GPIO 0..=47 pinout, 150 MHz PLL_SYS
+│   ├── luts.aun        # SRAM copy of synth/reverb lookup tables
+│   ├── bnk.aun         # TSC16.BNK SysEx bank uploader
+│   ├── seq.aun         # Format-0 SMF sequencer (RAM & Flash DMA Ch5)
+│   └── sdm.aun         # 1.2 MHz 2nd-order Sigma-Delta PWM + DMA Ch0/Ch1/Ch3
+├── fc/
+│   ├── chr.aun         # PIO1 CHR decode, mapper and M2 output gating
+│   ├── loader.aun      # Generated 6502 bootstrap
+│   ├── store.aun       # Dual-slot flash storage and CRC
+│   ├── usb.aun         # Composite USB device (upload + USB-MIDI 1.0)
+│   ├── vrc6.aun        # VRC6 expansion audio + IRQ
+│   └── bus.aun         # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, zero-XIP sound I/O, SPSC, Core 1 boot
+└── rp2350b_fc.aun      # Top-level target, memory layout, Synth/Game overlay, and main()
 ```
 
 ### RP2350B 520 KiB SRAM Map & Measured Footprint
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **53,172 B (51.9 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **461,352 B (450.5 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **49,352 B (48.2 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **461,192 B (450.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
-| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **508 B** (excludes ROM calls) | Core 0 hardware stack |
+| `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_17FF`) + `ScratchYCode` (`0x2008_1800..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **93,157 B (91.0 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **85,865 B (83.9 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **4,172 B free** (51.9 / 56.0 KiB) and `SramData` has **5,592 B free** (450.5 / 456.0 KiB) — **~9.5 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
-- **Inter-Core Communication**: Core 1 pushes non-XFER `$5100–$52FF` register writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`), drained by Core 0 at the start of every 32-sample block.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **7,992 B free** (48.2 / 56.0 KiB) and `SramData` has **5,752 B free** (450.4 / 456.0 KiB) — **~13.4 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 handles `$5100–$52FF` reads directly from an SRAM mirror (`SOUND_READ[256]` + `VOICE_MIRROR[256]`) updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
 ---
 
 ## 7. Build Instructions & Open Hardware Bring-Up Items
 
 ```bash
-third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
+third_party/aun/target/release/aun build --release aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
 ```
 Outputs `target/aun-rp2350b-fc/rp2350b_fc.uf2` (plus `.elf`, `.bin`, `.asm`, `.sym`), ready to flash onto an RP2350B in BOOTSEL mode.
 

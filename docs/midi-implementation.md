@@ -5,8 +5,8 @@ This chart covers performance MIDI for **M-VAVE FM-1** (VAVE) and
 share a 16-voice budget per unit or plugin instance. A normal note takes
 one voice and an FM 2-op note takes two adjacent voices.
 
-The [Pico 2 and Famicom MIDI implementation](pico2-eval-spec.md#shared-rp2350-midi-implementation)
-uses the same default channel allocation, performance CCs, RPN 0 and GS
+The [Pico 2, Famicom, and MSX MIDI implementation](pico2-eval-spec.md#shared-rp2350-midi-implementation)
+uses the same unified `aun/synth/midi.aun` router, default channel allocation, performance CCs, RPN 0, and GS
 Voice Reserve as FM-1. It accepts [bank transfers](#rp2350-bank-transfer) and the RP2350
 register and memory SysEx commands. See [FC standalone mode](fc-cartridge-spec.md#phase-12--usb-midi-and-native-sound-transfers)
 for testing with a saved cartridge.
@@ -125,15 +125,17 @@ uses this protocol.
 
 ### RP2350 bank transfer
 
-Pico 2 and FC use the same commands and ACKs as FM-1. In the web app,
+Pico 2, FC, and MSX use the same commands and ACKs as FM-1. In the web app,
 allow MIDI SysEx, select the board as MIDI output and click **Send Bank**.
 The board streams a version 1 image directly into SRAM. It accepts up to
 256 KiB of PCM and optional padding to the next 512-byte boundary.
 BEGIN silences the synth and replaces the current bank. If the transfer
 stops or validation fails, resend the whole bank before playing. Power
-loss clears the bank. The FC game and save flash are unaffected.
+loss clears the bank. The cartridge game and save flash are unaffected.
 
-COMMIT applies reverb and resets each channel to patch 0. The voice counts
+COMMIT applies reverb, resets each channel to patch 0, and resets per-channel
+performance controllers (volume, expression, pan, modulation, cutoff, vibrato
+rate, reverb send, pitch bend, and RPN 0 sensitivity) to their defaults. The voice counts
 at header offsets 16–31 replace the current allocation if their sum is 1–16.
 Use MIDI Program Change to select a patch. Its metadata determines whether
 the note needs two adjacent reserved voices for FM. The payload CRC excludes

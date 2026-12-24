@@ -65,7 +65,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 ### 1.4 Programming & Debug
 
-- **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used both for UF2 flashing through the BOOTSEL ROM bootloader and for class-compliant **USB-MIDI 1.0 + `TSC16.BNK` SysEx** (`VID 0x16C0 / PID 0x1618`, `"TSC-16 MSX"`), polled from Core 0's 1.5 kHz audio loop so standalone bench testing and live MIDI playback work without affecting Core 1's 0-wait MSX slot bus.
+- **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used for UF2 flashing via BOOTSEL and for a Composite USB device (`VID 0x16C0 / PID 0x1618`, `"TSC-16 MSX"`) combining Vendor Bulk ROM Upload (EP1 OUT, `tools/msx_upload.py`) and class-compliant **USB-MIDI 1.0 + `TSC16.BNK` SysEx** (EP2 OUT/IN), polled from Core 0's 1.5 kHz audio loop so standalone bench testing, ROM flashing, and live MIDI playback work without affecting Core 1's 0-wait MSX slot bus.
 - **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, next to the USB-C receptacle. Both stay inside the closed shell; reflashing TSC itself is rare and is done with the top shell half removed (power-cycle the MSX or plug USB while holding BOOTSEL). No reset button: a full reset is an MSX power cycle.
 - **RUN**: `10 kΩ` pull-up + test pad. **Not** connected to MSX `/RESET`, so an MSX reset does not reboot the RP2350B; firmware observes `/RESET` via `GPIO 28`.
 - **SWD**: 3-pin JST-SH (Raspberry Pi Debug Probe compatible: `SWCLK`, `GND`, `SWDIO`).
@@ -202,7 +202,7 @@ Identical layout to Famicom ([fc-cartridge-spec.md](fc-cartridge-spec.md)):
 Maps `+$000..=+$1FF` of [chip-spec.md](chip-spec.md) directly, including:
 - **Synth Core Readback** (always available while unlocked): `$5102–$5107` (`VOICE_ACTIVE`, `MASTER_PEAK_L/R/M`, `SCOPE_SEQ`), `$5180–$519F` (`VOICE_METER[16]`, `VOICE_TRIG_SEQ[16]`), `$51C0–$51FF` (`SCOPE_WAVE[64]`), and `$5200–$52FF` (`VOICE[0..15]` mirrors).
 - **Sequencer Readback** (`$5160–$517F`): valid only while the onboard SMF sequencer (or a future sequencer engine) is active; returns all `0x00` when stopped or in direct-register mode.
-- **Flash `XFER` DMA (`$5120–$512A`)**: targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash `XFER_SRC` → `HEADER` + `META` + `PATCH_TABLE` + `SAMPLE_TABLE` + `PCM` + `midi::apply_bank()`).
+- **Flash `XFER` DMA (`$5120–$512A`) & `SEQ_ADDR` (`$5148–$514A`)**: Flash offsets are **ROM-relative** (added to `FLASH_PRG_ROM_BASE = 0x040000` inside `aun/msx/bus.aun`), so packed `.rom` images work identically on hardware and in `tsc-msx-emu`. `XFER` supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash `XFER_SRC` → `HEADER` + `META` + `PATCH_TABLE` + `SAMPLE_TABLE` + `PCM` + `midi::apply_bank()`).
 
 ---
 
@@ -225,19 +225,20 @@ Core 0 initializes PIO0 and launches Core 1 **before** loading the initial 32 Ki
 
 ---
 
-## 5. Dual-Core Aun Firmware Layout & Build (`synth-aun/rp2350b_msx.aun`)
+## 5. Dual-Core Aun Firmware Layout & Build (`aun/rp2350b_msx.aun`)
 
-The MSX firmware reuses **all** audio/hardware modules from the Famicom build (`tables.aun`, `math.aun`, `core.aun`, `rp2350b_hw.aun`, `rp2350b_sdm.aun`) and adds only `rp2350b_msx_bus.aun` + `rp2350b_msx.aun`:
-- **Core 0** (`ScratchX` `r9`, interrupts disabled): SPSC drain → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block`.
-- **Core 1** (`ScratchY` `r9`): PIO0 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`), ASCII8 synchronous switching (0-wait cache hit / `/WAIT` on miss), `$5FFF` unlock, `$5000` async banking, `$5100–$52FF` SPSC push, and DMA polling.
+The MSX firmware reuses all shared modules in `aun/synth/*` and `aun/rp2350/*` and adds `aun/msx/{bus,store,usb}.aun` + `aun/rp2350b_msx.aun`:
+- **Core 0** (`ScratchX` `r9`, interrupts disabled, zero-XIP `SramCode`): Composite USB poll (`msx::usb::poll_common` / `poll_midi`) → SPSC drain (`msx::bus::spsc_drain_to_core`) → `msx::bus::service_xfer` → `rp2350::seq::seq_step` → `synth::core::chip_render_block` → `msx::bus::sync_read_mirror` (updates the 768 B zero-XIP `EXT_READ_MIRROR` for `$5000–$52FF`) → `rp2350::sdm::sdm_submit_block`.
+- **Core 1** (`ScratchY` `r9`, `ScratchYCode` `0x2008_1800..0x2008_1DFF`, zero-XIP): PIO0 SM0/SM1/SM2 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`) + SM3 7.04 µs `/RESET` deglitch, inline 0-wait bank-write cache-hit (`ASCII8` and `Konami4`) with `/WAIT` asserted immediately on cache miss, inline `$5FFF` unlock and `$5000–$52FF` extended I/O read/write, and Flash DMA polling.
+- **USB Flash ROM Store (`aun/msx/store.aun`)**: Programs 32 KiB–2 MiB MSX ROM images directly to `0x1004_0000` via BootROM `flash_op` while pausing Core 1 in SRAM, persisting mapper mode (`0` = ASCII8/TSC-16, `1` = Konami4) and bank wrap mask at `0x103F_F000`.
 
 ### Build Command & Measured Footprint
 ```bash
-third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
+third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
 ```
 Measured UF2 output (`target/aun-rp2350b-msx/rp2350b_msx.uf2`):
-- **Zero-wait SRAM runtime code (`SramCode`)**: **40,800 B (39.8 KiB)**
-- **SRAM data (`SramData`)**: **434,492 B (424.3 KiB)** (~47.8 KiB free in main 512 KiB SRAM; includes the 12 KiB LUT copy)
-- **XIP Flash image**: **59,573 B (58.2 KiB)**
-- **Proven max hardware stack**: **284 B**
-- **Pending upstream dual-core boot support**: [toyoshim-i/aun#271](https://github.com/toyoshim-i/aun/issues/271) (`IrInst::AddrFn` & `sev`/`wfe`).
+- **Zero-wait SRAM runtime code (`SramCode` + `ScratchYCode`)**: **57,100 B (55.8 KiB)** (zero XIP execution on Core 0 & Core 1)
+- **SRAM data (`SramData`)**: **451,312 B (440.7 KiB)** (~7.4 KiB free in `SramData`; includes 256 KiB PCM + 72 KiB PRG cache + 32 KiB Seq + 12 KiB LUTs + synth/SDM)
+- **XIP Flash image**: **76,709 B (74.9 KiB)**
+- **Proven max hardware stack**: **476 B**
+- **Hardware verification**: Verified on Rev 1 RP2350B MSX PCB on real MSX1 hardware (Konami4 commercial ROMs and the dual-mode MSX1 `SCREEN 2` / MSX2 `SCREEN 5` TSC-16 player in `examples/msx2-player/`).

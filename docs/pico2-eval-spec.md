@@ -1,6 +1,6 @@
 # Raspberry Pi Pico 2 (RP2350A) USB-MIDI Evaluation Board Specification
 
-This document specifies the **Raspberry Pi Pico 2 evaluation board firmware and minimal external analog output circuit** (`synth-aun/pico2_eval.aun` + `synth-aun/pico2_usb_midi.aun`), enabling real-time hardware listening and register/waveform evaluation over USB without a Famicom or MSX host.
+This document specifies the **Raspberry Pi Pico 2 evaluation board firmware and minimal external analog output circuit** (`aun/pico2_eval.aun` + `aun/pico2/usb_midi.aun`), enabling real-time hardware listening and register/waveform evaluation over USB without a Famicom or MSX host.
 
 For the host-independent sound synthesis core (Sound Block registers `+$000..=+$1FF`, Sample/Patch formats, FM, TPT SVF, 5-stage EG, LFO, and 24 kHz FDN reverb), see **[chip-spec.md](chip-spec.md)**.
 
@@ -45,7 +45,7 @@ On boot, `load_builtin_test_patch()` automatically loads a 1,024-sample 16-bit s
 
 ### Shared RP2350 MIDI implementation
 
-The Pico 2 and FC firmware share `rp2350_midi.aun`. As on FM-1, channels
+The Pico 2, FC, and MSX firmware all share `aun/synth/midi.aun` (and `aun/rp2350/bnk.aun` for SysEx bank transfer). As on FM-1, channels
 1–8 each start with one voice, 9–15 have none, and channel 16 has eight.
 A new note uses a free slot or steals the oldest held slot in that channel.
 [GS Voice Reserve](midi-implementation.md#gs-voice-reserve) changes this
@@ -95,22 +95,22 @@ F0 7D 03 01 F7   # Chip reset + reload built-in test sine patch
 
 ## 3. Dual-Core Aun Firmware & Measured Footprint
 
-Reuses `tables.aun`, `math.aun`, `core.aun`, `rp2350b_hw.aun`, and `rp2350b_sdm.aun` identically with the Famicom/MSX builds:
-- **Core 0** (`ScratchX` `r9`, interrupts disabled, 0-wait SRAM): decodes the 256-entry USB event queue with a per-block budget (80 units: up to eight Note-On/CC/PB events plus eight Note-Off/PC events, or up to 80 SysEx packets) → `core::chip_render_block` → `rp2350b_sdm::sdm_submit_block` (PWM1/2 DMA).
-- **Core 1** (`ScratchY` `r9`, 0-wait SRAM): polls RP2350 `USBCTRL_REGS` / `DPSRAM` (EP0 control + EP1 Bulk OUT for USB-MIDI and IN for ACKs) → pushes whole four-byte events into SPSC ring with backpressure.
+Reuses `aun/synth/*` and `aun/rp2350/*` identically with the Famicom/MSX builds:
+- **Core 0** (`ScratchX` `r9`, interrupts disabled, 0-wait SRAM): decodes the 256-entry USB event queue with a per-block budget (80 units: up to eight Note-On/CC/PB events plus eight Note-Off/PC events, or up to 80 SysEx packets) → `rp2350::seq::seq_step` → `synth::core::chip_render_block` → `rp2350::sdm::sdm_submit_block` (PWM1/2 DMA).
+- **Core 1** (`ScratchY` `r9`, XIP cached): polls RP2350 `USBCTRL_REGS` / `DPSRAM` (EP0 control + EP1 Bulk OUT for USB-MIDI and IN for ACKs) → pushes whole four-byte events into SPSC ring with backpressure.
 
 ### Build & Flash
 ```bash
-third_party/aun/target/release/aun build --release synth-aun/pico2_eval.aun -o target/aun-pico2-eval
+third_party/aun/target/release/aun build --release aun/pico2_eval.aun -o target/aun-pico2-eval
 ```
 Drag and drop `target/aun-pico2-eval/pico2_eval.uf2` onto the Pico 2 `RP2350` BOOTSEL drive.
 
 | Metric | Measured (`pico2_eval.uf2`) | Notes |
 | --- | ---: | --- |
-| Zero-wait SRAM runtime code (`SramCode`) | **48,864 B (47.7 KiB)** | Core 0 synth + ΣΔ (0 XIP execution; Core 1 USB loop runs from XIP cache to avoid SRAM bank contention) |
-| SRAM data (`SramData`) | **376,502 B (367.7 KiB)** | No 72 KiB PRG cache → **~96.6 KiB free** in main 512 KiB SRAM |
-| XIP Flash image | **72,345 B (70.6 KiB)** | Includes USB descriptors + Core 1 USB loop + 12 KiB LUTs |
-| Proven max hardware stack | **444 B** | Static proof |
+| Zero-wait SRAM runtime code (`SramCode`) | **46,856 B (45.8 KiB)** | Core 0 synth + ΣΔ + SMF seq (0 XIP execution; Core 1 USB loop runs from XIP cache to avoid SRAM bank contention) |
+| SRAM data (`SramData`) | **376,330 B (367.5 KiB)** | No 72 KiB PRG cache → **~96.8 KiB free** in main 512 KiB SRAM |
+| XIP Flash image | **65,941 B (64.4 KiB)** | Includes USB descriptors + Core 1 USB loop + 12 KiB LUTs |
+| Proven max hardware stack | **476 B** | Static proof |
 
 After building both targets, run `python3 tools/test_rp2350_midi.py`.
 It checks the compiled EP1 receive path, audio from the Core 0 queue and

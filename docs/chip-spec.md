@@ -4,16 +4,16 @@
 
 This document specifies the host-independent **TSC-16 sound engine core**: its synthesis constants, Sound Block register interface (`+$000..=+$1FF`), memory data formats, and bit-exact integer DSP pipeline.
 
-- **Synthesis**: 16 voices (channels) at fixed **48 kHz** internal rate (32-sample control blocks = 1.5 kHz control rate). Each voice has 1 PCM oscillator (with optional 2-operator FM phase modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 8 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
+- **Synthesis**: 16 voices (channels) at fixed **48 kHz** internal rate (32-sample control blocks = 1.5 kHz control rate). Each voice has 1 PCM oscillator (with optional 2-operator FM phase modulation from voice `n-1`), TPT SVF filter, 3× 5-stage Time/Level EGs + 4 modulation slots, 1× LFO, and a shared mono-in / stereo-out 24 kHz FDN reverb.
 - **Outputs**: 3 signed 16-bit PCM channels per sample — **Left (`outL`)**, **Right (`outR`)**, and **Mono (`outM`)**.
-- **Reference Implementations**: Bit-exact Rust reference (`crates/tsc-synth`) and shared Aun core (`synth-aun/{tables,math,core}.aun`) targeting both RP2350B ARM32 and macOS AArch64.
+- **Reference Implementations**: Bit-exact Rust reference (`crates/tsc-synth`) and shared Aun core (`aun/synth/{tables,math,core,midi}.aun`) targeting RP2350B ARM32, macOS/Linux AArch64, WebAssembly (`wasm32`), and M-VAVE FM-1 (`pi32v2`, 44.1 kHz).
 
 ### Related Specifications
 - **Famicom Cartridge Hardware & RP2350B Firmware**: [fc-cartridge-spec.md](fc-cartridge-spec.md)
 - **MSX Cartridge Hardware & RP2350B Firmware** (ASCII8 upward-compatible mapper, `$5000`/`$5100` unlock window, `/WAIT`, `SOUNDIN`): [msx-cartridge-spec.md](msx-cartridge-spec.md)
 - **Pico 2 (RP2350A) USB-MIDI Evaluation Board**: [pico2-eval-spec.md](pico2-eval-spec.md)
 - **VST3 / CLAP Plugin Specification**: [vst-spec.md](vst-spec.md)
-- **Aun Compiler Port & Codegen Report**: [aun-report.md](aun-report.md)
+- **Real-Time Path Catalog**: [realtime-paths.md](realtime-paths.md)
 
 ---
 
@@ -223,13 +223,13 @@ All synthesis uses two's-complement integer arithmetic with `int64` intermediate
 
 ### Lookup Tables
 
-All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`, `PANL[128]`, `PANR[128]`, `EGT[128]`, `LFOINC[128]`, `SINT[256]`, `DAMPT[128]`, `DECAYT[128][8]`) are distributed as fixed integer arrays in `crates/tsc-synth/src/tables.rs` and `synth-aun/tables.aun`.
+All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`, `PANL[128]`, `PANR[128]`, `EGT[128]`, `LFOINC[128]`, `SINT[256]`, `DAMPT[128]`, `DECAYT[128][8]`) are distributed as fixed integer arrays in `crates/tsc-synth/src/tables.rs` and `aun/synth/tables.aun`.
 
 ---
 
 ## RP2350 SMF playback
 
-The FC and Pico 2 firmware play one format 0 SMF with PPQN timing.
+The FC, MSX, and Pico 2 firmware play one format 0 SMF with PPQN timing (`aun/rp2350/seq.aun`).
 Write `SEQ_ADDR` low byte first, then `SEQ_FLAGS`, then `SEQ_CMD`.
 Play captures the address and flags. The last command in a block wins.
 The game manages the song layout. Each offset points directly to an
@@ -239,7 +239,7 @@ bounds decoding. Merge format 1 tracks in tick order before uploading.
 | Source | Byte offset | How to populate it |
 | --- | --- | --- |
 | Sequence RAM | 0–32767 | `XFER_CTRL=$83`, `DATA_TGT=3` or USB MIDI SysEx command 2, target 3 |
-| Flash | 24-bit physical offset from the start of Flash | Include the SMF in the cartridge image. Use an address within the installed chip. |
+| Flash | 24-bit byte offset (physical Flash offset on FC/Pico 2; ROM-relative offset added to `0x040000` on MSX) | Include the SMF in the cartridge image. Use an address within the installed chip. |
 
 The header and entire track must fit in the selected region. Leave the
 playing range intact. Other RAM ranges can hold additional songs. After

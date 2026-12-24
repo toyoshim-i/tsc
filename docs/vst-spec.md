@@ -2,10 +2,10 @@
 
 ## Goals & Architecture
 
-The TSC-16 VST3 plugin (`tsc-vst`) wraps the bit-exact `tsc-synth` virtual sound chip as a **single-instance, 16-channel multi-timbral synthesizer** for DAW composition and SMF-based cartridge music production.
+The TSC-16 VST3 plugin (`tsc-vst`) wraps the Aun-compiled bit-exact TSC-16 sound chip and unified MIDI engine (`aun/synth/{core,midi}.aun` via `tsc-synth-aun`) as a **single-instance, 16-channel multi-timbral synthesizer** for DAW composition and SMF-based cartridge music production.
 
-- **1 Instance = 1 Chip**: A single plugin instance owns one `SoundChip` (16 hardware voices, shared 24 kHz FDN reverb, 256 KB PCM SRAM, 256-entry Sample Table, 64-entry Patch Table).
-- **Audio Engine**: Renders natively in 32-sample blocks at 48 kHz using `tsc_synth::SoundChip` (with lightweight linear resampling only if the DAW runs at a sample rate other than 48 kHz; 48 kHz is bit-exact pass-through).
+- **1 Instance = 1 Chip**: A single plugin instance owns one `AunSoundChip` (16 hardware voices, shared 24 kHz FDN reverb, 256 KB PCM SRAM, 256-entry Sample Table, 64-entry Patch Table).
+- **Audio Engine**: Renders natively in 32-sample blocks at 48 kHz using `tsc_synth_aun::AunSoundChip` (with lightweight linear resampling only if the DAW runs at a sample rate other than 48 kHz; 48 kHz is bit-exact pass-through).
 - **Framework**: Rust `nih-plug` (VST3 + CLAP) with `nih_plug_egui` for the hardware-style rotary-knob UI.
 
 ---
@@ -19,7 +19,7 @@ An independent preset that owns both its **synthesis parameters** and its **own 
 
 - `name: String`
 - `use_noise: bool` (if true, compiles to hardware `SAMPLE = 255`)
-- `params`: All hardware 65-byte patch parameters *except* `SAMPLE` (`level`, `filter_cutoff`, `filter_mode`, `filter_keytrack`, `filter_reso`, `pan`, `send`, `porta_time`, `porta_mode`, `lfo`, `eg[3]`, `slots[8]`)
+- `params`: All hardware 64-byte patch parameters *except* `SAMPLE` (`level`, `filter_cutoff`, `filter_mode`, `filter_keytrack`, `filter_reso`, `pan`, `send`, `porta_time`, `porta_mode`, `lfo`, `eg[3]`, `slots[4]`)
 - `sample: Option<StandaloneSample>`:
   - `name: String`
   - `pcm: Vec<u8>` (signed 8-bit or little-endian signed 16-bit)
@@ -100,7 +100,7 @@ A compact, landscape hardware-synth layout (~1120 × 620 px) with **tick-marked 
      - `FILTER (SVF)`: `OFF/LP/BP/HP/NT`, `CUTOFF`, `RESO`, `KEYTRK`.
      - `LFO`: Waveform (`Sine/Tri/SawUp/SawDn/Square/S&H`), `Sync`, `RATE`, `PITCH`, `AMP`, `CUTOFF` (zero-cost skip when all 3 depths are 0).
      - `FM MOD`: Modulator enable, pitch ratio, `DETUNE`.
-   - Row 2: `5-STAGE EG` (`EG0/1/2` selector, `KS`, live envelope curve, 2×5 rotary knobs for Time & Level) + `MOD SLOTS (×8)` (`SRC`, `DEST`, `DEPTH`).
+   - Row 2: `5-STAGE EG` (`EG0/1/2` selector, `KS`, live envelope curve, 2×5 rotary knobs for Time & Level) + `MOD SLOTS (×4)` (`SRC`, `DEST`, `DEPTH`).
 2. **`ROM BANK`**: 64-slot hardware bank assembler & 256 KB SRAM packer:
    - Top 256 KB SRAM layout bar + `Load Bank` / `Save Bank` / `Export ROM Bin` / `Import to User…`
    - Left: 64 hardware patch slots (`00–63`)

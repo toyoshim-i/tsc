@@ -8,7 +8,7 @@
 
 - **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
 
-The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`synth-aun/`) targeting RP2350 (ARM Cortex-M33), macOS Apple Silicon (AArch64), and WebAssembly (`wasm32`). The M-VAVE FM-1 (pi32v2) build uses the same core at 44.1 kHz instead of 48 kHz, so its output differs from the reference by design.
+The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`aun/`) targeting RP2350 (ARM Cortex-M33), macOS/Linux AArch64, and WebAssembly (`wasm32`). The M-VAVE FM-1 (pi32v2) build uses the same core at 44.1 kHz instead of 48 kHz, so its output differs from the reference by design.
 
 ---
 
@@ -20,7 +20,7 @@ The entire synthesis pipeline runs bit-identically across the Rust reference eng
   - Adjacent-voice FM phase modulation chains (`voice n-1 → voice n`, up to ±4 cycles).
   - TPT SVF filter (Off / LP / BP / HP / Notch) with resonance and key tracking.
   - 3× 5-stage Time/Level envelope generators, 4 modulation routing slots, LFO, and portamento.
-- **Shared Effects & Memory**: Mono-in / stereo-out 24 kHz FDN reverb, 256 KiB PCM SRAM, 256-entry Sample Table, and 64-entry Patch Table.
+- **Shared Effects & Memory**: Mono-in / stereo-out 24 kHz FDN reverb, 256 KiB PCM SRAM, 256-entry Sample Table, and 64-entry Patch Table (`64 B` per patch), plus a built-in format-0 SMF sequencer on RP2350 cartridges.
 - **3-Channel Audio Output**: Left (`L`), Right (`R`), and Mono (`M`) — rendered via 1.2 MHz 2nd-order noise-shaping ΣΔ PWM on RP2350 hardware.
 - **VST3 / CLAP Plugin**: Single-instance 16-channel multi-timbral synth (`nih-plug` + `egui`) with rotary-knob UI, standalone `.tscpatch` / `.tscbank` authoring, WAV import/processing, automatic 256 KiB SRAM packing, and Chip ROM export.
 
@@ -40,7 +40,7 @@ cd crates/tsc-web && trunk serve
 
 ## VST3 / CLAP Plugin: Build & Install
 
-The plugin crate (`crates/tsc-vst`) is pure Rust and does not require the `third_party/aun` submodule.
+The plugin crate (`crates/tsc-vst`) links the Aun-compiled AArch64 sound core and unified MIDI engine (`aun/synth/{core,midi}.aun`) via `tsc-synth-aun` on macOS/Linux AArch64 (requires `third_party/aun`).
 
 ### Prerequisites
 
@@ -122,12 +122,17 @@ See [docs/vst-spec.md](docs/vst-spec.md) for the full plugin and MIDI CC specifi
 | Path | Description |
 | --- | --- |
 | `crates/tsc-synth` | Bit-exact Rust reference implementation of the TSC-16 sound chip |
-| `crates/tsc-vst` | VST3 / CLAP DAW plugin (`nih-plug` + `nih_plug_egui`) |
+| `crates/tsc-ui` | Shared `egui` synth editor, bank packer, and Web MIDI / USB uploader UI |
+| `crates/tsc-web` | Browser Web Synth (`AudioWorklet` + `wasm32` Aun core + `tsc-ui`) |
+| `crates/tsc-vst` | VST3 / CLAP DAW plugin (`nih-plug` + `nih_plug_egui` + `tsc-synth-aun`) |
 | `crates/tsc-synth-aun` | Bit-exact differential tests of the Aun core (Wasm, FM-1 pi32v2, AArch64) against the Rust reference, and the Rust FFI wrapper for AArch64 |
-| `synth-aun/` | Shared Aun sound core (`tables.aun`, `math.aun`, `core.aun`) and RP2350 / macOS targets |
+| `crates/tsc-msx-emu` | C-ABI TSC-16 MSX cartridge emulator (ASCII8 mapper, `$5000–$52FF` I/O, SMF sequencer, telemetry) |
+| `aun/` | Unified Aun codebase: `aun/synth/` (core DSP + MIDI), `aun/rp2350/` (LUTs, SDM, SMF seq, BNK, HW), `aun/fc/`, `aun/msx/`, `aun/pico2/`, and per-target entry files |
+| `examples/msx2-player/` | Dual-mode MSX1 (`SCREEN 2`) / MSX2 (`SCREEN 5`) Aun music player with real-time scope, meters, and keyboard visualizer |
+| `fm1/tsc16/` | M-VAVE FM-1 standalone hardware synth firmware (`pi32v2`, 44.1 kHz) |
 | `xtask/` | `nih_plug_xtask` bundler for building `.vst3` and `.clap` packages |
 | `third_party/aun` | Git submodule for the Aun compiler |
-| `docs/` | Hardware, chip, VST, and compiler specifications & reports |
+| `docs/` | Hardware, chip, MIDI, VST, and real-time path specifications |
 | `assets/` | TSC-16 expansion cartridge logo & icon assets (`tsc16-logo.png`, `tsc16-icon.png`) |
 
 ---
@@ -145,25 +150,25 @@ Build the UF2 firmware image for your target board:
 
 ```bash
 # Raspberry Pi Pico 2 (RP2350A) USB-MIDI Evaluation Board
-third_party/aun/target/release/aun build --release synth-aun/pico2_eval.aun -o target/aun-pico2-eval
+third_party/aun/target/release/aun build --release aun/pico2_eval.aun -o target/aun-pico2-eval
 
 # RP2350B Famicom Cartridge
-third_party/aun/target/release/aun build --release synth-aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
+third_party/aun/target/release/aun build --release aun/rp2350b_fc.aun -o target/aun-rp2350b-fc
 
 # RP2350B MSX Cartridge
-third_party/aun/target/release/aun build --release synth-aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
+third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
 ```
 
 To flash a Pico 2 evaluation board, hold **BOOTSEL** while plugging in USB and drag `target/aun-pico2-eval/pico2_eval.uf2` onto the `RP2350` drive.
 
-The Pico 2 and FC cartridge share [USB MIDI performance controls](docs/pico2-eval-spec.md#shared-rp2350-midi-implementation).
+The Pico 2, Famicom, and MSX cartridges all share [USB MIDI performance controls](docs/pico2-eval-spec.md#shared-rp2350-midi-implementation) (`aun/synth/midi.aun`).
 Use channel 16 for chords with the default routing. In the web app, select
 the board as MIDI output and use [Send Bank](docs/midi-implementation.md#rp2350-bank-transfer)
-to load samples and routing into volatile SRAM. To test the FC cartridge without a console,
-connect USB and use the stereo line output. If a USB game is saved,
+to load samples and routing into volatile SRAM. To test the FC or MSX cartridge without a console,
+connect USB and use the stereo line output. On FC, if a USB game is saved,
 select MIDI mode in [the uploader](tools/fc_upload.html) or run
 `python3 tools/fc_upload.py --midi` with the console off. A full power
-cycle restores the saved game.
+cycle restores the saved game. On MSX, use `python3 tools/msx_upload.py` to flash ROM images directly over USB.
 
 ---
 
@@ -175,6 +180,9 @@ cargo test -p tsc-synth -p tsc-vst
 
 # Bit-exact differential tests: Rust reference vs. Aun cores (requires the Aun submodule and Node.js)
 cargo test --release -p tsc-synth-aun
+
+# Full RP2350 firmware build, bus timing, emulator, and profiler verification
+tools/verify_rp2350.sh
 ```
 
 The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's pi32v2 interpreter. On macOS Apple Silicon they also run the AArch64 core natively. The FM-1 core is compiled with its sample rate constants and tables switched to 48 kHz so that it can match the reference; FM-1 hardware behavior is not covered. A separate test checks the 44.1 kHz variant in real time instead: the 48 kHz output, converted to 44.1 kHz, must match it, and reverb times and the noise clock must be the same. CI runs all of these.
@@ -189,4 +197,4 @@ The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's p
 - [Pico 2 USB-MIDI Evaluation Board](docs/pico2-eval-spec.md) — Breadboard RC LPF circuit, USB-MIDI / SysEx protocol, and flashing
 - [Famicom Cartridge Hardware & Firmware](docs/fc-cartridge-spec.md) — RP2350B pinout, level shifting, bus interface, and dual-core layout
 - [MSX Cartridge Hardware & Firmware](docs/msx-cartridge-spec.md) — ASCII8 upward-compatible mapper, `/WAIT` timing, and `SOUNDIN` mixing
-- [Aun Compiler Port & Codegen Report](docs/aun-report.md) — Footprint, cycle budgets, and compiler verification results
+- [Real-Time Path Catalog](docs/realtime-paths.md) — Worst-case DSP/bus budgets and RP2350 hardware cycle measurements

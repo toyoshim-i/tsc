@@ -2,7 +2,7 @@
 
 The goal is that every feature in `docs/chip-spec.md` renders in time in the worst case, on every target. Nothing may be dropped, deferred, or capped inside the sound engine to meet the deadline.
 
-This file catalogs every code path in `synth-aun/core.aun` that is slower than the best path, together with the realistic event scenarios (P1–P6), so that none is left unmeasured on any target. Target-specific host/bus layers, measurement methods, and hardware results live in the Appendices below.
+This file catalogs every code path in `aun/synth/core.aun` that is slower than the best path, together with the realistic event scenarios (P1–P6), so that none is left unmeasured on any target. Target-specific host/bus layers, measurement methods, and hardware results live in the Appendices below.
 
 ## Budget Model
 
@@ -39,7 +39,7 @@ The **real worst case** adds the following, because they are independent and add
 
 ---
 
-## Core Path Catalog (`synth-aun/core.aun`)
+## Core Path Catalog (`aun/synth/core.aun`)
 
 ### 1. Oscillator (`render_voice_block`, Pass 1)
 
@@ -309,7 +309,7 @@ Build the three release images from the repository root, then run the
 
 ```bash
 for name in rp2350b_fc pico2_eval rp2350b_msx; do
-    third_party/aun/target/release/aun build --release "synth-aun/$name.aun" -o "target/aun-${name//_/-}"
+    third_party/aun/target/release/aun build --release "aun/$name.aun" -o "target/aun-${name//_/-}"
 done
 python3 tools/profile_rp2350.py fc pico msx
 ```
@@ -398,7 +398,7 @@ DMA request on the jump.
 
 ### B.3 Pico 2 hardware cycles
 
-[`pico2_bench`](../synth-aun/pico2_bench.aun) runs the same scenarios on a
+[`pico2_bench`](../aun/pico2_bench.aun) runs the same scenarios on a
 Pico 2 at 150 MHz and records DWT cycle counts per stage. The table lists
 the maximum of eight blocks with Core 1 running USB, against the budget of
 100,000 cycles per block. Run `tools/swd_bench.sh
