@@ -153,9 +153,9 @@ verify CRC32 and commit the header last. Boot selects the newest valid
 generation, falling back to native PRG if neither slot validates. A firmware
 or diagnostic UF2 leaves these slots intact. There is no USB erase command.
 
-Development VID/PID `16c0:1617` is provisional. Interface 0 accepts a
-64-byte bulk OUT header on EP1 (TSC1, little-endian u32 options and CRC32,
-52 reserved bytes), followed by the payload in 64-byte packets. Options are
+The device reports as `TSC-16 FC`. Development VID/PID `16c0:1617` is
+provisional. Interface 0 accepts a 64-byte bulk OUT header on EP1 (TSC1,
+little-endian u32 options and CRC32, 52 reserved bytes), followed by the payload in 64-byte packets. Options are
 `mapper | (horizontal << 8) | (battery << 9) | (chr_ram << 10)`. The upper two bytes are zero for legacy 32 KiB PRG + 32 KiB CHR.
 Larger payloads store the PRG count in 16 KiB units at bits 16–23 and
 CHR count in 8 KiB units at bits 24–31. CRC32 covers all four option

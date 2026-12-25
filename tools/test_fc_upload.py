@@ -64,8 +64,11 @@ class Device(Cartridge):
         self.cpu.mem_write(RAM, struct.pack("<BBHHH", kind, req, val, idx, n))
         self.put(USB + 0x50, 1 << 17)
         self.call("poll")
-        assert int.from_bytes(self.cpu.mem_read(RAM + 128, 4), "little") == 0xA400 | n
-        return bytes(self.cpu.mem_read(RAM + 256, n))
+        reply = int.from_bytes(self.cpu.mem_read(RAM + 128, 4), "little")
+        size = reply & 1023
+        # Hosts ask for 255 bytes of a string and accept a short reply.
+        assert reply == 0xA400 | size and (size == n or (val >> 8 == 3 and size < n))
+        return bytes(self.cpu.mem_read(RAM + 256, size))
 
     def write(self, ep, data, timeout=0):
         assert ep == 1
@@ -193,6 +196,11 @@ def test():
     fc = Device()
     assert fc.ctrl_transfer(0x80, 6, 0x100, 0, 18)[8:12] == b"\xc0\x16\x17\x16"
     assert fc.ctrl_transfer(0x80, 6, 0x200, 0, 25)[18:] == bytes([7,5,1,2,64,0,0])
+    assert fc.ctrl_transfer(0x80, 6, 0x100, 0, 18)[14:17] == bytes([1, 2, 0])
+    assert fc.ctrl_transfer(0x80, 6, 0x300, 0, 255) == bytes([4, 3, 9, 4])
+    for index, text in ((1, "TSC-16"), (2, "TSC-16 FC")):
+        body = text.encode("utf-16-le")
+        assert fc.ctrl_transfer(0x80, 6, 0x300 | index, 0x409, 255) == bytes([len(body) + 2, 3]) + body
     header, payload = encode(image(42))
     upload(fc, header, payload)
     Console(fc).run(payload)

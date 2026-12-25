@@ -19,7 +19,7 @@ volatile static mut BYTES: [u8; 512] @ 0x50100000;
 
 const DEVICE: [u8; 18] = [
     18u8,1u8,0u8,2u8,0u8,0u8,0u8,64u8,0xC0u8,0x16u8,0x17u8,0x16u8,
-    0u8,1u8,0u8,0u8,0u8,1u8,
+    0u8,1u8,1u8,2u8,0u8,1u8, // iManufacturer 1, iProduct 2
 ];
 const CONFIG: [u8; 25] = [
     9u8,2u8,25u8,0u8,1u8,1u8,0u8,0x80u8,100u8,
@@ -30,6 +30,17 @@ const CONFIG: [u8; 25] = [
 // Vendor interface 0 stays available in both configurations.
 // IAD groups AudioControl 1 and MIDIStreaming 2. EP2 OUT uses 0x1C0.
 const IAD: [u8; 8] = [8u8,11u8,1u8,2u8,1u8,1u8,0u8,0u8];
+
+const STR0: [u8; 4] = [4u8,3u8,0x09u8,0x04u8]; // en-US
+const STR_MFR: [u8; 14] = [
+    14u8,3u8,
+    0x54u8,0u8,0x53u8,0u8,0x43u8,0u8,0x2Du8,0u8,0x31u8,0u8,0x36u8,0u8, // "TSC-16"
+];
+const STR_PROD: [u8; 20] = [
+    20u8,3u8,
+    0x54u8,0u8,0x53u8,0u8,0x43u8,0u8,0x2Du8,0u8,0x31u8,0u8,0x36u8,0u8,
+    0x20u8,0u8,0x46u8,0u8,0x43u8,0u8, // "TSC-16 FC"
+];
 static mut MIDI_VISIBLE: bool = false;
 static mut MIDI_DISCONNECT_REQ: bool = false;
 static mut MIDI_RESET_REQ: bool = false;
@@ -103,6 +114,15 @@ fn setup() {
             n = 64u32;
             if length > 64u32 { REST = if length < 125u32 { length -% 64u32 } else { 61u32 }; }
         }
+    } else if kind == 0x0680u32 && val == 0x300u32 {
+        for i in 0u32..4u32 { BYTES[256u32 +% i] = STR0[i]; }
+        n = 4u32;
+    } else if kind == 0x0680u32 && val == 0x301u32 {
+        for i in 0u32..14u32 { BYTES[256u32 +% i] = STR_MFR[i]; }
+        n = 14u32;
+    } else if kind == 0x0680u32 && val == 0x302u32 {
+        for i in 0u32..20u32 { BYTES[256u32 +% i] = STR_PROD[i]; }
+        n = 20u32;
     } else if kind == 0x0500u32 {
         NEXT_ADDR = (val & 127u32) as u8;
     } else if kind == 0x0900u32 && val <= 1u32 {
