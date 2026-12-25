@@ -29,6 +29,10 @@ pub const FLASH_XIP_BASE: u32 = 0x1000_0000u32;
 pub volatile static mut RESETS_RESET: u32      @ 0x40020000;
 pub volatile static mut RESETS_RESET_DONE: u32 @ 0x40020008;
 
+// BUSCTRL (0x4006_8000)
+volatile static mut BUS_PRIORITY: u32          @ 0x40068000;
+const BUS_PRIORITY_PROC1: u32 = 1u32 << 4u32;
+
 // XOSC (0x4004_8000)
 pub volatile static mut XOSC_CTRL: u32         @ 0x40048000;
 pub volatile static mut XOSC_STATUS: u32       @ 0x40048004;
@@ -159,6 +163,7 @@ pub volatile static mut PIO0_SM3_INSTR: u32    @ 0x50200120;
 pub volatile static mut PIO0_SM3_PINCTRL: u32  @ 0x50200124;
 
 // RP2350 RESETS bit masks
+const RESET_BUSCTRL_BIT: u32    = 1u32 << 1u32;
 const RESET_DMA_BIT: u32        = 1u32 << 2u32;
 const RESET_IO_BANK0_BIT: u32   = 1u32 << 6u32;
 const RESET_PADS_BANK0_BIT: u32 = 1u32 << 9u32;
@@ -211,9 +216,13 @@ pub fn init_clocks_150mhz() {
 // ---------------------------------------------------------------------------
 #[cold]
 pub fn init_peripherals() {
-    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PIO1_BIT | RESET_PIO2_BIT | RESET_PWM_BIT;
+    let mask: u32 = RESET_BUSCTRL_BIT | RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PIO1_BIT | RESET_PIO2_BIT | RESET_PWM_BIT;
     RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
     while (RESETS_RESET_DONE & mask) != mask {}
+
+    // The Core 1 bus loop never waits for Core 0 or DMA at an SRAM bank
+    // (datasheet 2.1.1).
+    BUS_PRIORITY = BUS_PRIORITY_PROC1;
 
     for pin in 0u32..26u32 {
         IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 6u32; // PIO0
