@@ -54,11 +54,17 @@ fn core0_audio_loop() {
     }
 }
 
-pub fn main() {
-    // 1. Bring up 150 MHz PLL_SYS and MSX GPIO/PIO/PWM/DMA peripherals
+// Raise the clock and settle the pins, /WAIT released, before the startup
+// code clears and copies SRAM.
+#[pre_init]
+fn start_hardware() {
     rp2350::hw::init_clocks_150mhz();
-    rp2350::luts::init_luts();
     rp2350::hw::init_peripherals_msx();
+}
+
+pub fn main() {
+    // 1. Prepare tables
+    rp2350::luts::init_luts();
 
     // 2. Start PIO0 + Core 1 immediately (asserts /WAIT if MSX accesses slot early)
     msx::bus::init_msx_pio();

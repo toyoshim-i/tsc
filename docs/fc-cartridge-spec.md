@@ -215,7 +215,7 @@ The simulation substitutes ROM flash calls and USB registers.
 
 ## 5. Audio Sigma-Delta PWM Pipeline (`aun/rp2350/sdm.aun`)
 
-- **Clocks**: 12 MHz `XOSC` → `PLL_SYS` (`150 MHz`), `CLK_PERI = 150 MHz`.
+- **Clocks**: 12 MHz `XOSC` → `PLL_SYS` (`150 MHz`), `CLK_PERI = 150 MHz`. Clocks and pins are set in the `#[pre_init]` hook, before the startup code clears and copies SRAM.
 - **Modulator**: 48 kHz 32-sample blocks from `render_vrc6` for VRC6 games or `core::chip_render_block` ([chip-spec.md](chip-spec.md)) oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
 - **PWM**: `DIV = 1.0`, `TOP = 124` (`150 MHz / 125 = 1.2 MHz`), active duty clamped to `1..=123` (center `62`).
 - **Noise Shaping**: 2nd-order Q16 error feedback $u[k] = x[k] + 2 e[k-1] - e[k-2]$.
