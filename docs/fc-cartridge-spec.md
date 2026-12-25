@@ -650,6 +650,14 @@ own.
   it outside the image CRC, so the save key does not change. The vendor
   request `0x41/0x56` with wValue 0–3 changes the running game only.
 
+The time budget of a block covers every game with the reverb off: at most
+95,484 of 100,000 clocks, with the Disk System sound (Phase 15) as the longest
+renderer. The effect stage takes 487 clocks then. The reverb is an extra
+without this guarantee. With it, the maxima add up to 109,799 clocks, so dense
+passages can drop out. The console part of these sums is the maximum of the
+test below. Several channels held near or above the limit of hearing can take
+longer.
+
 `python3 tools/test_fc_apu.py` compares the compiled renderer with a
 cycle-by-cycle model in Python on random writes. They must match exactly.
 A block has 100,000 clocks. The modeled maximum in that test is 51,101 clocks
