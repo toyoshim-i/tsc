@@ -657,10 +657,10 @@ noise steps are taken from the shift register at once. A register write
 renders only the channel it changes up to that cycle. The others go on in one
 piece, so bursts of writes and samples through `$4011` add little.
 
-The time budget of a block covers every game with the reverb off: 73,948 of
+The time budget of a block covers every game with the reverb off: 75,727 of
 100,000 clocks for the heaviest realistic load, with the Disk System sound
 (Phase 15) as the longest renderer. The effect stage takes 487 clocks then.
-The reverb is an extra without this guarantee. The same load takes 88,263
+The reverb is an extra without this guarantee. The same load takes 90,042
 clocks with it.
 
 `python3 tools/test_fc_apu.py` compares the compiled renderer with a
@@ -671,7 +671,7 @@ modeled maxima of `render_apu` for these loads:
 |---|---|
 | Held tones of very high pitch | 27,918 |
 | Music: all channels rewritten 60 times a second | 29,351 |
-| The same music with 16 kHz samples through `$4011` | 29,565 |
+| The same music with 16 kHz samples through `$4011` | 31,344 |
 
 The test also makes dense random writes, 24 in every block. These check the
 order and timing of writes and are not a load that games produce (30,249).

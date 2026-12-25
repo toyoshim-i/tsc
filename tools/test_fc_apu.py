@@ -488,7 +488,7 @@ if __name__ == "__main__":
     checks += [(4, 30, False, tones(8, 2, 0, 15)), (5, 30, False, tones(9, 3, 0x81, 14)), (6, 30, False, tones(50, 40, 0x80, 0))]
     # The time budget counts loads that games produce. The dense writes above
     # only check the order and timing of the results.
-    checks += [(7, 60, False, tones(100, 80, 1, 8), music), (8, 60, False, tones(100, 80, 1, 8), pcm)]
+    checks += [(7, 60, False, tones(100, 80, 1, 8), music), (9, 60, False, tones(100, 80, 1, 8), pcm)]
     with ProcessPoolExecutor(6) as pool:
         clocks = [f.result() for f in [pool.submit(check_sound, *c) for c in checks]]
     print("[PASS] 2A03 output matches the cycle reference")
