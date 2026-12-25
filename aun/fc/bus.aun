@@ -610,6 +610,28 @@ fn mmc1_loop(large: bool) {
     }
 }
 
+// UxROM switches 16 KiB at $8000 and fixes the last bank at $C000.
+// Smaller images repeat, so four bank bits suit every size.
+#[inline(never)]
+#[space(SramCode)]
+pub fn uxrom_loop() {
+    let mut base: u32 = 0u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        let pins: u32 = read_pins();
+        if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+            if likely((pins & ROMSEL_N) == 0u32) {
+                let page: u32 = if (pins & 0x4000u32) != 0u32 { 0x3C000u32 } else { base };
+                PIO0_TXF1 = PCM[page | (pins & 0x3FFFu32)] as u32;
+            }
+            if LOADING { return; }
+        } else if (bus & ROMSEL_N) == 0u32 {
+            base = ((bus >> 16u32) & 15u32) << 14u32;
+        }
+    }
+}
+
 volatile static mut PIO0_IRQ_FLAGS: u32 @ 0x50200030;
 volatile static mut PIO0_TXF3: u32 @ 0x5020001C;
 

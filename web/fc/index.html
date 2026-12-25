@@ -67,7 +67,7 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 <output id="message" aria-live="polite"></output>
 <details><summary>対応している ROM</summary>
 <dl id="support"></dl>
-<p>CHR ROM の代わりに CHR RAM（8 KiB）を使う ROM にも対応しています。CNROM 以外は PRG RAM（8 KiB）とバッテリーセーブを使えます。</p>
+<p>CHR ROM の代わりに CHR RAM（8 KiB）を使う ROM にも対応しています。MMC1・MMC3・VRC6 は PRG RAM（8 KiB）とバッテリーセーブを使えます。</p>
 </details>
 </section>
 <section id="saves">
@@ -121,7 +121,11 @@ async function transfer(device, image) {
   await status();
   if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
   await write(image.header);
-  await waitFor(1,0);
+  try { await waitFor(1,0); }
+  catch (err) {
+    if ((await status()).state === 3) throw Error("カートリッジのファームウェアがこの ROM に対応していません。新しい版に更新してください。");
+    throw err;
+  }
   for (let i = 0; i < image.data.length; i += 4096) {
     await write(image.data.subarray(i,i+4096));
     const {state,count} = await status();

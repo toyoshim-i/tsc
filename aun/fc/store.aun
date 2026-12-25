@@ -106,10 +106,11 @@ fn valid_options(opts: u32) -> bool {
         if mapper == 3u32 && prg > 2u32 { return false; }
         if mapper == 1u32 && chr > 16u32 { return false; }
         if mapper != 3u32 && chr > 32u32 { return false; }
+        if mapper == 2u32 && chr != 4u32 { return false; }
         if (opts & 1024u32) != 0u32 && chr != 4u32 { return false; }
     }
-    if mapper == 3u32 && (opts & BATTERY) != 0u32 { return false; }
-    mapper == 1u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
+    if (mapper == 2u32 || mapper == 3u32) && (opts & BATTERY) != 0u32 { return false; }
+    mapper == 1u32 || mapper == 2u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32
 }
 
 fn valid(slot: u32) -> bool {

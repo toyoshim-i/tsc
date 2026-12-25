@@ -14,22 +14,23 @@ def encode(rom):
     if not nes2 and any(rom[12:16]):
         flags7 = 0  # old tools wrote text over bytes 7 to 15
     mapper = (flags >> 4) | (flags7 & 0xF0)
-    if mapper not in (1, 3, 4, 24, 26) or flags7 & 3 or flags & 0x0C or (mapper == 3 and flags & 2):
-        raise ValueError("Only mapper 1, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (no CNROM battery)")
+    if mapper not in (0, 1, 2, 3, 4, 24, 26) or flags7 & 3 or flags & 0x0C or (mapper in (0, 2, 3) and flags & 2):
+        raise ValueError("Only mapper 0, 1, 2, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (battery on 1, 4, 24 and 26)")
     if nes2:
         ram, chr_ram = (sum(64 << n for n in (b & 15, b >> 4) if n) for b in rom[10:12])
         if rom[8] & 15 or rom[9] or rom[8] >> 4 == {1: 5, 4: 1}.get(mapper):
             raise ValueError("Unsupported NES 2.0 mapper, submapper or ROM size")
-        if ram > (0 if mapper == 3 else 8192) or chr_ram != (0 if chr_count else 8192):
+        if ram > (0 if mapper in (0, 2, 3) else 8192) or chr_ram != (0 if chr_count else 8192):
             raise ValueError("Unsupported NES 2.0 RAM size")
-    if prg not in (1, 2, 4, 8, 16) or (mapper == 3 and prg > 2):
-        raise ValueError("Expected power-of-two PRG up to 256 KiB (32 KiB for CNROM)")
-    limit = {1: 16, 3: 64}.get(mapper, 32)
+    if prg not in (1, 2, 4, 8, 16) or (mapper in (0, 3) and prg > 2):
+        raise ValueError("Expected power-of-two PRG up to 256 KiB (32 KiB for NROM and CNROM)")
+    limit = {0: 1, 1: 16, 2: 1, 3: 64}.get(mapper, 32)
     if chr_count > limit or chr_count & (chr_count - 1):
         raise ValueError(f"Expected CHR RAM or power-of-two CHR up to {limit * 8} KiB")
     split = 16 + prg * 16384
     if len(rom) != split + chr_count * 8192:
         raise ValueError("ROM size disagrees with the iNES header")
+    mapper = mapper or 3  # NROM runs as a CNROM whose CHR banks are all alike
     p, c = max(2, prg), max(4, chr_count)
     image = rom[16:split] * (p // prg)
     image += rom[split:] * (c // chr_count) if chr_count else bytes(32768)

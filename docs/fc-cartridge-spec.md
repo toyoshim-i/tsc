@@ -176,7 +176,9 @@ PRG and CHR ROM sizes must be powers of two starting at 16 and 8 KiB respectivel
 
 | Mapper | Maximum PRG | Maximum CHR ROM |
 | --- | ---: | ---: |
+| NROM (0, sent as CNROM) | 32 KiB | 8 KiB |
 | MMC1 (1) | 256 KiB | 128 KiB |
+| UxROM (2) | 256 KiB | 8 KiB |
 | CNROM (3, extended six-bit bank select) | 32 KiB | 512 KiB |
 | MMC3 (4) | 256 KiB | 256 KiB |
 | VRC6 (24/26, mode 0) | 256 KiB | 256 KiB |
@@ -187,7 +189,7 @@ the browser or pass `--yes` to the CLI. `--check` only validates the image.
 
 Zero CHR ROM selects 8 KiB of volatile CHR RAM (Phase 10).
 Trainer and four-screen images are rejected. A battery flag selects
-Flash-backed RAM for MMC1, MMC3 and VRC6. CNROM rejects this flag.
+Flash-backed RAM for MMC1, MMC3 and VRC6. NROM, UxROM and CNROM reject this flag.
 Keep USB power connected while switching off the console for a save.
 See Phase 8 for the limits.
 
@@ -267,7 +269,7 @@ aun/
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_17FF`) + `ScratchYCode` (`0x2008_1800..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **95,785 B (93.5 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **95,949 B (93.7 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
 - **Main 512 KiB SRAM headroom**: `SramCode` has **3,240 B free** (52.8 / 56.0 KiB) and `SramData` has **5,960 B free** (450.2 / 456.0 KiB) — **~9.0 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
@@ -347,6 +349,17 @@ models small images at 46 clocks for writes and 79 for reads including deferred
 work. The table below lists the modeled worst responses.
 The test also checks for flash accesses during bank switches.
 
+### USB NROM and UxROM
+
+NROM has no bank register. The host sends it as a CNROM image with the
+CHR repeated in all four banks, so stray PRG writes have no visible effect.
+
+Mapper 2 runs its own Core 1 loop. A write to `$8000–$FFFF` selects the
+16 KiB bank at `$8000` with data bits 0–3 and the last bank stays at
+`$C000`. Bus conflicts are not emulated. Mirroring comes from the header.
+Firmware without mapper 2 rejects the image header. `tools/test_fc_large.py`
+covers every bank and the bus timing.
+
 ### Continuous CPU bus timing checks
 
 Run `tools/test_fc_mapper.py` and `tools/test_fc_upload.py` after the FC
@@ -361,6 +374,7 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 | Native boot, register and page 3 reads, stores to RAM, PPU, APU and `$5xxx`, bank switch | 219.3 ns | 220 ns |
 | USB CHR source switching and RAM handoff | 219.3 ns | 220 ns |
 | CNROM read-modify-write | 219.3 ns | 220 ns |
+| UxROM read-modify-write | 239.3 ns | 250 ns |
 | MMC1 serial read-modify-write | 246.0 ns | 250 ns |
 | MMC3 bank switching, RMW and IRQ register stores | 226.0 ns | 250 ns |
 | VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 219.3 ns | 250 ns |

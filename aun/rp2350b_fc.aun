@@ -87,6 +87,8 @@ machine FcMode {
         fn run_mapper(&mut self, mapper: u8) {
             if mapper == 1u8 {
                 if fc::bus::LARGE_PRG { fc::bus::mmc1_large(); } else { fc::bus::mmc1_small(); }
+            } else if mapper == 2u8 {
+                fc::bus::uxrom_loop();
             } else if mapper == 4u8 {
                 fc::bus::mmc3_irq_start();
                 fc::bus::mmc3_loop();

@@ -16,7 +16,8 @@ const MAPPERS = {
   228: "Action 52", 232: "Camerica Quattro",
 };
 // Maximum PRG and CHR ROM sizes in KiB.
-const SUPPORTED = {1: [256, 128], 3: [32, 512], 4: [256, 256], 24: [256, 256], 26: [256, 256]};
+// NROM runs as a CNROM whose CHR banks are all alike.
+const SUPPORTED = {0: [32, 8], 1: [256, 128], 2: [256, 8], 3: [32, 512], 4: [256, 256], 24: [256, 256], 26: [256, 256]};
 
 // Returns the header fields, plus why the cartridge cannot run the image.
 function inspect(rom) {
@@ -44,12 +45,13 @@ function inspect(rom) {
   if (limit) {
     if (mapper === 1 && sub === 5) why.push("PRG を固定した MMC1（SEROM 系）には対応していません。");
     if (mapper === 4 && sub === 1) why.push("MMC6 には対応していません。");
-    if (mapper === 3 && info.battery) why.push("CNROM ではバッテリーセーブを使えません。");
+    const noRam = [0, 2, 3].includes(mapper);
+    if (noRam && info.battery) why.push(`${info.name} ではバッテリーセーブを使えません。`);
     if (prg > limit[0] * 1024) why.push(`PRG ROM が ${kib(prg)} です。このマッパーで使えるのは ${limit[0]} KiB までです。`);
     else if (prg < 16384 || !power(prg)) why.push(`PRG ROM のサイズ（${kib(prg)}）には対応していません。`);
     if (chr > limit[1] * 1024) why.push(`CHR ROM が ${kib(chr)} です。このマッパーで使えるのは ${limit[1]} KiB までです。`);
     else if (chr && (chr < 8192 || !power(chr))) why.push(`CHR ROM のサイズ（${kib(chr)}）には対応していません。`);
-    if (ram > (mapper === 3 ? 0 : 8192)) why.push(`PRG RAM が ${kib(ram)} 必要です。使えるのは ${mapper === 3 ? 0 : 8} KiB までです。`);
+    if (ram > (noRam ? 0 : 8192)) why.push(`PRG RAM が ${kib(ram)} 必要です。${noRam ? "このマッパーでは使えません。" : "使えるのは 8 KiB までです。"}`);
     if (chr ? chrRam : chrRam !== 8192) why.push(`CHR RAM の構成（${kib(chrRam)}）には対応していません。`);
   }
   if (rom.length !== info.offset + prg + chr)
@@ -74,7 +76,7 @@ function encode(rom, info) {
   const data = new Uint8Array(p + c), header = new Uint8Array(64);
   for (let i = 0; i < p; i += info.prg) data.set(rom.subarray(16, split), i);
   for (let i = p; info.chr && i < data.length; i += info.chr) data.set(rom.subarray(split), i);
-  header.set([84, 83, 67, 49, info.mapper, (info.vertical ? 0 : 1) + (info.battery ? 2 : 0) + (info.chr ? 0 : 4)]);
+  header.set([84, 83, 67, 49, info.mapper || 3, (info.vertical ? 0 : 1) + (info.battery ? 2 : 0) + (info.chr ? 0 : 4)]);
   if (p > 32768 || c > 32768) header.set([p / 16384, c / 8192], 6);
   const key = crc32(header.subarray(4, 8), data);
   new DataView(header.buffer).setUint32(8, key, true);

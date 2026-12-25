@@ -59,6 +59,14 @@ def exercise(mapper, p, c):
     elif mapper == 3:
         write(0x8000, 63)
         fc.check(list(range(504,512)), 0)
+    elif mapper == 2:
+        for n in range(16):
+            write(0x8000 + n * 0x7FF, n | 0xF0)
+            check([n * 2, n * 2 + 1, 30, 31])
+        fc.cycle(0x6000, 0)
+        fc.cycle(0x5024, 0)
+        check([30, 31, 30, 31])
+        fc.check(list(range(8)), 0)
     else:
         write(0x8000, 12)
         write(0xC000, 29)
@@ -81,6 +89,10 @@ def exercise(mapper, p, c):
         cycles += [(0x8001, 25, None), (0x8000, None, 25)]
     elif mapper == 3:
         cycles += [(0x8000, 63, None), (0x8000, None, 0)]
+    elif mapper == 2:
+        # Read-modify-write: the second store wins.
+        cycles += [(0xC000, None, 30), (0xC000, 30, None), (0xC000, 13, None), (0x8000, None, 26),
+                   (0xBFFF, None, 27), (0x2002, None, None), (0x4014, 2, None), (0xA000, None, 27)]
     else:
         cycles += [(0x8000, 12, None), (0x8000, None, 24), (0xA000, None, 25)]
     cycles += [(0xFFFF, None, p * 2 - 1)] * 4
@@ -103,5 +115,5 @@ def recovery():
 
 if __name__ == "__main__":
     recovery()
-    for args in [(4,16,32), (1,16,16), (24,16,32), (26,16,32), (3,2,64)]:
+    for args in [(4,16,32), (1,16,16), (24,16,32), (26,16,32), (3,2,64), (2,16,0)]:
         exercise(*args)
