@@ -272,14 +272,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **56,720 B (55.4 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **463,268 B (452.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **56,700 B (55.4 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **463,272 B (452.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **114,517 B (111.8 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **114,485 B (111.8 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **624 B free** (55.4 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **3,676 B free** (452.4 / 456.0 KiB) — **~4.2 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **644 B free** (55.4 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **3,672 B free** (452.4 / 456.0 KiB) — **~4.2 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
