@@ -18,6 +18,7 @@ use crate::synth::core::PCM;
 use super::loader;
 use super::chr;
 use super::vrc6;
+use super::apu;
 use crate::rp2350::hw::{
     DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
     FLASH_PRG_ROM_BASE, FLASH_XIP_BASE,
@@ -336,6 +337,7 @@ pub fn takeover() {
     LOADING = true;
     REQUEST = 255u8;
     if vrc6::ACTIVE { vrc6::stop(); }
+    apu::stop();
     // M2 can already be stopped, so Core 0 must release /IRQ itself.
     PIO0_CTRL = 3u32;
     PIO0_SM3_INSTR = 0xA063u32;
@@ -448,6 +450,7 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32, prg: u32, pages: u
     REQUEST = 0u8;
     stage_chr();
     if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
+    apu::start();
     reset_game_maps();
     PRG_CACHE[MAIL +% 1u32] = if mapper == 1u8 { 2u8 } else { mirror };
     CNROM_MASK = (pages -% 1u32) << 16u32;
@@ -487,7 +490,29 @@ pub fn resume_game() {
     reset_game_maps();
     let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
     if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
+    apu::start();
     PRG_CACHE[MAIL] = 2u8;
+}
+
+// PRG byte that the running game sees at $8000 | address, for DMC samples.
+pub fn prg_byte(address: u32) -> u8 {
+    let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
+    let slot: u32 = (address >> 13u32) & 3u32;
+    let base: u32 = if mapper == 1u8 {
+        let pages: u32 = MMC1_MAP[(((MMC1_REGS[0u32] as u32) << 2u32) & 48u32) | ((MMC1_REGS[3u32] as u32) & 15u32)];
+        if !LARGE_PRG { return PCM[(address & pages & 0x7FFFu32) | (pages >> 16u32)]; }
+        ((pages +% (address & 0x4000u32) *% pages) & 0x3C000u32) | (address & 0x2000u32)
+    } else if mapper == 2u8 {
+        // The last bank is fixed. A sample that wraps to $8000 is not followed.
+        0x38000u32 | (address & 0x6000u32)
+    } else if mapper == 4u8 {
+        (MMC3_PRG[slot] as u32) << 13u32
+    } else if mapper == 3u8 {
+        address & 0x6000u32
+    } else {
+        (VRC6_PRG[slot] as u32) << 13u32
+    };
+    PCM[base | (address & 0x1FFFu32)]
 }
 
 // Large images encode the low bank offset plus the bank delta in bits 0..3.

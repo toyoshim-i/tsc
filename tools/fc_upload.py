@@ -41,7 +41,13 @@ def encode(rom):
     return struct.pack("<4sII52x", b"TSC1", opts, crc), image
 
 
-def upload(dev, header, image):
+REVERB = ["off", "light", "medium", "deep"]
+
+
+def upload(dev, header, image, reverb=0):
+    # The setting is outside the image CRC, so it does not change the save key.
+    header = header[:12] + bytes([reverb]) + header[13:]
+
     def status():
         magic, state, received = struct.unpack("<4sII", dev.ctrl_transfer(0xC1, 0x51, 0, 0, 12, 5000))
         if magic != b"TSC1":
@@ -150,12 +156,18 @@ def main():
     actions.add_argument("--backup", type=Path, metavar="FILE")
     actions.add_argument("--restore", type=Path, metavar="FILE")
     actions.add_argument("--delete-save", action="store_true")
+    parser.add_argument("--reverb", choices=REVERB, help="stereo jack reverb, stored with ROM or applied to the running game")
     parser.add_argument("--key", type=lambda s: int(s, 16), help="image CRC32 instead of ROM for save commands")
     parser.add_argument("--yes", action="store_true", help="confirm extended Flash use, restore or deletion")
     args = parser.parse_args()
     manage = args.backup or args.restore or args.delete_save
     key = args.key
-    if args.list_saves or args.midi:
+    live = args.reverb and not args.rom
+    if live and (manage or args.list_saves or args.midi or args.check):
+        parser.error("--reverb needs a ROM or no other action")
+    if live:
+        pass
+    elif args.list_saves or args.midi:
         if args.rom or key is not None:
             parser.error("--list-saves and --midi take no image")
     elif args.rom and key is None:
@@ -184,7 +196,10 @@ def main():
         dev.set_configuration()
     usb.util.claim_interface(dev, 0)
     try:
-        if args.midi:
+        if live:
+            dev.ctrl_transfer(0x41, 0x56, REVERB.index(args.reverb), 0, b"", 5000)
+            print("Applied to the running game. Upload the ROM with --reverb to keep it.")
+        elif args.midi:
             if dev.get_active_configuration().bNumInterfaces == 1:
                 dev.ctrl_transfer(0x41, 0x55, 0, 0, b"", 5000)
                 print("MIDI mode requested. Select the MIDI device after USB reconnects.")
@@ -202,7 +217,7 @@ def main():
             change_save(dev, key, args.restore.read_bytes() if args.restore else None)
             print("Restored" if args.restore else "Deleted", f"{key:08x}")
         else:
-            upload(dev, header, image)
+            upload(dev, header, image, REVERB.index(args.reverb or "off"))
             print("Committed", args.rom, f"CRC32 {key:08x}")
     finally:
         usb.util.release_interface(dev, 0)

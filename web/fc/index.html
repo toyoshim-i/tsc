@@ -61,6 +61,9 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 <p id="verdict"></p>
 <ul id="reasons"></ul>
 <dl id="facts"></dl>
+<p><label>ステレオ端子のリバーブ
+<select id="reverb"><option value="0">なし</option><option value="1">弱</option><option value="2">中</option><option value="3">強</option></select></label></p>
+<p>ステレオ端子からは、ファミコン内蔵音源と拡張音源を合わせた音が出ます。リバーブの設定は ROM と一緒に保存します。起動中のゲームでは、USB をつないだまま変えると、その場で効き方を試せます。</p>
 <button id="send">カートリッジに接続して転送</button>
 </div>
 <progress id="progress" max="1" value="0" aria-label="転送済みバイト数" hidden></progress>
@@ -94,6 +97,31 @@ const file = document.querySelector("#file"), send = document.querySelector("#se
 const progress = document.querySelector("#progress"), message = document.querySelector("#message");
 const $ = id => document.getElementById(id);
 let image;
+const reverb = $("reverb");
+// The setting follows the image CRC, so it does not change the save key.
+function withReverb(header) {
+  const packet = header.slice();
+  packet[12] = +reverb.value;
+  return packet;
+}
+// Try the setting on a running game if the cartridge is already permitted.
+reverb.onchange = async () => {
+  if (!navigator.usb || send.disabled) return;
+  const [device] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === 0x1617);
+  if (!device || device.opened) return;
+  send.disabled = true;
+  try {
+    await device.open();
+    if (!device.configuration) await device.selectConfiguration(1);
+    await device.claimInterface(0);
+    const result = await device.controlTransferOut({requestType:"vendor",recipient:"interface",request:0x56,value:+reverb.value,index:0});
+    message.textContent = result.status === "ok" ? "起動中のゲームに反映しました。保存するには転送してください。" : "";
+  } catch (err) { console.warn("reverb", err); }
+  finally {
+    if (device.opened) await device.close().catch(() => {});
+    send.disabled = false;
+  }
+};
 async function transfer(device, image) {
   const request = {requestType:"vendor", recipient:"interface", value:0, index:0};
   async function status() {
@@ -129,7 +157,7 @@ async function transfer(device, image) {
     }
   }
   if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
-  await write(image.header);
+  await write(withReverb(image.header));
   try { await waitFor(1,0); }
   catch (err) {
     if ((await status()).state === 3) throw Error("カートリッジのファームウェアがこの ROM に対応していません。新しい版に更新してください。");

@@ -3500,6 +3500,16 @@ pub fn chip_render_block(
     }
 
     // 24 kHz FDN reverb (every 2 samples) + master mix
+    render_reverb();
+    output_mix_block(out_l, out_r, out_m, mg);
+
+    // Commit gain targets & end-of-block telemetry snapshot
+    update_telem_end(out_l, out_r, out_m, decay);
+}
+
+// Reverberate BUS_S into RV_OL/RV_OR at the current registers.
+#[inline(always)]
+fn render_reverb() {
     let watt: u16 = ((127u8 -% REV_LEVEL) as u16) << 4u16;
     let rev_w: i32 = if REV_LEVEL == 0u8 {
         0i32
@@ -3515,8 +3525,38 @@ pub fn chip_render_block(
     REV_RL1 = RV_OL[17u8];
     REV_RR2 = RV_OR[16u8];
     REV_RR1 = RV_OR[17u8];
-    output_mix_block(out_l, out_r, out_m, mg);
-
-    // Commit gain targets & end-of-block telemetry snapshot
-    update_telem_end(out_l, out_r, out_m, decay);
 }
+
+// Use the reverb alone for a sound source outside this chip.
+#[cfg(target = "rp2350b_fc")]
+#[cold]
+pub fn effect_reset(level: u8, time: u8, damp: u8, predelay: u8) {
+    if REV_LEVEL == 0u8 { reverb_reset(); }
+    REV_LEVEL = level;
+    REV_TIME = time;
+    REV_DAMP = damp;
+    REV_PREDLY = predelay;
+}
+
+#[cfg(target = "rp2350b_fc")]
+pub fn effect_block(dry: &[i32; 32], out_l: &mut [i16; 32], out_r: &mut [i16; 32]) {
+    if REV_LEVEL == 0u8 {
+        for n in 0u32..32u32 {
+            let s: i16 = soft_clip16(dry[n]);
+            out_l[n] = s;
+            out_r[n] = s;
+        }
+        return;
+    }
+    for n in 0u32..32u32 {
+        BUS_L[n] = dry[n];
+        BUS_R[n] = dry[n];
+        BUS_M[n] = 0i32;
+        BUS_S[n] = dry[n];
+    }
+    render_reverb();
+    output_mix_block(out_l, out_r, &mut EFFECT_MONO, 65536i32);
+}
+
+#[cfg(target = "rp2350b_fc")]
+static mut EFFECT_MONO: [i16; 32];

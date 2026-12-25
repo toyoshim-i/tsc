@@ -52,10 +52,13 @@ class Cartridge:
         cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
         cpu.hook_add(UC_HOOK_MEM_WRITE, self.on_write, begin=0x50000000, end=0x503001FF)
         cpu.hook_add(UC_HOOK_MEM_READ, self.on_rx, begin=RXF, end=RXF)
+        # DMA channels stop at once, so CHAN_ABORT always reads back as zero.
+        cpu.hook_add(UC_HOOK_MEM_READ, lambda c, *_: c.mem_write(0x50000464, bytes(4)),
+                     begin=0x50000464, end=0x50000464)
         self.stores = []
         for page in range(8):
             cpu.mem_write(0x10040000 + page * 8192, bytes([page]) * 8192)
-        for fn in ("init_vrc6", "init_chr", "init_stage1_boot_stub", "load_initial_prg_rom"):
+        for fn in ("init_vrc6", "init_apu", "init_chr", "init_stage1_boot_stub", "load_initial_prg_rom"):
             cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
             cpu.emu_start(address(fn) | 1, STOP, count=40000)
             assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn

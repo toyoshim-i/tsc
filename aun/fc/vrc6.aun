@@ -4,6 +4,7 @@ use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ};
 use super::chr::VRC6_SUB;
 
 volatile static mut CTRL: u32 @ 0x50400000;
+const APU_ENABLE: u32 = 4u32; // SM2 belongs to apu.aun
 volatile static mut TX0: u32 @ 0x50400010;
 volatile static mut TX1: u32 @ 0x50400014;
 volatile static mut FLAGS: u32 @ 0x50400030;
@@ -66,7 +67,7 @@ pub fn start(mapper: u8) {
     VRC6_SUB[1u32] = if mapper == 26u8 { 2u8 } else { 1u8 };
     VRC6_SUB[2u32] = if mapper == 26u8 { 1u8 } else { 2u8 };
     VRC6_SUB[3u32] = 3u8;
-    CTRL = 0x30u32;
+    CTRL = 0x30u32; // restart both, apu::start() enables SM2 later
     FLAGS = 1u32;
     SM0_INSTR = 0u32;
     SM1_INSTR = 0xA063u32;
@@ -97,16 +98,16 @@ pub fn irq_write(bus: u32) {
         SM1_INSTR = 0x80A0u32;
         SM1_INSTR = 0xA047u32;
     } else if reg == 1u8 {
-        CTRL = 0u32;
+        CTRL = APU_ENABLE;
         SM1_INSTR = 0xA063u32;
         SM0_INSTR = (bus >> 14u32) & 16u32;
         if (bus & 0x20000u32) != 0u32 {
             SM1_INSTR = 0xA022u32;
-            CTRL = 3u32;
+            CTRL = APU_ENABLE | 3u32;
         }
     } else if reg == 2u8 {
         SM1_INSTR = 0xA063u32;
-        CTRL = ((AFTER_ACK >> 16u32) & 1u32) *% 3u32;
+        CTRL = APU_ENABLE | (((AFTER_ACK >> 16u32) & 1u32) *% 3u32);
     }
 }
 

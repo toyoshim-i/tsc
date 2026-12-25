@@ -155,7 +155,7 @@ or diagnostic UF2 leaves these slots intact. There is no USB erase command.
 
 The device reports as `TSC-16 FC`. Development VID/PID `16c0:1617` is
 provisional. Interface 0 accepts a 64-byte bulk OUT header on EP1 (TSC1,
-little-endian u32 options and CRC32, 52 reserved bytes), followed by the payload in 64-byte packets. Options are
+little-endian u32 options and CRC32, reverb preset in one byte, 51 reserved bytes), followed by the payload in 64-byte packets. Options are
 `mapper | (horizontal << 8) | (battery << 9) | (chr_ram << 10)`. The upper two bytes are zero for legacy 32 KiB PRG + 32 KiB CHR.
 Larger payloads store the PRG count in 16 KiB units at bits 16–23 and
 CHR count in 8 KiB units at bits 24–31. CRC32 covers all four option
@@ -223,7 +223,7 @@ The simulation substitutes ROM flash calls and USB registers.
 ## 5. Audio Sigma-Delta PWM Pipeline (`aun/rp2350/sdm.aun`)
 
 - **Clocks**: 12 MHz `XOSC` → `PLL_SYS` (`150 MHz`), `CLK_PERI = 150 MHz`. Clocks and pins are set in the `#[pre_init]` hook, before the startup code clears and copies SRAM.
-- **Modulator**: 48 kHz 32-sample blocks from `render_vrc6` for VRC6 games or `core::chip_render_block` ([chip-spec.md](chip-spec.md)) oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
+- **Modulator**: 48 kHz 32-sample blocks from `core::chip_render_block` ([chip-spec.md](chip-spec.md)), or `render_vrc6` and `render_apu` during USB games (Phase 11), oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
 - **PWM**: `DIV = 1.0`, `TOP = 124` (`150 MHz / 125 = 1.2 MHz`), active duty clamped to `1..=123` (center `62`).
 - **Noise Shaping**: 2nd-order Q16 error feedback $u[k] = x[k] + 2 e[k-1] - e[k-2]$.
 - **DMA**:
@@ -251,6 +251,7 @@ aun/
 │   ├── seq.aun         # Format-0 SMF sequencer (RAM & Flash DMA Ch5)
 │   └── sdm.aun         # 1.2 MHz 2nd-order Sigma-Delta PWM + DMA Ch0/Ch1/Ch3
 ├── fc/
+│   ├── apu.aun         # 2A03 emulation from recorded bus cycles
 │   ├── chr.aun         # PIO1 CHR decode, mapper and M2 output gating
 │   ├── loader.aun      # Generated 6502 bootstrap
 │   ├── store.aun       # Dual-slot flash storage and CRC
@@ -264,14 +265,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **54,104 B (52.8 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **460,984 B (450.2 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **54,164 B (52.9 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **462,328 B (451.5 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_17FF`) + `ScratchYCode` (`0x2008_1800..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **95,949 B (93.7 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **107,941 B (105.4 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **3,240 B free** (52.8 / 56.0 KiB) and `SramData` has **5,960 B free** (450.2 / 456.0 KiB) — **~9.0 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **3,180 B free** (52.9 / 56.0 KiB) and `SramData` has **4,616 B free** (451.5 / 456.0 KiB) — **~7.6 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -481,7 +482,8 @@ It uses the same resident PRG and CHR layout as mapper 4.
 - [VRC6 audio](https://www.nesdev.org/wiki/VRC6_audio) uses two pulses
   and a sawtooth. Core 1 queues writes to `$9000–$B002` in a 512-entry
   FIFO. Core 0 applies them at the next 32-sample boundary (48 kHz),
-  removes DC and sends identical samples to L, R and mono. Writes are
+  removes DC and sends the samples to the mono output. The stereo jack gets
+  them mixed with the console's own sound (Phase 11). Writes are
   dropped if the FIFO fills. Adjacent writes without a read between them
   (6502 RMW) retain only the last deferred update.
 
@@ -607,6 +609,38 @@ the compiled GPIO setup, 6502 loader, bank aliases for all five mapper
 IDs, rearm, cold boot and replacement with CHR ROM. The CPU and PIO
 hot paths are unchanged. On the board, verify PPU write/readback across
 bank aliases and check that B13–B18 release when M2 stops.
+
+### Phase 11 — Console sound on the stereo jack
+
+The jack is wired to the cartridge only. During USB games the firmware
+therefore emulates the console's 2A03 sound and mixes it into L and R. The
+mono output keeps the expansion sound alone, because the console adds its
+own.
+
+- **Recording**: PIO2 SM2 runs the sampler of PIO0 SM0 on every CPU cycle.
+  DMA channel 6 stores the words in a 4,096-word ring inside `SEQ_DATA`,
+  which USB games do not use. Core 1 has no extra work. One word is one
+  CPU cycle, so register writes keep their exact spacing.
+- **Rate**: Core 0 plays the ring about 1 ms late. The number of cycles
+  per sample follows the ring level, since console and cartridge have
+  separate crystals. The sound stops when M2 stops.
+- **Channels**: both pulses with sweep, triangle, noise and DMC, with
+  envelopes, length counters and both frame sequences. A sample is the
+  mean level over its time, passed through the
+  [nonlinear mixer](https://www.nesdev.org/wiki/APU_Mixer) curves. DMC
+  fetches use the PRG banks at the time of rendering. On mapper 2, a
+  sample that runs past `$FFFF` reads the fixed bank instead of `$8000`.
+- **Level**: one volume step of a VRC6 pulse counts as 1% of the 2A03 range.
+- **Reverb**: the TSC-16 reverb processes the mix. Byte 12 of the upload
+  header selects off, light, medium or deep (0–3). The commit record keeps
+  it outside the image CRC, so the save key does not change. The vendor
+  request `0x41/0x56` with wValue 0–3 changes the running game only.
+
+`python3 tools/test_fc_apu.py` compares the compiled renderer with a
+cycle-by-cycle model in Python on random writes. They must match exactly.
+A block has 100,000 clocks. The modeled maximum in that test is 51,101 clocks
+for `render_apu`, with 24 random writes per block. The reverb takes 14,802
+and the modulator 15,804. Tone, balance and real games need board tests.
 
 ### Phase 11 — Resident PRG and staged CHR
 

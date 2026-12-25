@@ -1,0 +1,403 @@
+"""Compare the emulated 2A03 with a cycle-by-cycle reference on random register writes."""
+from pathlib import Path
+import random
+import re
+import struct
+
+from capstone import Cs, CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
+from test_fc_large import image
+from test_fc_upload import Console, Device, STORE, encode, upload
+
+DMA_WRITE = 0x50000184
+LENGTHS = [10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
+           12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30]
+NOISE = [4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068]
+DMC = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54]
+DUTY = ["01000000", "01100000", "01111000", "10011111"]
+TRIANGLE = list(range(15, -1, -1)) + list(range(16))
+PULSE_DAC = [0] + [round(25600 * 95.52 / (8128 / n + 100)) for n in range(1, 32)]
+TND_DAC = [0] + [round(25600 * 163.67 / (24329 / n + 100)) for n in range(1, 204)]
+
+
+class Pulse:
+    def __init__(self, extra):
+        self.extra, self.ctrl, self.sweep, self.period = extra, 0, 0, 0
+        self.length = self.phase = self.env = self.div = self.sweep_div = 0
+        self.start = self.reload = False
+        self.timer = 4
+
+    def target(self):
+        change = self.period >> (self.sweep & 7)
+        if self.sweep & 8:
+            return max(0, self.period - change - self.extra)
+        return self.period + change
+
+    def level(self):
+        if not self.length or self.period < 8 or self.target() > 2047:
+            return 0
+        volume = self.ctrl & 15 if self.ctrl & 16 else self.env
+        return volume * int(DUTY[self.ctrl >> 6][self.phase])
+
+    def clock(self):
+        if self.period < 8:
+            return  # inaudible, the firmware holds the phase
+        self.timer -= 1
+        if self.timer == 0:
+            self.timer = 2 * (self.period + 1)
+            self.phase = (self.phase + 1) % 8
+
+
+class Apu:
+    """A direct transcription of the NESdev descriptions, one CPU cycle at a time."""
+    def __init__(self, rom):
+        self.rom = rom
+        self.pulses = [Pulse(1), Pulse(0)]
+        self.enabled = 0
+        self.tri = dict(ctrl=0, period=0, length=0, linear=0, reload=False, step=0, timer=4)
+        self.noi = dict(ctrl=0, mode=0, period=4, length=0, env=0, div=0, start=False, lfsr=1, timer=4)
+        self.dmc = dict(ctrl=0, level=0, addr=0, len=0, at=0, left=0, shift=0, bits=8, silent=True, timer=428)
+        self.five, self.at = False, 0
+
+    @staticmethod
+    def envelope(unit):
+        get = unit.__getitem__ if isinstance(unit, dict) else lambda k: getattr(unit, k)
+        put = unit.__setitem__ if isinstance(unit, dict) else lambda k, v: setattr(unit, k, v)
+        volume = get("ctrl") & 15
+        if get("start"):
+            put("start", False), put("env", 15), put("div", volume)
+        elif get("div"):
+            put("div", get("div") - 1)
+        else:
+            put("div", volume)
+            if get("env"):
+                put("env", get("env") - 1)
+            elif get("ctrl") & 32:
+                put("env", 15)
+
+    def quarter(self):
+        for unit in (*self.pulses, self.noi):
+            self.envelope(unit)
+        t = self.tri
+        if t["reload"]:
+            t["linear"] = t["ctrl"] & 127
+        elif t["linear"]:
+            t["linear"] -= 1
+        if not t["ctrl"] & 128:
+            t["reload"] = False
+
+    def half(self):
+        for p in self.pulses:
+            if p.length and not p.ctrl & 32:
+                p.length -= 1
+            if p.sweep_div == 0 and p.sweep & 128 and p.sweep & 7:
+                if p.period >= 8 and p.target() <= 2047:
+                    p.period = p.target()
+            if p.sweep_div == 0 or p.reload:
+                p.sweep_div, p.reload = p.sweep >> 4 & 7, False
+            else:
+                p.sweep_div -= 1
+        if self.tri["length"] and not self.tri["ctrl"] & 128:
+            self.tri["length"] -= 1
+        if self.noi["length"] and not self.noi["ctrl"] & 32:
+            self.noi["length"] -= 1
+
+    def write(self, reg, value):
+        ch, sub, d = reg >> 2, reg & 3, self.dmc
+        if ch < 2:
+            p = self.pulses[ch]
+            if sub == 0:
+                p.ctrl = value
+            elif sub == 1:
+                p.sweep, p.reload = value, True
+            elif sub == 2:
+                p.period = p.period & 0x700 | value
+            else:
+                p.period = p.period & 255 | (value & 7) << 8
+                p.phase, p.start = 0, True
+                if self.enabled >> ch & 1:
+                    p.length = LENGTHS[value >> 3]
+        elif ch == 2:
+            t = self.tri
+            if sub == 0:
+                t["ctrl"] = value
+            elif sub == 2:
+                t["period"] = t["period"] & 0x700 | value
+            elif sub == 3:
+                t["period"] = t["period"] & 255 | (value & 7) << 8
+                t["reload"] = True
+                if self.enabled & 4:
+                    t["length"] = LENGTHS[value >> 3]
+        elif ch == 3:
+            n = self.noi
+            if sub == 0:
+                n["ctrl"] = value
+            elif sub == 2:
+                n["mode"], n["period"] = value >> 7, NOISE[value & 15]
+            elif sub == 3:
+                n["start"] = True
+                if self.enabled & 8:
+                    n["length"] = LENGTHS[value >> 3]
+        elif reg == 16:
+            d["ctrl"] = value
+        elif reg == 17:
+            d["level"] = value & 127
+        elif reg == 18:
+            d["addr"] = value
+        elif reg == 19:
+            d["len"] = value
+        elif reg == 21:
+            self.enabled = value
+            for ch, p in enumerate(self.pulses):
+                if not value >> ch & 1:
+                    p.length = 0
+            if not value & 4:
+                self.tri["length"] = 0
+            if not value & 8:
+                self.noi["length"] = 0
+            if not value & 16:
+                d["left"] = 0
+            elif not d["left"]:
+                d["at"], d["left"] = 0xC000 + d["addr"] * 64, d["len"] * 16 + 1
+        elif reg == 23:
+            self.five, self.at = bool(value & 128), 0
+            if self.five:
+                self.quarter(), self.half()
+
+    def cycle(self):
+        """Return the pulse and triangle/noise/DMC DAC inputs of this cycle."""
+        t, n, d = self.tri, self.noi, self.dmc
+        volume = n["ctrl"] & 15 if n["ctrl"] & 16 else n["env"]
+        out = (sum(p.level() for p in self.pulses),
+               3 * TRIANGLE[t["step"]] + 2 * (volume if n["length"] and not n["lfsr"] & 1 else 0) + d["level"])
+        for p in self.pulses:
+            p.clock()
+        if t["length"] and t["linear"] and t["period"] >= 2:
+            t["timer"] -= 1
+            if t["timer"] == 0:
+                t["timer"], t["step"] = t["period"] + 1, (t["step"] + 1) % 32
+        n["timer"] -= bool(n["length"] and volume)  # held while silent
+        if n["timer"] == 0:
+            n["timer"] = n["period"]
+            bit = (n["lfsr"] ^ n["lfsr"] >> (6 if n["mode"] else 1)) & 1
+            n["lfsr"] = n["lfsr"] >> 1 | bit << 14
+        d["timer"] -= 1
+        if d["timer"] == 0:
+            d["timer"] = DMC[d["ctrl"] & 15]
+            if not d["silent"]:
+                step = 2 if d["shift"] & 1 else -2
+                if 0 <= d["level"] + step <= 127:
+                    d["level"] += step
+            d["shift"] >>= 1
+            d["bits"] -= 1
+            if d["bits"] == 0:
+                d["bits"], d["silent"] = 8, not d["left"]
+                if d["left"]:
+                    d["shift"] = self.rom(d["at"])
+                    d["at"] = d["at"] + 1 if d["at"] < 0xFFFF else 0x8000
+                    d["left"] -= 1
+                    if not d["left"] and d["ctrl"] & 64:
+                        d["at"], d["left"] = 0xC000 + d["addr"] * 64, d["len"] * 16 + 1
+        self.at += 1
+        steps = (7457, 14913, 22371, 29829, 37281)
+        if self.at in steps:
+            k = steps.index(self.at)
+            if not self.five or k != 3:
+                self.quarter()
+            if k == 1 or k == (4 if self.five else 3):
+                self.half()
+        if self.at == (37282 if self.five else 29830):
+            self.at = 0
+        return out
+
+
+class Renderer:
+    """Run the compiled renderer on a modeled DMA ring and count its clocks."""
+    def __init__(self, fc):
+        self.fc, self.cpu = fc, fc.cpu
+        self.ring = int.from_bytes(self.cpu.mem_read(DMA_WRITE, 4), "little")
+        assert self.ring % 16384 == 0
+        self.put = self.got = self.frac = self.dc = 0
+        self.level = 0
+        self.decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
+        self.costs, self.worst = {}, 0
+        self.cpu.hook_add(UC_HOOK_MEM_READ, self.no_flash, begin=0x10000000, end=0x14FFFFFF)
+
+    def no_flash(self, cpu, access, addr, size, value, user):
+        assert not self.running, f"renderer read flash at {addr:#x}"
+
+    running = False
+
+    def count(self, cpu, pc, size, user):
+        if pc not in self.costs:
+            ins = next(self.decoder.disasm(cpu.mem_read(pc, size), pc))
+            op = ins.mnemonic.split(".")[0]
+            cost = 1 + op.startswith(("ldr", "str"))
+            if op in ("push", "pop", "ldm", "stm"):
+                cost += ins.op_str.count(",") + 1
+            self.costs[pc] = 12 if op == "udiv" else cost
+        self.ticks += self.costs[pc] + (pc != self.end)
+        self.end = pc + size
+
+    def feed(self, word):
+        self.cpu.mem_write(self.ring + self.put % 4096 * 4, struct.pack("<I", word))
+        self.put += 1
+        self.cpu.mem_write(DMA_WRITE, struct.pack("<I", self.ring + self.put % 4096 * 4))
+
+    def call(self, name, *args, timed=False):
+        saved = self.cpu.context_save()
+        for reg, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2), args):
+            self.cpu.reg_write(reg, value)
+        self.ticks = self.end = 0
+        if timed:
+            self.cpu.ctl_flush_tb()
+        hook = self.cpu.hook_add(UC_HOOK_CODE, self.count) if timed else None
+        self.running = True
+        self.fc.call(name)
+        self.running = False
+        if hook is not None:
+            self.cpu.hook_del(hook)
+            self.cpu.ctl_flush_tb()
+        self.cpu.context_restore(saved)
+        return self.ticks
+
+
+def idle(rng):
+    """A read, or a write that is not for the APU."""
+    if rng.random() < 0.8:
+        return 0x03000000 | rng.randrange(0x10000) | rng.randrange(256) << 16
+    addr = rng.choice([rng.randrange(0x2008), rng.randrange(0x4018, 0x10000)])
+    if rng.random() < 0.01:
+        addr = rng.choice([0x4014, 0x4016])
+    return 0x02000000 | (addr ^ 0x8000) | rng.randrange(256) << 16
+
+
+def store(reg, value):
+    return 0x0200C000 | reg | value << 16
+
+
+def check_sound(seed, blocks, dense):
+    fc = Device()
+    rom = image(3, 2, 4)
+    prg = bytearray(random.Random(seed).randbytes(32768))
+    prg[-6:] = rom[16 + 32768 - 6:16 + 32768]
+    upload(fc, *encode(rom[:16] + bytes(prg) + rom[16 + 32768:]))
+    Console(fc).boot_game()
+    rng = random.Random(seed)
+    run = Renderer(fc)
+    ref = Apu(lambda a: prg[a - 0x8000])
+    out = 0x2007F000
+    queue = [store(21, 31), store(23, rng.choice([0, 128]))]
+    history = []
+    peak = 0
+    for _ in range(1800):
+        history.append(idle(rng))
+        run.feed(history[-1])
+    for block in range(blocks):
+        if block % 3 == 0 or dense:
+            for _ in range(24 if dense else 4):
+                reg = rng.choice(list(range(20)) + [21, 23])
+                value = rng.randrange(256)
+                if reg == 21:
+                    value |= 15
+                if reg in (3, 7, 11) and rng.random() < 0.7:
+                    value &= 0xF8 | rng.randrange(3)
+                queue.append(store(reg, value))
+        fed = 1193 + rng.randrange(-60, 60)
+        words = [idle(rng) for _ in range(fed)]
+        for i, w in enumerate(queue):
+            words[(i * 4 + rng.randrange(3)) if dense else i * 180 + rng.randrange(150)] = w
+        queue.clear()
+        level = run.put - run.got
+        step = 2443665 + (level - 1800) * 4
+        run.worst = max(run.worst, run.call("render_apu", out, timed=block % 10 == 5))
+        expected = []
+        for _ in range(32):
+            cycles, run.frac = divmod(run.frac + step, 65536)
+            p = t = 0
+            for _ in range(cycles):
+                w = history[run.got]
+                run.got += 1
+                a, b = ref.cycle()
+                p, t = p + a, t + b
+                if not w & 1 << 24 and w & 0xFFFF in range(0xC000, 0xC018):
+                    ref.write(w & 31, w >> 16 & 255)
+            run.level = 0
+            for value, table in ((p * 256 // cycles, PULSE_DAC), (t * 256 // cycles, TND_DAC)):
+                i, f = divmod(value, 256)
+                run.level += table[i] + ((table[i + 1] - table[i]) * f >> 8)
+            ac = run.level - (run.dc >> 9)
+            run.dc += ac
+            expected.append(ac)
+        got = struct.unpack("<32i", run.cpu.mem_read(out, 128))
+        assert got == tuple(expected), (seed, block, got, expected)
+        peak = max(peak, max(map(abs, got)))
+        for w in words:
+            history.append(w)
+            run.feed(w)
+    assert peak > 1000
+    # M2 stops: the ring drains and the output settles instead of repeating.
+    for _ in range(3):
+        run.call("render_apu", out)
+    a = struct.unpack("<32i", run.cpu.mem_read(out, 128))
+    run.call("render_apu", out)
+    b = struct.unpack("<32i", run.cpu.mem_read(out, 128))
+    assert len(set(b)) <= 32 and all(abs(y) <= abs(x) for x, y in zip(a, b))
+    return run.worst
+
+
+def check_capture():
+    """The recorder samples the same words as the bus state machine of Core 1."""
+    from test_cartridge_bus import configure_sm, parse_u32_array
+    root = Path(__file__).resolve().parents[1] / "aun/fc"
+    src = (root / "apu.aun").read_text()
+    init = src.split("pub fn start() {")[1].split("\n}")[0]
+    program = [0] * 24 + parse_u32_array(src, "SAMPLER") + [0, 0]
+    bus_src = (root / "bus.aun").read_text()
+    bus = parse_u32_array(bus_src, "PIO_SM0_PROG")
+    jump = 0x00C0  # JMP PIN is the only instruction with an address
+    assert [w - 24 if w & 0xFFE0 == jump else w for w in program[24:30]] == bus
+    for field, text in (("EXECCTRL", "(24u32 << 24u32) | (29u32 << 12u32) | (FIRST << 7u32)"),
+                        ("SHIFTCTRL", "(26u32 << 20u32) | (1u32 << 16u32)")):
+        assert re.search(rf"SM2_{field} = [^;]*{re.escape(text)};", init), field
+
+
+def check_reverb():
+    """The stored preset survives a reboot, the live request changes it, the save key stays."""
+    header, payload = encode(image(24, 2, 4))
+    energy = []
+    for preset in range(4):
+        fc = Device()
+        upload(fc, header, payload, preset)
+        stored = tail(Device(bytes(fc.cpu.mem_read(STORE, 0x40000)), bytes(fc.cpu.mem_read(0x14240000, 0x180000))))
+        live = Device()
+        upload(live, header, payload)
+        live.ctrl_transfer(0x41, 0x56, preset, 0, b"")
+        assert stored == tail(live)
+        energy.append(sum(x * x for x in stored))
+    assert energy[0] == 0 < energy[1] < energy[2] < energy[3], energy
+
+
+def tail(fc):
+    """Samples of the left output after a short burst."""
+    fc.call("init_luts")
+    out, samples = 0x2007F000, []
+    run = Renderer(fc)
+    for block in range(120):
+        dry = [8000 if n < 8 else 0 for n in range(32)] if block == 0 else [0] * 32
+        fc.cpu.mem_write(out, struct.pack("<32i", *dry))
+        run.call("effect_block", out, out + 128, out + 192)
+        if block:
+            samples += struct.unpack("<32h", fc.cpu.mem_read(out + 128, 64))
+    return samples
+
+
+if __name__ == "__main__":
+    check_capture()
+    print("[PASS] the recorder runs the bus sampler of Core 1")
+    clocks = max(check_sound(seed, 90, False) for seed in (1, 2))
+    clocks = max(clocks, check_sound(3, 40, True))
+    print(f"[PASS] 2A03 output matches the cycle reference, at most {clocks} modeled clocks/block")
+    check_reverb()
+    print("[PASS] reverb presets are stored with the image and can be changed live")
