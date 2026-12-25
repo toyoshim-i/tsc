@@ -185,6 +185,7 @@ def check_loader_stream(mapper):
         for _ in range(5):
             cycles += [(0xA000, None, 42), (0xA000, 42, None), (0xA000, 43, None),
                        (0x8000, None, 42), (0x8001, None, 42), (0x8002, None, 42)]
+        cycles += [(0x8000, None, 42)] * 2  # MMC1 spreads a CHR change over five reads
     check_bus_stream(fc, mapper, cycles, game_start)
     # CNROM accepts the last write. MMC1 clocks only the first write.
     fc.check(list(range(24, 32)) if mapper == 3 else list(range(8)), 0 if mapper == 3 else 2)

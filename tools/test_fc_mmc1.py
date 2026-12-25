@@ -64,6 +64,11 @@ def test():
             reads = [cycle(addr) for addr in (0x8000, 0xC000, 0x8001)]
         return reads[:2]
 
+    def settle():
+        # CHR changes reach the pins within five reads.
+        for _ in range(2):
+            cycle(0x8000)
+
     for mode in range(4):
         for bank in range(2):
             serial(0x8000, 12)
@@ -75,8 +80,10 @@ def test():
         serial(0x8000, 28 | mirror)
         serial(0xA000, 29, True)
         serial(0xC000, 26)
+        settle()
         fc.check([20,21,22,23,8,9,10,11], mirror ^ 2)
         serial(0x8000, 12 | mirror)
+        settle()
         fc.check(list(range(16,24)), mirror ^ 2)
     serial(0x8000, 8)
     cycle(0x8000, 1)
@@ -84,10 +91,12 @@ def test():
     assert cycle(0x8000) == 7 and cycle(0xC000) == 7
     assert serial(0xE000, 0) == [5, 7]
     # Keep the late-write and full-cycle guards independent of PRG latency.
-    assert all(n <= cap for n, cap in zip(worst, (47, 83, 17, 5))), worst
+    # The next read arrives 47 clocks after a write. A write that ends just
+    # after it waits in the FIFO, which the bus stream checks charge.
+    assert all(n <= cap for n, cap in zip(worst, (49, 83, 21, 5))), worst
     sm0, sm1, _ = pio_cycles()
     latency = BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + worst[2] + worst[3] - 1) * NS_PER_CYC
-    assert latency <= 247, latency
+    assert latency <= 232, latency
     print(f"[PASS] MMC1 write/read/response/idle clocks {worst}, modeled worst {latency:.1f} ns")
     assert not flash_reads, flash_reads
     fc.cpu.hook_del(flash)

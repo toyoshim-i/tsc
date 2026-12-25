@@ -44,6 +44,8 @@ def exercise(mapper, p, c):
         serial(0x8000, 28)
         serial(0xA000, 31)
         serial(0xC000, 30)
+        fc.cycle(0x8000)
+        fc.cycle(0x8000)  # the last of five CHR steps
         fc.check([124,125,126,127,120,121,122,123], 2)
     elif mapper == 4:
         write(0x8000, 6)
@@ -82,7 +84,7 @@ def exercise(mapper, p, c):
     else:
         cycles += [(0x8000, 12, None), (0x8000, None, 24), (0xA000, None, 25)]
     cycles += [(0xFFFF, None, p * 2 - 1)] * 4
-    check_bus_stream(fc, mapper, cycles, start, large_mmc1=mapper == 1)
+    check_bus_stream(fc, mapper, cycles, start)
     print("[PASS] extended mapper", mapper, flush=True)
 
 

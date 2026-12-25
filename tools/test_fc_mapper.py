@@ -18,6 +18,8 @@ FSTAT = 0x50200004
 RXF = 0x50200020
 TXF = 0x50200014
 STOP = 0x2000DF00
+GPIO_IN = 0xD0000004
+READ = 1 << 24
 
 
 class Cartridge:
@@ -25,7 +27,7 @@ class Cartridge:
         self.cpu = cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         for base, length in [(0x10000000, 0x100000), (0x20000000, 0x82000),
                              (0x50000000, 0x1000), (0x50200000, 0x1000), (0x50300000, 0x1000),
-                             (0x50400000, 0x1000), (0x40028000, 0x1000)]:
+                             (0x50400000, 0x1000), (0x40028000, 0x1000), (0xD0000000, 0x1000)]:
             cpu.mem_map(base, length)
         with FW.with_suffix(".elf").open("rb") as f:
             seen_vaddr = set()
@@ -66,6 +68,10 @@ class Cartridge:
             self.cycle(0x5025, 0xA5)  # loader exits from internal RAM
 
     def put(self, addr, val):
+        if addr == RXF and val & READ:
+            # /ROMSEL has not settled in a read sample. The pins have it.
+            self.cpu.mem_write(GPIO_IN, struct.pack("<I", val))
+            val |= 0x8000
         self.cpu.mem_write(addr, struct.pack("<I", val))
 
     def on_write(self, cpu, access, addr, size, val, user):
@@ -109,18 +115,17 @@ class Cartridge:
             assert word & mask == ((banks[slot] << 1) | nt) & mask, (slot, word, banks, mode)
 
 
-def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
+def check_bus_stream(fc, mapper, cycles, game_start):
     """Replay (address, write byte or None, expected reply or None) at M2 speed.
 
     The FIFO can absorb a long RAM-only handoff. Charge any backlog to
     the following PRG response, including jitter from the previous cycle.
     """
-    from test_cartridge_bus import BUF_IN_NS, BUS_SW_NS, SYNC_CYC, NS_PER_CYC, test_fc_pio
+    from test_cartridge_bus import (BUF_IN_NS, BUS_SW_NS, ROMSEL_NS, SYNC_CYC, NS_PER_CYC,
+                                    test_fc_pio)
     name = f"USB mapper {mapper} loader + RMW" if mapper else "Native loader + CHR"
-    game_cap, game_ns = {1: (21, 247), 24: (22, 257), 26: (22, 257)}.get(mapper, (24, 267))
-    if large_mmc1:
-        assert mapper == 1
-        game_cap, game_ns = 24, 267
+    # The mapper loops spend two more clocks than the resident one.
+    cap, cap_ns = (28, 250) if mapper not in (0, 3) else (24, 220)
     sm0, sm1, _ = test_fc_pio()
     cpu = fc.cpu
     context = cpu.context_save()
@@ -129,6 +134,7 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
     costs = {}
     worst = [0, 0, 0, 0]
+    earliest = 1000
     depth = 0
 
     def count(cpu, pc, size, user):
@@ -160,6 +166,14 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
         depth = max(depth, pending)
         assert 1 <= pending <= 4, (name, index, pending)
 
+    def pins(cpu, access, addr, size, val, user):
+        # Core 1 must not look at /ROMSEL before it settles. The pin
+        # synchronizer cancels out with the one that detected M2. `ticks`
+        # already charges both clocks of this load.
+        nonlocal earliest
+        if cycles[index - 1][1] is None:
+            earliest = min(earliest, sm0 + ticks - 2 - arrivals[index - 1])
+
     def reply(cpu, access, addr, size, val, user):
         i = index - 1
         replies.append((i, val & 255))
@@ -171,7 +185,6 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
             stage = 3
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.
-        cap = game_cap if stage == 1 else 24
         worst[stage] = max(worst[stage], latency)
         assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
 
@@ -179,6 +192,7 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     hooks = [cpu.hook_add(UC_HOOK_CODE, count),
              cpu.hook_add(UC_HOOK_MEM_READ, poll, begin=FSTAT, end=FSTAT),
              cpu.hook_add(UC_HOOK_MEM_READ, dequeue, begin=RXF, end=RXF),
+             cpu.hook_add(UC_HOOK_MEM_READ, pins, begin=GPIO_IN, end=GPIO_IN),
              cpu.hook_add(UC_HOOK_MEM_WRITE, reply, begin=TXF, end=TXF)]
     expected = [(i, value) for i, (_, _, value) in enumerate(cycles) if value is not None]
     for period in (83, 84):
@@ -188,7 +202,7 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
                 cpu.mem_write(base, data)
             ticks = end = index = 0
             replies = []
-            arrivals = [20 + phase + i * period + (29 if v is not None else 0)
+            arrivals = [20 + phase + i * period + (36 if v is not None else 0)
                         for i, (_, v, _) in enumerate(cycles)]
             cpu.emu_start(cpu.reg_read(UC_ARM_REG_PC) | 1, STOP, count=100 * len(cycles) + 500)
             assert index == len(cycles) and replies == expected, (name, replies, expected)
@@ -196,7 +210,9 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     for hook in hooks:
         cpu.hook_del(hook)
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
-    assert ns[0] <= 267 and ns[1] <= game_ns and ns[2] <= 267 and ns[3] <= 267, ns
+    settled = earliest * NS_PER_CYC
+    assert settled >= ROMSEL_NS + BUF_IN_NS, (name, settled)
+    assert max(ns) <= cap_ns, ns
     assert depth <= 2, (name, depth)
     ram = f", RAM {ns[2]:.1f} ns" if worst[2] else ""
     if worst[3]:

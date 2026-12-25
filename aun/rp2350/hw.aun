@@ -63,6 +63,7 @@ pub volatile static mut PADS_BANK0_REGS: [u32; 49] @ 0x40038000;
 
 // SIO (0xD000_0000)
 pub volatile static mut SIO_CPUID: u32         @ 0xD0000000;
+pub volatile static mut SIO_GPIO_IN: u32       @ 0xD0000004;
 pub volatile static mut SIO_GPIO_OUT_SET: u32  @ 0xD0000018;
 pub volatile static mut SIO_GPIO_OUT_CLR: u32  @ 0xD0000020;
 pub volatile static mut SIO_GPIO_OE_SET: u32   @ 0xD0000038;
