@@ -272,14 +272,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **56,700 B (55.4 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **463,304 B (452.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **56,544 B (55.2 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **463,448 B (452.6 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **115,021 B (112.3 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **116,857 B (114.1 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **644 B free** (55.4 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **3,640 B free** (452.4 / 456.0 KiB) — **~4.2 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **800 B free** (55.2 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **3,496 B free** (452.6 / 456.0 KiB) — **~4.2 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -630,12 +630,13 @@ therefore emulates the console's 2A03 sound and mixes it into L and R. The
 mono output keeps the expansion sound alone, because the console adds its
 own.
 
-- **Recording**: PIO2 SM2 runs the sampler of PIO0 SM0 on every CPU cycle.
-  DMA channel 6 stores the words in a 4,096-word ring inside `SEQ_DATA`,
-  which USB games do not use. Core 1 has no extra work. One word is one
-  CPU cycle, so register writes keep their exact spacing.
-- **Rate**: Core 0 plays the ring about 1 ms late. The number of cycles
-  per sample follows the ring level, since console and cartridge have
+- **Recording**: PIO2 SM2 samples every CPU write like PIO0 SM0 and adds its
+  cycle number. DMA channel 6 stores both in a ring of 2,048 records inside
+  `SEQ_DATA`, which USB games do not use. SM3 pushes one word per CPU cycle,
+  and the transfer count of DMA channel 7 is the clock. Core 1 has no extra
+  work, and register writes keep their exact spacing.
+- **Rate**: Core 0 plays the records about 1 ms late. The number of cycles
+  per sample follows the distance to the present, since console and cartridge have
   separate crystals. The sound stops when M2 stops.
 - **Channels**: both pulses with sweep, triangle, noise and DMC, with
   envelopes, length counters and both frame sequences. A sample is the
@@ -650,18 +651,20 @@ own.
   it outside the image CRC, so the save key does not change. The vendor
   request `0x41/0x56` with wValue 0–3 changes the running game only.
 
+A sample takes about the same time at any pitch. Whole sequencer steps of a
+pulse or the triangle come from a table of summed levels, and up to nine
+noise steps are taken from the shift register at once.
+
 The time budget of a block covers every game with the reverb off: at most
-95,484 of 100,000 clocks, with the Disk System sound (Phase 15) as the longest
+86,613 of 100,000 clocks, with the Disk System sound (Phase 15) as the longest
 renderer. The effect stage takes 487 clocks then. The reverb is an extra
-without this guarantee. With it, the maxima add up to 109,799 clocks, so dense
-passages can drop out. The console part of these sums is the maximum of the
-test below. Several channels held near or above the limit of hearing can take
-longer.
+without this guarantee. It also fits with held tones of any pitch (86,882).
+Only 24 register writes in every block would exceed the budget (100,928).
 
 `python3 tools/test_fc_apu.py` compares the compiled renderer with a
 cycle-by-cycle model in Python on random writes. They must match exactly.
-A block has 100,000 clocks. The modeled maximum in that test is 51,101 clocks
-for `render_apu`, with 24 random writes per block. The reverb takes 14,802
+The modeled maximum in that test is 42,230 clocks for `render_apu` with 24
+random writes per block, and 28,184 with held tones of very high pitch. The reverb takes 14,802
 and the modulator 15,804. Tone, balance and real games need board tests.
 
 ### Phase 11 — Resident PRG and staged CHR

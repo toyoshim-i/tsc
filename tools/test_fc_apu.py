@@ -1,4 +1,5 @@
 """Compare the emulated 2A03 with a cycle-by-cycle reference on random register writes."""
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import random
 import re
@@ -7,10 +8,12 @@ import struct
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
+from test_cartridge_bus import PioSM, build_fc_pio, fc_pins, parse_u32_array
 from test_fc_large import image
 from test_fc_upload import Console, Device, STORE, encode, upload
 
 DMA_WRITE = 0x50000184
+CLOCK_COUNT = 0x500001C8
 LENGTHS = [10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
            12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30]
 NOISE = [4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068]
@@ -218,7 +221,7 @@ class Renderer:
         self.fc, self.cpu = fc, fc.cpu
         self.ring = int.from_bytes(self.cpu.mem_read(DMA_WRITE, 4), "little")
         assert self.ring % 16384 == 0
-        self.put = self.got = self.frac = self.dc = 0
+        self.records = self.put = self.got = self.frac = self.dc = 0
         self.level = 0
         self.decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
         self.costs, self.worst = {}, 0
@@ -241,9 +244,15 @@ class Renderer:
         self.end = pc + size
 
     def feed(self, word):
-        self.cpu.mem_write(self.ring + self.put % 4096 * 4, struct.pack("<I", word))
+        if not word & 1 << 24:
+            self.cpu.mem_write(self.ring + self.records % 2048 * 8, struct.pack("<2I", word, ~self.put & 0xFFFFFFFF))
+            self.records += 1
+            self.cpu.mem_write(DMA_WRITE, struct.pack("<I", self.ring + self.records % 2048 * 8))
         self.put += 1
-        self.cpu.mem_write(DMA_WRITE, struct.pack("<I", self.ring + self.put % 4096 * 4))
+        self.clock()
+
+    def clock(self):
+        self.cpu.mem_write(CLOCK_COUNT, struct.pack("<I", 1 << 28 | 0x08000000 - self.put % 0x08000000))
 
     def call(self, name, *args, timed=False):
         saved = self.cpu.context_save()
@@ -277,7 +286,16 @@ def store(reg, value):
     return 0x0200C000 | reg | value << 16
 
 
-def check_sound(seed, blocks, dense):
+def tones(pulse, triangle, noise, dmc):
+    """All channels at full level with fixed periods."""
+    regs = [(21, 0), (23, 0x40), (16, 0x40 | dmc), (17, 64), (18, 0), (19, 255), (21, 31), (8, 0xFF),
+            (10, triangle & 255), (11, 8 | triangle >> 8), (12, 0x3F), (14, noise), (15, 8)]
+    for base in (0, 4):
+        regs += [(base, 0xBF), (base + 1, 0), (base + 2, pulse & 255), (base + 3, 8 | pulse >> 8)]
+    return [store(*r) for r in regs]
+
+
+def check_sound(seed, blocks, dense, held=None):
     fc = Device()
     rom = image(3, 2, 4)
     prg = bytearray(random.Random(seed).randbytes(32768))
@@ -288,14 +306,14 @@ def check_sound(seed, blocks, dense):
     run = Renderer(fc)
     ref = Apu(lambda a: prg[a - 0x8000])
     out = 0x2007F000
-    queue = [store(21, 31), store(23, rng.choice([0, 128]))]
+    queue = held or [store(21, 31), store(23, rng.choice([0, 128]))]
     history = []
     peak = 0
     for _ in range(1800):
         history.append(idle(rng))
         run.feed(history[-1])
     for block in range(blocks):
-        if block % 3 == 0 or dense:
+        if (block % 3 == 0 or dense) and not held:
             for _ in range(24 if dense else 4):
                 reg = rng.choice(list(range(20)) + [21, 23])
                 value = rng.randrange(256)
@@ -307,7 +325,7 @@ def check_sound(seed, blocks, dense):
         fed = 1193 + rng.randrange(-60, 60)
         words = [idle(rng) for _ in range(fed)]
         for i, w in enumerate(queue):
-            words[(i * 4 + rng.randrange(3)) if dense else i * 180 + rng.randrange(150)] = w
+            words[(i * 4 + rng.randrange(3)) if dense else i * 40 + rng.randrange(35) if held else i * 180 + rng.randrange(150)] = w
         queue.clear()
         level = run.put - run.got
         step = 2443665 + (level - 1800) * 4
@@ -347,20 +365,70 @@ def check_sound(seed, blocks, dense):
     return run.worst
 
 
+def check_jump():
+    """After a pause the playback jumps to the present and keeps the last register values."""
+    fc = Device()
+    upload(fc, *encode(image(3, 2, 4)))
+    Console(fc).boot_game()
+    run = Renderer(fc)
+    out = 0x2007F000
+    tone = [(21, 1), (0, 0xBF), (1, 0), (2, 100), (3, 8)]
+    for i in range(1900):
+        run.feed(store(*tone[i // 50]) if i % 50 == 0 and i < 250 else 0x03000000)
+    for start in (0, 100000, 0x08000000 - 2500, 0x08000000 + 700):
+        run.put = max(run.put, start)
+        level = 0
+        for volume in (15, 5):
+            for i in range(60):
+                run.call("render_apu", out)
+                for k in range(1193):
+                    run.feed(store(0, 0xB0 | volume) if i == 3 and k == 9 else 0x03000000)
+            heard = max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out, 128))))
+            assert heard > 300 and heard != level, (start, volume, heard)
+            level, before = heard, level
+        assert before > level
+
+
 def check_capture():
-    """The recorder samples the same words as the bus state machine of Core 1."""
-    from test_cartridge_bus import configure_sm, parse_u32_array
-    root = Path(__file__).resolve().parents[1] / "aun/fc"
-    src = (root / "apu.aun").read_text()
+    """Both state machines see every cycle, and writes match those of the bus state machine of Core 1."""
+    src = (Path(__file__).resolve().parents[1] / "aun/fc/apu.aun").read_text()
     init = src.split("pub fn start() {")[1].split("\n}")[0]
-    program = [0] * 24 + parse_u32_array(src, "SAMPLER") + [0, 0]
-    bus_src = (root / "bus.aun").read_text()
-    bus = parse_u32_array(bus_src, "PIO_SM0_PROG")
-    jump = 0x00C0  # JMP PIN is the only instruction with an address
-    assert [w - 24 if w & 0xFFE0 == jump else w for w in program[24:30]] == bus
-    for field, text in (("EXECCTRL", "(24u32 << 24u32) | (29u32 << 12u32) | (FIRST << 7u32)"),
-                        ("SHIFTCTRL", "(26u32 << 20u32) | (1u32 << 16u32)")):
-        assert re.search(rf"SM2_{field} = [^;]*{re.escape(text)};", init), field
+    mem = [0] * 24 + parse_u32_array(src, "RECORDER")
+    for field, text in (("SM2_EXECCTRL", "(24u32 << 24u32) | (31u32 << 12u32) | (FIRST << 7u32)"),
+                        ("SM3_EXECCTRL", "(27u32 << 12u32) | (25u32 << 7u32)"),
+                        ("SM2_SHIFTCTRL", "(26u32 << 20u32) | (1u32 << 16u32)"),
+                        ("SM3_SHIFTCTRL", "(26u32 << 20u32) | (1u32 << 16u32)"),
+                        ("SM2_INSTR", "0xE040u32"), ("SM2_INSTR", "26u32"), ("SM3_INSTR", "26u32")):
+        assert re.search(rf"{field} = [^;]*{re.escape(text)};", init), field
+    kwargs = dict(mem=mem, pc=26, in_base=0, autopush=True, push_thresh=26)
+    writes = PioSM(name="writes", wrap_bottom=24, wrap_top=31, jmp_pin=24, **kwargs)
+    clock = PioSM(name="clock", wrap_bottom=25, wrap_top=27, **kwargs)
+    bus = build_fc_pio()[0]
+    rng = random.Random(7)
+    # Starting inside a cycle must not shift the two against each other.
+    for t in range(60):
+        for sm in (writes, clock):
+            sm.step(fc_pins(rw=0, m2=int(t < 30)))
+    ticks, expected, seen, got = 0, [], [], []
+    for cycle in range(3000):
+        rw, addr, data = int(rng.random() < 0.6), rng.randrange(0x8000), rng.randrange(256)
+        high = rng.randrange(50, 54)
+        for t in range(rng.choice((83, 84))):
+            # Data of a write comes late, and the address changes after the fall of M2.
+            pins = fc_pins(addr, rng.randrange(2) if t < 5 else addr & 1, data if t > 30 else 0, rw, int(t < high))
+            for sm in (bus, writes, clock):
+                sm.step(pins)
+            ticks += len(clock.rx_fifo)
+            clock.rx_fifo.clear()
+            got += writes.rx_fifo
+            writes.rx_fifo.clear()
+            seen += bus.rx_fifo
+            bus.rx_fifo.clear()
+        assert ticks == cycle + 1
+        if not rw:
+            expected.append(cycle)
+    assert [~t & 0xFFFFFFFF for t in got[1::2]] == expected
+    assert got[::2] == [w for w in seen if not w & 1 << 24]
 
 
 def check_reverb():
@@ -395,9 +463,14 @@ def tail(fc):
 
 if __name__ == "__main__":
     check_capture()
-    print("[PASS] the recorder runs the bus sampler of Core 1")
-    clocks = max(check_sound(seed, 90, False) for seed in (1, 2))
-    clocks = max(clocks, check_sound(3, 40, True))
-    print(f"[PASS] 2A03 output matches the cycle reference, at most {clocks} modeled clocks/block")
+    check_jump()
+    print("[PASS] the recorder sees every cycle and the same writes as Core 1")
+    checks = [(1, 90, False), (2, 90, False), (3, 40, True)]
+    # The shortest periods, other high ones, and noise that repeats soon.
+    checks += [(4, 30, False, tones(8, 2, 0, 15)), (5, 30, False, tones(9, 3, 0x81, 14)), (6, 30, False, tones(50, 40, 0x80, 0))]
+    with ProcessPoolExecutor(6) as pool:
+        clocks = [f.result() for f in [pool.submit(check_sound, *c) for c in checks]]
+    print(f"[PASS] 2A03 output matches the cycle reference, at most {max(clocks[:3])} modeled clocks/block "
+          f"with random writes and {max(clocks[3:])} with held high tones")
     check_reverb()
     print("[PASS] reverb presets are stored with the image and can be changed live")

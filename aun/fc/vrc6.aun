@@ -6,7 +6,7 @@ use super::events;
 use super::events::{EVENTS, TAIL};
 
 volatile static mut CTRL: u32 @ 0x50400000;
-const APU_ENABLE: u32 = 4u32; // SM2 belongs to apu.aun
+const APU_ENABLE: u32 = 12u32; // SM2 and SM3 belong to apu.aun
 volatile static mut TX0: u32 @ 0x50400010;
 volatile static mut TX1: u32 @ 0x50400014;
 volatile static mut FLAGS: u32 @ 0x50400030;
@@ -76,7 +76,7 @@ pub fn start(mapper: u8) {
     VRC6_SUB[1u32] = if mapper == 26u8 { 2u8 } else { 1u8 };
     VRC6_SUB[2u32] = if mapper == 26u8 { 1u8 } else { 2u8 };
     VRC6_SUB[3u32] = 3u8;
-    CTRL = 0x30u32; // restart both, apu::start() enables SM2 later
+    CTRL = 0x30u32; // restart both, apu::start() enables SM2 and SM3 later
     load_program();
     FLAGS = 1u32;
     SM0_INSTR = 0u32;

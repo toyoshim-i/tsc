@@ -1,7 +1,6 @@
 // Emulate the console's own 2A03 sound for the stereo jack, which carries
-// cartridge audio only. PIO2 SM2 records every CPU bus cycle and DMA stores
-// the samples in a ring, so Core 1 has no extra work. One word is one CPU
-// cycle, which also places each register write in time.
+// cartridge audio only. PIO2 SM2 records every CPU write with its cycle, SM3
+// counts the cycles, and DMA stores both, so Core 1 has no extra work.
 use super::bus;
 use crate::synth::core::SEQ_DATA;
 
@@ -12,20 +11,34 @@ volatile static mut SM2_EXECCTRL: u32 @ 0x504000FC;
 volatile static mut SM2_SHIFTCTRL: u32 @ 0x50400100;
 volatile static mut SM2_INSTR: u32 @ 0x50400108;
 volatile static mut SM2_PINCTRL: u32 @ 0x5040010C;
+volatile static mut SM3_CLKDIV: u32 @ 0x50400110;
+volatile static mut SM3_EXECCTRL: u32 @ 0x50400114;
+volatile static mut SM3_SHIFTCTRL: u32 @ 0x50400118;
+volatile static mut SM3_INSTR: u32 @ 0x50400120;
+volatile static mut SM3_PINCTRL: u32 @ 0x50400124;
 volatile static mut DMA_READ: u32 @ 0x50000180;
 volatile static mut DMA_WRITE: u32 @ 0x50000184;
 volatile static mut DMA_COUNT: u32 @ 0x50000188;
 volatile static mut DMA_CTRL_TRIG: u32 @ 0x5000018C;
+volatile static mut CLOCK_READ: u32 @ 0x500001C0;
+volatile static mut CLOCK_WRITE: u32 @ 0x500001C4;
+volatile static mut CLOCK_COUNT: u32 @ 0x500001C8;
+volatile static mut CLOCK_CTRL_TRIG: u32 @ 0x500001CC;
 volatile static mut DMA_ABORT: u32 @ 0x50000464;
+const CHANNELS: u32 = 0xC0u32; // 6 and 7
 
-// Same sampling as PIO0 SM0: reads at the M2 rise, writes 38 clocks later.
-const SAMPLER: [u32; 6] = [
-    0x2099u32, // 24 wait 1 gpio 25
-    0x00DCu32, // 25 jmp pin, 28
-    0xB142u32, // 26 nop [17]
-    0xB142u32, // 27 nop [17]
-    0x401Au32, // 28 in pins, 26
-    0x2019u32, // 29 wait 0 gpio 25, wrap to 24
+// SM2 samples writes like PIO0 SM0, 38 clocks after the M2 rise, and adds the
+// inverted cycle number. SM3 runs only the middle three instructions, so it
+// pushes a word per cycle.
+const RECORDER: [u32; 8] = [
+    0x401Au32, // 24 in pins, 26
+    0x4040u32, // 25 in y, 32
+    0x2019u32, // 26 wait 0 gpio 25
+    0x2099u32, // 27 wait 1 gpio 25
+    0x009Du32, // 28 jmp y--, 29
+    0x00DAu32, // 29 jmp pin, 26
+    0xB142u32, // 30 nop [17]
+    0xB042u32, // 31 nop [16], wrap to 24
 ];
 const FIRST: u32 = 24u32;
 
@@ -34,13 +47,20 @@ const WRITE_MASK: u32 = 0x0100_FFE0u32;
 const APU_WRITE: u32 = 0x0000_C000u32;
 
 // The ring borrows the sequence store, which USB games never use.
-const WORDS: u32 = 4096u32;
-type Sample = &volatile u32;
+// A record is the bus word and the inverted cycle number.
+const WRITES: u32 = 2048u32;
+type Word = &volatile u32;
 static mut RING: u32 = 0u32;
+static mut CLOCK_SINK: u32;
 
-// Hold about 1 ms of bus history. The step follows the ring level, so the
+// Cycle numbers wrap at the length of the clock DMA.
+const CLOCK_WRAP: u32 = 0x0800_0000u32;
+const TIME_SHIFT: i32 = 5i32;
+
+// Play about 1 ms late. The step follows the distance to the present, so the
 // console and cartridge crystals may differ.
 const TARGET: u32 = 1800u32;
+const LEVEL_MAX: u32 = 4095u32; // Core 0 has been away for longer
 const NOMINAL: u32 = 2443665u32; // 1789773 / 48000 in 16.16
 
 // Core 0 must not read flash while it renders, so init_apu() copies these.
@@ -91,6 +111,11 @@ static mut LENGTHS: [u8; 32];
 static mut NOISE_PERIOD: [u16; 16];
 static mut DMC_PERIOD: [u16; 16];
 static mut DUTY: [u8; 4];
+// Sum of the levels before each sequencer step, long enough for a whole
+// sample past the last step. Whole steps then cost one subtraction.
+const PULSE_STEPS: u32 = 11u32;
+static mut PULSE_AREA: [u8; 44];
+static mut TRIANGLE_AREA: [u16; 45];
 static mut FRAME_CLOCK: [u16; 5];
 static mut PULSE_DAC: [u16; 32];
 static mut TND_DAC: [u16; 204];
@@ -100,7 +125,19 @@ pub fn init_apu() {
     for i in 0u32..32u32 { LENGTHS[i] = LENGTHS_ROM[i]; }
     for i in 0u32..16u32 { NOISE_PERIOD[i] = NOISE_PERIOD_ROM[i]; }
     for i in 0u32..16u32 { DMC_PERIOD[i] = DMC_PERIOD_ROM[i]; }
-    for i in 0u32..4u32 { DUTY[i] = DUTY_ROM[i]; }
+    for i in 0u32..4u32 {
+        DUTY[i] = DUTY_ROM[i];
+        let mut ones: u32 = 0u32;
+        for step in 0u32..PULSE_STEPS {
+            PULSE_AREA[i *% PULSE_STEPS +% step] = ones as u8;
+            ones = ones +% (((DUTY_ROM[i] as u32) >> (step & 7u32)) & 1u32);
+        }
+    }
+    let mut area: u32 = 0u32;
+    for step in 0u32..45u32 {
+        TRIANGLE_AREA[step] = area as u16;
+        area = area +% triangle_level(step & 31u32);
+    }
     for i in 0u32..5u32 { FRAME_CLOCK[i] = FRAME_CLOCK_ROM[i]; }
     for i in 0u32..32u32 { PULSE_DAC[i] = PULSE_DAC_ROM[i]; }
     for i in 0u32..204u32 { TND_DAC[i] = TND_DAC_ROM[i]; }
@@ -218,8 +255,11 @@ impl Pulse {
     #[inline(never)]
     fn run(&mut self, first: u32, avail: u32, cycles: u32) {
         if self.timer < 8u32 { return; }
-        let shape: u32 = DUTY[self.ch.control >> 6u8] as u32;
+        let duty: u32 = (self.ch.control >> 6u8) as u32;
+        let shape: u32 = DUTY[duty] as u32;
+        let table: u32 = duty *% PULSE_STEPS;
         let volume: u32 = if self.muted { 0u32 } else { self.ch.volume() };
+        let period: u32 = self.ch.period;
         let mut left: u32 = self.ch.left;
         let mut step: u32 = self.step;
         let mut level: u32 = ((shape >> step) & 1u32) *% volume;
@@ -227,18 +267,27 @@ impl Pulse {
         let mut room: u32 = avail;
         let mut n: u32 = cycles;
         loop {
-            let m: u32 = min(min(room, n), left);
-            PULSE_SUM[i] = PULSE_SUM[i] +% level *% m;
-            left = left -% m;
-            if left == 0u32 {
-                left = self.ch.period;
-                step = (step +% 1u32) & 7u32;
+            let m: u32 = min(room, n);
+            let mut sum: u32 = level *% min(m, left);
+            if m < left {
+                left = left -% m;
+            } else {
+                // The rest of this step, whole steps, and a part of the last.
+                let rest: u32 = m -% left;
+                let steps: u32 = rest / period;
+                let part: u32 = rest -% steps *% period;
+                let from: u32 = table +% step +% 1u32;
+                let area: u32 = (PULSE_AREA[from +% steps] as u32) -% (PULSE_AREA[from] as u32);
+                step = (step +% steps +% 1u32) & 7u32;
                 level = ((shape >> step) & 1u32) *% volume;
+                left = period -% part;
+                sum = sum +% area *% volume *% period +% level *% part;
             }
+            PULSE_SUM[i] = PULSE_SUM[i] +% sum;
             n = n -% m;
             if n == 0u32 { break; }
-            room = room -% m;
-            if room == 0u32 { i = i +% 1u32; room = CYCLES[i]; }
+            i = i +% 1u32;
+            room = CYCLES[i];
         }
         self.ch.left = left;
         self.step = step;
@@ -288,28 +337,52 @@ impl Triangle {
         // Shorter periods are inaudible. Hold the level instead.
         let still: bool = self.length == 0u8 || self.linear == 0u8 || self.timer < 2u32;
         let mut left: u32 = if still { 0xFFFF_FFFFu32 } else { self.left };
+        let period: u32 = self.timer +% 1u32;
         let mut step: u32 = self.step;
-        let mut level: u32 = triangle_level(step) *% 3u32;
+        let mut level: u32 = triangle_level(step);
         let mut i: u32 = first;
         let mut room: u32 = avail;
         let mut n: u32 = cycles;
         loop {
-            let m: u32 = min(min(room, n), left);
-            TND_SUM[i] = TND_SUM[i] +% level *% m;
-            left = left -% m;
-            if left == 0u32 {
-                left = self.timer +% 1u32;
-                step = (step +% 1u32) & 31u32;
-                level = triangle_level(step) *% 3u32;
+            let m: u32 = min(room, n);
+            let mut sum: u32 = level *% min(m, left);
+            if m < left {
+                left = left -% m;
+            } else {
+                let rest: u32 = m -% left;
+                let steps: u32 = rest / period;
+                let part: u32 = rest -% steps *% period;
+                let from: u32 = step +% 1u32;
+                let area: u32 = (TRIANGLE_AREA[from +% steps] as u32) -% (TRIANGLE_AREA[from] as u32);
+                step = (from +% steps) & 31u32;
+                level = triangle_level(step);
+                left = period -% part;
+                sum = sum +% area *% period +% level *% part;
             }
+            TND_SUM[i] = TND_SUM[i] +% sum *% 3u32;
             n = n -% m;
             if n == 0u32 { break; }
-            room = room -% m;
-            if room == 0u32 { i = i +% 1u32; room = CYCLES[i]; }
+            i = i +% 1u32;
+            room = CYCLES[i];
         }
         if !still { self.left = left; }
         self.step = step;
     }
+}
+
+#[inline(always)]
+fn shift_noise(lfsr: u32, tap: u32, steps: u32) -> u32 {
+    let feedback: u32 = (lfsr ^ (lfsr >> tap)) & ((1u32 << steps) -% 1u32);
+    (lfsr >> steps) | (feedback << (15u32 -% steps))
+}
+
+// Number of ones in up to 16 bits.
+#[inline(always)]
+fn ones(value: u32) -> u32 {
+    let pairs: u32 = value -% ((value >> 1u32) & 0x5555u32);
+    let nibbles: u32 = (pairs & 0x3333u32) +% ((pairs >> 2u32) & 0x3333u32);
+    let bytes: u32 = (nibbles +% (nibbles >> 4u32)) & 0x0F0Fu32;
+    (bytes +% (bytes >> 8u32)) & 31u32
 }
 
 struct Noise {
@@ -335,23 +408,36 @@ impl Noise {
     fn run(&mut self, first: u32, avail: u32, cycles: u32) {
         let volume: u32 = self.ch.volume() << 1u32;
         if volume == 0u32 { return; }
+        let period: u32 = self.ch.period;
+        let tap: u32 = self.tap;
         let mut lfsr: u32 = self.lfsr;
         let mut left: u32 = self.ch.left;
         let mut i: u32 = first;
         let mut room: u32 = avail;
         let mut n: u32 = cycles;
         loop {
-            let m: u32 = min(min(room, n), left);
-            if (lfsr & 1u32) == 0u32 { TND_SUM[i] = TND_SUM[i] +% volume *% m; }
-            left = left -% m;
-            if left == 0u32 {
-                left = self.ch.period;
-                lfsr = (lfsr >> 1u32) | (((lfsr ^ (lfsr >> self.tap)) & 1u32) << 14u32);
+            let m: u32 = min(room, n);
+            let mut loud: u32 = if (lfsr & 1u32) == 0u32 { min(m, left) } else { 0u32 };
+            if m < left {
+                left = left -% m;
+            } else {
+                // The register holds the next outputs, so whole steps go at
+                // once. They are at most 9, and the feedback of so many steps
+                // needs no bit that is not there yet.
+                let rest: u32 = m -% left;
+                let steps: u32 = rest / period;
+                let part: u32 = rest -% steps *% period;
+                lfsr = shift_noise(lfsr, tap, 1u32);
+                loud = loud +% (steps -% ones(lfsr & ((1u32 << steps) -% 1u32))) *% period;
+                lfsr = shift_noise(lfsr, tap, steps);
+                if (lfsr & 1u32) == 0u32 { loud = loud +% part; }
+                left = period -% part;
             }
+            TND_SUM[i] = TND_SUM[i] +% loud *% volume;
             n = n -% m;
             if n == 0u32 { break; }
-            room = room -% m;
-            if room == 0u32 { i = i +% 1u32; room = CYCLES[i]; }
+            i = i +% 1u32;
+            room = CYCLES[i];
         }
         self.lfsr = lfsr;
         self.ch.left = left;
@@ -442,7 +528,8 @@ struct Apu {
     frame_step: u32,
     index: u32, // output sample being filled and its cycles left
     room: u32,
-    read_pos: u32,
+    time: u32, // cycle number of the playback
+    next: u32, // record to look at
     frac: u32,
     level: i32,
     dc: i32,
@@ -474,7 +561,8 @@ impl Apu {
         self.dmc.silent = true;
         self.write(23u32, 0u8);
         self.running = false;
-        self.read_pos = 0u32;
+        self.time = 0u32;
+        self.next = 0u32;
         self.frac = 0u32;
         self.level = 0i32;
         self.dc = 0i32;
@@ -556,6 +644,7 @@ impl Apu {
     // Play one block of recorded bus cycles into the sums.
     #[inline(never)]
     fn block(&mut self, step: u32) {
+        let end: u32 = (DMA_WRITE -% RING) >> 3u32 & (WRITES -% 1u32);
         let mut left: u32 = 0u32;
         for i in 0u32..32u32 {
             let time: u32 = self.frac +% step;
@@ -569,19 +658,34 @@ impl Apu {
         self.index = 0u32;
         self.room = CYCLES[0u32];
         while left != 0u32 {
-            let n: u32 = scan(self.read_pos, left);
+            let n: u32 = self.wait(end, left);
             if n == left {
                 self.advance(n);
-                self.read_pos = self.read_pos +% n;
+                self.time = self.time +% n;
                 break;
             }
             // A write takes effect at the end of its cycle.
             self.advance(n +% 1u32);
-            let bus: u32 = bus_word(RING, self.read_pos +% n);
-            self.read_pos = self.read_pos +% n +% 1u32;
+            self.time = self.time +% n +% 1u32;
             left = left -% n -% 1u32;
+            let bus: u32 = record_word(self.next, 0u32);
+            self.next = (self.next +% 1u32) & (WRITES -% 1u32);
             if (bus & 31u32) < 24u32 { self.write(bus & 31u32, (bus >> 16u32) as u8); }
         }
+    }
+
+    // Cycles before the next write to $4000-$401F, or `limit` if there is none.
+    #[inline(never)]
+    fn wait(&mut self, end: u32, limit: u32) -> u32 {
+        let mut next: u32 = self.next;
+        while next != end && (record_word(next, 0u32) & WRITE_MASK) != APU_WRITE {
+            next = (next +% 1u32) & (WRITES -% 1u32);
+        }
+        self.next = next;
+        if next == end { return limit; }
+        let ahead: i32 = ((!record_word(next, 4u32) -% self.time) << (TIME_SHIFT as u32)) as i32 >> TIME_SHIFT;
+        // After a jump in time, late writes follow each other closely.
+        if ahead < 0i32 { 0u32 } else { min(ahead as u32, limit) }
     }
 }
 
@@ -596,20 +700,26 @@ fn dac(curve: &[u16], input: u32) -> i32 {
 pub fn stop() {
     CTRL = 0u32;
     DMA_CTRL_TRIG = 0u32;
-    DMA_ABORT = 64u32;
-    while (DMA_ABORT & 64u32) != 0u32 {}
+    CLOCK_CTRL_TRIG = 0u32;
+    DMA_ABORT = CHANNELS;
+    while (DMA_ABORT & CHANNELS) != 0u32 {}
 }
 
-// Call after vrc6::start(). VRC6 IRQ writes keep the SM2 enable bit set.
+// Call after vrc6::start(). VRC6 IRQ writes keep the SM2 and SM3 enable bits.
 pub fn start() {
     stop();
     APU.clear();
-    for i in 0u32..6u32 { PROGRAM[FIRST +% i] = SAMPLER[i]; }
+    for i in 0u32..8u32 { PROGRAM[FIRST +% i] = RECORDER[i]; }
     SM2_CLKDIV = 0x10000u32;
-    SM2_EXECCTRL = (24u32 << 24u32) | (29u32 << 12u32) | (FIRST << 7u32);
+    SM3_CLKDIV = 0x10000u32;
+    SM2_EXECCTRL = (24u32 << 24u32) | (31u32 << 12u32) | (FIRST << 7u32);
+    SM3_EXECCTRL = (27u32 << 12u32) | (25u32 << 7u32);
     SM2_SHIFTCTRL = 0u32; // changing the FIFO join clears it
+    SM3_SHIFTCTRL = 0u32;
     SM2_SHIFTCTRL = 0x8000_0000u32 | (26u32 << 20u32) | (1u32 << 16u32);
+    SM3_SHIFTCTRL = 0x8000_0000u32 | (26u32 << 20u32) | (1u32 << 16u32);
     SM2_PINCTRL = 0u32;
+    SM3_PINCTRL = 0u32;
     RING = (addr_of(SEQ_DATA) +% 16383u32) & 0xFFFF_C000u32;
     DMA_READ = 0x50400028u32;
     DMA_WRITE = RING;
@@ -618,50 +728,52 @@ pub fn start() {
     // no chain, paced by the SM2 RX FIFO.
     DMA_CTRL_TRIG = 1u32 | (2u32 << 2u32) | (1u32 << 6u32) | (14u32 << 8u32)
         | (1u32 << 12u32) | (6u32 << 13u32) | (22u32 << 17u32);
-    CTRL = 0x44u32; // restart and enable SM2
-    SM2_INSTR = FIRST;
+    // Only the transfer count matters here. It starts again by itself.
+    CLOCK_READ = 0x5040002Cu32;
+    CLOCK_WRITE = addr_of(CLOCK_SINK);
+    CLOCK_COUNT = 0x1000_0000u32 | CLOCK_WRAP;
+    CLOCK_CTRL_TRIG = 1u32 | (2u32 << 2u32) | (7u32 << 13u32) | (23u32 << 17u32);
+    // Both begin with the next M2 rise, so their cycle numbers agree.
+    CTRL = 0xC0u32; // restart
+    SM2_INSTR = 0xE040u32; // set y, 0
+    SM2_INSTR = 26u32; // jmp
+    SM3_INSTR = 26u32;
+    CTRL = 0x0Cu32;
 }
 
 #[inline(always)]
 fn min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
 
 #[inline(always)]
-fn bus_word(ring: u32, pos: u32) -> u32 {
-    let word: Sample = unsafe { Sample::from_raw(ring +% ((pos & (WORDS -% 1u32)) << 2u32)) };
+fn record_word(index: u32, offset: u32) -> u32 {
+    let word: Word = unsafe { Word::from_raw(RING +% (index << 3u32) +% offset) };
     word.read()
-}
-
-// Cycles before the next write to $4000-$401F, or `limit` if there is none.
-#[inline(never)]
-fn scan(pos: u32, limit: u32) -> u32 {
-    let ring: u32 = RING;
-    let mut n: u32 = 0u32;
-    while n < limit {
-        if (bus_word(ring, pos +% n) & WRITE_MASK) == APU_WRITE { return n; }
-        n = n +% 1u32;
-    }
-    limit
 }
 
 // One block at 48 kHz without DC, 25600 = the DAC range of the console.
 #[inline(never)]
 #[space(SramCode, recursive)]
 pub fn render_apu(out: &mut [i32; 32]) {
-    let level: u32 = (((DMA_WRITE -% RING) >> 2u32) -% APU.read_pos) & (WORDS -% 1u32);
+    let now: u32 = 0u32 -% CLOCK_COUNT;
+    let mut level: u32 = (now -% APU.time) & (CLOCK_WRAP -% 1u32);
+    if level > LEVEL_MAX {
+        level = TARGET;
+        APU.time = now -% TARGET;
+    }
     // A block takes at most 1220 cycles. Hold the output while M2 is stopped.
     if level < 1300u32 { APU.running = false; }
     else if level >= TARGET { APU.running = true; }
     if APU.running { APU.block(NOMINAL +% ((level -% TARGET) << 2u32)); }
     let mut dc: i32 = APU.dc;
-    let mut now: i32 = APU.level;
+    let mut out_level: i32 = APU.level;
     for i in 0u32..32u32 {
         if APU.running {
-            now = dac(&PULSE_DAC, (PULSE_SUM[i] << 8u32) / CYCLES[i]) +% dac(&TND_DAC, (TND_SUM[i] << 8u32) / CYCLES[i]);
+            out_level = dac(&PULSE_DAC, (PULSE_SUM[i] << 8u32) / CYCLES[i]) +% dac(&TND_DAC, (TND_SUM[i] << 8u32) / CYCLES[i]);
         }
-        let ac: i32 = now -% (dc >> 9i32);
+        let ac: i32 = out_level -% (dc >> 9i32);
         dc = dc +% ac;
         out[i] = ac;
     }
-    APU.level = now;
+    APU.level = out_level;
     APU.dc = dc;
 }

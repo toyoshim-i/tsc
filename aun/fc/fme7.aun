@@ -10,7 +10,7 @@ volatile static mut PROGRAM: [u32; 32] @ 0x50400048;
 volatile static mut SM1_EXECCTRL: u32 @ 0x504000E4;
 volatile static mut SM1_SHIFTCTRL: u32 @ 0x504000E8;
 volatile static mut SM1_INSTR: u32 @ 0x504000F0;
-const APU_ENABLE: u32 = 4u32; // SM2 belongs to apu.aun
+const APU_ENABLE: u32 = 12u32; // SM2 and SM3 belong to apu.aun
 
 // Y is all ones while the IRQ is enabled, otherwise zero. The step from 0
 // falls through the decrement and restarts X at 0xFFFF.
@@ -27,7 +27,7 @@ pub volatile static mut ACTIVE: bool = false;
 
 #[cold]
 pub fn start() {
-    CTRL = 0x20u32; // restart SM1, apu::start() enables SM2 later
+    CTRL = 0x20u32; // restart SM1, apu::start() enables SM2 and SM3 later
     for i in 0u32..6u32 { PROGRAM[i] = COUNTER[i]; }
     SM1_EXECCTRL = 5u32 << 12u32;
     SM1_SHIFTCTRL = 0x8000_0000u32; // changing the FIFO join clears it
