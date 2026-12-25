@@ -122,6 +122,11 @@ def web_to_pico(data):
     print("[PASS] Web bank frames through Pico 2 EP1 OUT, ACK IN and sampled audio")
 
 
+def register(fc, addr):
+    fc.call("sync_read_mirror")  # Core 0 does this after every block
+    return fc.cycle(addr)
+
+
 def test():
     fc = Device()
     fc.call("init_luts")
@@ -140,19 +145,19 @@ def test():
     broken[9280] ^= 128
     transfer(fc, broken, 2)
     send(fc, [9, 144, 69, 127])
-    assert fc.cycle(0x5200) == 0
+    assert register(fc, 0x5200) == 0
     send(fc, [12, 193, 7, 0])  # Ignored until a successful COMMIT.
     transfer(fc, data)
     send(fc, [9, 145, 69, 127])
-    assert fc.cycle(0x5201) == 0
+    assert register(fc, 0x5201) == 0
     send(fc, [9, 145, 69, 0])
     send(fc, [9, 144, 69, 127])
-    assert fc.cycle(0x5200) == 0
+    assert register(fc, 0x5200) == 0
     send(fc, [12, 193, 7, 0, 9, 145, 69, 127, 9, 145, 70, 127])
-    assert fc.cycle(0x5201) == fc.cycle(0x5211) == 7
+    assert register(fc, 0x5201) == register(fc, 0x5211) == 7
     assert any(b"".join(render(fc) for _ in range(16)))
     send(fc, [12, 194, 9, 0, 9, 146, 60, 120])
-    assert [fc.cycle(a) for a in (0x5221, 0x5223, 0x5231, 0x5233, 0x523C)] == [7, 72, 9, 60, 1]
+    assert [register(fc, a) for a in (0x5221, 0x5223, 0x5231, 0x5233, 0x523C)] == [7, 72, 9, 60, 1]
     print("[PASS] Bank ACKs, CRC, retry, voice reserve, Program Change, sampled audio and FM pairs")
 
     # Cross the 7-bit sequence boundary and verify the final padded sector.

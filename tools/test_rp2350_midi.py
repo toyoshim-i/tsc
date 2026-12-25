@@ -173,6 +173,7 @@ def test():
     reset_bus(fc)
     config(fc)
     def voice(v, offset):
+        fc.call("sync_read_mirror")  # Core 0 does this after every block
         return fc.cycle(0x5200 + v * 16 + offset)
     def cc(k, v):
         send(fc, [11, 176, k, v])

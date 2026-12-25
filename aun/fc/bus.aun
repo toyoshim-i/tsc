@@ -42,21 +42,51 @@ const RAM_BASE: u32 = 262144u32;
 // With inverted /ROMSEL, only $E000 matches the masked RAM window.
 // A disabled mapper sets a low bit outside the mask or starts at zero.
 
-// Index pages 4..7 by A14:A13. Entry 4 maps page 3. Entry 5 is the
-// bank DMA busy flag, sharing the table base in the FIFO polling loop.
-volatile static mut PRG_PAGE_SLOT: [u8; 6];
+// 4 KiB cache block for each CPU window, indexed by /ROMSEL and A14..A12:
+// 0..7 = $8000..$FFFF, 8..12 = $0000..$4FFF, 13 = $5000, 14..15 = $6000.
+// Every read the cartridge answers is the same single lookup, so registers
+// and PRG page 3 meet the PRG ROM deadline.
+volatile static mut READ_MAP: [u8; 16];
+const NO_BLOCK: u8 = 255u8;
+const PAGE3: u32 = 7u32; // 8 KiB window number of $6000
+const LOADER_SLOT: u8 = 8u8;
+// Native mode leaves slot 6 free for the read image of the registers at
+// $5000..$52FF. USB games stage CHR data there, so only native mode writes it.
+const IO_BLOCK: u8 = 12u8;
+const IO: u32 = 49152u32;
+const SND: u32 = IO +% 0x100u32;
+const SYS_STATUS: u32 = IO;                   // bit0=READY, bit1=BANK_BUSY, bit7=ERROR
+const SYS_ERRCODE: u32 = IO +% 1u32;
+const SYS_BANK_HI: u32 = IO +% 0x11u32;       // bit7=BUSY mirror
 static mut PRG_SPARE_SLOT: u8 = 5u8;
+// Bank switch progress, one step per CPU response.
+const BANK_IDLE: u8 = 0u8;
+const BANK_CHECK: u8 = 1u8;
+const BANK_SOURCE: u8 = 2u8;
+const BANK_START: u8 = 3u8;
+const BANK_COPY: u8 = 4u8;
+const BANK_MAP: u8 = 5u8;
+const BANK_READY: u8 = 6u8;
+const BANK_DONE: u8 = 7u8;
+volatile static mut BANK_STEP: u8 = BANK_IDLE;
+
+#[inline(always)]
+fn map_page(window: u32, slot: u8) {
+    READ_MAP[window << 1u32] = slot << 1u8;
+    READ_MAP[(window << 1u32) +% 1u32] = (slot << 1u8) | 1u8;
+}
+
+// Put the loader in all PRG windows and leave the low area undriven.
+fn map_loader() {
+    for window in 0u32..4u32 { map_page(window, LOADER_SLOT); }
+    for block in 8u32..16u32 { READ_MAP[block] = NO_BLOCK; }
+}
 
 // ---------------------------------------------------------------------------
 // System & XFER Registers (Core 1 owned, volatile for immediate visibility)
 // ---------------------------------------------------------------------------
-volatile static mut SYS_STATUS: u8 = 0u8;      // bit0=READY, bit1=BANK_BUSY, bit7=ERROR
-volatile static mut SYS_ERRCODE: u8 = 0u8;
 static mut REG_BANK_LO: u8 = 0u8;
-static mut REG_BANK_HI: u8 = 0u8;              // bit7=BUSY mirror
 static mut REG_BANK_PAGE: u8 = 3u8;            // 3..=6
-static mut BANK_DMA_TARGET_PAGE: u8 = 3u8;
-static mut BANK_DMA_SLOT: u8 = 5u8;
 
 // Sound XFER registers ($5120..$512A)
 // Ch0/1/3 drive PWM and Ch2 handles PRG. Core 1 latches byte writes,
@@ -72,9 +102,8 @@ static mut XFER_BNK_STAGE: u8 = 0u8;              // 0=idle, 1=HDR, 2=META, 3=PA
 static mut XFER_BNK_SRC: u32 = 0u32;
 static mut XFER_BNK_PCM_LEN: u32 = 0u32;
 
-// Disable the sound register page during loader/game mode with an out-of-range tag.
-volatile static mut STATUS_ADDR: u32 = 0x10000u32;
-static mut SOUND_READ: [u8; 256];
+// Accept native register writes. Off in the loader and during USB games.
+volatile static mut IO_ON: bool = false;
 volatile static mut REG_XFER_CTRL: u8 = 0u8;
 
 // ---------------------------------------------------------------------------
@@ -186,24 +215,18 @@ pub volatile static mut GAME_OVERLAY_READY: bool = false;
 pub fn init_stage1_boot_stub() {
     CNROM_MASK = 0x0003_0000u32;
     MAPPER_ID = 0u8;
-    SYS_STATUS = 0u8;
-    SYS_ERRCODE = 0u8;
-    SOUND_READ[0u32] = 0u8;
-    SOUND_READ[35u32] = 0u8;
     REG_XFER_CTRL = 0u8;
-    PRG_PAGE_SLOT[5u8] = 0u8;
+    BANK_STEP = BANK_IDLE;
     XFER_DMA_ACTIVE = false;
     XFER_BNK_STAGE = 0u8;
 
     SPSC_HEAD = 0u32;
     SPSC_TAIL = 0u32;
 
-    for p in 0u8..5u8 {
-        PRG_PAGE_SLOT[p] = 8u8;
-    }
+    map_loader();
     PRG_SPARE_SLOT = 5u8;
 
-    STATUS_ADDR = 0x10000u32;
+    IO_ON = false;
     LOADING = true;
     USB_GAME = false;
     for i in 0u32..loader::LENGTH {
@@ -289,6 +312,7 @@ pub fn load_initial_prg_rom() {
         DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
         while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     }
+    for i in 0u32..4096u32 { PRG_CACHE[IO +% i] = 0u8; }
     PRG_SPARE_SLOT = 5u8;
     CNROM_MASK = 0x0003_0000u32;
     MAPPER_ID = 0u8;
@@ -300,7 +324,7 @@ pub fn load_initial_prg_rom() {
 // Core 0 enters the loader before touching flash. The final PRG swap
 // is performed by Core 1 only after the 6502 jumps into internal RAM.
 pub fn takeover() {
-    STATUS_ADDR = 0x10000u32;
+    IO_ON = false;
     LOADING = true;
     REQUEST = 255u8;
     if vrc6::ACTIVE { vrc6::stop(); }
@@ -308,15 +332,13 @@ pub fn takeover() {
     PIO0_CTRL = 3u32;
     PIO0_SM3_INSTR = 0xA063u32;
     PRG_CACHE[MAIL] = 0u8;
-    SYS_STATUS = 0u8;
-    for i in 0u32..5u32 { PRG_PAGE_SLOT[i] = 8u8; }
+    map_loader();
+    BANK_STEP = BANK_IDLE;
     while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     SPSC_TAIL = SPSC_HEAD;
     while (DMA_CH4_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     XFER_DMA_ACTIVE = false;
     XFER_BNK_STAGE = 0u8;
-    SOUND_READ[0u32] = 0u8;
-    SOUND_READ[35u32] = 0u8;
     REG_XFER_CTRL = 0u8;
 }
 
@@ -800,69 +822,68 @@ fn spsc_push_reg(offset: u16, val: u8) {
     }
 }
 
+// Advance a bank switch by one step. Each step runs after a CPU response and
+// must finish before the next bus cycle.
 #[inline(never)]
 #[space(SramCode)]
-fn poll_dma_completions() {
-    if PRG_PAGE_SLOT[5u8] != 0u8 && (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 {
-        let p_idx: u8 = if BANK_DMA_TARGET_PAGE == 3u8 { 4u8 } else { BANK_DMA_TARGET_PAGE & 3u8 };
-        let old_slot: u8 = PRG_PAGE_SLOT[p_idx];
-        if !LOADING { PRG_PAGE_SLOT[p_idx] = BANK_DMA_SLOT; }
-        PRG_SPARE_SLOT = old_slot;
-        PRG_PAGE_SLOT[5u8] = 0u8;
-        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
-        SYS_STATUS = SYS_STATUS & 0xFDu8; // Clear BANK_BUSY (bit 1)
-    }
-}
-
-#[space(SramCode)]
-fn start_bank_switch(bank_num: u16, page: u8) {
-    if page < 3u8 || page > 6u8 {
-        SYS_STATUS = SYS_STATUS | 0x80u8; // ERROR
-        SYS_ERRCODE = 1u8;
-        REG_BANK_HI = REG_BANK_HI & 0x7Fu8;
-        return;
-    }
-    // Wait for any previous DMA Ch2 transfer
-    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
-    poll_dma_completions();
-
-    let slot: u8 = PRG_SPARE_SLOT;
-    let src: u32 = FLASH_PRG_ROM_BASE +% ((bank_num as u32) << 13u32);
-    let dst: u32 = addr_of(PRG_CACHE) +% ((slot as u32) << 13u32);
-
-    PRG_PAGE_SLOT[5u8] = 1u8;
-
-    BANK_DMA_TARGET_PAGE = page;
-    BANK_DMA_SLOT = slot;
-    SYS_STATUS = SYS_STATUS | 0x02u8; // BANK_BUSY
-
-    DMA_CH2_READ = src;
-    DMA_CH2_WRITE = dst;
-    DMA_CH2_COUNT = 8192u32;
-    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
-}
-
-#[space(SramCode)]
-fn handle_sys_read(off: u8) -> u8 {
-    match off {
-        0x00u8 => SYS_STATUS,
-        0x01u8 => SYS_ERRCODE,
-        0x11u8 => REG_BANK_HI, // bit7 = BUSY immediately visible
-        _ => 0u8,
-    }
-}
-
-#[space(SramCode)]
-fn handle_sys_write(off: u8, val: u8) {
-    match off {
-        0x10u8 => { REG_BANK_LO = val; },
-        0x11u8 => {
-            REG_BANK_HI = val;
-            if (val & 0x80u8) != 0u8 {
-                let bnum: u16 = (REG_BANK_LO as u16) | (((val & 0x7Fu8) as u16) << 8u16);
-                start_bank_switch(bnum, REG_BANK_PAGE);
+fn bank_step() {
+    match BANK_STEP {
+        // The longest steps come first to share the time limit evenly.
+        BANK_START => {
+            DMA_CH2_WRITE = addr_of(PRG_CACHE) +% ((PRG_SPARE_SLOT as u32) << 13u32);
+            DMA_CH2_COUNT = 8192u32;
+            DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
+            BANK_STEP = BANK_COPY;
+        },
+        BANK_MAP => {
+            let window: u32 = ((REG_BANK_PAGE as u32) +% 4u32) & 7u32;
+            let old_slot: u8 = READ_MAP[window << 1u32] >> 1u8;
+            map_page(window, PRG_SPARE_SLOT);
+            PRG_SPARE_SLOT = old_slot;
+            BANK_STEP = BANK_READY;
+        },
+        BANK_CHECK => {
+            let page: u8 = REG_BANK_PAGE;
+            if page < 3u8 || page > 6u8 {
+                PRG_CACHE[SYS_ERRCODE] = 1u8;
+                BANK_STEP = BANK_READY;
+            } else {
+                PRG_CACHE[SYS_STATUS] = 3u8;
+                BANK_STEP = BANK_SOURCE;
             }
         },
+        BANK_SOURCE => {
+            let source: u32 = (REG_BANK_LO as u32) | (((PRG_CACHE[SYS_BANK_HI] & 0x7Fu8) as u32) << 8u32);
+            DMA_CH2_READ = FLASH_PRG_ROM_BASE +% (source << 13u32);
+            BANK_STEP = BANK_START;
+        },
+        BANK_DONE => {
+            PRG_CACHE[SYS_STATUS] = (PRG_CACHE[SYS_ERRCODE] << 7u8) | 1u8;
+            BANK_STEP = BANK_IDLE;
+        },
+        BANK_READY => {
+            // Clear BUSY only after the new page is visible.
+            PRG_CACHE[SYS_BANK_HI] = PRG_CACHE[SYS_BANK_HI] & 0x7Fu8;
+            BANK_STEP = BANK_DONE;
+        },
+        _ => {
+            if (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) == 0u32 { BANK_STEP = BANK_MAP; }
+        },
+    }
+}
+
+// Bank registers are ignored while the previous command is still BUSY.
+#[inline(always)]
+#[space(ScratchYCode)]
+fn handle_sys_write(bus: u32) {
+    if !IO_ON || BANK_STEP != BANK_IDLE { return; }
+    let val: u8 = (bus >> 16u32) as u8;
+    match bus as u8 {
+        0x11u8 => {
+            PRG_CACHE[SYS_BANK_HI] = val;
+            if (val & 0x80u8) != 0u8 { BANK_STEP = BANK_CHECK; }
+        },
+        0x10u8 => { REG_BANK_LO = val; },
         0x12u8 => { REG_BANK_PAGE = val; },
         _ => {},
     }
@@ -871,13 +892,13 @@ fn handle_sys_write(off: u8, val: u8) {
 #[inline(always)]
 #[space(ScratchYCode)]
 fn latch_sound(bus: u32) {
-    if STATUS_ADDR == 0x10000u32 { return; }
+    if !IO_ON { return; }
     let val: u8 = (bus >> 16u32) as u8;
     if (bus & 0xFFF0u32) == 0xD120u32 {
         if (REG_XFER_CTRL & 128u8) == 0u8 {
             if (bus & 15u32) == 3u32 {
-                SOUND_READ[0u32] = (SOUND_READ[0u32] & 2u8) | (val >> 7u8);
-                SOUND_READ[35u32] = val;
+                PRG_CACHE[SND] = (PRG_CACHE[SND] & 2u8) | (val >> 7u8);
+                PRG_CACHE[SND +% 35u32] = val;
                 REG_XFER_CTRL = val;
             } else { XFER[bus & 15u32] = val; }
         }
@@ -909,14 +930,16 @@ fn finish_xfer(ctrl: u8, seq: u8, err: bool) {
     XFER_DMA_ACTIVE = false;
     XFER_BNK_STAGE = 0u8;
     let done: u8 = ctrl & 127u8;
-    SOUND_READ[0u32] = if err { seq | 128u8 } else { seq };
-    SOUND_READ[35u32] = done;
+    PRG_CACHE[SND] = if err { seq | 128u8 } else { seq };
+    PRG_CACHE[SND +% 35u32] = done;
     REG_XFER_CTRL = done;
 }
 
+#[inline(never)]
+#[space(SramCode)]
 pub fn sync_read_mirror() {
-    core::chip_sync_sound_page(&mut SOUND_READ);
-    rp2350::seq::seq_sync_sound_page(&mut SOUND_READ);
+    core::chip_sync_read_mirror(&mut PRG_CACHE[IO..IO +% 768u32]);
+    rp2350::seq::seq_sync_sound_page(&mut PRG_CACHE[IO..IO +% 768u32]);
 }
 
 #[inline(never)]
@@ -924,14 +947,14 @@ pub fn service_xfer() {
     let seq: u8 = rp2350::seq::STATUS;
     if LAST_SEQ != seq {
         LAST_SEQ = seq;
-        SOUND_READ[0u32] = (SOUND_READ[0u32] & 1u8) | seq;
+        PRG_CACHE[SND] = (PRG_CACHE[SND] & 1u8) | seq;
     }
     let ctrl: u8 = REG_XFER_CTRL;
     if (ctrl & 128u8) == 0u8 {
         // Only set error bits here. Never clear a concurrent Core 1 BUSY.
-        SOUND_READ[1u32] = core::chip_snd_errcode();
+        PRG_CACHE[SND +% 1u32] = core::chip_snd_errcode();
         if core::chip_snd_status_err_bit() != 0u8 {
-            SOUND_READ[0u32] = 128u8 | seq | (REG_XFER_CTRL >> 7u8);
+            PRG_CACHE[SND] = 128u8 | seq | (REG_XFER_CTRL >> 7u8);
         }
         return;
     }
@@ -1020,7 +1043,6 @@ pub fn service_xfer() {
 fn loader_handoff() {
     if !LOADING || PRG_CACHE[MAIL] == 0u8 { return; }
     if USB_GAME {
-        SYS_STATUS = 1u8;
         LOADING = false;
         let mapper: u8 = MAPPER_ID;
         if mapper != 0u8 && mapper != 3u8 {
@@ -1031,51 +1053,14 @@ fn loader_handoff() {
         }
     }
     if !USB_GAME {
-        STATUS_ADDR = 0xD100u32;
+        IO_ON = true;
+        READ_MAP[13u32] = IO_BLOCK;
+        map_page(PAGE3, 0u8);
+        PRG_CACHE[SYS_STATUS] = 1u8;
     }
     let base: u8 = if USB_GAME { 0u8 } else { 1u8 };
-    PRG_PAGE_SLOT[0u8] = base;
-    PRG_PAGE_SLOT[1u8] = base +% 1u8;
-    PRG_PAGE_SLOT[2u8] = base +% 2u8;
-    PRG_PAGE_SLOT[3u8] = base +% 3u8;
-    PRG_PAGE_SLOT[4u8] = if USB_GAME { 8u8 } else { 0u8 };
-    SYS_STATUS = 1u8;
+    for window in 0u32..4u32 { map_page(window, base +% (window as u8)); }
     LOADING = false;
-}
-
-#[inline(never)]
-#[space(SramCode)]
-fn handle_fc_slow_cycle(bus: u32) {
-    // /ROMSEL high: $6000..$7FFF (PRG page 3) or $5000..$52FF (I/O).
-    if LOADING {
-        if (bus & 0x0100_FFFFu32) == 0x0000_D027u32 {
-            REQUEST = (bus >> 16u32) as u8;
-        }
-        return;
-    }
-    if USB_GAME { return; }
-    let a14_0: u16 = (bus & 0x7FFFu32) as u16;
-    let is_read: bool = (bus & (1u32 << 24u32)) != 0u32;
-    let hi3: u16 = a14_0 & 0xE000u16;
-    if hi3 == 0x6000u16 {
-        if is_read {
-            let slot: u32 = PRG_PAGE_SLOT[4u8] as u32;
-            let ofs: u32 = (a14_0 & 0x1FFFu16) as u32;
-            PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
-        }
-    } else if (a14_0 & 0xF000u16) == 0x5000u16 {
-        let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
-        let io_off: u16 = a14_0 & 0x0FFFu16;
-        if io_off < 0x100u16 {
-            if is_read {
-                PIO0_TXF1 = handle_sys_read(io_off as u8) as u32;
-            } else {
-                handle_sys_write(io_off as u8, data);
-            }
-        } else if is_read && io_off >= 0x200u16 && io_off < 0x300u16 {
-            PIO0_TXF1 = core::V_MIRROR[(io_off -% 0x200u16) as u32] as u32;
-        }
-    }
 }
 
 // Keep mode state off the PRG read path. Translate a CNROM write to
@@ -1095,76 +1080,79 @@ fn set_mapper(bus: u32) {
     if (bus & 2u32) == 0u32 {
         MAPPER_ID = (bus >> 16u32) as u8;
     } else if LOADING && USB_GAME {
-        PRG_PAGE_SLOT[0u8] = 4u8 +% (((bus >> 16u32) as u8) & 3u8);
+        map_page(0u32, 4u8 +% (((bus >> 16u32) as u8) & 3u8));
     }
 }
 
 // ---------------------------------------------------------------------------
 // Core 1 Main Loop: Zero-XIP Famicom Bus Service + DMA Polling
 // ---------------------------------------------------------------------------
+#[inline(never)]
 #[space(ScratchYCode)]
 pub fn core1_bus_loop() {
-    // Late M2 sample: latch the write, prepare after the next CPU response,
-    // publish after the second. A 6502 store has at least two intervening
-    // reads before another mapper store. For RMW only the final write wins.
-    // 0 = idle, 1 = publish, otherwise a captured CHR or sound write.
-    // Sound stores latch after the next opcode fetch, before the next operand.
+    // A store is only latched here. It is decoded after the next CPU response,
+    // and a CHR change is published after the second. A 6502 store has at
+    // least two intervening reads before the next one. For RMW only the final
+    // write wins. 0 = idle, 1 = publish CHR, otherwise the captured store.
     let mut pending_write: u32 = 0u32;
     loop {
-        if likely(PRG_PAGE_SLOT[5u8] == 0u8) {
-            while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
-        } else {
-            poll_dma_completions();
-            if (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {
-                continue;
-            }
-        }
+        while (PIO0_FSTAT & (1u32 << 8u32)) != 0u32 {}
 
         let bus: u32 = PIO0_RXF0;
-        if likely((bus & 0x8000u32) == 0u32) {
-            if unlikely((bus & FC_PRG_READ_VAL) == 0u32) {
-                pending_write = prg_write(bus);
-                continue;
+        if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+            let block: u32 = READ_MAP[(bus >> 12u32) & 15u32] as u32;
+            if likely(block != (NO_BLOCK as u32)) {
+                PIO0_TXF1 = PRG_CACHE[(block << 12u32) +% (bus & 0xFFFu32)] as u32;
             }
-            // Fast path: $8000..$FFFF PRG ROM read (/ROMSEL=0, R/W=1)
-            let page_idx: u32 = (bus >> 13u32) & 3u32;
-            let slot: u32 = PRG_PAGE_SLOT[page_idx] as u32;
-            let ofs: u32 = bus & 0x1FFFu32;
-            PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
-        } else if (bus & FC_PRG_READ_VAL) != 0u32 {
-            if (bus & 0xFF00u32) == STATUS_ADDR {
-                PIO0_TXF1 = SOUND_READ[bus & 255u32] as u32;
-            } else if (bus & 0x7000u32) >= 0x5000u32 { handle_fc_slow_cycle(bus); }
-        } else if (bus & 0x01FF_FFFFu32) == 0x00A5_D025u32 {
-            loader_handoff();
+        } else {
+            // The next fetch follows this late sample closely, so leave at
+            // once. Most stores are for RAM, the PPU or the APU.
+            if (bus & 0x8000u32) == 0u32 {
+                pending_write = prg_write(bus);
+            } else if (bus & 0xF000u32) == 0xD000u32 {
+                pending_write = bus;
+            }
             continue;
-        } else if (bus & 0xFFFDu32) == 0x0000_D024u32 {
-            // $5024 mapper select or $5026 loader source window.
-            set_mapper(bus);
-            continue;
-        } else if (bus & 0xFFFCu32) == 0x0000_D020u32 {
-            // Writes to $5020..$5023: /ROMSEL high, R/W low. The next
-            // opcode fetch follows immediately after the late write sample.
-            pending_write = bus;
-            continue;
-        } else if (bus & 0xFF00u32) == 0xD100u32 || (bus & 0xFF00u32) == 0xD200u32 {
-            pending_write = bus;
-            continue;
-        } else if (bus & 0x7000u32) >= 0x5000u32 {
-            handle_fc_slow_cycle(bus);
         }
         if unlikely(pending_write != 0u32) {
             if pending_write == 1u32 {
                 chr::publish();
                 pending_write = 0u32;
             } else {
-                if (pending_write & 0x300u32) != 0u32 {
-                    latch_sound(pending_write);
-                    pending_write = 0u32;
-                } else { pending_write = chr::prepare(pending_write); }
+                pending_write = register_write(pending_write);
             }
+        } else if unlikely(BANK_STEP != BANK_IDLE) {
+            bank_step();
         }
     }
+}
+
+// Decode a latched $5000..$5FFF store. Returns the next pending_write.
+#[inline(always)]
+#[space(ScratchYCode)]
+fn register_write(bus: u32) -> u32 {
+    let page: u32 = (bus >> 8u32) & 15u32;
+    if page != 0u32 {
+        if page <= 2u32 { latch_sound(bus); }
+        return 0u32;
+    }
+    match (bus >> 4u32) & 15u32 {
+        // $5020..$5023 CHR, $5024 mapper, $5025 handoff, $5026 loader
+        // source window, $5027 loader request.
+        2u32 => {
+            if (bus & 12u32) == 0u32 { return chr::prepare(bus); }
+            if (bus & 0x00FF_00FFu32) == 0x00A5_0025u32 {
+                loader_handoff();
+            } else if (bus & 13u32) == 4u32 {
+                set_mapper(bus);
+            } else if (bus & 15u32) == 7u32 {
+                if LOADING { REQUEST = (bus >> 16u32) as u8; }
+            }
+        },
+        1u32 => { handle_sys_write(bus); },
+        _ => {},
+    }
+    0u32
 }
 
 // ---------------------------------------------------------------------------

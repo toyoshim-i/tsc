@@ -95,15 +95,14 @@ class Image:
         self.call('chip_render_block', OUT, OUT + 64, OUT + 128)
 
     def sync(self):
-        # Copy the telemetry (and, on MSX, the voice registers) into the page the host reads.
+        # Copy the telemetry and the voice registers into the page the host reads.
         # The page itself lives above the output buffers here.
         page = OUT + 1024
         if self.msx:
-            self.call('chip_sync_read_mirror', page)
+            self.call('chip_sync_read_mirror', page, 768)
             self.call('seq_sync_read_mirror', page)
-        elif 'chip_sync_sound_page' in self.fn:
-            self.call('chip_sync_sound_page', page)
-            self.call('seq_sync_sound_page', page)
+        elif 'sync_read_mirror' in self.fn:
+            self.call('sync_read_mirror')
 
     def setup(self, voices, width=2, length=1024, mode=1, filt=0, heavy=False,
               link=0, pitch=69, noise=False, send=0, rate=48000):

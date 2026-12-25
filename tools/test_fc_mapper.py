@@ -55,7 +55,7 @@ class Cartridge:
             cpu.mem_write(0x10040000 + page * 8192, bytes([page]) * 8192)
         for fn in ("init_vrc6", "init_chr", "init_stage1_boot_stub", "load_initial_prg_rom"):
             cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
-            cpu.emu_start(address(fn) | 1, STOP, count=2000)
+            cpu.emu_start(address(fn) | 1, STOP, count=40000)
             assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn
         self.put(FSTAT, 256)
         cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
@@ -86,6 +86,8 @@ class Cartridge:
         self.put(RXF, (addr ^ 0x8000) | ((0x100 if data is None else data) << 16) | (1 << 25))
         self.put(FSTAT, 0)
         self.cpu.emu_start(self.cpu.reg_read(UC_ARM_REG_PC) | 1, STOP, count=200)
+        if data is not None and 0x5024 <= addr <= 0x5027:
+            self.cycle(0x205)  # the next opcode fetch lets Core 1 apply it
         return self.response
 
     def write(self, reg, val):
@@ -165,12 +167,12 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
         stage = int(i >= game_start)
         if stage and mapper in (1, 4, 24, 26) and 0x6000 <= cycles[i][0] < 0x8000:
             stage = 2
-        if stage and not mapper and cycles[i][0] in (0x5100, 0x5123):
+        if stage and not mapper and 0x5000 <= cycles[i][0] < 0x8000:
             stage = 3
-        worst[stage] = max(worst[stage], latency)
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.
-        cap = game_cap if stage == 1 else (25 if stage == 3 else 24)
+        cap = game_cap if stage == 1 else 24
+        worst[stage] = max(worst[stage], latency)
         assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
 
     cpu.ctl_flush_tb()
@@ -194,11 +196,11 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     for hook in hooks:
         cpu.hook_del(hook)
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
-    assert ns[0] <= 267 and ns[1] <= game_ns and ns[2] <= 267 and ns[3] <= 277, ns
+    assert ns[0] <= 267 and ns[1] <= game_ns and ns[2] <= 267 and ns[3] <= 267, ns
     assert depth <= 2, (name, depth)
     ram = f", RAM {ns[2]:.1f} ns" if worst[2] else ""
     if worst[3]:
-        ram += f", XFER {ns[3]:.1f} ns"
+        ram += f", registers and PRG page 3 {ns[3]:.1f} ns"
     print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns{ram}, RX FIFO peak {depth}/4")
 
 
@@ -221,6 +223,21 @@ def check_native_stream():
         cycles += [(addr, val, None)] + [(0x8000, None, 1)] * 3
     for addr, val in [(0x5123, 130), (0x5100, 1)]:
         cycles += [(addr, None, val)] + [(0x8000, None, 1)] * 3
+    # Every other readable page: PRG page 3, system registers and voices.
+    # A late reply also collides with the opcode fetch that follows it.
+    for addr, val in [(0x6000, 0), (0x7FFF, 0), (0x5000, 1), (0x5001, 0),
+                      (0x5011, 0), (0x50FF, 0), (0x5200, 0), (0x52FF, 0),
+                      (0x4FFF, None), (0x5300, 0), (0x5FFF, 0)]:
+        cycles += [(addr, None, val)] + [(0x8000, None, 1)] * 3
+    # Bank switch stores: the fetches after them must stay on time.
+    for addr, val in [(0x5012, 5), (0x5010, 7), (0x5011, 0x80)]:
+        cycles += [(addr, val, None)] + [(0x8000, None, 1)] * 3
+    # Stores to RAM, the PPU and the APU, and the three interrupt pushes,
+    # must not delay the fetch that follows them either.
+    for addr in (0x0000, 0x0209, 0x2000, 0x4010, 0x4017, 0x6000):
+        cycles += [(addr, 0x5A, None)] + [(0x8000, None, 1)] * 3
+    cycles += [(0x01FF - i, 0xE0, None) for i in range(3)] + [(0xFFFE, None, 4)]
+    cycles += [(0x8000, None, 1)] * 6 + [(0xA000, None, 7)]
     check_bus_stream(fc, 0, cycles, game_start)
 
 
@@ -278,7 +295,7 @@ def check_pio_install(fc):
     cpu = fc.cpu
     saved = cpu.context_save()
     cpu.reg_write(UC_ARM_REG_LR, STOP | 1)
-    cpu.emu_start(fc.address("init_pio_fc_bus") | 1, STOP, count=2000)
+    cpu.emu_start(fc.address("init_pio_fc_bus") | 1, STOP, count=40000)
     assert cpu.reg_read(UC_ARM_REG_PC) == STOP
     cpu.context_restore(saved)
     base = 0x50200000
@@ -341,9 +358,12 @@ def main():
         assert not fc.stores
         fc.check(banks, mode)
     for page in range(3, 7):
-        fc.cycle(0x5012, page)
-        fc.cycle(0x5010, 7)
-        fc.cycle(0x5011, 0x80)
+        for reg, val in ((0x5012, page), (0x5010, 7), (0x5011, 0x80)):
+            fc.cycle(reg, val)
+            fc.cycle(0xE000)  # the next fetch lets Core 1 apply the store
+        # Each step follows one CPU response.
+        assert [fc.cycle(0x5011) for _ in range(7)] == [0x80] * 6 + [0]
+        assert fc.cycle(0x5000) == 1
         assert fc.cycle(page * 8192) == 7
         assert fc.cycle(0xFFFC) == 4
     check_native_stream()

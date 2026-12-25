@@ -671,7 +671,7 @@ pub fn chip_write_data(tgt: u8, addr: u32, data: &[u8; 256], len: u16) {
     }
 }
 
-pub fn chip_sync_read_mirror(dst: &mut [u8; 768]) {
+pub fn chip_sync_read_mirror(dst: &mut [u8]) {
     dst[0x101u32] = if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE };
     dst[0x102u32] = (TELEM_ACTIVE_MASK & 0xFFu16) as u8;
     dst[0x103u32] = (TELEM_ACTIVE_MASK >> 8u16) as u8;
@@ -688,23 +688,6 @@ pub fn chip_sync_read_mirror(dst: &mut [u8; 768]) {
     }
     for i in 0u32..256u32 {
         dst[0x200u32 +% i] = V_MIRROR[i];
-    }
-}
-
-pub fn chip_sync_sound_page(dst: &mut [u8; 256]) {
-    dst[0x01u32] = if EV_BLOCK_OPEN { PREV_SND_ERRCODE } else { SND_ERRCODE };
-    dst[0x02u32] = (TELEM_ACTIVE_MASK & 0xFFu16) as u8;
-    dst[0x03u32] = (TELEM_ACTIVE_MASK >> 8u16) as u8;
-    dst[0x04u32] = TELEM_PEAK_L;
-    dst[0x05u32] = TELEM_PEAK_R;
-    dst[0x06u32] = TELEM_PEAK_M;
-    dst[0x07u32] = TELEM_SCOPE_SEQ;
-    for i in 0u32..16u32 {
-        dst[0x80u32 +% i] = TELEM_V_METER[i];
-        dst[0x90u32 +% i] = TELEM_V_TRIG_SNAP[i];
-    }
-    for i in 0u32..64u32 {
-        dst[0xC0u32 +% i] = TELEM_SCOPE[i];
     }
 }
 

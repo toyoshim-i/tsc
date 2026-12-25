@@ -561,7 +561,7 @@ fn start_async_bank_switch(bnum: u16, page: u8) {
 
 #[space(SramCode)]
 pub fn sync_read_mirror() {
-    core::chip_sync_read_mirror(&mut EXT_READ_MIRROR);
+    core::chip_sync_read_mirror(&mut EXT_READ_MIRROR[..]);
     rp2350::seq::seq_sync_read_mirror(&mut EXT_READ_MIRROR);
     let cs: u8 = core::chip_snd_status_err_bit() | rp2350::seq::STATUS;
     SND_STATUS_CORE = cs;

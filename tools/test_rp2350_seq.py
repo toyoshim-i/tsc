@@ -42,6 +42,7 @@ def block(fc):
     fc.call('spsc_drain_to_core')
     fc.call('seq_step')
     fc.call('service_xfer')
+    fc.call('sync_read_mirror')
     return fc.cycle(0x5100), fc.cycle(0x5200), fc.cycle(0x5203)
 
 
@@ -210,6 +211,7 @@ def test_control():
     fc.call("spsc_drain_to_core")
     for _ in range(750):
         fc.call('seq_step')
+    fc.call('sync_read_mirror')
     assert 0 < fc.cycle(0x5204) < 96
     for _ in range(749):
         fc.call('seq_step')

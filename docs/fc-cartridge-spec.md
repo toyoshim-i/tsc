@@ -92,7 +92,7 @@ The CHR registers ignore unused bits and read as zero. Reset selects page 0, ver
 
 Use ordinary 6502 stores. Core 1 latches the late write sample, prepares the shadow after the next CPU response and publishes it after the second. The selector alone does not publish. For consecutive writes from a read-modify-write instruction only the final write takes effect. Each 32-bit FIFO store updates two slots atomically. Schedule changes outside active fetches to avoid observing a partially updated table. No PRG DMA or BUSY polling is required.
 
-- **Immediate `BUSY` Readback**: Writes to `BANK_HI` (`$5011`) and `XFER_CTRL` (`$5123`) set BUSY before the next polling instruction reads the register. Core 1 latches a sound store after answering the next opcode fetch. `STATUS` / `SND_STATUS` bits are updated by Core 1.
+- **Immediate `BUSY` Readback**: Writes to `BANK_HI` (`$5011`) and `XFER_CTRL` (`$5123`) set BUSY before the next polling instruction reads the register. Core 1 only latches a store when it samples it, and decodes it after answering the next opcode fetch. A store outside `$5000–$5FFF` is dropped after one comparison, so it cannot delay the fetch that follows. `STATUS` / `SND_STATUS` bits are updated by Core 1.
 
 ---
 
@@ -257,15 +257,15 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **49,352 B (48.2 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **461,192 B (450.4 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **53,080 B (51.8 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **460,936 B (450.1 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_17FF`) + `ScratchYCode` (`0x2008_1800..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **85,865 B (83.9 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **95,213 B (93.0 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **7,992 B free** (48.2 / 56.0 KiB) and `SramData` has **5,752 B free** (450.4 / 456.0 KiB) — **~13.4 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
-- **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 handles `$5100–$52FF` reads directly from an SRAM mirror (`SOUND_READ[256]` + `VOICE_MIRROR[256]`) updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
+- **Main 512 KiB SRAM headroom**: `SramCode` has **4,264 B free** (51.8 / 56.0 KiB) and `SramData` has **6,008 B free** (450.1 / 456.0 KiB) — **~10.0 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
 ---
 
@@ -356,9 +356,9 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 
 | Sequence | Worst modeled response | Regression limit |
 |---|---:|---:|
-| Native boot, consecutive CHR stores and PRG page boundary | 252.7 ns | 267 ns |
-| USB CHR source switching and RAM handoff | 252.7 ns | 267 ns |
-| CNROM read-modify-write | 252.7 ns | 267 ns |
+| Native boot, register and page 3 reads, stores to RAM, PPU, APU and `$5xxx`, bank switch | 259.3 ns | 267 ns |
+| USB CHR source switching and RAM handoff | 259.3 ns | 267 ns |
+| CNROM read-modify-write | 259.3 ns | 267 ns |
 | MMC1 serial read-modify-write | 232.7 ns | 247 ns |
 | MMC3 bank switching, RMW and IRQ register stores | 252.7 ns | 267 ns |
 | VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 252.7 ns | 257 ns |
