@@ -196,3 +196,4 @@ The differential tests run the Wasm core in Node.js and the FM-1 core in Aun's p
 - [Famicom Cartridge Hardware & Firmware](docs/fc-cartridge-spec.md) — RP2350B pinout, level shifting, bus interface, and dual-core layout
 - [MSX Cartridge Hardware & Firmware](docs/msx-cartridge-spec.md) — ASCII8 upward-compatible mapper, `/WAIT` timing, and `SOUNDIN` mixing
 - [Real-Time Path Catalog](docs/realtime-paths.md) — Worst-case DSP/bus budgets and RP2350 hardware cycle measurements
+- [Plans and Ideas](docs/plan.md) — Next cartridge board revision and ideas not started yet
