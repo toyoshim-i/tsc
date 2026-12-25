@@ -570,7 +570,9 @@ python3 tools/fc_upload.py game.nes --restore game.tsb --yes
 python3 tools/fc_upload.py game.nes --delete-save --yes
 ```
 
-The CLI refuses to overwrite an existing backup file. A backup contains
+The transfer page keeps every supported ROM and every backup in the browser
+(IndexedDB, `web/fc/library.js`) and offers them in menus. Nothing leaves the
+browser. The CLI refuses to overwrite an existing backup file. A backup contains
 a 16-byte little-endian header followed by exactly 8192 RAM bytes. The
 header contains `TSB1`, the image key, standard payload CRC32 and CRC32 of
 the first 12 bytes. Both clients reject a mismatched key, size or checksum.

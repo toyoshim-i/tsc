@@ -22,11 +22,15 @@ input::file-selector-button{background:#eee8da;margin-right:14px}
 button{width:100%;color:white;background:#912932}
 button:disabled{opacity:.45;cursor:default}
 button:enabled:hover{background:#721b24}
+.pick .local:enabled:hover{background:#f8ece4}
 #drop{display:block;border:2px dashed #b9ae9d;border-radius:10px;padding:26px 18px;text-align:center;cursor:pointer}
 #drop b{display:block;font-size:18px}
 #drop input{position:absolute;opacity:0;width:1px;height:1px}
 #drop:focus-within,#drop.over{border-color:#912932;background:#f8ece4}
 #card{margin-top:22px}
+.pick{display:flex;gap:10px;margin-top:14px}
+.pick select{flex:1;min-width:0;padding:10px;font:inherit}
+.pick .local{width:auto;flex:none}
 #card h2{margin:0;font-size:20px;overflow-wrap:anywhere}
 #verdict{margin:8px 0 0;padding:10px 14px;border-radius:8px;font-weight:700;background:#dcefdc;color:#17502a}
 #verdict.no{background:#f7dcd6;color:#7d1a1f}
@@ -47,15 +51,18 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 #saves select{width:100%;padding:10px;font:inherit}
 #saves button,#saves select,#saves input{margin-bottom:12px}
 #saves button{background:#454339}
-#saves #erase{color:#912932;background:transparent;border:1px solid}
+#saves #erase,.pick .local,#saves .pick .local{color:#912932;background:transparent;border:1px solid}
+#saves .pick{margin:0 0 12px}
+#saves .pick>*{margin:0}
 #saves output{margin:4px 0}
 </style>
 <main>
 <header><a href="../"><strong>TSC-16</strong></a><small>FC / USB</small></header>
 <h1>ファミコン ROM 転送</h1>
-<p>NES ファイルを選ぶと、マッパーの種類と、このカートリッジで動くかどうかを調べます。対応している ROM は USB で転送できます。ファイルが外部に送信されることはありません。</p>
+<p>NES ファイルを選ぶと、マッパーの種類と、このカートリッジで動くかどうかを調べます。対応している ROM は USB で転送できます。使った ROM とセーブのバックアップはこのブラウザの中に残り、次回から一覧で選べます。ファイルが外部に送信されることはありません。</p>
 <section>
 <label id="drop"><input id="file" type="file" accept=".nes"><b>NES ファイルをここにドロップ</b>またはクリックして選択</label>
+<div id="history" class="pick" hidden><select id="roms" aria-label="以前に使った ROM"></select><button id="forgetRom" class="local" aria-label="選んだ ROM を一覧から消す">消す</button></div>
 <div id="card" hidden>
 <h2 id="title"></h2>
 <p id="verdict"></p>
@@ -79,18 +86,20 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 <button id="midi">音源モードに切り替え</button>
 <h2>セーブ管理</h2>
 <p>バッテリー付きの ROM は、USB 給電を続けたまま本体の電源を切ると保存します。同時に電源を切ると未保存の変更が失われます。</p>
-<p>USB 給電を維持して本体の電源を切ってください。バックアップの対象は Flash に保存済みの内容です。復元先が一覧にない場合は上で元の ROM を選択してください。転送は不要です。</p>
+<p>USB 給電を維持して本体の電源を切ってください。バックアップの対象は Flash に保存済みの内容です。バックアップを取るとこのブラウザにも残り、下の一覧から復元できます。手元の .tsb ファイルも選ぶと一覧に加わります。</p>
 <button id="list">保存済みの一覧を取得</button>
 <select id="saveKey" aria-label="ROM の CRC32"><option value="">対象を選択</option></select>
-<button id="backup">バックアップをダウンロード</button>
-<input id="archive" type="file" accept=".tsb" aria-label="バックアップファイル">
-<button id="restore">ファイルから復元</button>
+<button id="backup">バックアップしてダウンロード</button>
+<div class="pick"><select id="backups" aria-label="復元するバックアップ"></select><button id="forgetSave" class="local" aria-label="選んだバックアップを一覧から消す">消す</button></div>
+<input id="archive" type="file" accept=".tsb" aria-label="バックアップファイルを一覧に追加">
+<button id="restore">選んだバックアップを復元</button>
 <button id="erase">全世代を削除</button>
 <output id="report" aria-live="polite"></output>
 </section>
 <footer>4 MiB 以上の Flash が必要です。0x3C0000〜0x3FFFFF の既存データは上書きされます。大容量 ROM では 0x240000〜0x3BFFFF も使用します。<br>転送開始時に実行中のゲームを停止します。保存が完了するまで USB ケーブルを抜かないでください。自動起動しない場合は本体の RESET を押してください。</footer>
 </main>
 <script src="nes.js"></script>
+<script src="library.js"></script>
 <script>
 "use strict";
 const file = document.querySelector("#file"), send = document.querySelector("#send");
@@ -194,7 +203,68 @@ function parseBackup(buf, key) {
 
 const saveKey = document.querySelector("#saveKey"), archive = document.querySelector("#archive");
 const report = document.querySelector("#report");
-const actions = document.querySelectorAll("#saves button");
+const actions = document.querySelectorAll("#saves button:not(.local)");
+// Menus of the ROMs and backups kept in this browser.
+const roms = $("roms"), backups = $("backups");
+const romName = key => library.get("roms",key)?.name;
+const saveLabel = (key, note) => [key,romName(key),note].filter(Boolean).join(" ・ ");
+const NOT_KEPT = "このブラウザには保存できませんでした。ページを閉じるまでは一覧から選べます。";
+function showRoms(id = "") {
+  const list = library.list("roms");
+  roms.replaceChildren(new Option("以前に使った ROM から選ぶ",""),...list.map(rom => new Option(rom.name,rom.id)));
+  roms.value = id;
+  $("forgetRom").disabled = !id;
+  $("history").hidden = !list.length;
+}
+function showBackups(id = "") {
+  const list = library.list("saves");
+  backups.replaceChildren(new Option(list.length ? "復元するバックアップを選ぶ" : "バックアップはまだありません",""),
+    ...list.map(save => new Option(saveLabel(save.rom,new Date(save.time).toLocaleString("ja-JP")),save.id)));
+  backups.value = id;
+  $("forgetSave").disabled = !id;
+}
+function setTarget(key) {
+  if (![...saveKey.options].some(o => o.value === key)) saveKey.add(new Option(saveLabel(key),key));
+  saveKey.value = key;
+}
+async function keepBackup(buf, time) {
+  const key = view(buf).getUint32(4,true), crc = parseBackup(buf,key);
+  const id = hex(key)+hex(crc);
+  const kept = await library.put("saves",{id,rom:hex(key),time,blob:new Blob([buf])});
+  showBackups(id);
+  setTarget(hex(key));
+  return kept;
+}
+library.ready.then(() => { showRoms(image ? hex(image.key) : ""); showBackups(); });
+roms.onchange = () => {
+  const rom = library.get("roms",roms.value);
+  $("forgetRom").disabled = !rom;
+  if (rom) load(rom.blob,rom.name);
+};
+$("forgetRom").onclick = async () => {
+  await library.remove("roms",roms.value);
+  showRoms();
+};
+backups.onchange = () => {
+  const save = library.get("saves",backups.value);
+  $("forgetSave").disabled = !save;
+  if (save) setTarget(save.rom);
+};
+$("forgetSave").onclick = async () => {
+  if (!confirm("このブラウザに残したバックアップを消します。続けますか？")) return;
+  await library.remove("saves",backups.value);
+  showBackups();
+};
+archive.onchange = async () => {
+  const selected = archive.files[0];
+  archive.value = "";
+  if (!selected) return;
+  try {
+    if (selected.size !== 8208) throw Error("バックアップのサイズが正しくありません。");
+    const kept = await keepBackup(new Uint8Array(await selected.arrayBuffer()),selected.lastModified);
+    report.textContent = selected.name+" を一覧に加えました。"+(kept ? "" : NOT_KEPT);
+  } catch (err) { report.textContent = err.message; }
+};
 const vendor = {requestType:"vendor",recipient:"interface",index:0};
 async function readUsb(dev, request, value, length) {
   const result = await dev.controlTransferIn({...vendor,request,value},length);
@@ -226,6 +296,7 @@ async function exportSave(dev,key,entry) {
   link.href = URL.createObjectURL(new Blob([buf],{type:"application/octet-stream"}));
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href),30000);
+  return keepBackup(buf,Date.now());
 }
 async function changeSave(dev,key,entry,buf) {
   const crc = buf ? parseBackup(buf,key) : 0;
@@ -282,7 +353,7 @@ for (const button of actions) button.onclick = async () => {
     }
     const entries = await listSaves(dev), entry = entries.get(key);
     if (action === "list") {
-      const options = [...entries].map(([k,v]) => new Option(hex(k)+" ・ 第 "+v.seq+" 世代",hex(k)));
+      const options = [...entries].map(([k,v]) => new Option(saveLabel(hex(k),"第 "+v.seq+" 世代"),hex(k)));
       if (image?.battery) {
         const k = image.key;
         if (!entries.has(k)) options.push(new Option(hex(k)+" ・ 選択した ROM（未保存）",hex(k)));
@@ -294,15 +365,15 @@ for (const button of actions) button.onclick = async () => {
     }
     if (!entry && action !== "restore") throw Error("保存済みデータがありません。");
     if (action === "backup") {
-      await exportSave(dev,key,entry);
-      report.textContent = hex(key)+" のダウンロードを開始しました。";
+      const kept = await exportSave(dev,key,entry);
+      report.textContent = hex(key)+" のダウンロードを開始しました。"+(kept ? "一覧からも復元できます。" : NOT_KEPT);
       return;
     }
     let buf = null;
     if (action === "restore") {
-      const f = archive.files[0];
-      if (f?.size !== 8208) throw Error("復元する .tsb ファイルを選択してください。");
-      buf = new Uint8Array(await f.arrayBuffer());
+      const save = library.get("saves",backups.value);
+      if (!save) throw Error("復元するバックアップを一覧から選んでください。");
+      buf = new Uint8Array(await save.blob.arrayBuffer());
       parseBackup(buf,key);
     }
     const verb = buf ? "復元" : "削除";
@@ -318,6 +389,7 @@ for (const button of actions) button.onclick = async () => {
   finally {
     if (dev?.opened) await dev.close().catch(() => {});
     controls.forEach((el,i) => el.disabled = disabled[i]);
+    $("forgetSave").disabled = !backups.value;
   }
 };
 function rows(list, pairs) {
@@ -361,7 +433,7 @@ function show(rom, title) {
   $("card").hidden = false;
   if (ok && image.battery) saveKey.add(new Option(hex(image.key)+" ・ 選択した ROM",hex(image.key),true,true));
 }
-async function load(selected) {
+async function load(selected, name = selected?.name) {
   if (!selected || file.disabled) return;
   image = null;
   saveKey.replaceChildren(new Option("対象を選択",""));
@@ -375,7 +447,14 @@ async function load(selected) {
   }
   latest = selected;
   const bytes = new Uint8Array(await selected.arrayBuffer());
-  if (selected === latest) show(bytes, selected.name);
+  if (selected !== latest) return;
+  show(bytes, name);
+  if (!image) { showRoms(); return; }
+  const id = hex(image.key);
+  const kept = await library.put("roms",{id,name,time:Date.now(),blob:new Blob([bytes])});
+  if (selected !== latest) return;
+  showRoms(id);
+  if (!kept && navigator.usb) message.textContent = NOT_KEPT;
 }
 let latest;
 file.onchange = () => { load(file.files[0]); file.value = ""; };
@@ -390,7 +469,7 @@ document.ondrop = ev => {
 send.onclick = async () => {
   if (image.data.length > 65536 && !confirm("大容量 ROM の転送では Flash の 0x240000〜0x3BFFFF も使用します。この範囲の既存データを上書きしてもよいですか？")) return;
   actions.forEach(el => el.disabled = true);
-  send.disabled = file.disabled = true;
+  send.disabled = file.disabled = roms.disabled = true;
   progress.max = image.data.length;
   progress.value = 0;
   progress.hidden = false;
@@ -406,7 +485,7 @@ send.onclick = async () => {
   finally {
     if (device?.opened) await device.close().catch(() => {});
     actions.forEach(el => el.disabled = false);
-    send.disabled = file.disabled = false;
+    send.disabled = file.disabled = roms.disabled = false;
   }
 };
 </script>
