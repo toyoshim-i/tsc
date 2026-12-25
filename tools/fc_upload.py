@@ -42,10 +42,14 @@ def encode(rom):
 
 
 SIDE = 65500
+BIOS_VECTORS = bytes.fromhex("8be124eec7e1")  # NMI, RESET, IRQ
 
 
 def encode_disk(disk, bios):
     """Disk System image, up to four sides or none, with the user's own BIOS dump."""
+    end = 16 + (bios[4] * 16384 if len(bios) > 16 else 0)
+    if bios[:4] == b"NES\x1a" and end <= len(bios) and bios[end - 6:end] == BIOS_VECTORS:
+        bios = bios[end - 8192:end]  # wrapped in an iNES file
     if len(bios) != 8192 or bios[-1] < 0xE0:
         raise ValueError("Expected an 8 KiB Disk System BIOS")
     header = 16 if disk[:4] == b"FDS\x1a" else 0

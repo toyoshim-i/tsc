@@ -91,7 +91,15 @@ function sign(header, data, battery) {
 // A Disk System side holds 65,500 bytes and goes out in 64 KiB.
 const SIDE = 65500, LABEL = [1, ...[..."*NINTENDO-HVC*"].map(c => c.charCodeAt(0))];
 const starts = (bytes, at, magic) => magic.every((x, i) => bytes[at + i] === x);
-const isBios = bytes => bytes.length === 8192 && bytes[8191] >= 0xe0;
+// NMI, RESET and IRQ vectors of the BIOS.
+const VECTORS = [0x8b, 0xe1, 0x24, 0xee, 0xc7, 0xe1];
+// The 8 KiB BIOS from a plain dump or from the end of PRG in an iNES file, or null.
+function findBios(bytes) {
+  if (bytes.length === 8192 && bytes[8191] >= 0xe0) return bytes;
+  const end = 16 + bytes[4] * 16384;
+  return starts(bytes, 0, [78, 69, 83, 26]) && end > 16 && end <= bytes.length && starts(bytes, end - 6, VECTORS)
+    ? bytes.subarray(end - 8192, end) : null;
+}
 const isDisk = bytes => starts(bytes, 0, [70, 68, 83, 26]) || starts(bytes, 0, LABEL);
 
 function inspectDisk(bytes) {
@@ -113,4 +121,4 @@ function encodeDisk(bios, bytes, info = {offset: 0, sides: 0}) {
   return sign(header, data, false);
 }
 
-if (typeof module !== "undefined") module.exports = {inspect, encode, isBios, isDisk, inspectDisk, encodeDisk};
+if (typeof module !== "undefined") module.exports = {inspect, encode, findBios, isDisk, inspectDisk, encodeDisk};

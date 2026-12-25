@@ -7,15 +7,15 @@ from pathlib import Path
 import subprocess
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
-from fc_upload import SIDE, encode, encode_disk
+from fc_upload import BIOS_VECTORS, SIDE, encode, encode_disk
 
 SCRIPT = """
-const {inspect, encode, isBios, isDisk, inspectDisk, encodeDisk} = require(process.argv[1]);
+const {inspect, encode, findBios, isDisk, inspectDisk, encodeDisk} = require(process.argv[1]);
 const roms = JSON.parse(require("fs").readFileSync(0));
 const bytes = text => new Uint8Array(Buffer.from(text, "base64"));
 console.log(JSON.stringify(roms.map(item => {
-  const bios = Array.isArray(item) && bytes(item[1]), rom = bytes(bios ? item[0] : item);
-  if (bios && !isBios(bios)) return ["BIOS"];
+  const pair = Array.isArray(item), rom = bytes(pair ? item[0] : item), bios = pair && findBios(bytes(item[1]));
+  if (pair && !bios) return ["BIOS"];
   if (rom.length && isDisk(rom) !== !!bios) return ["kind"];
   const info = !bios ? inspect(rom) : rom.length ? inspectDisk(rom) : {offset: 0, sides: 0, reasons: []};
   if (info.reasons.length) return info.reasons;
@@ -47,6 +47,12 @@ side = b"\x01*NINTENDO-HVC*" + bytes(i * 7 & 255 for i in range(SIDE - 15))
 fds = b"FDS\x1a" + bytes(12)
 cases += [(fds + side * n, bios) for n in range(1, 6)] + [(side, bios), (side * 2, bios), (b"", bios)]
 cases += [(side + bytes(SIDE), bios), (side + b"x", bios), (fds, bios), (side, bios[:-1]), (side, bytes(8192))]
+
+
+real = bios[:-6] + BIOS_VECTORS
+wrapped = b"NES\x1a" + bytes([2, 1]) + bytes(10) + bytes(24576) + real + bytes(8192)
+cases += [(side, wrapped), (b"", wrapped), (side, wrapped[:20000]), (side, rom(0))]
+assert encode_disk(side, wrapped) == encode_disk(side, real)
 
 
 def text(case):

@@ -802,6 +802,9 @@ python3 tools/fc_upload.py --bios BIOS.rom            # empty drive
 python3 tools/fc_upload.py --bios BIOS.rom IMAGE.fds
 ```
 
+The dump may also be wrapped in an iNES file of about 41 KB. The tools recognize
+it by the CPU vectors and take the last 8 KiB of PRG.
+
 - **Memory**: 32 KiB of RAM at `$6000–$DFFF`, the BIOS at `$E000` and 8 KiB
   of CHR RAM. The sides stay in the 256 KiB PCM memory.
 - **Timer** (`$4020–$4022`): the first IRQ comes one cycle after the reload
