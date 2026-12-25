@@ -32,7 +32,7 @@ class Chip:
 
     def __init__(self):
         self.regs = [0] * 16
-        self.select = self.clock = self.dc = self.frac = self.steps = 0
+        self.select = self.clock = self.dc = self.frac = self.steps = self.half = 0
         self.tone = [0] * 3
         self.count = [0] * 5
         self.seed = 1
@@ -46,39 +46,60 @@ class Chip:
             if self.select == 13:
                 self.steps = self.count[4] = 0
 
-    def cycle(self):
+    def block(self):
         r = self.regs
-        if self.clock % 16 == 0:
-            periods = [r[2 * i] | (r[2 * i + 1] & 15) << 8 for i in range(3)]
-            periods += [r[6] & 31, r[11] | r[12] << 8]
-            for i, period in enumerate(periods):
-                if i == 3 and self.clock % 32 == 0:
-                    continue
-                self.count[i] += 1
-                if self.count[i] < max(1, period):
-                    continue
-                self.count[i] = 0
-                if i < 3:
-                    self.tone[i] ^= 1
-                elif i == 3:  # 17 bits, taps 16 and 13
+        periods = [max(1, r[2 * i] | (r[2 * i + 1] & 15) << 8) << 16 for i in range(3)]
+        np = max(1, r[6] & 31) << 16
+        ep = max(1, r[11] | r[12] << 8) << 16
+        for i in range(3):
+            if self.count[i] >= periods[i]:
+                self.count[i] = periods[i] - 1
+        if self.count[3] >= np:
+            self.count[3] = np - 1
+        if self.count[4] >= ep:
+            self.count[4] = ep - 1
+
+        noise_buf = [0] * 32
+        if (r[7] >> 3 & 7) != 7:
+            for s in range(32):
+                self.count[3] += 76364
+                while self.count[3] >= np:
+                    self.count[3] -= np
                     bit = self.seed & 1
                     self.seed = self.seed >> 1 ^ (bit << 16) ^ (bit << 13)
-                else:
-                    self.steps += 1
-            self.out = 0
-            for i in range(3):
-                if (self.tone[i] or r[7] >> i & 1) and (self.seed & 1 or r[7] >> i & 8):
-                    volume = r[8 + i]
-                    self.out += LEVELS[envelope(r[13] & 15, self.steps) if volume & 16 else
-                                       2 * (volume & 15) + 1 if volume & 15 else 0]
-        self.clock += 1
-        return self.out
+                noise_buf[s] = self.seed & 1
 
-    def block(self):
+        env_buf = [0] * 32
+        if any(r[8 + i] & 16 for i in range(3)):
+            for s in range(32):
+                if self.steps < 32 or (r[13] & 8 and not r[13] & 1):
+                    self.count[4] += 152727
+                    while self.count[4] >= ep:
+                        self.count[4] -= ep
+                        self.steps += 1
+                env_buf[s] = LEVELS[envelope(r[13] & 15, self.steps)]
+
+        mix = [0] * 32
+        for i in range(3):
+            vol = r[8 + i]
+            use_env = bool(vol & 16)
+            fixed = LEVELS[2 * (vol & 15) + 1] if (vol & 15) else 0
+            if not use_env and fixed == 0:
+                continue
+            toff = bool(r[7] >> i & 1)
+            noff = bool(r[7] >> (i + 3) & 1)
+            for s in range(32):
+                if not toff:
+                    self.count[i] += 152727
+                    while self.count[i] >= periods[i]:
+                        self.count[i] -= periods[i]
+                        self.tone[i] ^= 1
+                if (toff or self.tone[i]) and (noff or noise_buf[s]):
+                    mix[s] += env_buf[s] if use_env else fixed
+
         samples = []
-        for _ in range(32):
-            clocks, self.frac = divmod(self.frac + 1789773, 48000)
-            sample = sum(self.cycle() for _ in range(clocks)) // clocks - (self.dc >> 9)
+        for s in range(32):
+            sample = mix[s] - (self.dc >> 9)
             self.dc += sample
             samples.append(max(-32767, min(32767, sample)))
         return samples

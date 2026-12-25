@@ -1804,9 +1804,9 @@ fn load_pcm_i16(byte_off: u32) -> i32 {
 }
 
 static mut VOICE_OSC: [i16; 32];
-static mut BUS_L: [i32; 32];
-static mut BUS_R: [i32; 32];
-static mut BUS_M: [i32; 32];
+pub static mut BUS_L: [i32; 32];
+pub static mut BUS_R: [i32; 32];
+pub static mut BUS_M: [i32; 32];
 static mut BUS_S: [i32; 32];
 static mut PREV_Y: [i16; 32];
 
@@ -3549,14 +3549,21 @@ pub fn effect_block(dry: &[i32; 32], out_l: &mut [i16; 32], out_r: &mut [i16; 32
         return;
     }
     for n in 0u32..32u32 {
-        BUS_L[n] = dry[n];
-        BUS_R[n] = dry[n];
-        BUS_M[n] = 0i32;
         BUS_S[n] = dry[n];
     }
     render_reverb();
-    output_mix_block(out_l, out_r, &mut EFFECT_MONO, 65536i32);
+    let mut rl0: i32 = RV_OL[0u32];
+    let mut rr0: i32 = RV_OR[0u32];
+    for t in 0u32..16u32 {
+        let rl1: i32 = RV_OL[t +% 1u32];
+        let rr1: i32 = RV_OR[t +% 1u32];
+        let n0: u32 = t << 1u32;
+        out_l[n0] = soft_clip16(dry[n0] +% ((rl1 +% rl0) >> 1i32));
+        out_r[n0] = soft_clip16(dry[n0] +% ((rr1 +% rr0) >> 1i32));
+        let n1: u32 = n0 | 1u32;
+        out_l[n1] = soft_clip16(dry[n1] +% rl1);
+        out_r[n1] = soft_clip16(dry[n1] +% rr1);
+        rl0 = rl1;
+        rr0 = rr1;
+    }
 }
-
-#[cfg(target = "rp2350b_fc")]
-static mut EFFECT_MONO: [i16; 32];

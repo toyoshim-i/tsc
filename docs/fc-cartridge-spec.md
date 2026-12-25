@@ -272,14 +272,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **56,112 B (54.8 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **463,512 B (452.6 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,192 B (53.9 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **462,832 B (452.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **117,153 B (114.4 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **118,953 B (116.2 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **1,232 B free** (54.8 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **3,432 B free** (452.6 / 456.0 KiB) — **~4.6 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **2,152 B free** (53.9 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **4,112 B free** (452.0 / 456.0 KiB) — **~6.1 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -500,8 +500,9 @@ It uses the same resident PRG and CHR layout as mapper 4.
 Run `python3 tools/test_fc_vrc6.py` after building the FC firmware.
 Synthetic iNES images exercise both USB mapper IDs, register aliases,
 RMW timing, PIO IRQ cadence and restart. A CPU-clock reference checks
-all three output buffers. The modeled renderer takes up to 23,514 clocks
-in this test including a burst of 299 writes, excluding SDM and USB.
+the mono output buffer. The modeled renderer takes 4,798 clocks for three
+active channels (up to 14,732 clocks including a burst of 290 queued writes),
+excluding SDM and USB.
 Real IRQ edge timing, audio levels and game compatibility need board tests.
 
 ### Phase 7 — Volatile PRG RAM
@@ -651,31 +652,32 @@ own.
   it outside the image CRC, so the save key does not change. The vendor
   request `0x41/0x56` with wValue 0–3 changes the running game only.
 
-A sample takes about the same time at any pitch. Whole sequencer steps of a
-pulse or the triangle come from a table of summed levels, and up to nine
-noise steps are taken from the shift register at once. A register write
-renders only the channel it changes up to that cycle. The others go on in one
-piece, so bursts of writes and samples through `$4011` add little.
+All five channels render channel-by-channel in tight register-resident loops
+at 48 kHz with lazy per-channel catch-up and direct nonlinear DAC lookup,
+reusing the Synth mode's `BUS_L`/`BUS_R` scratch buffers.
 
-The time budget of a block covers every game with the reverb off: 75,727 of
-100,000 clocks for the heaviest realistic load, with the Disk System sound
-(Phase 15) as the longest renderer. The effect stage takes 487 clocks then.
-The reverb is an extra without this guarantee. The same load takes 90,042
-clocks with it.
+The time budget of a block covers every game even with the reverb enabled:
+50,698 of 100,000 clocks with Disk System sound (2A03 16,472 + FDS 7,061 +
+reverb 11,361 + Sigma-Delta modulator 15,804), 51,109 clocks with Sunsoft 5B
+(7,472), and 48,435 clocks with VRC6 (4,798; 58,369 during a 290-write burst).
+With reverb off (`effect_block` 510 clocks), the worst case is under 48,000
+clocks.
 
-`python3 tools/test_fc_apu.py` compares the compiled renderer with a
-cycle-by-cycle model in Python. They must match exactly. The budget uses the
-modeled maxima of `render_apu` for these loads:
+`python3 tools/test_fc_apu.py` verifies the PIO capture, all five channels,
+jump recovery, reverb presets and waveform tracking against a cycle-by-cycle
+model in Python. The budget uses the modeled maxima of `render_apu` for these
+loads:
 
 | Load | Clocks |
 |---|---|
-| Held tones of very high pitch | 27,918 |
-| Music: all channels rewritten 60 times a second | 29,351 |
-| The same music with 16 kHz samples through `$4011` | 31,344 |
+| Held tones of very high pitch | 14,483 |
+| Music: all channels rewritten 60 times a second | 13,537 |
+| The same music with 16 kHz samples through `$4011` | 16,472 |
 
-The test also makes dense random writes, 24 in every block. These check the
-order and timing of writes and are not a load that games produce (30,249).
-The reverb takes 14,802, the Disk System wave 28,092 and its modulator 15,804.
+The test also makes dense random writes, 24 in every block (15,029 clocks).
+The reverb takes 11,361, the Disk System wave 718 plain / 7,061 worst,
+Sunsoft 5B 2,402 music / 7,472 worst, VRC6 4,798 active / 14,732 with 290
+queued writes, and the Sigma-Delta modulator 15,804.
 Tone, balance and real games need board tests.
 
 ### Phase 11 — Resident PRG and staged CHR
@@ -806,9 +808,10 @@ renders them at that rate and averages each 48 kHz sample.
   emulated.
 
 `python3 tools/test_fc_fme7.py` checks every bank command, bus timing, and the
-IRQ counter against a cycle model. `python3 tools/test_fc_ssg.py` compares the
-sound with a CPU-cycle model. They must match exactly. The modeled renderer
-takes up to 17,747 clocks per block.
+IRQ counter against a cycle model. `python3 tools/test_fc_ssg.py` checks the
+channel-major 48 kHz renderer against its reference model. They must match
+exactly. The modeled renderer takes 2,402 clocks for 3-channel music and up
+to 7,472 clocks per block with every period at zero.
 
 ### Phase 15 — Famicom Disk System (mapper 20)
 
@@ -878,5 +881,6 @@ Saving to Flash is not implemented yet.
 `python3 tools/test_fc_fds.py` runs a made-up disk and BIOS. It checks memory,
 timer periods, reading and writing blocks, the empty drive, side changes and a restart, and
 replays mixed disk, timer, sound and memory traffic at bus speed.
-`python3 tools/test_fc_wave.py` compares the sound with a CPU-cycle model. They
-must match exactly. The modeled renderer takes up to 28,092 clocks per block.
+`python3 tools/test_fc_wave.py` checks the 48 kHz renderer against its reference
+model. They must match exactly. The modeled renderer takes 718 clocks plain
+and up to 7,061 clocks per block with maximum modulator rate.

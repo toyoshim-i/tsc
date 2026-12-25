@@ -98,17 +98,85 @@ class Chip:
         self.clock += 1
         return self.out
 
+    def advance_block_env(self):
+        r = self.regs
+        if not r[0x83] & 0xC0 and r[0x8A]:
+            unit = r[0x8A] << 3
+            for reg, env in self.env.items():
+                if env.reg & 0x80:
+                    continue
+                if env.reg & 0x40:
+                    if env.gain >= 32:
+                        continue
+                elif env.gain == 0:
+                    continue
+                env.left -= 1193
+                if env.left > 0:
+                    continue
+                period = ((env.reg & 63) + 1) * unit
+                steps = (-env.left) // period + 1
+                env.left += steps * period
+                if env.reg & 0x40:
+                    env.gain = min(32, env.gain + steps)
+                else:
+                    env.gain = max(0, env.gain - steps)
+
+    def calc_inc(self):
+        r = self.regs
+        bend = self.counter * self.env[0x84].gain
+        if bend & 15 and not bend & 0x800:
+            bend += 32
+        bend = ((bend + 0x400) >> 4) & 255
+        bent = (r[0x82] | (r[0x83] & 15) << 8) * bend
+        return (bent * 2386) >> 10
+
     def block(self):
+        self.advance_block_env()
+        r = self.regs
         samples = []
         full = 2.4 * 7680 * 512 / (63 * 32)
-        scale = [round(full * 2 / n) for n in (2, 3, 4, 5)][self.regs[0x89] & 3]
+        scale = [round(full * 2 / n) for n in (2, 3, 4, 5)][r[0x89] & 3]
+        gain = min(32, self.env[0x80].gain)
+        if r[0x89] & 0x80:
+            scaled = (self.out * scale) >> 3
+            for _ in range(32):
+                self.low += (scaled - self.low) * 943 >> 12
+                sample = (self.low >> 6) - (self.dc >> 9)
+                self.dc += sample
+                samples.append(sample)
+            return samples
+        if r[0x83] & 0x80:
+            self.out = self.wave[self.phase >> 18] * gain
+            scaled = (self.out * scale) >> 3
+            for _ in range(32):
+                self.low += (scaled - self.low) * 943 >> 12
+                sample = (self.low >> 6) - (self.dc >> 9)
+                self.dc += sample
+                samples.append(sample)
+            return samples
+        inc = self.calc_inc()
+        gain_scale = gain * scale
+        rate = r[0x86] | (r[0x87] & 15) << 8
+        rate_inc = (rate * 2386) >> 10
+        mod_on = not (r[0x87] & 0x80) and rate != 0
         for _ in range(32):
-            clocks, self.frac = divmod(self.frac + 1789773, 48000)
-            level = sum(self.cycle() for _ in range(clocks)) * scale // clocks >> 3
-            self.low += (level - self.low) * 943 >> 12
+            if mod_on:
+                self.count += rate_inc
+                if self.count >= 4096:
+                    while self.count >= 4096:
+                        self.count -= 4096
+                        step = self.mod[0]
+                        self.mod = self.mod[1:] + [step]
+                        self.counter = 0 if step == 4 else self.counter + (0, 1, 2, 4, 0, -4, -2, -1)[step]
+                        self.counter = (self.counter + 64) % 128 - 64
+                    inc = self.calc_inc()
+            self.phase = (self.phase + inc) & 0xFFFFFF
+            scaled = (self.wave[self.phase >> 18] * gain_scale) >> 3
+            self.low += (scaled - self.low) * 943 >> 12
             sample = (self.low >> 6) - (self.dc >> 9)
             self.dc += sample
             samples.append(sample)
+        self.out = self.wave[self.phase >> 18] * gain
         return samples
 
 

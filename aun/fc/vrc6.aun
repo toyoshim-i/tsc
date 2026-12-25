@@ -4,6 +4,7 @@ use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ};
 use super::chr::VRC6_SUB;
 use super::events;
 use super::events::{EVENTS, TAIL};
+use crate::synth::core::{BUS_L, BUS_R};
 
 volatile static mut CTRL: u32 @ 0x50400000;
 const APU_ENABLE: u32 = 12u32; // SM2 and SM3 belong to apu.aun
@@ -121,23 +122,27 @@ pub fn irq_write(bus: u32) {
     }
 }
 
-static mut REG: [u8; 12];
-static mut REMAIN: [u32; 3];
-static mut PHASE: [u32; 3];
-static mut ACC: u32 = 0u32;
-static mut FRAC: u32 = 0u32;
-static mut DC: i32 = 0i32;
+struct Vrc6 {
+    reg: [u8; 12],
+    remain: [u32; 3],
+    phase: [u32; 3],
+    acc: u32,
+    frac: u32,
+    dc: i32,
+}
+
+static mut VRC6: Vrc6;
 
 fn reset_audio() {
     events::discard();
-    for i in 0u32..12u32 { REG[i] = 0u8; }
+    for i in 0u32..12u32 { VRC6.reg[i] = 0u8; }
     for i in 0u32..3u32 {
-        REMAIN[i] = 0u32;
-        PHASE[i] = 0u32;
+        VRC6.remain[i] = 0u32;
+        VRC6.phase[i] = 0u32;
     }
-    ACC = 0u32;
-    FRAC = 0u32;
-    DC = 0i32;
+    VRC6.acc = 0u32;
+    VRC6.frac = 0u32;
+    VRC6.dc = 0i32;
 }
 
 #[inline(never)]
@@ -148,84 +153,147 @@ fn drain(head: u32, first: u32) {
         let ch: u32 = ((event >> 12u32) & 3u32) -% 1u32;
         let sub: u32 = VRC6_SUB[event & 3u32] as u32;
         let value: u8 = (event >> 16u32) as u8;
-        REG[(ch << 2u32) | sub] = value;
+        VRC6.reg[(ch << 2u32) | sub] = value;
         if sub == 2u32 && (value & 128u8) == 0u8 {
-            PHASE[ch] = 0u32;
-            if ch == 2u32 { ACC = 0u32; }
+            VRC6.phase[ch] = 0u32;
+            if ch == 2u32 { VRC6.acc = 0u32; }
         }
         tail = tail +% 1u32;
     }
 }
 
-// Number of divider expirations during one output sample. Retain the
-// current down-counter across period changes and channel disables.
 #[inline(never)]
-fn advance(ch: u32, clocks: u32, shift: u32) -> u32 {
-    let left: u32 = REMAIN[ch];
-    if clocks <= left {
-        REMAIN[ch] = left -% clocks;
-        return 0u32;
+fn advance_block_only(ch: u32, total_clocks: u32, period: u32) {
+    let left: u32 = VRC6.remain[ch];
+    if total_clocks <= left {
+        VRC6.remain[ch] = left -% total_clocks;
+        return;
     }
-    let base: u32 = ch << 2u32;
-    let hi: u32 = (REG[base +% 2u32] as u32) & 15u32;
-    let period: u32 = (((hi << 8u32) | (REG[base +% 1u32] as u32)) >> shift) +% 1u32;
-    let elapsed: u32 = clocks -% left -% 1u32;
+    let elapsed: u32 = total_clocks -% left -% 1u32;
     let count: u32 = elapsed / period +% 1u32;
-    REMAIN[ch] = count *% period -% elapsed -% 1u32;
-    count
+    VRC6.remain[ch] = count *% period -% elapsed -% 1u32;
 }
 
 #[inline(never)]
-fn pulse(ch: u32, clocks: u32, shift: u32) -> u32 {
-    let ticks: u32 = advance(ch, clocks, shift);
+fn render_pulse(ch: u32, period: u32, total_clocks: u32, add: bool) {
     let base: u32 = ch << 2u32;
-    if (REG[base +% 2u32] & 128u8) == 0u8 { return 0u32; }
-    let step: u32 = (PHASE[ch] +% ticks) & 15u32;
-    PHASE[ch] = step;
-    let control: u32 = REG[base] as u32;
-    if (15u32 -% step) <= (control >> 4u32) || (control & 128u32) != 0u32 {
-        control & 15u32
-    } else { 0u32 }
+    if (VRC6.reg[base +% 2u32] & 128u8) == 0u8 {
+        advance_block_only(ch, total_clocks, period);
+        if !add { for i in 0u32..32u32 { BUS_L[i] = 0i32; } }
+        return;
+    }
+    let c: u32 = VRC6.reg[base] as u32;
+    let vol: i32 = (c & 15u32) as i32;
+    let duty: u32 = if (c & 128u32) != 0u32 { 15u32 } else { c >> 4u32 };
+    let mut rem: u32 = VRC6.remain[ch];
+    let mut ph: u32 = VRC6.phase[ch];
+    for i in 0u32..32u32 {
+        let clocks: u32 = BUS_R[i] as u32;
+        if clocks <= rem {
+            rem = rem -% clocks;
+        } else {
+            let elapsed: u32 = clocks -% rem -% 1u32;
+            if elapsed < period {
+                rem = period -% elapsed -% 1u32;
+                ph = (ph +% 1u32) & 15u32;
+            } else {
+                let count: u32 = elapsed / period +% 1u32;
+                rem = count *% period -% elapsed -% 1u32;
+                ph = (ph +% count) & 15u32;
+            }
+        }
+        let out: i32 = if (15u32 -% ph) <= duty { vol } else { 0i32 };
+        if add { BUS_L[i] = BUS_L[i] +% out; } else { BUS_L[i] = out; }
+    }
+    VRC6.remain[ch] = rem;
+    VRC6.phase[ch] = ph;
 }
 
 #[inline(never)]
-fn saw(clocks: u32, shift: u32) -> u32 {
-    let ticks: u32 = advance(2u32, clocks, shift);
-    if (REG[10u32] & 128u8) == 0u8 { return 0u32; }
-    let rate: u32 = (REG[8u32] as u32) & 63u32;
-    let old: u32 = PHASE[2u32];
-    let total: u32 = old +% ticks;
-    if total >= 14u32 {
-        let phase: u32 = total -% ((total / 14u32) *% 14u32);
-        PHASE[2u32] = phase;
-        ACC = ((phase >> 1u32) *% rate) & 255u32;
-    } else {
-        PHASE[2u32] = total;
-        let steps: u32 = (ticks +% (old & 1u32)) >> 1u32;
-        ACC = (ACC +% steps *% rate) & 255u32;
+fn render_saw(period: u32, total_clocks: u32) {
+    if (VRC6.reg[10u32] & 128u8) == 0u8 {
+        advance_block_only(2u32, total_clocks, period);
+        return;
     }
-    ACC >> 3u32
+    let rate: u32 = (VRC6.reg[8u32] as u32) & 63u32;
+    let mut rem: u32 = VRC6.remain[2u32];
+    let mut ph: u32 = VRC6.phase[2u32];
+    let mut acc: u32 = VRC6.acc;
+    for i in 0u32..32u32 {
+        let clocks: u32 = BUS_R[i] as u32;
+        let mut ticks: u32 = 0u32;
+        if clocks <= rem {
+            rem = rem -% clocks;
+        } else {
+            let elapsed: u32 = clocks -% rem -% 1u32;
+            if elapsed < period {
+                rem = period -% elapsed -% 1u32;
+                ticks = 1u32;
+            } else {
+                ticks = elapsed / period +% 1u32;
+                rem = ticks *% period -% elapsed -% 1u32;
+            }
+        }
+        if ticks != 0u32 {
+            let total: u32 = ph +% ticks;
+            if total >= 14u32 {
+                let mut np: u32 = total -% 14u32;
+                if np >= 14u32 { np = np -% ((np / 14u32) *% 14u32); }
+                ph = np;
+                acc = ((np >> 1u32) *% rate) & 255u32;
+            } else {
+                let steps: u32 = (ticks +% (ph & 1u32)) >> 1u32;
+                ph = total;
+                acc = (acc +% steps *% rate) & 255u32;
+            }
+        }
+        BUS_L[i] = BUS_L[i] +% ((acc >> 3u32) as i32);
+    }
+    VRC6.remain[2u32] = rem;
+    VRC6.phase[2u32] = ph;
+    VRC6.acc = acc;
 }
 
 #[inline(never)]
 #[space(SramCode, recursive)]
-pub fn render_vrc6(left: &mut [i16; 32], right: &mut [i16; 32], mono: &mut [i16; 32]) {
+pub fn render_vrc6(mono: &mut [i16; 32]) {
     let head: u32 = events::queued();
-    drain(head, TAIL);
-    TAIL = head;
-    let ctrl: u8 = REG[3u32];
+    if head != TAIL {
+        drain(head, TAIL);
+        TAIL = head;
+    }
+    let ctrl: u8 = VRC6.reg[3u32];
+    let halted: bool = (ctrl & 1u8) != 0u8;
     let shift: u32 = if (ctrl & 4u8) != 0u8 { 8u32 } else { ((ctrl as u32) & 2u32) << 1u32 };
+
+    let mut frac: u32 = VRC6.frac;
+    let mut total_clocks: u32 = 0u32;
     for i in 0u32..32u32 {
-        let time: u32 = FRAC +% 1789773u32;
-        let whole: u32 = time / 48000u32;
-        FRAC = time -% whole *% 48000u32;
-        let clocks: u32 = if (ctrl & 1u8) == 0u8 { whole } else { 0u32 };
-        let mix: u32 = pulse(0u32, clocks, shift) +% pulse(1u32, clocks, shift) +% saw(clocks, shift);
-        // 61 peak DAC units. Remove DC with a one-pole high-pass.
-        let sample: i32 = ((mix << 9u32) as i32) -% (DC >> 9i32);
-        DC = DC +% sample;
-        left[i] = sample as i16;
-        right[i] = sample as i16;
+        frac = frac +% 13773u32;
+        let mut c: u32 = 37u32;
+        if frac >= 48000u32 {
+            frac = frac -% 48000u32;
+            c = 38u32;
+        }
+        if halted { c = 0u32; }
+        BUS_R[i] = c as i32;
+        total_clocks = total_clocks +% c;
+    }
+    VRC6.frac = frac;
+
+    let p0: u32 = (((((VRC6.reg[2u32] as u32) & 15u32) << 8u32) | (VRC6.reg[1u32] as u32)) >> shift) +% 1u32;
+    let p1: u32 = (((((VRC6.reg[6u32] as u32) & 15u32) << 8u32) | (VRC6.reg[5u32] as u32)) >> shift) +% 1u32;
+    let p2: u32 = (((((VRC6.reg[10u32] as u32) & 15u32) << 8u32) | (VRC6.reg[9u32] as u32)) >> shift) +% 1u32;
+
+    render_pulse(0u32, p0, total_clocks, false);
+    render_pulse(1u32, p1, total_clocks, true);
+    render_saw(p2, total_clocks);
+
+    let mut dc: i32 = VRC6.dc;
+    for i in 0u32..32u32 {
+        let sample: i32 = (BUS_L[i] << 9i32) -% (dc >> 9i32);
+        dc = dc +% sample;
         mono[i] = sample as i16;
     }
+    VRC6.dc = dc;
 }

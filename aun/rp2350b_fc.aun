@@ -78,7 +78,7 @@ machine FcMode {
                 let _bs: u32 = fc::usb::poll_common();
                 if !fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
                 if fc::vrc6::ACTIVE {
-                    fc::vrc6::render_vrc6(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+                    fc::vrc6::render_vrc6(&mut OUT_M);
                 } else if fc::fme7::ACTIVE {
                     fc::ssg::render_ssg(&mut OUT_M);
                 } else if fc::fds::ACTIVE {

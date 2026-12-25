@@ -1,7 +1,6 @@
-// Disk System sound: one 64-step wavetable channel with a modulator. The
-// accumulators run once per 16 CPU cycles, so one tick of that length renders
-// the channel exactly. A sample is the mean level over its time, then passes
-// the low-pass filter of the RAM adapter.
+// Disk System sound: one 64-step wavetable channel with a modulator.
+// Rendered at 48 kHz using a tight register-resident 32-sample loop with
+// block-rate envelope updates and zero hardware divisions.
 use super::events;
 use super::events::{EVENTS, TAIL};
 use super::fds;
@@ -12,6 +11,11 @@ use super::fds;
 const MASTER_ROM: [u16; 4] = [4681u16, 3121u16, 2341u16, 1872u16];
 static mut MASTER: [u16; 4];
 const CUTOFF: i32 = 943i32; // 2 kHz with twelve fraction bits
+
+// 1789773 / (48000 * 16) = 2.3304336 ticks/sample in 0.10 fixed point (fits u32 without overflow).
+const TICKS_Q10: u32 = 2386u32;
+// 1789773 * 32 / 48000 = 1193 CPU cycles per 32-sample block.
+const BLOCK_CYCLES: i32 = 1193i32;
 
 // Counter change for each table value. Value 4 clears the counter.
 const STEPS_ROM: [u8; 8] = [0u8, 1u8, 2u8, 4u8, 0u8, 124u8, 126u8, 127u8];
@@ -38,9 +42,7 @@ struct Wave {
     counter: u32,        // 7 bits, signed
     speed: u32,          // $408A
     master: u32,
-    left: u32,           // CPU cycles left in the current tick
     level: u32,
-    frac: u32,
     low: i32,            // filter output with six fraction bits
     dc: i32,
     halted: bool,        // $4083 bit 7
@@ -60,10 +62,12 @@ pub fn start_wave() {
 }
 
 impl Envelope {
+    #[inline(always)]
     fn restart(&mut self, unit: u32) {
         self.left = ((self.speed +% 1u32) *% unit) as i32;
     }
 
+    #[inline(always)]
     fn write(&mut self, value: u32, unit: u32) {
         self.speed = value & 63u32;
         self.up = value & 64u32;
@@ -72,19 +76,44 @@ impl Envelope {
         self.restart(unit);
     }
 
-    // A gain above 32 can only be set directly and only falls.
-    fn tick(&mut self, unit: u32) {
+    // Advance one full 32-sample block (1193 CPU cycles) at once.
+    #[inline(never)]
+    fn advance_block(&mut self, unit: u32) {
         if self.fixed != 0u32 { return; }
-        self.left = self.left -% 16i32;
-        while self.left <= 0i32 {
-            self.left = self.left +% (((self.speed +% 1u32) *% unit) as i32);
-            if self.up != 0u32 {
-                if self.gain < 32u32 { self.gain = self.gain +% 1u32; }
-            } else if self.gain != 0u32 {
-                self.gain = self.gain -% 1u32;
-            }
+        let mut gain: u32 = self.gain;
+        if self.up != 0u32 {
+            if gain >= 32u32 { return; }
+        } else if gain == 0u32 {
+            return;
         }
+        let mut left: i32 = self.left -% BLOCK_CYCLES;
+        if left > 0i32 {
+            self.left = left;
+            return;
+        }
+        let period: i32 = ((self.speed +% 1u32) *% unit) as i32;
+        let steps: u32 = ((0i32 -% left) as u32) / (period as u32) +% 1u32;
+        left = left +% ((steps *% (period as u32)) as i32);
+        if self.up != 0u32 {
+            gain = gain +% steps;
+            if gain > 32u32 { gain = 32u32; }
+        } else if steps >= gain {
+            gain = 0u32;
+        } else {
+            gain = gain -% steps;
+        }
+        self.left = left;
+        self.gain = gain;
     }
+}
+
+#[inline(always)]
+fn calc_phase_inc(pitch: u32, counter_u: u32, sweep_gain: u32) -> u32 {
+    let counter: i32 = ((counter_u << 25u32) as i32) >> 25i32;
+    let mut bend: u32 = (counter *% (sweep_gain as i32)) as u32;
+    if (bend & 15u32) != 0u32 && (bend & 0x800u32) == 0u32 { bend = bend +% 0x20u32; }
+    let bent: u32 = pitch *% (((bend +% 0x400u32) >> 4u32) & 255u32);
+    (bent *% TICKS_Q10) >> 10u32
 }
 
 impl Wave {
@@ -107,13 +136,12 @@ impl Wave {
         self.writable = false;
         self.volume.write(128u32, self.unit());
         self.sweep.write(128u32, self.unit());
-        self.left = 0u32;
         self.level = 0u32;
-        self.frac = 0u32;
         self.low = 0i32;
         self.dc = 0i32;
     }
 
+    #[inline(always)]
     fn unit(&self) -> u32 { self.speed << 3u32 }
 
     // `reg` is the low byte of the address, $40..$8F.
@@ -175,69 +203,106 @@ impl Wave {
         TAIL = head;
     }
 
-    // Pitch with six fraction bits: (1 + counter * gain / 1024) with the
-    // rounding of the hardware.
-    #[inline(always)]
-    fn bent_pitch(&self) -> u32 {
-        let counter: i32 = ((self.counter << 25u32) as i32) >> 25i32;
-        let mut bend: u32 = (counter *% (self.sweep.gain as i32)) as u32;
-        if (bend & 15u32) != 0u32 && (bend & 0x800u32) == 0u32 { bend = bend +% 0x20u32; }
-        self.pitch *% (((bend +% 0x400u32) >> 4u32) & 255u32)
+    #[inline(never)]
+    fn step_mod(&mut self, rc_in: u32) -> u32 {
+        let mut rc: u32 = rc_in;
+        let mut at: u32 = self.curve_at;
+        let mut ctr: u32 = self.counter;
+        while rc >= 4096u32 {
+            rc = rc -% 4096u32;
+            let step: u32 = self.curve[at] as u32;
+            at = (at +% 1u32) & 63u32;
+            ctr = if step == 4u32 { 0u32 } else { (ctr +% (STEPS[step] as u32)) & 127u32 };
+        }
+        self.rate_count = rc;
+        self.curve_at = at;
+        self.counter = ctr;
+        calc_phase_inc(self.pitch, ctr, self.sweep.gain)
     }
 
-    // Advance everything by 16 CPU cycles.
+    // Tight zero-spill loop when output level is held (halted or writable).
     #[inline(never)]
-    fn tick(&mut self) {
-        if !self.frozen && !self.halted && self.speed != 0u32 {
-            self.volume.tick(self.unit());
-            self.sweep.tick(self.unit());
+    fn render_held(&mut self, mono: &mut [i16; 32], scaled: i32) {
+        let mut low: i32 = self.low;
+        let mut dc: i32 = self.dc;
+        for i in 0u32..32u32 {
+            low = low +% (((scaled -% low) *% CUTOFF) >> 12i32);
+            let ac: i32 = (low >> 6i32) -% (dc >> 9i32);
+            dc = dc +% ac;
+            mono[i] = ac as i16;
         }
-        if !self.curve_off {
-            self.rate_count = self.rate_count +% self.rate;
-            if self.rate_count >= 4096u32 {
-                self.rate_count = self.rate_count -% 4096u32;
-                let step: u32 = self.curve[self.curve_at] as u32;
-                self.curve_at = (self.curve_at +% 1u32) & 63u32;
-                self.counter = if step == 4u32 { 0u32 } else { (self.counter +% (STEPS[step] as u32)) & 127u32 };
-            }
-        }
-        if !self.halted { self.phase = (self.phase +% self.bent_pitch()) & 0xFFFFFFu32; }
-        if !self.writable {
-            let gain: u32 = if self.volume.gain > 32u32 { 32u32 } else { self.volume.gain };
-            self.level = (self.table[self.phase >> 18u32] as u32) *% gain;
-        }
+        self.low = low;
+        self.dc = dc;
     }
 
-    // Mean level with six fraction bits, scaled for the output.
+    // Tight zero-spill loop when modulator is off.
     #[inline(never)]
-    fn sample(&mut self, clocks: u32) -> i32 {
-        let mut rest: u32 = clocks;
-        let mut sum: u32 = 0u32;
-        while rest > self.left {
-            sum = sum +% self.level *% self.left;
-            rest = rest -% self.left;
-            self.tick();
-            self.left = 16u32;
+    fn render_plain(&mut self, mono: &mut [i16; 32], inc: u32, gain_scale: u32) {
+        let mut phase: u32 = self.phase;
+        let mut low: i32 = self.low;
+        let mut dc: i32 = self.dc;
+        for i in 0u32..32u32 {
+            phase = (phase +% inc) & 0xFFFFFFu32;
+            let scaled: i32 = (((self.table[phase >> 18u32] as u32) *% gain_scale) >> 3u32) as i32;
+            low = low +% (((scaled -% low) *% CUTOFF) >> 12i32);
+            let ac: i32 = (low >> 6i32) -% (dc >> 9i32);
+            dc = dc +% ac;
+            mono[i] = ac as i16;
         }
-        self.left = self.left -% rest;
-        sum = sum +% self.level *% rest;
-        ((sum *% (MASTER[self.master] as u32) / clocks) >> 3u32) as i32
+        self.phase = phase;
+        self.low = low;
+        self.dc = dc;
+    }
+
+    // Modulated loop: only updates bent pitch when rate_count overflows 4096.
+    #[inline(never)]
+    fn render_mod(&mut self, mono: &mut [i16; 32], inc_in: u32, gain_scale: u32, rate_inc: u32) {
+        let mut phase: u32 = self.phase;
+        let mut inc: u32 = inc_in;
+        let mut low: i32 = self.low;
+        let mut dc: i32 = self.dc;
+        for i in 0u32..32u32 {
+            let rc: u32 = self.rate_count +% rate_inc;
+            if rc >= 4096u32 { inc = self.step_mod(rc); } else { self.rate_count = rc; }
+            phase = (phase +% inc) & 0xFFFFFFu32;
+            let scaled: i32 = (((self.table[phase >> 18u32] as u32) *% gain_scale) >> 3u32) as i32;
+            low = low +% (((scaled -% low) *% CUTOFF) >> 12i32);
+            let ac: i32 = (low >> 6i32) -% (dc >> 9i32);
+            dc = dc +% ac;
+            mono[i] = ac as i16;
+        }
+        self.phase = phase;
+        self.low = low;
+        self.dc = dc;
     }
 }
 
 #[inline(never)]
 #[space(SramCode, recursive)]
 pub fn render_wave(mono: &mut [i16; 32]) {
-    WAVE.drain();
-    for i in 0u32..32u32 {
-        let time: u32 = WAVE.frac +% 1789773u32;
-        let clocks: u32 = time / 48000u32;
-        WAVE.frac = time -% clocks *% 48000u32;
-        WAVE.low = WAVE.low +% (((WAVE.sample(clocks) -% WAVE.low) *% CUTOFF) >> 12i32);
-        // Remove DC. The level cannot clip.
-        let ac: i32 = (WAVE.low >> 6i32) -% (WAVE.dc >> 9i32);
-        WAVE.dc = WAVE.dc +% ac;
-        mono[i] = ac as i16;
+    if events::queued() != TAIL { WAVE.drain(); }
+    if !WAVE.frozen && !WAVE.halted && WAVE.speed != 0u32 {
+        let unit: u32 = WAVE.unit();
+        WAVE.volume.advance_block(unit);
+        WAVE.sweep.advance_block(unit);
+    }
+    let scale: u32 = MASTER[WAVE.master] as u32;
+    let gain: u32 = if WAVE.volume.gain > 32u32 { 32u32 } else { WAVE.volume.gain };
+    if WAVE.writable {
+        WAVE.render_held(mono, ((WAVE.level *% scale) >> 3u32) as i32);
+    } else if WAVE.halted {
+        WAVE.level = (WAVE.table[WAVE.phase >> 18u32] as u32) *% gain;
+        WAVE.render_held(mono, ((WAVE.level *% scale) >> 3u32) as i32);
+    } else {
+        let inc: u32 = calc_phase_inc(WAVE.pitch, WAVE.counter, WAVE.sweep.gain);
+        let gain_scale: u32 = gain *% scale;
+        if WAVE.curve_off || WAVE.rate == 0u32 {
+            WAVE.render_plain(mono, inc, gain_scale);
+        } else {
+            let rate_inc: u32 = (WAVE.rate *% TICKS_Q10) >> 10u32;
+            WAVE.render_mod(mono, inc, gain_scale, rate_inc);
+        }
+        WAVE.level = (WAVE.table[WAVE.phase >> 18u32] as u32) *% gain;
     }
     fds::show(0x90u32, WAVE.volume.gain);
     fds::show(0x92u32, WAVE.sweep.gain);

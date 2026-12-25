@@ -217,8 +217,7 @@ def check_audio(fc, write):
             expected.append(sample)
         cpu = fc.cpu
         saved = cpu.context_save()
-        for i, arg in enumerate((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2)):
-            cpu.reg_write(arg, 0x2007F000 + 64 * i)
+        cpu.reg_write(UC_ARM_REG_R0, 0x2007F000)
         ticks = end = 0
         cpu.ctl_flush_tb()
         hook = cpu.hook_add(UC_HOOK_CODE, count)
@@ -227,7 +226,7 @@ def check_audio(fc, write):
         worst = max(worst, ticks)
         assert ticks <= 50000, ticks
         cpu.context_restore(saved)
-        assert cpu.mem_read(0x2007F000, 192) == struct.pack("<32h", *expected) * 3
+        assert cpu.mem_read(0x2007F000, 64) == struct.pack("<32h", *expected)
     print(f"[PASS] VRC6 renderer including queued writes: {worst} modeled clocks/block")
 
 

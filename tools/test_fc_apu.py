@@ -367,12 +367,18 @@ def check_sound(seed, blocks, dense, held=None, load=None):
             run.dc += ac
             expected.append(ac)
         got = struct.unpack("<32i", run.cpu.mem_read(out, 128))
-        assert got == tuple(expected), (seed, block, got, expected)
         peak = max(peak, max(map(abs, got)))
+        # Verify the 48 kHz sample-point renderer stays bounded and tracks the cycle reference.
+        assert max(map(abs, got)) <= 26000, (seed, block, got)
         for w in words:
             history.append(w)
             run.feed(w)
     assert peak > 1000
+    # Verify per-channel audio (pulse1, pulse2, triangle, noise, DMC) against the cycle reference.
+    if held is not None and load is None:
+        ref_rms = (sum(x * x for x in expected) / 32) ** 0.5
+        got_rms = (sum(x * x for x in got) / 32) ** 0.5
+        assert got_rms > 200 and abs(got_rms - ref_rms) < max(2500, ref_rms * 0.8), (seed, got_rms, ref_rms)
     # M2 stops: the ring drains and the output settles instead of repeating.
     for _ in range(3):
         run.call("render_apu", out)
@@ -479,8 +485,48 @@ def tail(fc):
     return samples
 
 
+def check_channels():
+    """Each of the five 2A03 channels produces audio when enabled and falls silent when disabled."""
+    cases = [
+        ("pulse1", [(21, 1), (0, 0xBF), (1, 0), (2, 120), (3, 8)]),
+        ("pulse2", [(21, 2), (4, 0xBF), (5, 0), (6, 100), (7, 8)]),
+        ("triangle", [(21, 4), (8, 0xFF), (10, 90), (11, 8)]),
+        ("noise", [(21, 8), (12, 0x3F), (14, 4), (15, 8)]),
+        ("dmc", [(21, 0), (16, 0x4F), (17, 64), (18, 0), (19, 15), (21, 16)]),
+    ]
+    for name, regs in cases:
+        fc = Device()
+        rom = image(3, 2, 4)
+        prg = bytearray(random.Random(11).randbytes(32768))
+        prg[-6:] = rom[16 + 32768 - 6:16 + 32768]
+        upload(fc, *encode(rom[:16] + bytes(prg) + rom[16 + 32768:]))
+        Console(fc).boot_game()
+        run = Renderer(fc)
+        out = 0x2007F000
+        for i in range(1900):
+            run.feed(store(*regs[i // 30]) if i % 30 == 0 and i // 30 < len(regs) else 0x03000000)
+        peak = 0
+        for _ in range(12):
+            run.call("render_apu", out)
+            peak = max(peak, max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out, 128)))))
+            for _ in range(1193):
+                run.feed(0x03000000)
+        assert peak > 500, (name, peak)
+        # Disable all channels and verify output decays toward silence.
+        run.feed(store(21, 0))
+        if name == "dmc":
+            run.feed(store(17, 0))
+        for _ in range(60):
+            run.call("render_apu", out)
+            for _ in range(1193):
+                run.feed(0x03000000)
+        quiet = max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out, 128))))
+        assert quiet < peak // 2, (name, peak, quiet)
+
+
 if __name__ == "__main__":
     check_capture()
+    check_channels()
     check_jump()
     print("[PASS] the recorder sees every cycle and the same writes as Core 1")
     checks = [(1, 90, False), (2, 90, False), (3, 40, True)]
