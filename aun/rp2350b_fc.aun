@@ -148,9 +148,15 @@ fn core0_audio_loop() {
     }
 }
 
-pub fn main() {
-    // 1. Bring up 150 MHz PLL_SYS and release GPIO/PIO/PWM/DMA resets (XIP Flash)
+// The console fetches the reset vector soon after power-on. Raise the clock
+// before the startup code clears and copies SRAM.
+#[pre_init]
+fn start_clocks() {
     rp2350::hw::init_clocks_150mhz();
+}
+
+pub fn main() {
+    // 1. Prepare tables and release GPIO/PIO/PWM/DMA resets (XIP Flash)
     rp2350::luts::init_luts();
     rp2350::hw::init_peripherals();
 
