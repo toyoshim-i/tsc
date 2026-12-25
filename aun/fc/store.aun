@@ -99,6 +99,8 @@ fn checksum(slot: u32, opts: u32) -> u32 {
 
 fn valid_options(opts: u32) -> bool {
     let mapper: u32 = opts & 0xF8FFu32;
+    // Disk System: 8 KiB of BIOS in the CHR field, 0..4 sides as PRG.
+    if mapper == 20u32 { return (opts & 0xFF03_FF00u32) == 0x0100_0000u32 && opts < 0x0111_0000u32; }
     if opts >= 65536u32 {
         let prg: u32 = (opts >> 16u32) & 255u32;
         let chr: u32 = opts >> 24u32;
@@ -268,6 +270,13 @@ fn activate() {
         bus::load_initial_prg_rom();
     } else {
         let opts: u32 = STORE[ACTIVE +% 2u32];
+        if (opts & 255u32) == 20u32 {
+            chr::set_chr_pages(1u32);
+            SAVE_ACTIVE = false;
+            bus::load_disk(0x14240000u32 +% ext_offset(ACTIVE), (opts >> 18u32) & 7u32);
+            set_reverb(STORE[ACTIVE +% 5u32]);
+            return;
+        }
         let large: bool = opts >= 65536u32;
         let pages: u32 = if large { opts >> 24u32 } else { 4u32 };
         let prg: u32 = if large { ((opts >> 16u32) & 255u32) << 14u32 } else { 32768u32 };

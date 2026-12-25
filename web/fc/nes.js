@@ -1,5 +1,5 @@
 "use strict";
-// iNES / NES 2.0 inspection and conversion to the cartridge's USB image.
+// iNES / NES 2.0 / Disk System inspection and conversion to the cartridge's USB image.
 // tools/fc_upload.py implements the same rules. tools/test_fc_web.py compares them.
 
 const MAPPERS = {
@@ -79,9 +79,38 @@ function encode(rom, info) {
   for (let i = p; info.chr && i < data.length; i += info.chr) data.set(rom.subarray(split), i);
   header.set([84, 83, 67, 49, info.mapper || 3, (info.vertical ? 0 : 1) + (info.battery ? 2 : 0) + (info.chr ? 0 : 4)]);
   if (p > 32768 || c > 32768) header.set([p / 16384, c / 8192], 6);
-  const key = crc32(header.subarray(4, 8), data);
-  new DataView(header.buffer).setUint32(8, key, true);
-  return {data, header, key, battery: info.battery};
+  return sign(header, data, info.battery);
 }
 
-if (typeof module !== "undefined") module.exports = {inspect, encode};
+function sign(header, data, battery) {
+  const key = crc32(header.subarray(4, 8), data);
+  new DataView(header.buffer).setUint32(8, key, true);
+  return {data, header, key, battery};
+}
+
+// A Disk System side holds 65,500 bytes and goes out in 64 KiB.
+const SIDE = 65500, LABEL = [1, ...[..."*NINTENDO-HVC*"].map(c => c.charCodeAt(0))];
+const starts = (bytes, at, magic) => magic.every((x, i) => bytes[at + i] === x);
+const isBios = bytes => bytes.length === 8192 && bytes[8191] >= 0xe0;
+const isDisk = bytes => starts(bytes, 0, [70, 68, 83, 26]) || starts(bytes, 0, LABEL);
+
+function inspectDisk(bytes) {
+  const offset = bytes[0] === 70 ? 16 : 0, sides = (bytes.length - offset) / SIDE, reasons = [];
+  if (!Number.isInteger(sides) || !sides) reasons.push("ディスクイメージのサイズが 65,500 バイトの倍数ではありません。");
+  else if (sides > 4) reasons.push(`ディスクが ${sides} 面あります。使えるのは 4 面までです。`);
+  else for (let i = 0; i < sides; ++i)
+    if (!starts(bytes, offset + i * SIDE, LABEL)) reasons.push(`${i + 1} 面目がディスクシステムの形式ではありません。`);
+  return {offset, sides, reasons};
+}
+
+// Without a disk the BIOS waits for one.
+function encodeDisk(bios, bytes, info = {offset: 0, sides: 0}) {
+  const data = new Uint8Array(8192 + info.sides * 65536), header = new Uint8Array(64);
+  data.set(bios);
+  for (let i = 0; i < info.sides; ++i)
+    data.set(bytes.subarray(info.offset + i * SIDE, info.offset + (i + 1) * SIDE), 8192 + i * 65536);
+  header.set([84, 83, 67, 49, 20, 0, info.sides * 4, 1]);
+  return sign(header, data, false);
+}
+
+if (typeof module !== "undefined") module.exports = {inspect, encode, isBios, isDisk, inspectDisk, encodeDisk};

@@ -41,6 +41,26 @@ def encode(rom):
     return struct.pack("<4sII52x", b"TSC1", opts, crc), image
 
 
+SIDE = 65500
+
+
+def encode_disk(disk, bios):
+    """Disk System image, up to four sides or none, with the user's own BIOS dump."""
+    if len(bios) != 8192 or bios[-1] < 0xE0:
+        raise ValueError("Expected an 8 KiB Disk System BIOS")
+    header = 16 if disk[:4] == b"FDS\x1a" else 0
+    sides, rest = divmod(len(disk) - header, SIDE)
+    if disk and (rest or not 1 <= sides <= 4):
+        raise ValueError("Expected 1 to 4 disk sides of 65,500 bytes")
+    disk = disk[header:]
+    if any(disk[i * SIDE:i * SIDE + 15] != b"\x01*NINTENDO-HVC*" for i in range(sides)):
+        raise ValueError("A disk side has no Disk System header")
+    image = bios + b"".join(disk[i * SIDE:(i + 1) * SIDE].ljust(65536, b"\0") for i in range(sides))
+    opts = 20 | sides << 18 | 1 << 24
+    crc = zlib.crc32(struct.pack("<I", opts) + image)
+    return struct.pack("<4sII52x", b"TSC1", opts, crc), image
+
+
 REVERB = ["off", "light", "medium", "deep"]
 
 
@@ -156,33 +176,39 @@ def main():
     actions.add_argument("--backup", type=Path, metavar="FILE")
     actions.add_argument("--restore", type=Path, metavar="FILE")
     actions.add_argument("--delete-save", action="store_true")
+    parser.add_argument("--bios", type=Path, metavar="FILE", help="your Disk System BIOS dump, with an FDS image or alone")
     parser.add_argument("--reverb", choices=REVERB, help="stereo jack reverb, stored with ROM or applied to the running game")
     parser.add_argument("--key", type=lambda s: int(s, 16), help="image CRC32 instead of ROM for save commands")
     parser.add_argument("--yes", action="store_true", help="confirm extended Flash use, restore or deletion")
     args = parser.parse_args()
     manage = args.backup or args.restore or args.delete_save
     key = args.key
-    live = args.reverb and not args.rom
+    image_given = args.rom or args.bios
+    live = args.reverb and not image_given
     if live and (manage or args.list_saves or args.midi or args.check):
         parser.error("--reverb needs a ROM or no other action")
     if live:
         pass
     elif args.list_saves or args.midi:
-        if args.rom or key is not None:
+        if image_given or key is not None:
             parser.error("--list-saves and --midi take no image")
-    elif args.rom and key is None:
-        header, image = encode(args.rom.read_bytes())
+    elif image_given and key is None:
+        rom = args.rom.read_bytes() if args.rom else b""
+        disk = args.bios or len(rom) % SIDE in (0, 16)
+        if disk and not args.bios:
+            parser.error("A Disk System image needs --bios")
+        header, image = encode_disk(rom, args.bios.read_bytes()) if disk else encode(rom)
         key = int.from_bytes(header[8:12], "little")
         if manage and not header[5] & 2:
             parser.error("Select a battery image")
-    elif not manage or args.rom or key is None or not 0 <= key <= 0xFFFFFFFF:
+    elif not manage or image_given or key is None or not 0 <= key <= 0xFFFFFFFF:
         parser.error("Provide a ROM or select one save with --key")
-    if args.rom and not manage and len(image) > 65536:
+    if image_given and not manage and header[6:8] != bytes(2):
         print("Extended ROM uses Flash 0x240000-0x3BFFFF. Back up existing data before uploading.")
         if not args.check and not args.yes:
             parser.error("Add --yes to allow use of the extended Flash area")
     if args.check:
-        print("Validated", args.rom, f"CRC32 {key:08x}")
+        print("Validated", args.rom or args.bios, f"CRC32 {key:08x}")
         return
     if (args.restore or args.delete_save) and not args.yes:
         parser.error(f"Add --yes to replace or delete the save for {key:08x}")
@@ -218,7 +244,7 @@ def main():
             print("Restored" if args.restore else "Deleted", f"{key:08x}")
         else:
             upload(dev, header, image, REVERB.index(args.reverb or "off"))
-            print("Committed", args.rom, f"CRC32 {key:08x}")
+            print("Committed", args.rom or args.bios, f"CRC32 {key:08x}")
     finally:
         usb.util.release_interface(dev, 0)
 

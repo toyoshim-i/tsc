@@ -182,14 +182,19 @@ def check_bus_stream(fc, mapper, cycles, game_start):
         replies.append((i, val & 255))
         latency = ticks - arrivals[i]
         stage = int(i >= game_start)
-        if stage and mapper in (1, 4, 24, 26, 69) and 0x6000 <= cycles[i][0] < 0x8000:
+        if stage and mapper in (1, 4, 20, 24, 26, 69) and 0x6000 <= cycles[i][0] < 0x8000:
             stage = 2
         if stage and not mapper and 0x5000 <= cycles[i][0] < 0x8000:
             stage = 3
+        # The Disk System registers are looked up after the memory. The CPU
+        # takes the data at the end of M2, about 350 ns after it rose.
+        limit = cap
+        if stage and mapper == 20 and 0x4030 <= cycles[i][0] < 0x4034:
+            stage, limit = 3, 31
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.
         worst[stage] = max(worst[stage], latency)
-        assert latency <= cap, (name, period, phase, i, hex(cycles[i][0]), latency)
+        assert latency <= limit, (name, period, phase, i, hex(cycles[i][0]), latency)
 
     cpu.ctl_flush_tb()
     hooks = [cpu.hook_add(UC_HOOK_CODE, count),
@@ -215,11 +220,11 @@ def check_bus_stream(fc, mapper, cycles, game_start):
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
     settled = earliest * NS_PER_CYC
     assert settled >= ROMSEL_NS + BUF_IN_NS, (name, settled)
-    assert max(ns) <= cap_ns, ns
+    assert max(ns[:3]) <= cap_ns and ns[3] <= (270 if mapper == 20 else cap_ns), ns
     assert depth <= 2, (name, depth)
     ram = f", RAM {ns[2]:.1f} ns" if worst[2] else ""
     if worst[3]:
-        ram += f", registers and PRG page 3 {ns[3]:.1f} ns"
+        ram += f", registers{'' if mapper else ' and PRG page 3'} {ns[3]:.1f} ns"
     print(f"[PASS] {name}: loader {ns[0]:.1f} ns, game {ns[1]:.1f} ns{ram}, RX FIFO peak {depth}/4")
 
 

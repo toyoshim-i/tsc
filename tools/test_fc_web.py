@@ -7,15 +7,19 @@ from pathlib import Path
 import subprocess
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
-from fc_upload import encode
+from fc_upload import SIDE, encode, encode_disk
 
 SCRIPT = """
-const {inspect, encode} = require(process.argv[1]);
+const {inspect, encode, isBios, isDisk, inspectDisk, encodeDisk} = require(process.argv[1]);
 const roms = JSON.parse(require("fs").readFileSync(0));
-console.log(JSON.stringify(roms.map(text => {
-  const rom = new Uint8Array(Buffer.from(text, "base64")), info = inspect(rom);
+const bytes = text => new Uint8Array(Buffer.from(text, "base64"));
+console.log(JSON.stringify(roms.map(item => {
+  const bios = Array.isArray(item) && bytes(item[1]), rom = bytes(bios ? item[0] : item);
+  if (bios && !isBios(bios)) return ["BIOS"];
+  if (rom.length && isDisk(rom) !== !!bios) return ["kind"];
+  const info = !bios ? inspect(rom) : rom.length ? inspectDisk(rom) : {offset: 0, sides: 0, reasons: []};
   if (info.reasons.length) return info.reasons;
-  const {header, data} = encode(rom, info);
+  const {header, data} = bios ? encodeDisk(bios, rom, info) : encode(rom, info);
   return Buffer.concat([header, require("crypto").createHash("sha256").update(data).digest()]).toString("hex");
 })));
 """
@@ -37,17 +41,29 @@ for m, c, tail in itertools.product((0, 1, 2, 3, 4, 24, 69), (0, 1), (
         (0x10, 0, 0, 0), (0x50, 0, 0, 0), (0, 1, 0, 0), (0, 0x10, 0, 0), (0, 0, 0, 8), (0, 0, 7, 0x70))):
     cases.append(rom(m, 2, c, low7=8, tail=bytes(tail) + bytes(4)))
 
+# Disk System images go with a BIOS.
+bios = bytes(i * 3 & 255 for i in range(8191)) + b"\xe0"
+side = b"\x01*NINTENDO-HVC*" + bytes(i * 7 & 255 for i in range(SIDE - 15))
+fds = b"FDS\x1a" + bytes(12)
+cases += [(fds + side * n, bios) for n in range(1, 6)] + [(side, bios), (side * 2, bios), (b"", bios)]
+cases += [(side + bytes(SIDE), bios), (side + b"x", bios), (fds, bios), (side, bios[:-1]), (side, bytes(8192))]
+
+
+def text(case):
+    return [text(part) for part in case] if isinstance(case, tuple) else base64.b64encode(case).decode()
+
+
 results = json.loads(subprocess.run(
     ["node", "-e", SCRIPT, str(Path(__file__).resolve().parent.parent / "web/fc/nes.js")],
-    input=json.dumps([base64.b64encode(c).decode() for c in cases]).encode(), stdout=subprocess.PIPE, check=True).stdout)
+    input=json.dumps([text(c) for c in cases]).encode(), stdout=subprocess.PIPE, check=True).stdout)
 assert encode(rom(0, 1, 1)) == encode(rom(3, 1, 1)), "NROM must go out as CNROM"
 accepted = 0
 for case, web in zip(cases, results, strict=True):
     try:
-        header, data = encode(case)
+        header, data = encode_disk(*case) if isinstance(case, tuple) else encode(case)
     except ValueError as exc:
-        assert isinstance(web, list) and web, (case[:16].hex(), str(exc), web)
+        assert isinstance(web, list) and web, (str(text(case))[:30], str(exc), web)
         continue
-    assert web == (header + sha256(data).digest()).hex(), (case[:16].hex(), web)
+    assert web == (header + sha256(data).digest()).hex(), (str(text(case))[:30], web)
     accepted += 1
 print(f"[PASS] web page and CLI agree on {len(cases)} images, {accepted} accepted")

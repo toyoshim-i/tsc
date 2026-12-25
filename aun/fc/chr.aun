@@ -113,7 +113,7 @@ fn map_page(val: u32) {
 // $5021: vertical, horizontal, single-screen lower or upper.
 // Each bit position in the packed constants describes one mode.
 #[space(ScratchYCode)]
-fn mirror(val: u32) {
+pub fn mirror(val: u32) {
     let mode: u32 = val & 3u32;
     let even: u32 = (0x0009_0008u32 >> mode) & 0x0001_0001u32;
     let odd: u32 = (0x000B_000Au32 >> mode) & 0x0001_0001u32;

@@ -1,0 +1,349 @@
+// Famicom Disk System RAM adapter: timer IRQ, disk transfer and drive status.
+// Core 1 runs the bus loop once per CPU cycle, so counting its iterations
+// counts CPU cycles. All work is cut into short steps, one per read and
+// after its response, because each has to end before the next cycle.
+//
+// The image holds each side without gaps and checksums, 64 KiB apart. The
+// drive model walks the block structure and makes up the rest on the way.
+use super::chr;
+use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET, SIO_GPIO_OUT_CLR};
+use crate::synth::core::PCM;
+
+const IRQ_PIN: u32 = 1u32 << PIN_IRQ;
+const BYTE_CYCLES: u32 = 149u32; // 96.4 kbit/s
+const START_CYCLES: u32 = 50000u32; // motor start to the first byte
+const IDLE_CYCLES: u32 = 0x40000000u32; // the clock wraps after four of these
+const SIDE_BYTES: u32 = 65500u32;
+
+const OUTGOING: u32 = 4u32; // $4024
+const CONTROL: u32 = 5u32; // $4025
+const MOTOR: u32 = 1u32;
+const HOLD: u32 = 2u32;
+const READ: u32 = 4u32;
+const CHECKSUM: u32 = 16u32;
+const READY: u32 = 64u32;
+const BYTE_IRQ: u32 = 128u32;
+
+// $4030. The byte interrupt is kept above the eight bits that the CPU sees.
+const TIMER_FLAG: u32 = 1u32;
+const BYTE_FLAG: u32 = 2u32;
+const BYTE_PENDING: u32 = 256u32;
+
+// The bus loop runs two small state machines, one step at a time.
+pub const NONE: u32 = 0u32;
+// A byte under the head
+pub const BYTE: u32 = 1u32;
+pub const BLOCK: u32 = 2u32;
+pub const TAIL: u32 = 3u32;
+pub const STORE: u32 = 4u32;
+pub const DELIVER: u32 = 5u32;
+pub const FETCH: u32 = 6u32;
+pub const RECORD: u32 = 7u32;
+pub const SIZE: u32 = 8u32;
+pub const MARK: u32 = 9u32;
+// After a store to $4025
+pub const MIRROR: u32 = 1u32;
+pub const DRIVE: u32 = 2u32;
+pub const HIGH: u32 = 3u32;
+pub const LOW: u32 = 4u32;
+
+// Where the head is. A gap lasts until the CPU asks for the next block.
+const DATA: u32 = 0u32;
+const TRAILER: u32 = 1u32;
+const GAP: u32 = 2u32;
+const TYPE: u32 = 3u32;
+const BLANK: u32 = 4u32; // past the last block
+const SPIN_UP: u32 = 5u32;
+const PARKED: u32 = 6u32;
+
+pub struct Adapter {
+    reply: [u32; 4],     // what $4030..$4033 read next
+    regs: [u32; 8],      // $4020..$4027
+    phase: u32,
+    head: u32,           // PCM index under the head
+    left: u32,           // bytes to the end of this phase
+    incoming: u32,
+    kind: u32,           // of the block under the head
+    file_size: u32,      // from the last file header
+    setup: u32,          // step after a store to $4025
+    changed: bool,       // the interrupt line has to follow the flags
+    byte_at: u32,
+    timer_at: u32,       // comes even while the timer is stopped
+    period: u32,         // of the timer
+    running: u32,        // the timer, 0 or 1
+    sides: u32,
+    side: u32,
+}
+
+pub static mut ADAPTER: Adapter;
+pub volatile static mut ACTIVE: bool = false;
+
+#[cold]
+pub fn insert(sides: u32) {
+    ADAPTER.sides = sides;
+    ADAPTER.side = 0u32;
+}
+
+#[cold]
+pub fn start() {
+    ADAPTER.power_up();
+    SIO_GPIO_OE_CLR = IRQ_PIN;
+    SIO_GPIO_OUT_CLR = IRQ_PIN;
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 5u32;
+    ACTIVE = true;
+}
+
+pub fn stop() {
+    ACTIVE = false;
+    SIO_GPIO_OE_CLR = IRQ_PIN;
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 6u32;
+}
+
+impl Adapter {
+    #[cold]
+    fn power_up(&mut self) {
+        self.reply[0u32] = 0u32;
+        self.reply[1u32] = 0u32;
+        // Bit 0 no disk, bit 1 not ready, bit 2 write protected.
+        self.reply[2u32] = if self.sides == 0u32 { 0x47u32 } else { 0x42u32 };
+        self.reply[3u32] = 0x80u32; // battery good
+        for i in 0u32..8u32 { self.regs[i] = 0u32; }
+        self.phase = PARKED;
+        self.setup = NONE;
+        self.changed = false;
+        self.byte_at = BYTE_CYCLES;
+        self.timer_at = IDLE_CYCLES;
+        self.running = 0u32;
+        self.period = 1u32;
+    }
+
+    // Reading $4030 acknowledges both interrupts, $4031 the byte only.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn acknowledge(&mut self, keep: u32) {
+        let flags: u32 = self.reply[0u32] & keep;
+        self.reply[0u32] = flags;
+        if flags == 0u32 { SIO_GPIO_OE_CLR = IRQ_PIN; }
+    }
+
+    // What a store to $4020..$4025 does beyond filling regs.
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn write(&mut self, reg: u32, now: u32) {
+        self.changed = true;
+        if reg == 0x24u32 || reg == 0x25u32 {
+            self.reply[0u32] = self.reply[0u32] & TIMER_FLAG;
+            if reg == 0x25u32 {
+                // The other steps come first. Do not leave a stale interrupt.
+                self.setup = MIRROR;
+                if self.reply[0u32] == 0u32 { SIO_GPIO_OE_CLR = IRQ_PIN; }
+            }
+        } else if reg == 0x22u32 {
+            self.running = (self.regs[2u32] >> 1u32) & self.regs[3u32] & 1u32;
+            if self.running != 0u32 {
+                // Less the cycle since the store and the one between the timer
+                // and the interrupt line.
+                self.timer_at = now +% self.period -% 2u32;
+            } else {
+                self.reply[0u32] = self.reply[0u32] & (BYTE_FLAG | BYTE_PENDING);
+            }
+        } else if reg != 0x23u32 {
+            self.period = (self.regs[0u32] | (self.regs[1u32] << 8u32)) +% 1u32;
+        } else if (self.regs[3u32] & 1u32) == 0u32 {
+            self.running = 0u32;
+            self.reply[0u32] = 0u32;
+        }
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn timer_due(&mut self) {
+        if self.running == 0u32 {
+            self.timer_at = self.timer_at +% IDLE_CYCLES;
+            return;
+        }
+        self.changed = true;
+        self.reply[0u32] = self.reply[0u32] | TIMER_FLAG;
+        self.running = self.regs[2u32] & 1u32;
+        self.timer_at = self.timer_at +% self.period;
+    }
+
+    // Drives /IRQ from the flags. A byte that nobody wants an interrupt for
+    // leaves the pin alone.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn line(&mut self) {
+        self.changed = false;
+        if (self.reply[0u32] & (TIMER_FLAG | BYTE_PENDING)) != 0u32 {
+            SIO_GPIO_OE_SET = IRQ_PIN;
+        } else {
+            SIO_GPIO_OE_CLR = IRQ_PIN;
+        }
+    }
+
+    // The byte clock never stops.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn next_byte(&mut self) { self.byte_at = self.byte_at +% BYTE_CYCLES; }
+
+    // The steps. Each returns the next one of its state machine.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn mirror(&mut self) -> u32 {
+        chr::mirror((self.regs[CONTROL] >> 3u32) & 1u32);
+        DRIVE
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn drive(&mut self, now: u32) -> u32 {
+        let command: u32 = self.regs[CONTROL] & (MOTOR | HOLD);
+        let phase: u32 = self.phase;
+        if phase < SPIN_UP {
+            // HOLD only delays the start. A disk already turning runs on.
+            if (command & MOTOR) == 0u32 { self.park(); }
+        } else if command != MOTOR || self.sides == 0u32 {
+            self.phase = PARKED;
+        } else if phase == PARKED {
+            self.phase = SPIN_UP;
+            self.head = self.side << 16u32;
+            self.byte_at = now +% START_CYCLES;
+        }
+        HIGH
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    fn park(&mut self) {
+        self.phase = PARKED;
+        self.reply[2u32] = self.reply[2u32] | 2u32;
+    }
+
+    // A byte passes the head.
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn byte_due(&mut self) -> u32 {
+        let phase: u32 = self.phase;
+        if phase >= SPIN_UP {
+            if phase == SPIN_UP {
+                self.phase = GAP;
+                self.reply[2u32] = self.reply[2u32] & 0xFDu32;
+            }
+            return NONE;
+        }
+        let command: u32 = self.regs[CONTROL];
+        if (command & READ) == 0u32 { return STORE; }
+        if phase == DATA { return FETCH; }
+        if phase == TYPE { return BLOCK; }
+        if phase != GAP { return TAIL; }
+        if (command & READY) != 0u32 { MARK } else { NONE }
+    }
+
+    // The start mark sets the flag without an interrupt.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn mark(&mut self) -> u32 {
+        self.phase = TYPE;
+        self.reply[1u32] = 0x80u32;
+        self.reply[0u32] = self.reply[0u32] | BYTE_FLAG;
+        NONE
+    }
+
+    // The checksum, or the blank rest of the disk.
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn tail(&mut self) -> u32 {
+        let left: u32 = self.left -% 1u32;
+        self.left = left;
+        if self.phase == BLANK {
+            if left == 0u32 { self.park(); }
+            return NONE;
+        }
+        if left == 0u32 { self.phase = GAP; }
+        self.incoming = 0u32;
+        DELIVER
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn block_start(&mut self) -> u32 {
+        let kind: u32 = PCM[self.head] as u32;
+        self.kind = kind;
+        self.phase = DATA;
+        self.left = if kind == 1u32 { 56u32 } else { 2u32 };
+        if kind == 1u32 || kind == 2u32 { FETCH } else { SIZE }
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn block_size(&mut self) -> u32 {
+        let kind: u32 = self.kind;
+        if kind == 4u32 {
+            self.left = self.file_size +% 1u32;
+        } else if kind == 3u32 {
+            let header: u32 = self.head;
+            self.left = 16u32;
+            self.file_size = (PCM[header +% 13u32] as u32) | ((PCM[header +% 14u32] as u32) << 8u32);
+        } else {
+            // Not a block. The head runs on to the end and the motor stops.
+            self.phase = BLANK;
+            self.left = 2000u32;
+            return NONE;
+        }
+        FETCH
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn fetch(&mut self) -> u32 {
+        let head: u32 = self.head;
+        self.incoming = PCM[head] as u32;
+        self.head = head +% 1u32;
+        let left: u32 = self.left -% 1u32;
+        self.left = left;
+        if left == 0u32 {
+            self.phase = TRAILER;
+            self.left = 2u32;
+        }
+        DELIVER
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn deliver(&mut self) {
+        let command: u32 = self.regs[CONTROL];
+        // Nothing arrives in a gap. Stores raise the flag even there.
+        if (command & (READ | READY)) == READ { return; }
+        self.reply[1u32] = self.incoming;
+        self.changed = true;
+        // BYTE_IRQ turns into BYTE_PENDING.
+        self.reply[0u32] = self.reply[0u32] | BYTE_FLAG | ((command & BYTE_IRQ) << 1u32);
+    }
+
+    // A checksum asks for no more data.
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn store(&mut self) -> u32 {
+        let command: u32 = self.regs[CONTROL];
+        if (command & (CHECKSUM | READY)) != READY {
+            self.phase = GAP;
+            return if (command & CHECKSUM) != 0u32 { NONE } else { DELIVER };
+        }
+        if self.phase == GAP {
+            if self.regs[OUTGOING] != 0u32 { self.phase = DATA; } // start mark
+            return DELIVER;
+        }
+        RECORD
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn record(&mut self) -> u32 {
+        let head: u32 = self.head;
+        if (head & 0xFFFFu32) < SIDE_BYTES {
+            PCM[head] = self.regs[OUTGOING] as u8;
+            self.head = head +% 1u32;
+        }
+        DELIVER
+    }
+}

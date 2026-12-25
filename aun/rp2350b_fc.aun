@@ -7,17 +7,18 @@
 // Memory map (RP2350B 520 KiB SRAM):
 //   0x2000_0000..0x2000_DFFF ( 56 KiB): SramCode (resident + Synth/Game overlay window)
 //   0x2000_E000..0x2007_FFFF (456 KiB): SramData (256K PCM + 72K PRG cache + 32K Seq + synth + SDM)
-//   0x2008_0000..0x2008_07FF (  2 KiB): ScratchX (Core 0 Uchiguri r9 frame)
-//   0x2008_0800..0x2008_0FFF (  2 KiB): Core 0 MSP stack
-//   0x2008_1000..0x2008_1FFF (  4 KiB): ScratchY (Core 1 Uchiguri r9 frame + Core 1 SP)
+//   0x2008_0000..0x2008_09FF (2.5 KiB): ScratchX (Core 0 Uchiguri r9 frame)
+//   0x2008_0A00..0x2008_0FFF (1.5 KiB): Core 0 MSP stack
+//   0x2008_1000..0x2008_1FFF (  4 KiB): ScratchY (2.5 KiB Core 1 Uchiguri r9 frame,
+//                                       1 KiB of code, 512 B Core 1 stack)
 
 target rp2350b_fc : arm(cortex_m33) {
     space XipFlash : code        @ 0x10000000..0x103FFFFF;
     space SramCode : sram_code   @ 0x20000000..0x2000DFFF;
     space SramData : ram         @ 0x2000E000..0x2007FFFF;
-    space ScratchX     : state_frame @ 0x20080000..0x200807FF;
-    stack Msp                        @ 0x20080800..0x20080FFF;
-    space ScratchYCode : sram_code   @ 0x20081800..0x20081DFF;
+    space ScratchX     : state_frame @ 0x20080000..0x200809FF;
+    stack Msp                        @ 0x20080A00..0x20080FFF;
+    space ScratchYCode : sram_code   @ 0x20081A00..0x20081DFF;
     on_swap(ops: &const [LoadOp]) => on_sram_swap(ops);
 }
 
@@ -104,6 +105,8 @@ machine FcMode {
                 fc::bus::mmc3_loop();
             } else if mapper == 69u8 {
                 fc::bus::fme7_loop();
+            } else if mapper == 20u8 {
+                fc::bus::fds_loop(&mut fc::fds::ADAPTER);
             } else {
                 fc::bus::vrc6_loop();
             }

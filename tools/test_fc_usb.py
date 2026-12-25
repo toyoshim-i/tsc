@@ -2,6 +2,7 @@
 import struct
 from unicorn import UC_HOOK_MEM_WRITE
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R9, UC_ARM_REG_SP
+from test_fc_fds import Adapter
 from test_fc_large import image
 from test_fc_mapper import FSTAT, RXF, STOP
 from test_fc_upload import Console, Device, RAM, USB, encode, upload
@@ -53,11 +54,24 @@ def pio_word(codes):
             return isr
 
 
-def stopped(mapper, p, c):
-    """Leave game mode while Core 1 waits for a bus cycle that never comes."""
+def cartridge(mapper, p, c):
     fc = Device()
     upload(fc, *encode(image(mapper, p, c)))
     Console(fc).boot_game()
+    return fc
+
+
+def disk_system():
+    """M2 stops right after stores that leave work for the next reads."""
+    adapter = Adapter(1)
+    adapter.store(0x4023, 0x83, 0)
+    adapter.store(0x4022, 3)
+    adapter.store(0x4025, 0x2D, 0)
+    return adapter.fc
+
+
+def stopped(name, fc):
+    """Leave game mode while Core 1 waits for a bus cycle that never comes."""
     u = fc.cpu
     fc.call("power_down")
     codes = []
@@ -74,17 +88,20 @@ def stopped(mapper, p, c):
     core0 = u.context_save()
     word = pio_word(codes)
     u.context_restore(core1)
-    u.mem_write(RXF, struct.pack("<I", word))
-    fc.put(FSTAT, 0)
-    u.emu_start(u.reg_read(UC_ARM_REG_PC) | 1, STOP, count=400)
+    # Core 0 repeats the word. The Disk System loop needs one per waiting step.
+    for _ in range(12 if name == 20 else 1):
+        u.mem_write(RXF, struct.pack("<I", word))
+        fc.put(FSTAT, 0)
+        u.emu_start(u.reg_read(UC_ARM_REG_PC) | 1, STOP, count=400)
     u.context_restore(core0)
     u.emu_start(u.reg_read(UC_ARM_REG_PC) | 1, STOP, count=2000000)
-    assert u.reg_read(UC_ARM_REG_PC) == STOP, f"mapper {mapper}: Core 0 stuck"
+    assert u.reg_read(UC_ARM_REG_PC) == STOP, f"mapper {name}: Core 0 stuck"
 
 
 if __name__ == "__main__":
     replies()
     print("[PASS] abandoned control replies are withdrawn")
     for game in ((1, 2, 1), (1, 16, 16), (2, 8, 0), (4, 16, 16), (24, 16, 16), (26, 16, 16)):
-        stopped(*game)
+        stopped(game[0], cartridge(*game))
+    stopped(20, disk_system())
     print("[PASS] every mapper loop stops without M2")
