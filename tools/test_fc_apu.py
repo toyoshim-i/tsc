@@ -295,7 +295,23 @@ def tones(pulse, triangle, noise, dmc):
     return [store(*r) for r in regs]
 
 
-def check_sound(seed, blocks, dense, held=None):
+def music(block, rng):
+    """A sound driver that rewrites every channel at once, 60 times a second."""
+    if block % 25 != 2:
+        return []
+    regs = [(21, 15)]
+    for base in (0, 4):
+        regs += [(base, 0xB0 | rng.randrange(8, 16)), (base + 1, 8), (base + 2, rng.randrange(60, 256)), (base + 3, 8)]
+    regs += [(8, 0xFF), (10, rng.randrange(40, 256)), (11, 8), (12, 0x3A), (14, rng.randrange(8)), (15, 8)]
+    return [(i * 20 + 10, store(*r)) for i, r in enumerate(regs)]
+
+
+def pcm(block, rng):
+    """The same driver with samples played by the CPU at 16 kHz through $4011."""
+    return music(block, rng) + [(i * 110 + 5, store(17, rng.randrange(128))) for i in range(11)]
+
+
+def check_sound(seed, blocks, dense, held=None, load=None):
     fc = Device()
     rom = image(3, 2, 4)
     prg = bytearray(random.Random(seed).randbytes(32768))
@@ -313,7 +329,7 @@ def check_sound(seed, blocks, dense, held=None):
         history.append(idle(rng))
         run.feed(history[-1])
     for block in range(blocks):
-        if (block % 3 == 0 or dense) and not held:
+        if (block % 3 == 0 or dense) and held is None:
             for _ in range(24 if dense else 4):
                 reg = rng.choice(list(range(20)) + [21, 23])
                 value = rng.randrange(256)
@@ -327,9 +343,11 @@ def check_sound(seed, blocks, dense, held=None):
         for i, w in enumerate(queue):
             words[(i * 4 + rng.randrange(3)) if dense else i * 40 + rng.randrange(35) if held else i * 180 + rng.randrange(150)] = w
         queue.clear()
+        for i, w in load(block, rng) if load else ():
+            words[i] = w
         level = run.put - run.got
         step = 2443665 + (level - 1800) * 4
-        run.worst = max(run.worst, run.call("render_apu", out, timed=block % 10 == 5))
+        run.worst = max(run.worst, run.call("render_apu", out, timed=load is not None or block % 10 == 5))
         expected = []
         for _ in range(32):
             cycles, run.frac = divmod(run.frac + step, 65536)
@@ -468,9 +486,13 @@ if __name__ == "__main__":
     checks = [(1, 90, False), (2, 90, False), (3, 40, True)]
     # The shortest periods, other high ones, and noise that repeats soon.
     checks += [(4, 30, False, tones(8, 2, 0, 15)), (5, 30, False, tones(9, 3, 0x81, 14)), (6, 30, False, tones(50, 40, 0x80, 0))]
+    # The time budget counts loads that games produce. The dense writes above
+    # only check the order and timing of the results.
+    checks += [(7, 60, False, tones(100, 80, 1, 8), music), (8, 60, False, tones(100, 80, 1, 8), pcm)]
     with ProcessPoolExecutor(6) as pool:
         clocks = [f.result() for f in [pool.submit(check_sound, *c) for c in checks]]
-    print(f"[PASS] 2A03 output matches the cycle reference, at most {max(clocks[:3])} modeled clocks/block "
-          f"with random writes and {max(clocks[3:])} with held high tones")
+    print("[PASS] 2A03 output matches the cycle reference")
+    print(f"       modeled clocks/block, at most: held high tones {max(clocks[3:6])}, music {clocks[6]}, "
+          f"music with 16 kHz PCM {clocks[7]} (dense random writes {max(clocks[:3])})")
     check_reverb()
     print("[PASS] reverb presets are stored with the image and can be changed live")

@@ -144,10 +144,18 @@ pub fn init_apu() {
 }
 
 // CPU cycles in each output sample, and the level x cycles that the channels
-// add to it. A sample is the mean over its time. Entry 32 only ends the block.
-static mut CYCLES: [u32; 33];
+// add to it. A sample is the mean over its time.
+static mut CYCLES: [u32; 32];
 static mut PULSE_SUM: [u32; 32];
 static mut TND_SUM: [u32; 32];
+
+// A moment in the block. Every channel keeps how far it is rendered, and
+// catches up only when a write or a frame clock changes that channel.
+struct Place {
+    time: u32,  // cycles from the start of the block
+    index: u32, // output sample
+    room: u32,  // cycles left in that sample
+}
 
 // Length counter, envelope and timer of a pulse or noise channel.
 struct Channel {
@@ -163,7 +171,10 @@ struct Channel {
 
 impl Channel {
     fn clear(&mut self) {
+        self.period = 4u32;
         self.left = 4u32;
+        self.length = 0u8;
+        self.control = 0u8;
         self.env_level = 0u8;
         self.env_left = 0u8;
         self.env_start = false;
@@ -196,6 +207,7 @@ impl Channel {
 }
 
 struct Pulse {
+    at: Place,
     ch: Channel,
     timer: u32, // 11-bit register value
     step: u32,
@@ -207,6 +219,17 @@ struct Pulse {
 }
 
 impl Pulse {
+    fn clear(&mut self, borrow: u32) {
+        self.ch.clear();
+        self.timer = 0u32;
+        self.step = 0u32;
+        self.borrow = borrow;
+        self.sweep = 0u8;
+        self.sweep_left = 0u8;
+        self.sweep_reload = false;
+        self.muted = true;
+    }
+
     fn sweep_goal(&self) -> u32 {
         let change: u32 = self.timer >> ((self.sweep & 7u8) as u32);
         if (self.sweep & 8u8) == 0u8 { return self.timer +% change; }
@@ -250,10 +273,14 @@ impl Pulse {
         }
     }
 
-    // Add `cycles` cycles from sample `first`, which has `avail` cycles left.
-    // Channels that cannot be heard keep their phase.
+    // Add the time up to `now`. Channels that cannot be heard keep their phase.
     #[inline(never)]
-    fn run(&mut self, first: u32, avail: u32, cycles: u32) {
+    fn run(&mut self, now: &Place) {
+        let first: u32 = self.at.index;
+        let avail: u32 = self.at.room;
+        let cycles: u32 = now.time -% self.at.time;
+        if cycles == 0u32 { return; }
+        self.at = *now;
         if self.timer < 8u32 { return; }
         let duty: u32 = (self.ch.control >> 6u8) as u32;
         let shape: u32 = DUTY[duty] as u32;
@@ -295,6 +322,7 @@ impl Pulse {
 }
 
 struct Triangle {
+    at: Place,
     timer: u32,
     left: u32,
     step: u32,
@@ -310,6 +338,16 @@ fn triangle_level(step: u32) -> u32 {
 }
 
 impl Triangle {
+    fn clear(&mut self) {
+        self.timer = 0u32;
+        self.left = 4u32;
+        self.step = 0u32;
+        self.length = 0u8;
+        self.control = 0u8;
+        self.linear = 0u8;
+        self.reload = false;
+    }
+
     fn write(&mut self, reg: u32, value: u8, enabled: bool) {
         if reg == 0u32 {
             self.control = value;
@@ -333,7 +371,12 @@ impl Triangle {
     }
 
     #[inline(never)]
-    fn run(&mut self, first: u32, avail: u32, cycles: u32) {
+    fn run(&mut self, now: &Place) {
+        let first: u32 = self.at.index;
+        let avail: u32 = self.at.room;
+        let cycles: u32 = now.time -% self.at.time;
+        if cycles == 0u32 { return; }
+        self.at = *now;
         // Shorter periods are inaudible. Hold the level instead.
         let still: bool = self.length == 0u8 || self.linear == 0u8 || self.timer < 2u32;
         let mut left: u32 = if still { 0xFFFF_FFFFu32 } else { self.left };
@@ -386,12 +429,19 @@ fn ones(value: u32) -> u32 {
 }
 
 struct Noise {
+    at: Place,
     ch: Channel,
     lfsr: u32,
     tap: u32,
 }
 
 impl Noise {
+    fn clear(&mut self) {
+        self.ch.clear();
+        self.lfsr = 1u32;
+        self.tap = 1u32;
+    }
+
     fn write(&mut self, reg: u32, value: u8, enabled: bool) {
         if reg == 0u32 {
             self.ch.control = value;
@@ -405,7 +455,12 @@ impl Noise {
     }
 
     #[inline(never)]
-    fn run(&mut self, first: u32, avail: u32, cycles: u32) {
+    fn run(&mut self, now: &Place) {
+        let first: u32 = self.at.index;
+        let avail: u32 = self.at.room;
+        let cycles: u32 = now.time -% self.at.time;
+        if cycles == 0u32 { return; }
+        self.at = *now;
         let volume: u32 = self.ch.volume() << 1u32;
         if volume == 0u32 { return; }
         let period: u32 = self.ch.period;
@@ -445,6 +500,7 @@ impl Noise {
 }
 
 struct Dmc {
+    at: Place,
     left: u32,
     level: u32,
     shift: u32,
@@ -458,6 +514,17 @@ struct Dmc {
 }
 
 impl Dmc {
+    fn clear(&mut self) {
+        self.left = 428u32;
+        self.level = 0u32;
+        self.bits = 8u32;
+        self.bytes = 0u32;
+        self.control = 0u8;
+        self.first = 0u8;
+        self.length = 0u8;
+        self.silent = true;
+    }
+
     fn restart(&mut self) {
         self.address = 0x4000u32 | ((self.first as u32) << 6u32);
         self.bytes = ((self.length as u32) << 4u32) | 1u32;
@@ -496,7 +563,12 @@ impl Dmc {
     }
 
     #[inline(never)]
-    fn run(&mut self, first: u32, avail: u32, cycles: u32) {
+    fn run(&mut self, now: &Place) {
+        let first: u32 = self.at.index;
+        let avail: u32 = self.at.room;
+        let cycles: u32 = now.time -% self.at.time;
+        if cycles == 0u32 { return; }
+        self.at = *now;
         let mut left: u32 = self.left;
         let mut i: u32 = first;
         let mut room: u32 = avail;
@@ -524,13 +596,13 @@ struct Apu {
     triangle: Triangle,
     noise: Noise,
     dmc: Dmc,
-    frame_left: u32,
+    frame_at: u32, // cycles from the start of the block
     frame_step: u32,
-    index: u32, // output sample being filled and its cycles left
-    room: u32,
-    time: u32, // cycle number of the playback
+    now: Place,
+    time: u32, // cycle number at the start of the block
     next: u32, // record to look at
     frac: u32,
+    step: u32, // cycles per sample, 16.16
     level: i32,
     dc: i32,
     five_step: bool,
@@ -544,22 +616,15 @@ impl Apu {
     // $4015 is off after RESET too, so games always start from silence.
     #[cold]
     fn clear(&mut self) {
-        self.write(21u32, 0u8);
-        for reg in 0u32..20u32 { self.write(reg, 0u8); }
-        self.pulse1.borrow = 1u32;
-        self.pulse2.borrow = 0u32;
-        self.pulse1.ch.clear();
-        self.pulse2.ch.clear();
-        self.noise.ch.clear();
-        self.triangle.left = 4u32;
-        self.triangle.linear = 0u8;
-        self.triangle.reload = false;
-        self.triangle.step = 0u32;
-        self.noise.lfsr = 1u32;
-        self.dmc.left = 428u32;
-        self.dmc.bits = 8u32;
-        self.dmc.silent = true;
-        self.write(23u32, 0u8);
+        self.pulse1.clear(1u32);
+        self.pulse2.clear(0u32);
+        self.triangle.clear();
+        self.noise.clear();
+        self.dmc.clear();
+        self.enabled = 0u8;
+        self.five_step = false;
+        self.frame_step = 0u32;
+        self.frame_at = 7457u32;
         self.running = false;
         self.time = 0u32;
         self.next = 0u32;
@@ -568,27 +633,44 @@ impl Apu {
         self.dc = 0i32;
     }
 
+    // A write changes one channel, so only that one catches up first.
     #[inline(never)]
     fn write(&mut self, reg: u32, value: u8) {
         let sub: u32 = reg & 3u32;
-        if reg < 4u32 { self.pulse1.write(sub, value, (self.enabled & 1u8) != 0u8); }
-        else if reg < 8u32 { self.pulse2.write(sub, value, (self.enabled & 2u8) != 0u8); }
-        else if reg < 12u32 { self.triangle.write(sub, value, (self.enabled & 4u8) != 0u8); }
-        else if reg < 16u32 { self.noise.write(sub, value, (self.enabled & 8u8) != 0u8); }
-        else if reg < 20u32 { self.dmc.write(sub, value); }
-        else if reg == 21u32 {
-            self.enabled = value;
-            if (value & 1u8) == 0u8 { self.pulse1.ch.length = 0u8; }
-            if (value & 2u8) == 0u8 { self.pulse2.ch.length = 0u8; }
-            if (value & 4u8) == 0u8 { self.triangle.length = 0u8; }
-            if (value & 8u8) == 0u8 { self.noise.ch.length = 0u8; }
-            self.dmc.enable((value & 16u8) != 0u8);
+        if reg < 4u32 {
+            self.pulse1.run(&self.now);
+            self.pulse1.write(sub, value, (self.enabled & 1u8) != 0u8);
+        } else if reg < 8u32 {
+            self.pulse2.run(&self.now);
+            self.pulse2.write(sub, value, (self.enabled & 2u8) != 0u8);
+        } else if reg < 12u32 {
+            self.triangle.run(&self.now);
+            self.triangle.write(sub, value, (self.enabled & 4u8) != 0u8);
+        } else if reg < 16u32 {
+            self.noise.run(&self.now);
+            self.noise.write(sub, value, (self.enabled & 8u8) != 0u8);
+        } else if reg < 20u32 {
+            self.dmc.run(&self.now);
+            self.dmc.write(sub, value);
+        } else if reg == 21u32 {
+            self.enable(value);
         } else if reg == 23u32 {
             self.five_step = (value & 128u8) != 0u8;
             self.frame_step = 0u32;
-            self.frame_left = 7457u32;
-            if self.five_step { self.quarter(); self.half(); }
+            self.frame_at = self.now.time +% 7457u32;
+            if self.five_step { self.catch_up(); self.quarter(); self.half(); }
         }
+    }
+
+    // Channels that stay enabled do not change.
+    fn enable(&mut self, value: u8) {
+        self.enabled = value;
+        if (value & 1u8) == 0u8 { self.pulse1.run(&self.now); self.pulse1.ch.length = 0u8; }
+        if (value & 2u8) == 0u8 { self.pulse2.run(&self.now); self.pulse2.ch.length = 0u8; }
+        if (value & 4u8) == 0u8 { self.triangle.run(&self.now); self.triangle.length = 0u8; }
+        if (value & 8u8) == 0u8 { self.noise.run(&self.now); self.noise.ch.length = 0u8; }
+        self.dmc.run(&self.now);
+        self.dmc.enable((value & 16u8) != 0u8);
     }
 
     fn quarter(&mut self) {
@@ -609,69 +691,74 @@ impl Apu {
     fn frame_clock(&mut self) {
         let step: u32 = self.frame_step;
         let last: u32 = if self.five_step { 4u32 } else { 3u32 };
-        if step != 3u32 || !self.five_step { self.quarter(); }
-        if step == 1u32 || step == last { self.half(); }
+        if step != 3u32 || !self.five_step {
+            self.go(self.frame_at);
+            self.catch_up();
+            self.quarter();
+            if step == 1u32 || step == last { self.half(); }
+        }
         self.frame_step = if step == last { 0u32 } else { step +% 1u32 };
-        self.frame_left = FRAME_CLOCK[self.frame_step] as u32;
+        self.frame_at = self.frame_at +% (FRAME_CLOCK[self.frame_step] as u32);
+    }
+
+    // Move to a time in the block.
+    fn go(&mut self, time: u32) {
+        let index: u32 = ((time << 16u32) +% 0xFFFFu32 -% self.frac) / self.step;
+        self.now.time = time;
+        self.now.index = index;
+        self.now.room = ((self.frac +% (index +% 1u32) *% self.step) >> 16u32) -% time;
     }
 
     #[inline(never)]
-    fn advance(&mut self, cycles: u32) {
-        let mut left: u32 = cycles;
-        while left != 0u32 {
-            let n: u32 = min(left, self.frame_left);
-            self.pulse1.run(self.index, self.room, n);
-            self.pulse2.run(self.index, self.room, n);
-            self.triangle.run(self.index, self.room, n);
-            self.noise.run(self.index, self.room, n);
-            self.dmc.run(self.index, self.room, n);
-            let mut i: u32 = self.index;
-            let mut room: u32 = self.room;
-            let mut m: u32 = n;
-            while m >= room {
-                m = m -% room;
-                i = i +% 1u32;
-                room = CYCLES[i];
-            }
-            self.index = i;
-            self.room = room -% m;
-            left = left -% n;
-            self.frame_left = self.frame_left -% n;
-            if self.frame_left == 0u32 { self.frame_clock(); }
-        }
+    fn catch_up(&mut self) {
+        self.pulse1.run(&self.now);
+        self.pulse2.run(&self.now);
+        self.triangle.run(&self.now);
+        self.noise.run(&self.now);
+        self.dmc.run(&self.now);
+    }
+
+    // Every channel starts the block at its first cycle.
+    fn rewind(&mut self) {
+        self.go(0u32);
+        self.pulse1.at = self.now;
+        self.pulse2.at = self.now;
+        self.triangle.at = self.now;
+        self.noise.at = self.now;
+        self.dmc.at = self.now;
     }
 
     // Play one block of recorded bus cycles into the sums.
     #[inline(never)]
     fn block(&mut self, step: u32) {
         let end: u32 = (DMA_WRITE -% RING) >> 3u32 & (WRITES -% 1u32);
-        let mut left: u32 = 0u32;
+        let mut time: u32 = self.frac;
         for i in 0u32..32u32 {
-            let time: u32 = self.frac +% step;
-            self.frac = time & 0xFFFFu32;
+            time = (time & 0xFFFFu32) +% step;
             CYCLES[i] = time >> 16u32;
             PULSE_SUM[i] = 0u32;
             TND_SUM[i] = 0u32;
-            left = left +% (time >> 16u32);
         }
-        CYCLES[32u32] = 0xFFFF_FFFFu32;
-        self.index = 0u32;
-        self.room = CYCLES[0u32];
-        while left != 0u32 {
+        self.step = step;
+        self.rewind();
+        let length: u32 = self.frac +% (step << 5u32);
+        let cycles: u32 = length >> 16u32;
+        loop {
+            let left: u32 = cycles -% self.now.time;
             let n: u32 = self.wait(end, left);
-            if n == left {
-                self.advance(n);
-                self.time = self.time +% n;
-                break;
-            }
             // A write takes effect at the end of its cycle.
-            self.advance(n +% 1u32);
-            self.time = self.time +% n +% 1u32;
-            left = left -% n -% 1u32;
+            let until: u32 = if n == left { cycles } else { self.now.time +% n +% 1u32 };
+            while self.frame_at <= until { self.frame_clock(); }
+            self.go(until);
+            if n == left { break; }
             let bus: u32 = record_word(self.next, 0u32);
             self.next = (self.next +% 1u32) & (WRITES -% 1u32);
             if (bus & 31u32) < 24u32 { self.write(bus & 31u32, (bus >> 16u32) as u8); }
         }
+        self.catch_up();
+        self.time = self.time +% cycles;
+        self.frame_at = self.frame_at -% cycles;
+        self.frac = length & 0xFFFFu32;
     }
 
     // Cycles before the next write to $4000-$401F, or `limit` if there is none.
@@ -683,7 +770,7 @@ impl Apu {
         }
         self.next = next;
         if next == end { return limit; }
-        let ahead: i32 = ((!record_word(next, 4u32) -% self.time) << (TIME_SHIFT as u32)) as i32 >> TIME_SHIFT;
+        let ahead: i32 = ((!record_word(next, 4u32) -% self.time -% self.now.time) << (TIME_SHIFT as u32)) as i32 >> TIME_SHIFT;
         // After a jump in time, late writes follow each other closely.
         if ahead < 0i32 { 0u32 } else { min(ahead as u32, limit) }
     }
