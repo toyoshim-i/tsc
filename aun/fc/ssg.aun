@@ -1,0 +1,202 @@
+// Sunsoft 5B sound (mapper 69), a YM2149F at half the CPU clock. Every
+// generator steps once per 16 CPU cycles or slower, so one tick of that
+// length renders it exactly. A sample is the mean level over its time.
+use super::events;
+use super::events::{EVENTS, TAIL};
+
+// Output of one channel at each 5-bit level, 1.5 dB apart. The top is 1.96
+// times a full VRC6 pulse, the ratio of the NSFPlay emulator.
+const LEVELS_ROM: [u16; 32] = [
+    0u16, 0u16, 101u16, 120u16, 142u16, 169u16, 201u16, 239u16,
+    284u16, 337u16, 401u16, 476u16, 566u16, 672u16, 799u16, 950u16,
+    1129u16, 1342u16, 1594u16, 1895u16, 2252u16, 2677u16, 3181u16, 3781u16,
+    4494u16, 5341u16, 6348u16, 7544u16, 8966u16, 10657u16, 12665u16, 15053u16,
+];
+static mut LEVELS: [u16; 32];
+
+struct Ssg {
+    period: [u32; 3],
+    count: [u32; 3],
+    volume: [u32; 3],     // fixed level
+    on_envelope: [u32; 3], // the envelope sets the level instead
+    tone: u32,            // one bit per channel, like the next two
+    tone_off: u32,
+    noise_off: u32,
+    noise_period: u32,
+    noise_count: u32,
+    noise: u32,           // 17-bit shift register
+    half: u32,            // the noise runs at half the tick rate
+    envelope_period: u32,
+    envelope_count: u32,
+    envelope_step: u32,   // 0..31, 32 = holding
+    envelope_flip: u32,   // 31 on a rising ramp
+    envelope: u32,        // level 0..31
+    left: u32,            // CPU cycles left in the current tick
+    level: u32,
+    frac: u32,
+    dc: i32,
+    regs: [u8; 16],
+    select: u8,
+}
+
+static mut SSG: Ssg;
+
+#[cold]
+pub fn start_ssg() {
+    for i in 0u32..32u32 { LEVELS[i] = LEVELS_ROM[i]; }
+    events::discard();
+    SSG.clear();
+}
+
+impl Ssg {
+    fn clear(&mut self) {
+        for i in 0u32..16u32 { self.regs[i] = 0u8; }
+        for ch in 0u32..3u32 {
+            self.count[ch] = 0u32;
+            self.volume[ch] = 0u32;
+        }
+        self.select = 0u8;
+        self.tone = 0u32;
+        self.noise_count = 0u32;
+        self.noise = 1u32;
+        self.half = 0u32;
+        self.restart_envelope();
+        self.left = 0u32;
+        self.level = 0u32;
+        self.frac = 0u32;
+        self.dc = 0i32;
+    }
+
+    fn restart_envelope(&mut self) {
+        self.envelope_count = 0u32;
+        self.envelope_step = 0u32;
+        self.envelope_flip = if (self.regs[13u32] & 4u8) != 0u8 { 31u32 } else { 0u32 };
+        self.envelope = self.envelope_flip ^ 31u32;
+    }
+
+    // $C000 selects a register and $E000 writes it. A select value above 15
+    // disables the writes.
+    #[inline(never)]
+    fn drain(&mut self) {
+        let head: u32 = events::queued();
+        let mut tail: u32 = TAIL;
+        while tail != head {
+            let event: u32 = EVENTS[tail & 511u32];
+            let value: u8 = (event >> 16u32) as u8;
+            if (event & 0x2000u32) == 0u32 {
+                self.select = value;
+            } else if self.select < 16u8 {
+                self.regs[self.select] = value;
+                if self.select == 13u8 { self.restart_envelope(); }
+            }
+            tail = tail +% 1u32;
+        }
+        TAIL = head;
+    }
+
+    fn decode(&mut self) {
+        for ch in 0u32..3u32 {
+            let high: u32 = (self.regs[(ch << 1u32) +% 1u32] as u32) & 15u32;
+            self.period[ch] = (high << 8u32) | (self.regs[ch << 1u32] as u32);
+            let volume: u32 = self.regs[8u32 +% ch] as u32;
+            let fixed: u32 = volume & 15u32;
+            self.on_envelope[ch] = volume & 16u32;
+            self.volume[ch] = if fixed == 0u32 { 0u32 } else { (fixed << 1u32) | 1u32 };
+        }
+        self.noise_period = (self.regs[6u32] as u32) & 31u32;
+        self.tone_off = (self.regs[7u32] as u32) & 7u32;
+        self.noise_off = ((self.regs[7u32] as u32) >> 3u32) & 7u32;
+        self.envelope_period = (self.regs[11u32] as u32) | ((self.regs[12u32] as u32) << 8u32);
+    }
+
+    // End of a ramp: hold, turn around or start again.
+    fn next_ramp(&mut self) {
+        let shape: u8 = self.regs[13u32];
+        self.envelope_step = 0u32;
+        if (shape & 8u8) == 0u8 {
+            self.envelope_step = 32u32;
+            self.envelope = 0u32;
+            return;
+        }
+        if (shape & 1u8) != 0u8 {
+            self.envelope_step = 32u32;
+            if (shape & 2u8) != 0u8 { self.envelope = self.envelope ^ 31u32; }
+            return;
+        }
+        if (shape & 2u8) != 0u8 { self.envelope_flip = self.envelope_flip ^ 31u32; }
+        self.envelope = self.envelope_flip ^ 31u32;
+    }
+
+    // Advance everything by 16 CPU cycles. A period of zero acts like one.
+    #[inline(never)]
+    fn tick(&mut self) {
+        for ch in 0u32..3u32 {
+            let count: u32 = self.count[ch] +% 1u32;
+            self.count[ch] = count;
+            if count >= self.period[ch] {
+                self.count[ch] = 0u32;
+                self.tone = self.tone ^ (1u32 << ch);
+            }
+        }
+        self.half = self.half ^ 1u32;
+        if self.half == 0u32 {
+            self.noise_count = self.noise_count +% 1u32;
+            if self.noise_count >= self.noise_period {
+                self.noise_count = 0u32;
+                let tap: u32 = 0u32 -% (self.noise & 1u32);
+                self.noise = (self.noise >> 1u32) ^ (tap & 0x12000u32);
+            }
+        }
+        if self.envelope_step < 32u32 {
+            self.envelope_count = self.envelope_count +% 1u32;
+            if self.envelope_count >= self.envelope_period {
+                self.envelope_count = 0u32;
+                self.envelope_step = self.envelope_step +% 1u32;
+                if self.envelope_step == 32u32 {
+                    self.next_ramp();
+                } else {
+                    self.envelope = self.envelope_step ^ self.envelope_flip ^ 31u32;
+                }
+            }
+        }
+        let noise: u32 = 0u32 -% (self.noise & 1u32);
+        let gate: u32 = (self.tone | self.tone_off) & (noise | self.noise_off);
+        let mut level: u32 = 0u32;
+        for ch in 0u32..3u32 {
+            if (gate & (1u32 << ch)) != 0u32 {
+                level = level +% (LEVELS[if self.on_envelope[ch] != 0u32 { self.envelope } else { self.volume[ch] }] as u32);
+            }
+        }
+        self.level = level;
+    }
+
+    #[inline(never)]
+    fn sample(&mut self, clocks: u32) -> u32 {
+        let mut rest: u32 = clocks;
+        let mut sum: u32 = 0u32;
+        while rest > self.left {
+            sum = sum +% self.level *% self.left;
+            rest = rest -% self.left;
+            self.tick();
+            self.left = 16u32;
+        }
+        self.left = self.left -% rest;
+        (sum +% self.level *% rest) / clocks
+    }
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn render_ssg(mono: &mut [i16; 32]) {
+    SSG.drain();
+    SSG.decode();
+    for i in 0u32..32u32 {
+        let time: u32 = SSG.frac +% 1789773u32;
+        let clocks: u32 = time / 48000u32;
+        SSG.frac = time -% clocks *% 48000u32;
+        // Remove DC. Only a jump of all channels at once can clip.
+        let ac: i32 = (SSG.sample(clocks) as i32) -% (SSG.dc >> 9i32);
+        SSG.dc = SSG.dc +% ac;
+        mono[i] = (if ac > 32767i32 { 32767i32 } else if ac < -32767i32 { -32767i32 } else { ac }) as i16;
+    }
+}

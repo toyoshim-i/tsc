@@ -17,7 +17,8 @@ const MAPPERS = {
 };
 // Maximum PRG and CHR ROM sizes in KiB.
 // NROM runs as a CNROM whose CHR banks are all alike.
-const SUPPORTED = {0: [32, 8], 1: [256, 128], 2: [256, 8], 3: [32, 512], 4: [256, 256], 24: [256, 256], 26: [256, 256]};
+const SUPPORTED = {0: [32, 8], 1: [256, 128], 2: [256, 8], 3: [32, 512], 4: [256, 256], 24: [256, 256], 26: [256, 256],
+  69: [256, 256]};
 
 // Returns the header fields, plus why the cartridge cannot run the image.
 function inspect(rom) {

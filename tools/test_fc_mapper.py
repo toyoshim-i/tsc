@@ -182,7 +182,7 @@ def check_bus_stream(fc, mapper, cycles, game_start):
         replies.append((i, val & 255))
         latency = ticks - arrivals[i]
         stage = int(i >= game_start)
-        if stage and mapper in (1, 4, 24, 26) and 0x6000 <= cycles[i][0] < 0x8000:
+        if stage and mapper in (1, 4, 24, 26, 69) and 0x6000 <= cycles[i][0] < 0x8000:
             stage = 2
         if stage and not mapper and 0x5000 <= cycles[i][0] < 0x8000:
             stage = 3

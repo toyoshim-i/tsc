@@ -14,8 +14,8 @@ def encode(rom):
     if not nes2 and any(rom[12:16]):
         flags7 = 0  # old tools wrote text over bytes 7 to 15
     mapper = (flags >> 4) | (flags7 & 0xF0)
-    if mapper not in (0, 1, 2, 3, 4, 24, 26) or flags7 & 3 or flags & 0x0C or (mapper in (0, 2, 3) and flags & 2):
-        raise ValueError("Only mapper 0, 1, 2, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (battery on 1, 4, 24 and 26)")
+    if mapper not in (0, 1, 2, 3, 4, 24, 26, 69) or flags7 & 3 or flags & 0x0C or (mapper in (0, 2, 3) and flags & 2):
+        raise ValueError("Only mapper 0, 1, 2, 3, 4, 24, 26 or 69 without trainer or four-screen VRAM is supported (battery on 1, 4, 24, 26 and 69)")
     if nes2:
         ram, chr_ram = (sum(64 << n for n in (b & 15, b >> 4) if n) for b in rom[10:12])
         if rom[8] & 15 or rom[9] or rom[8] >> 4 == {1: 5, 4: 1}.get(mapper):

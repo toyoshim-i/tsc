@@ -77,7 +77,7 @@ def peripherals(fc, mapper):
 
     src = (Path(__file__).resolve().parents[1] / "aun/fc/vrc6.aun").read_text()
     mem = parse_u32_array(src, "CLOCK") + parse_u32_array(src, "COUNTER")
-    init = src.split("pub fn init_vrc6() {")[1].split("\n}")[0]
+    init = "".join(src.split(f"fn {name}() {{")[1].split("\n}")[0] for name in ("init_vrc6", "load_program"))
     clock, counter = [configure_sm(init, mem, i, name, "")
                       for i, name in enumerate(("M2", "IRQ"))]
     assert counter.out_base == 26 and counter.out_count == 1

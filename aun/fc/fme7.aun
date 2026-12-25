@@ -1,0 +1,95 @@
+// Sunsoft FME-7 IRQ (mapper 69). PIO2 SM1 counts CPU cycles in X and
+// drives GPIO26 low or releases it. It takes the place of the VRC6 counter.
+use super::ssg;
+use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ};
+
+volatile static mut CTRL: u32 @ 0x50400000;
+volatile static mut TX1: u32 @ 0x50400014;
+volatile static mut RX1: u32 @ 0x50400024;
+volatile static mut PROGRAM: [u32; 32] @ 0x50400048;
+volatile static mut SM1_EXECCTRL: u32 @ 0x504000E4;
+volatile static mut SM1_SHIFTCTRL: u32 @ 0x504000E8;
+volatile static mut SM1_INSTR: u32 @ 0x504000F0;
+const APU_ENABLE: u32 = 4u32; // SM2 belongs to apu.aun
+
+// Y is all ones while the IRQ is enabled, otherwise zero. The step from 0
+// falls through the decrement and restarts X at 0xFFFF.
+const COUNTER: [u32; 6] = [
+    0x2019u32, // 0 wait 0 gpio 25
+    0x2099u32, // 1 wait 1 gpio 25
+    0x0040u32, // 2 jmp x--, 0
+    0xA062u32, // 3 mov pindirs, y
+    0xA0EBu32, // 4 mov osr, !null
+    0x6030u32, // 5 out x, 16, wrap to 0
+];
+
+pub volatile static mut ACTIVE: bool = false;
+
+#[cold]
+pub fn start() {
+    CTRL = 0x20u32; // restart SM1, apu::start() enables SM2 later
+    for i in 0u32..6u32 { PROGRAM[i] = COUNTER[i]; }
+    SM1_EXECCTRL = 5u32 << 12u32;
+    SM1_SHIFTCTRL = 0x8000_0000u32; // changing the FIFO join clears it
+    SM1_SHIFTCTRL = 0u32;
+    SM1_INSTR = 0xA063u32; // mov pindirs, null
+    SM1_INSTR = 0xA043u32; // mov y, null
+    SM1_INSTR = 0xA0EBu32;
+    SM1_INSTR = 0x6030u32;
+    SM1_INSTR = 0u32;
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 8u32;
+    ssg::start_ssg();
+    ACTIVE = true;
+}
+
+pub fn stop() {
+    ACTIVE = false;
+    CTRL = 0u32;
+    SM1_INSTR = 0xA063u32;
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 6u32;
+}
+
+// Command 13, applied in the cycle of the write. The counter has already
+// stepped then, and the next step is at least 30 clocks away.
+#[inline(always)]
+#[space(SramCode)]
+pub fn irq_control(data: u32) {
+    SM1_INSTR = 0xA063u32; // any write acknowledges
+    SM1_INSTR = 0xA043u32 | ((data & 1u32) << 3u32); // mov y, null or !null
+    SM1_INSTR = 0u32; // wait for the next cycle
+    CTRL = APU_ENABLE | ((data >> 6u32) & 2u32);
+}
+
+// Commands 14 and 15 replace one byte of the counter, which only the state
+// machine holds. The next three cycles fetch it, merge the byte and store
+// the result, correcting for the steps made since the write. `pending`
+// carries the work from one to the next. Bit 5 is set if the counter runs.
+pub const MERGE: u32 = 64u32;
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn irq_fetch(pending: u32) -> u32 {
+    SM1_INSTR = 0xA0C1u32; // mov isr, x
+    SM1_INSTR = 0x8000u32; // push noblock
+    pending | MERGE | ((CTRL & 2u32) << 4u32)
+}
+
+// Returns the new counter in the upper half.
+#[inline(never)]
+#[space(SramCode)]
+pub fn irq_merge(pending: u32) -> u32 {
+    let count: u32 = RX1 +% ((pending >> 5u32) & 1u32);
+    let shift: u32 = (pending & 1u32) << 3u32;
+    let other: u32 = count & (0xFF00u32 >> shift);
+    let data: u32 = (pending >> 16u32) & 255u32;
+    ((other | (data << shift)) << 16u32) | (pending & 32u32) | 10u32
+}
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn irq_store(pending: u32) {
+    let steps: u32 = ((pending >> 5u32) & 1u32) *% 3u32;
+    TX1 = ((pending >> 16u32) -% steps) & 0xFFFFu32;
+    SM1_INSTR = 0x80A0u32; // pull block
+    SM1_INSTR = 0xA027u32; // mov x, osr
+}

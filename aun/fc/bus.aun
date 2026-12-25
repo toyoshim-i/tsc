@@ -18,6 +18,8 @@ use crate::synth::core::PCM;
 use super::loader;
 use super::chr;
 use super::vrc6;
+use super::fme7;
+use super::events;
 use super::apu;
 use crate::rp2350::hw::{
     DMA_CH2_COUNT, DMA_CH2_CTRL_TRIG, DMA_CH2_READ, DMA_CH2_WRITE,
@@ -337,6 +339,7 @@ pub fn takeover() {
     LOADING = true;
     REQUEST = 255u8;
     if vrc6::ACTIVE { vrc6::stop(); }
+    if fme7::ACTIVE { fme7::stop(); }
     apu::stop();
     // M2 can already be stopped, so Core 0 must release /IRQ itself.
     PIO0_CTRL = 3u32;
@@ -363,10 +366,10 @@ fn reset_game_maps() {
     MMC3_PRG[4u32] = 0u8;
     MMC3_PRG[5u32] = 0u8;
     MMC3_PRG[6u32] = 0u8;
-    VRC6_PRG[0u32] = 0u8;
-    VRC6_PRG[1u32] = 1u8;
-    VRC6_PRG[2u32] = 30u8;
-    VRC6_PRG[3u32] = 31u8;
+    PRG_SLOTS[0u32] = 0u8;
+    PRG_SLOTS[1u32] = 1u8;
+    PRG_SLOTS[2u32] = 30u8;
+    PRG_SLOTS[3u32] = 31u8;
     VRC6_RAM_PAGE = 0u32;
     MMC1_REGS[0u32] = 12u8;
     MMC1_REGS[1u32] = 0u8;
@@ -450,6 +453,7 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32, prg: u32, pages: u
     REQUEST = 0u8;
     stage_chr();
     if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
+    if mapper == 69u8 { fme7::start(); }
     apu::start();
     reset_game_maps();
     PRG_CACHE[MAIL +% 1u32] = if mapper == 1u8 { 2u8 } else { mirror };
@@ -490,6 +494,7 @@ pub fn resume_game() {
     reset_game_maps();
     let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
     if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
+    if mapper == 69u8 { fme7::start(); }
     apu::start();
     PRG_CACHE[MAIL] = 2u8;
 }
@@ -510,7 +515,7 @@ pub fn prg_byte(address: u32) -> u8 {
     } else if mapper == 3u8 {
         address & 0x6000u32
     } else {
-        (VRC6_PRG[slot] as u32) << 13u32
+        (PRG_SLOTS[slot] as u32) << 13u32
     };
     PCM[base | (address & 0x1FFFu32)]
 }
@@ -771,9 +776,11 @@ pub fn mmc3_loop() {
     }
 }
 
-// VRC6 mode 0. Slots 0..3 are the resident 8 KiB PRG map. The two
-// variants differ only in the wiring of register address bits A0/A1.
-static mut VRC6_PRG: [u8; 4];
+// Resident 8 KiB PRG page of each CPU window, for VRC6 and FME-7.
+static mut PRG_SLOTS: [u8; 4];
+
+// VRC6 mode 0. The two variants differ only in the wiring of register
+// address bits A0/A1.
 static mut VRC6_RAM_PAGE: u32 = 0u32;
 
 #[inline(never)]
@@ -786,7 +793,7 @@ pub fn vrc6_loop() {
         let pins: u32 = read_pins();
         if likely((bus & FC_PRG_READ_VAL) != 0u32) {
             if likely((pins & ROMSEL_N) == 0u32) {
-                let slot: u32 = VRC6_PRG[(pins >> 13u32) & 3u32] as u32;
+                let slot: u32 = PRG_SLOTS[(pins >> 13u32) & 3u32] as u32;
                 let ofs: u32 = pins & 0x1FFFu32;
                 PIO0_TXF1 = PCM[(slot << 13u32) +% ofs] as u32;
             } else if (pins & 0xE000u32) == VRC6_RAM_PAGE {
@@ -797,10 +804,10 @@ pub fn vrc6_loop() {
             let page: u32 = bus & 0x7000u32;
             if page == 0u32 {
                 let first: u8 = ((bus >> 15u32) & 30u32) as u8;
-                VRC6_PRG[0u32] = first;
-                VRC6_PRG[1u32] = first | 1u8;
+                PRG_SLOTS[0u32] = first;
+                PRG_SLOTS[1u32] = first | 1u8;
             } else if page == 0x4000u32 {
-                VRC6_PRG[2u32] = ((bus >> 16u32) & 31u32) as u8;
+                PRG_SLOTS[2u32] = ((bus >> 16u32) & 31u32) as u8;
             } else if page == 0x7000u32 {
                 pending = (bus & 0xFFFF_FFFCu32) | (chr::VRC6_SUB[bus & 3u32] as u32);
                 if (pending & 3u32) == 1u32 { vrc6::AFTER_ACK = bus; }
@@ -820,7 +827,7 @@ pub fn vrc6_loop() {
             if pending > 2u32 {
                 if (pending & 0x4000u32) == 0u32 {
                     if (pending & 0x7003u32) != 0x3003u32 {
-                        vrc6::audio_write(pending);
+                        events::audio_write(pending);
                         pending = 0u32;
                         continue;
                     }
@@ -835,6 +842,87 @@ pub fn vrc6_loop() {
                     continue;
                 } else {
                     chr::vrc6_chr(pending);
+                }
+                pending = 2u32;
+            } else if pending == 2u32 {
+                chr::publish_high(2u32);
+                pending = 1u32;
+            } else {
+                chr::publish_low(0u32);
+                pending = 0u32;
+            }
+        }
+    }
+}
+
+// FME-7. $6000 shows a ROM page, the RAM or nothing.
+#[inline(never)]
+#[space(SramCode)]
+pub fn fme7_loop() {
+    let mut pending: u32 = 0u32;
+    let mut command: u32 = 0u32;
+    let mut low: u32 = 0u32; // PCM offset of the $6000 window
+    let mut low_page: u32 = 0xE000u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        let pins: u32 = read_pins();
+        if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+            if likely((pins & ROMSEL_N) == 0u32) {
+                let slot: u32 = PRG_SLOTS[(pins >> 13u32) & 3u32] as u32;
+                let ofs: u32 = pins & 0x1FFFu32;
+                PIO0_TXF1 = PCM[(slot << 13u32) +% ofs] as u32;
+            } else if (pins & 0xE000u32) == low_page {
+                PIO0_TXF1 = PCM[low +% (pins & 0x1FFFu32)] as u32;
+            }
+        } else if (bus & ROMSEL_N) == 0u32 {
+            pending = 0u32;
+            let data: u32 = bus >> 16u32;
+            let page: u32 = bus & 0x6000u32;
+            if page == 0x2000u32 {
+                // The longest commands come first to share the time limit evenly.
+                if command == 13u32 {
+                    fme7::irq_control(data);
+                } else if command == 8u32 {
+                    // Bit 6 selects RAM and bit 7 enables it.
+                    low = if (data & 64u32) != 0u32 { RAM_BASE } else { (data & 31u32) << 13u32 };
+                    low_page = 0xE000u32 | (((data & 192u32) == 64u32) as u32);
+                } else if command < 8u32 || command >= 12u32 {
+                    pending = (bus & 0x00FF_0000u32) | 16u32 | command;
+                } else {
+                    PRG_SLOTS[command -% 9u32] = (data & 31u32) as u8;
+                }
+            } else if page == 0u32 {
+                command = data & 15u32;
+            } else {
+                pending = bus & 0x00FF_6000u32; // 5B sound
+            }
+            continue;
+        } else {
+            if (bus & 0xE000u32) == low_page && low == RAM_BASE { ram_write(bus); }
+            continue;
+        }
+        if LOADING { return; }
+        if pending != 0u32 {
+            if pending > 2u32 {
+                if (pending & 0x4000u32) != 0u32 {
+                    events::audio_write(pending);
+                    pending = 0u32;
+                    continue;
+                } else if (pending & 10u32) == 10u32 {
+                    if (pending & fme7::MERGE) != 0u32 {
+                        pending = fme7::irq_merge(pending);
+                    } else if (pending & 4u32) != 0u32 {
+                        pending = fme7::irq_fetch(pending);
+                    } else {
+                        fme7::irq_store(pending);
+                        pending = 0u32;
+                    }
+                    continue;
+                } else if (pending & 8u32) != 0u32 {
+                    chr::fme7_mirror(pending);
+                } else {
+                    chr::fme7_chr(pending);
                 }
                 pending = 2u32;
             } else if pending == 2u32 {

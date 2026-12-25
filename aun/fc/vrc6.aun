@@ -2,6 +2,8 @@
 // counter in X and inverted latch in Y. GPIO26 is driven low or released.
 use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ};
 use super::chr::VRC6_SUB;
+use super::events;
+use super::events::{EVENTS, TAIL};
 
 volatile static mut CTRL: u32 @ 0x50400000;
 const APU_ENABLE: u32 = 4u32; // SM2 belongs to apu.aun
@@ -43,8 +45,7 @@ pub volatile static mut ACTIVE: bool = false;
 #[cold]
 pub fn init_vrc6() {
     CTRL = 0u32;
-    for i in 0u32..20u32 { PROGRAM[i] = CLOCK[i]; }
-    for i in 0u32..4u32 { PROGRAM[20u32 +% i] = COUNTER[i]; }
+    load_program();
     SM0_CLKDIV = 0x10000u32;
     SM0_EXECCTRL = 15u32 << 12u32;
     SM0_SHIFTCTRL = 0u32;
@@ -53,12 +54,20 @@ pub fn init_vrc6() {
     SM0_INSTR = 0x80A0u32;
     SM0_INSTR = 0u32;
     SM1_CLKDIV = 0x10000u32;
-    SM1_EXECCTRL = (23u32 << 12u32) | (20u32 << 7u32);
     SM1_SHIFTCTRL = 0u32;
     SM1_PINCTRL = (1u32 << 20u32) | 26u32;
     SM1_INSTR = 0xA063u32;
     SM1_INSTR = 0xA003u32;
     SM1_INSTR = 20u32;
+}
+
+// fme7.aun reuses the instruction memory and SM1.
+#[cold]
+#[inline(never)]
+fn load_program() {
+    for i in 0u32..20u32 { PROGRAM[i] = CLOCK[i]; }
+    for i in 0u32..4u32 { PROGRAM[20u32 +% i] = COUNTER[i]; }
+    SM1_EXECCTRL = (23u32 << 12u32) | (20u32 << 7u32);
 }
 
 #[space(SramCode, recursive)]
@@ -68,6 +77,7 @@ pub fn start(mapper: u8) {
     VRC6_SUB[2u32] = if mapper == 26u8 { 1u8 } else { 2u8 };
     VRC6_SUB[3u32] = 3u8;
     CTRL = 0x30u32; // restart both, apu::start() enables SM2 later
+    load_program();
     FLAGS = 1u32;
     SM0_INSTR = 0u32;
     SM1_INSTR = 0xA063u32;
@@ -111,22 +121,6 @@ pub fn irq_write(bus: u32) {
     }
 }
 
-// Core 1 queues complete samples of the CPU bus. Core 0 applies the
-// writes in order before rendering the next 32-sample audio block.
-static mut EVENTS: [u32; 512];
-volatile static mut HEAD: u32 = 0u32;
-volatile static mut TAIL: u32 = 0u32;
-
-#[inline(never)]
-#[space(SramCode)]
-pub fn audio_write(bus: u32) {
-    let head: u32 = HEAD;
-    if (head -% TAIL) < 512u32 {
-        EVENTS[head & 511u32] = bus;
-        HEAD = head +% 1u32;
-    }
-}
-
 static mut REG: [u8; 12];
 static mut REMAIN: [u32; 3];
 static mut PHASE: [u32; 3];
@@ -135,7 +129,7 @@ static mut FRAC: u32 = 0u32;
 static mut DC: i32 = 0i32;
 
 fn reset_audio() {
-    TAIL = HEAD;
+    events::discard();
     for i in 0u32..12u32 { REG[i] = 0u8; }
     for i in 0u32..3u32 {
         REMAIN[i] = 0u32;
@@ -216,7 +210,7 @@ fn saw(clocks: u32, shift: u32) -> u32 {
 #[inline(never)]
 #[space(SramCode, recursive)]
 pub fn render_vrc6(left: &mut [i16; 32], right: &mut [i16; 32], mono: &mut [i16; 32]) {
-    let head: u32 = HEAD;
+    let head: u32 = events::queued();
     drain(head, TAIL);
     TAIL = head;
     let ctrl: u8 = REG[3u32];

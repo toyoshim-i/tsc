@@ -1,0 +1,20 @@
+// Core 1 queues complete samples of the CPU bus. Core 0 applies the
+// writes in order before rendering the next 32-sample audio block.
+pub static mut EVENTS: [u32; 512];
+volatile static mut HEAD: u32 = 0u32;
+pub volatile static mut TAIL: u32 = 0u32;
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn audio_write(bus: u32) {
+    let head: u32 = HEAD;
+    if (head -% TAIL) < 512u32 {
+        EVENTS[head & 511u32] = bus;
+        HEAD = head +% 1u32;
+    }
+}
+
+#[inline(always)]
+pub fn queued() -> u32 { HEAD }
+
+pub fn discard() { TAIL = HEAD; }

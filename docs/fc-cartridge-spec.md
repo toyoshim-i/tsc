@@ -182,6 +182,7 @@ PRG and CHR ROM sizes must be powers of two starting at 16 and 8 KiB respectivel
 | CNROM (3, extended six-bit bank select) | 32 KiB | 512 KiB |
 | MMC3 (4) | 256 KiB | 256 KiB |
 | VRC6 (24/26, mode 0) | 256 KiB | 256 KiB |
+| FME-7 / Sunsoft 5B (69) | 256 KiB | 256 KiB |
 
 
 For large transfers, back up the extended Flash area first. Confirm in
@@ -189,7 +190,7 @@ the browser or pass `--yes` to the CLI. `--check` only validates the image.
 
 Zero CHR ROM selects 8 KiB of volatile CHR RAM (Phase 10).
 Trainer and four-screen images are rejected. A battery flag selects
-Flash-backed RAM for MMC1, MMC3 and VRC6. NROM, UxROM and CNROM reject this flag.
+Flash-backed RAM for MMC1, MMC3, VRC6 and FME-7. NROM, UxROM and CNROM reject this flag.
 Keep USB power connected while switching off the console for a save.
 See Phase 8 for the limits.
 
@@ -256,7 +257,10 @@ aun/
 │   ├── loader.aun      # Generated 6502 bootstrap
 │   ├── store.aun       # Dual-slot flash storage and CRC
 │   ├── usb.aun         # Composite USB device (upload + USB-MIDI 1.0)
+│   ├── events.aun      # Expansion audio writes, Core 1 to Core 0
 │   ├── vrc6.aun        # VRC6 expansion audio + IRQ
+│   ├── fme7.aun        # FME-7 IRQ
+│   ├── ssg.aun         # Sunsoft 5B expansion audio
 │   └── bus.aun         # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, zero-XIP sound I/O, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, memory layout, Synth/Game overlay, and main()
 ```
@@ -265,14 +269,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **54,164 B (52.9 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **462,328 B (451.5 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **56,652 B (55.3 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **462,528 B (451.7 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_07FF` | 2 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0800..0x2008_0FFF` | 2 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_17FF`) + `ScratchYCode` (`0x2008_1800..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **107,941 B (105.4 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **110,193 B (107.6 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **3,180 B free** (52.9 / 56.0 KiB) and `SramData` has **4,616 B free** (451.5 / 456.0 KiB) — **~7.6 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **692 B free** (55.3 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **4,416 B free** (451.7 / 456.0 KiB) — **~5.0 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -390,6 +394,7 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 | MMC1 serial read-modify-write | 246.0 ns | 250 ns |
 | MMC3 bank switching, RMW and IRQ register stores | 226.0 ns | 250 ns |
 | VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 219.3 ns | 250 ns |
+| FME-7 banking, `$6000` window, IRQ, audio and RMW | 246.0 ns | 250 ns |
 | PRG RAM, any mapper | 246.0 ns | 250 ns |
 
 The loader has a 220 ns limit for every mapper.
@@ -496,7 +501,7 @@ Real IRQ edge timing, audio levels and game compatibility need board tests.
 
 ### Phase 7 — Volatile PRG RAM
 
-USB games on mappers 1, 4, 24 and 26 reuse 8 KiB of native waveform memory at
+USB games on mappers 1, 4, 24, 26 and 69 reuse 8 KiB of native waveform memory at
 `$6000–$7FFF`. Loading an image restores a matching battery save or clears the RAM. Re-entering the loader
 after M2 stops resets mapper control but preserves RAM. Disabled reads
 leave the bus undriven and disabled writes have no effect. Native page 3
@@ -507,6 +512,7 @@ and USB CNROM retain their existing behavior.
 | [MMC1B](https://www.nesdev.org/wiki/MMC1) | Enabled | PRG bank bit 4 disables RAM when set |
 | [MMC3](https://www.nesdev.org/wiki/MMC3) | Disabled | Odd writes in `$A000–$BFFF` use bit 7 to enable and bit 6 to write-protect |
 | [VRC6](https://www.nesdev.org/wiki/VRC6) | Disabled | `$B003` bit 7 enables RAM independently of CHR mode |
+| [FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) | ROM page 0 | Command 8: bit 6 selects RAM, bit 7 enables it |
 
 Run `python3 tools/test_fc_prg_ram.py` after the FC build. The compiled
 bus test checks boundaries, RMW, protection, loader restart, replacement
@@ -631,6 +637,7 @@ own.
   fetches use the PRG banks at the time of rendering. On mapper 2, a
   sample that runs past `$FFFF` reads the fixed bank instead of `$8000`.
 - **Level**: one volume step of a VRC6 pulse counts as 1% of the 2A03 range.
+  The 5B scales from there (Phase 14).
 - **Reverb**: the TSC-16 reverb processes the mix. Byte 12 of the upload
   header selects off, light, medium or deep (0–3). The commit record keeps
   it outside the image CRC, so the save key does not change. The vendor
@@ -738,3 +745,38 @@ firmware drains any outstanding channel 5 read.
 Run `python3 tools/test_rp2350_seq.py` after building FC and Pico 2.
 The test delays DMA, evicts both loop pages and checks the note timing
 and DMA addresses across repeated jumps. See the [USB MIDI test tool](pico2-eval-spec.md#testing-smf-playback).
+
+### Phase 14 — FME-7 and Sunsoft 5B (mapper 69)
+
+The [FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) takes a command
+number at `$8000–$9FFF` and its parameter at `$A000–$BFFF`. It uses the same
+resident PRG layout as mapper 4, so five bank bits count.
+
+- PRG commands 8–11 take effect on the next read. `$6000` shows a ROM page,
+  the RAM or nothing. The last page stays at `$E000`.
+- CHR banks (0–7) and mirroring (12) use the next three CPU reads, as on
+  mapper 4.
+- **IRQ**: PIO2 SM1 holds the 16-bit counter and decrements it on each M2
+  rise. The step from 0 to `$FFFF` pulls GPIO26 low if the IRQ is enabled,
+  and the counter runs on. Command 13 starts, stops and acknowledges in the
+  cycle of its write. Commands 14 and 15 replace one byte of the counter
+  over the next three CPU reads, correcting for the steps in between. An IRQ
+  that falls into those three cycles still follows the old value.
+
+The [5B](https://www.nesdev.org/wiki/Sunsoft_5B_audio) adds a YM2149F.
+`$C000` selects a register and `$E000` writes it, through the same FIFO as
+VRC6 audio. All generators step once per 16 CPU cycles or slower, so Core 0
+renders them at that rate and averages each 48 kHz sample.
+
+- **Levels**: 1.5 dB per envelope step and 3 dB per volume step. A full
+  channel is 1.96 times a full VRC6 pulse, the ratio in
+  [NSFPlay](https://github.com/bbbradsmith/nsfplay). This only sets the ratio
+  between expansion chips. The balance with the console on the mono output
+  depends on the analog mixer.
+- Channels add linearly. The nonlinear amplifier of the original board is not
+  emulated.
+
+`python3 tools/test_fc_fme7.py` checks every bank command, bus timing, and the
+IRQ counter against a cycle model. `python3 tools/test_fc_ssg.py` compares the
+sound with a CPU-cycle model. They must match exactly. The modeled renderer
+takes up to 17,747 clocks per block.

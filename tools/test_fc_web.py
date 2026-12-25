@@ -27,12 +27,12 @@ def rom(mapper, prg=2, chr_count=1, flags=0, low7=0, tail=bytes(8), extra=0):
 
 
 cases = [rom(m, p, c, f) for m, p, c, f in itertools.product(
-    (0, 1, 2, 3, 4, 7, 24, 26), (1, 2, 3, 16), (0, 1, 4, 16), (0, 1, 2))]
-cases += [rom(m, p, c) for m in (1, 3, 4, 24) for p, c in ((2, 32), (2, 64), (32, 1), (0, 1))]
+    (0, 1, 2, 3, 4, 7, 24, 26, 69), (1, 2, 3, 16), (0, 1, 4, 16), (0, 1, 2))]
+cases += [rom(m, p, c) for m in (1, 3, 4, 24, 69) for p, c in ((2, 32), (2, 64), (32, 1), (0, 1))]
 cases += [rom(4, flags=f) for f in (4, 8)] + [rom(4, extra=1), rom(4)[:-1], b"", b"NES", bytes(64)]
 cases += [rom(4, low7=k) for k in (1, 2)] + [rom(1, low7=4, tail=b"iskDude!"), rom(0x41, tail=b"DiskDude")]
 # NES 2.0: mapper high/submapper, ROM size high, PRG RAM, CHR RAM, timing.
-for m, c, tail in itertools.product((0, 1, 2, 3, 4, 24), (0, 1), (
+for m, c, tail in itertools.product((0, 1, 2, 3, 4, 24, 69), (0, 1), (
         (0, 0, 0, 0), (0, 0, 0, 7), (0, 0, 7, 0), (0, 0, 0x70, 0), (0, 0, 0x77, 0), (0, 0, 9, 7), (1, 0, 0, 0),
         (0x10, 0, 0, 0), (0x50, 0, 0, 0), (0, 1, 0, 0), (0, 0x10, 0, 0), (0, 0, 0, 8), (0, 0, 7, 0x70))):
     cases.append(rom(m, 2, c, low7=8, tail=bytes(tail) + bytes(4)))

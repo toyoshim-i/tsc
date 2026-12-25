@@ -256,13 +256,31 @@ pub static mut VRC6_SUB: [u8; 4];
 #[space(SramCode)]
 pub fn vrc6_chr(bus: u32) {
     let sub: u32 = VRC6_SUB[bus & 3u32] as u32;
-    let pair: u32 = ((bus >> 12u32) & 2u32) | (sub >> 1u32);
-    let value: u32 = (bus >> 16u32) & 255u32;
-    if (sub & 1u32) == 0u32 {
+    set_bank(((bus >> 11u32) & 4u32) | sub, (bus >> 16u32) & 255u32);
+}
+
+#[inline(always)]
+#[space(SramCode)]
+fn set_bank(slot: u32, value: u32) {
+    let pair: u32 = slot >> 1u32;
+    if (slot & 1u32) == 0u32 {
         BANKS[pair] = (BANKS[pair] & 0xFFFF_0000u32) | (value << 1u32);
     } else {
         BANKS[pair] = (BANKS[pair] & 0xFFFFu32) | (value << 17u32);
     }
+}
+
+// FME-7 commands 0..7 set one 1 KiB bank each, 12 sets the mirroring.
+#[inline(always)]
+#[space(SramCode)]
+pub fn fme7_chr(command: u32) {
+    set_bank(command & 7u32, (command >> 16u32) & 255u32);
+}
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn fme7_mirror(command: u32) {
+    mirror(command >> 16u32);
 }
 
 // Mirror smaller CHR images at the pins, keeping PIO1 in control of OE.

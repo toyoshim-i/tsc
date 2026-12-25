@@ -44,7 +44,7 @@ def test():
         for _ in range(3):
             fc.cycle(0x8000)
 
-    for mapper in (1, 4, 24, 26):
+    for mapper in (1, 4, 24, 26, 69):
         raw[6:8] = bytes([(mapper & 15) * 16 + 1, mapper & 240])
         upload(fc, *encode(bytes(raw)))
         fc.cycle(0)
@@ -61,6 +61,10 @@ def test():
             write(0x8000, 0)
             write(0x8001, 31)
             assert banks(fc)[:2] == [6, 7]
+        elif mapper == 69:
+            write(0x8000, 5)
+            write(0xA000, 31)
+            assert banks(fc)[5] == 7
         else:
             write(0xD001, 31)
             assert banks(fc)[1 if mapper == 24 else 2] == 7
