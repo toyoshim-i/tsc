@@ -462,11 +462,11 @@ pub fn wait_core1_out_of_overlay() {
     if CORE1_IN_OVERLAY {
         LOADING = true;
         unsafe { asm!("dmb"); }
-        // Wake Core 1 if M2 stopped while waiting on PIO0 RX FIFO.
-        // 0x0000_8000 has /ROMSEL=1 and does not match any PRG-RAM window.
+        // Wake Core 1 if M2 stopped while waiting on PIO0 RX FIFO. Mapper
+        // loops test LOADING only after a read, so R/W (bit 24) is set.
         PIO0_SM0_INSTR = 0xE021u32; // set x, 1
         PIO0_SM0_INSTR = 0xA0C1u32; // mov isr, x
-        PIO0_SM0_INSTR = 0x406Fu32; // in null, 15 -> isr = 0x8000
+        PIO0_SM0_INSTR = 0x4078u32; // in null, 24 -> isr = 0x0100_0000
         PIO0_SM0_INSTR = 0x8000u32; // push noblock
         while CORE1_IN_OVERLAY {}
     }

@@ -13,9 +13,11 @@ use super::store;
 
 volatile static mut ADDR: u32 @ 0x50110000;
 volatile static mut MAIN_CTRL: u32 @ 0x50110040;
+volatile static mut FRAME: u32 @ 0x50110048;
 volatile static mut SIE_CTRL: u32 @ 0x5011004C;
 volatile static mut SIE_STATUS: u32 @ 0x50110050;
 volatile static mut BUFF_STATUS: u32 @ 0x50110058;
+volatile static mut EP_ABORT: u32 @ 0x50110060;
 volatile static mut STALL_ARM: u32 @ 0x50110068;
 volatile static mut MUXING: u32 @ 0x50110074;
 volatile static mut USB_PWR: u32 @ 0x50110078;
@@ -57,6 +59,7 @@ static mut VENDOR_PID: u32 = 0u32;
 static mut MIDI_PID: u32 = 0u32;
 static mut POS: u32 = 0u32;
 static mut END: u32 = 0u32;
+static mut REPLY_FRAME: u32 = 0u32;
 static mut PACKET: [u32; 16];
 static mut IDLE: u32 = 0u32;
 
@@ -85,6 +88,23 @@ fn arm(idx: u32, ctrl: u32) {
     DPRAM[idx] = ctrl;
     unsafe { asm!("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop"); }
     DPRAM[idx] = ctrl | 0x400u32;
+}
+
+#[space(SramCode)]
+fn arm_reply(ctrl: u32) {
+    REPLY_FRAME = FRAME;
+    arm(32u32, ctrl);
+}
+
+// SETUP does not clear an armed EP0 buffer. A reply the host gave up on
+// would answer its next request, and every later one would be a step behind.
+#[space(SramCode)]
+fn drop_reply() {
+    EP_ABORT = 3u32;
+    REST = 0u32;
+    DPRAM[32u32] = 0u32;
+    DPRAM[33u32] = 0u32;
+    EP_ABORT = 0u32;
 }
 
 #[space(SramCode)]
@@ -189,7 +209,7 @@ fn setup() {
 
     if n > length { n = length; }
     if n != 0u32 { arm(33u32, 0x2000u32); }
-    arm(32u32, 0xA000u32 | n);
+    arm_reply(0xA000u32 | n);
 }
 
 #[inline(never)]
@@ -200,7 +220,7 @@ pub fn poll_common() -> u32 {
         // BUS_RESET
         SIE_STATUS = 0x80000u32;
         if CONFIGURED != 0u8 { midi::disconnect(); }
-        REST = 0u32;
+        drop_reply();
         rp2350::bnk::configure();
         DPRAM[3u32] = 0u32;
         DPRAM[35u32] = 0u32;
@@ -223,7 +243,7 @@ pub fn poll_common() -> u32 {
 
     if (bs & 1u32) != 0u32 && REST != 0u32 && (sie & 0x20000u32) == 0u32 {
         for i in 0u32..REST { BYTES[256u32 +% i] = rp2350::bnk::descriptor(31u32 +% i, 1u8); }
-        arm(32u32, 0x8000u32 | REST);
+        arm_reply(0x8000u32 | REST);
         REST = 0u32;
     }
     if (bs & 1u32) != 0u32 && NEXT_ADDR != 0u8 {
@@ -233,6 +253,10 @@ pub fn poll_common() -> u32 {
     if (sie & 0x20000u32) != 0u32 {
         SIE_STATUS = 0x20000u32;
         setup();
+    } else if (DPRAM[32u32] & 0x400u32) != 0u32 && ((FRAME -% REPLY_FRAME) & 2047u32) >= 20u32 {
+        // A live host collects a reply within a few 1 ms frames.
+        drop_reply();
+        NEXT_ADDR = 0u8;
     }
 
     if (bs & 8u32) != 0u32 && CONFIGURED != 0u8 {
