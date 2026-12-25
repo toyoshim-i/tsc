@@ -1,0 +1,107 @@
+// Famicom MMC3 program that shows CHR ROM banks while the PPU renders.
+// tools/pack_fc_chr_view.py adds CHR whose 1 KiB banks each hold an 8 x 8
+// tile picture of their own number. A wrong tile names the bank it is from.
+//
+// Left/right: next four banks. Up/down: 32 banks. A: change the layout.
+// Layout 0 shows four banks side by side. Layout 1 takes each tile column
+// from the next slot, with B17 inverted in every other one.
+target famicom : mos6502(rp2a03) {
+    space ZeroPage @ 0x0000..0x00FF;
+    stack HwStack @ 0x0100..0x01FF;
+    space Ram @ 0x0200..0x07FF;
+    space PrgRom @ 0x8000..0xFFFF;
+}
+
+volatile static mut PPUCTRL: u8 @ 0x2000;
+volatile static mut PPUMASK: u8 @ 0x2001;
+volatile static mut PPUSTATUS: u8 @ 0x2002;
+volatile static mut OAMADDR: u8 @ 0x2003;
+volatile static mut OAMDATA: u8 @ 0x2004;
+volatile static mut PPUSCROLL: u8 @ 0x2005;
+volatile static mut PPUADDR: u8 @ 0x2006;
+volatile static mut PPUDATA: u8 @ 0x2007;
+volatile static mut PAD: u8 @ 0x4016;
+volatile static mut SELECT: u8 @ 0x8000;
+volatile static mut BANK: u8 @ 0x8001;
+volatile static mut IRQ_OFF: u8 @ 0xE000;
+
+const PALETTE: [u8; 4] = [0x0Fu8, 0x11u8, 0x16u8, 0x30u8];
+
+fn wait_vblank() {
+    while (PPUSTATUS & 0x80u8) == 0u8 {}
+}
+
+fn map(slot: u8, page: u8) {
+    SELECT = slot;
+    BANK = page;
+}
+
+fn draw(first: u8, layout: u8) {
+    wait_vblank();
+    PPUMASK = 0u8;
+    // Sprites use the inverted banks, so the upper lines also move in hblank.
+    map(0u8, first ^ 0xFEu8);
+    map(1u8, first ^ 0xFCu8);
+    for i in 0u8..4u8 {
+        let page: u8 = if layout == 0u8 { first +% i }
+            else { (first +% (i >> 1u8)) ^ ((i & 1u8) << 7u8) };
+        map(2u8 +% i, page);
+    }
+    PPUADDR = 0x20u8;
+    PPUADDR = 0u8;
+    for row in 0u8..30u8 {
+        let line: u8 = (row & 7u8) << 3u8;
+        for col in 0u8..32u8 {
+            let slot: u8 = if layout == 0u8 { col >> 3u8 } else { col & 3u8 };
+            PPUDATA = (slot << 6u8) | line | (col & 7u8);
+        }
+    }
+    for i in 0u8..64u8 { PPUDATA = 0u8; }
+    wait_vblank();
+    PPUSCROLL = 0u8;
+    PPUSCROLL = 0u8;
+    PPUCTRL = 0x10u8; // background $1000, sprites $0000
+    PPUMASK = 0x1Eu8;
+}
+
+fn buttons() -> u8 {
+    PAD = 1u8;
+    PAD = 0u8;
+    let mut bits: u8 = 0u8;
+    for i in 0u8..8u8 {
+        bits = bits << 1u8;
+        if (PAD & 3u8) != 0u8 { bits = bits | 1u8; }
+    }
+    bits
+}
+
+pub fn main() {
+    IRQ_OFF = 0u8;
+    PPUCTRL = 0u8;
+    PPUMASK = 0u8;
+    let _reset: u8 = PPUSTATUS;
+    wait_vblank();
+    wait_vblank();
+    PPUADDR = 0x3Fu8;
+    PPUADDR = 0u8;
+    for i in 0u8..32u8 { PPUDATA = PALETTE[i & 3u8]; }
+    OAMADDR = 0u8;
+    for i in 0u8..=255u8 { OAMDATA = 0xFFu8; }
+    let mut first: u8 = 0u8;
+    let mut layout: u8 = 0u8;
+    let mut held: u8 = 0xFFu8;
+    draw(first, layout);
+    loop {
+        wait_vblank();
+        let now: u8 = buttons();
+        if held == 0u8 && now != 0u8 {
+            if (now & 0x80u8) != 0u8 { layout = layout ^ 1u8; }
+            if (now & 1u8) != 0u8 { first = first +% 4u8; }
+            if (now & 2u8) != 0u8 { first = first -% 4u8; }
+            if (now & 4u8) != 0u8 { first = first -% 32u8; }
+            if (now & 8u8) != 0u8 { first = first +% 32u8; }
+            draw(first, layout);
+        }
+        held = now;
+    }
+}

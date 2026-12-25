@@ -314,6 +314,17 @@ The optional `target/fc-chr-test/fc_chr_test.uf2` replaces firmware and flash at
 
 The 6502 program displays yellow while writing and reading all 512 KiB through `$2007`, reversing the top eight banks and checking all four mirroring modes. Green means success, red means a mismatch. The test runs with rendering disabled. On hardware also check active rendering, CPU read setup after mapper writes and PWM DMA contention.
 
+To check bank selection while the PPU renders, build the viewer and send
+it over USB. It is an MMC3 image whose 256 CHR banks each show their own
+number. Left/right and up/down change the banks. A selects a layout that
+inverts B17 between neighboring tiles. The picture must not move.
+
+```sh
+third_party/aun/target/release/aun build --release tools/fc_chr_view.aun -o target/fc-chr-view
+python3 tools/pack_fc_chr_view.py
+python3 tools/fc_upload.py target/fc-chr-view/fc_chr_view.nes
+```
+
 ### Phase 3 — CNROM-style bank selection
 
 After uploading patterns via `$2007` into pages 0–3 using `$5020`, write 3 to `$5024`. For native and standard CNROM, any CPU write to `$8000–$FFFF` then selects the 8 KiB CHR page given by data bits 0–1. The same deferred update schedule applies as for `$5020`. PRG contents, PRG page selection and mirroring stay unchanged. Writing 0 to `$5024` disables this behavior without changing the active CHR map. Native PRG retains register access in both modes. USB CNROM games bypass the native sound and PRG banking handlers but still decode $5020–$5024.
