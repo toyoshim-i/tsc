@@ -115,10 +115,10 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     """
     from test_cartridge_bus import BUF_IN_NS, BUS_SW_NS, SYNC_CYC, NS_PER_CYC, test_fc_pio
     name = f"USB mapper {mapper} loader + RMW" if mapper else "Native loader + CHR"
-    game_cap, game_ns = {1: (21, 200), 24: (22, 210), 26: (22, 210)}.get(mapper, (24, 220))
+    game_cap, game_ns = {1: (21, 247), 24: (22, 257), 26: (22, 257)}.get(mapper, (24, 267))
     if large_mmc1:
         assert mapper == 1
-        game_cap, game_ns = 24, 220
+        game_cap, game_ns = 24, 267
     sm0, sm1, _ = test_fc_pio()
     cpu = fc.cpu
     context = cpu.context_save()
@@ -186,7 +186,7 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
                 cpu.mem_write(base, data)
             ticks = end = index = 0
             replies = []
-            arrivals = [20 + phase + i * period + (36 if v is not None else 0)
+            arrivals = [20 + phase + i * period + (29 if v is not None else 0)
                         for i, (_, v, _) in enumerate(cycles)]
             cpu.emu_start(cpu.reg_read(UC_ARM_REG_PC) | 1, STOP, count=100 * len(cycles) + 500)
             assert index == len(cycles) and replies == expected, (name, replies, expected)
@@ -194,7 +194,7 @@ def check_bus_stream(fc, mapper, cycles, game_start, *, large_mmc1=False):
     for hook in hooks:
         cpu.hook_del(hook)
     ns = [BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + n) * NS_PER_CYC for n in worst]
-    assert ns[0] <= 220 and ns[1] <= game_ns and ns[2] <= 220 and ns[3] <= 230, ns
+    assert ns[0] <= 267 and ns[1] <= game_ns and ns[2] <= 267 and ns[3] <= 277, ns
     assert depth <= 2, (name, depth)
     ram = f", RAM {ns[2]:.1f} ns" if worst[2] else ""
     if worst[3]:

@@ -87,7 +87,7 @@ def test():
     assert all(n <= cap for n, cap in zip(worst, (47, 83, 17, 5))), worst
     sm0, sm1, _ = pio_cycles()
     latency = BUF_IN_NS + BUS_SW_NS + (SYNC_CYC + sm0 + sm1 + worst[2] + worst[3] - 1) * NS_PER_CYC
-    assert latency <= 200, latency
+    assert latency <= 247, latency
     print(f"[PASS] MMC1 write/read/response/idle clocks {worst}, modeled worst {latency:.1f} ns")
     assert not flash_reads, flash_reads
     fc.cpu.hook_del(flash)

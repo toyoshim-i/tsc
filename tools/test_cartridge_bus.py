@@ -12,6 +12,7 @@ the compiled ARM Thumb-2 assembly (if present in target/).
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -23,6 +24,7 @@ NS_PER_CYC = 1000.0 / CLK_MHZ  # 6.6667 ns
 BUF_IN_NS = 5.0   # 74LVC245A
 SYNC_CYC = 2      # RP2350 2-stage GPIO input synchronizer
 BUS_SW_NS = 1.0   # 74CB3T3245
+ROMSEL_NS = 38.0  # Famicom M2 rise to /ROMSEL fall (74LS139 maximum)
 
 
 # ---------------------------------------------------------------------------
@@ -793,21 +795,26 @@ def test_fc_pio() -> Tuple[int, int, float]:
     sm0, sm1, _, _ = build_fc_pio()
     idle = fc_pins(m2=0)
 
-    # 1. FC Read (R/W=1): immediate capture + zero-glitch SM1 + Hi-Z on M2 fall
+    # 1. FC Read (R/W=1): capture after /ROMSEL settles + zero-glitch SM1 +
+    # Hi-Z on M2 fall. The console gates /ROMSEL with M2 (74LS139, 38 ns max),
+    # and the two signals pass different input buffers.
+    romsel_cyc = math.ceil((ROMSEL_NS + BUF_IN_NS) / NS_PER_CYC)
     for resp_byte in (0x5A, 0xE7):
         for _ in range(4):
             sm0.step(idle)
             sm1.step(idle)
         rd_p = fc_pins(addr=0x7FFC, romsel=0, rw=1, m2=1)
         cap_cyc = None
-        for c in range(1, 10):
-            sm0.step(rd_p)
-            sm1.step(rd_p)
+        for c in range(1, 16):
+            pins = rd_p if c > romsel_cyc else rd_p | 0x8000
+            sm0.step(pins)
+            sm1.step(pins)
             if sm0.rx_fifo and cap_cyc is None:
                 cap_cyc = c
-        assert cap_cyc is not None and cap_cyc <= 3, f"FC Read capture slow: {cap_cyc}c"
+        assert cap_cyc is not None and cap_cyc <= 10, f"FC Read capture slow: {cap_cyc}c"
         w = sm0.rx_fifo.pop(0)
-        assert (w & 0x7FFF) == 0x7FFC and ((w >> 15) & 1) == 0 and ((w >> 24) & 1) == 1
+        assert (w & 0x7FFF) == 0x7FFC and ((w >> 24) & 1) == 1
+        assert ((w >> 15) & 1) == 0, "FC Read sampled /ROMSEL before it settled!"
 
         sm1.tx_fifo.append(resp_byte)
         drv_cyc = None
@@ -1307,9 +1314,9 @@ def main() -> int:
             f"[INFO] FC  ROM read excluding poll exit: Core1={fc_read}c (+0..{fc_spin-1}c jitter) | "
             f"best={fc_e2e_best:.1f} ns, worst={fc_e2e_worst:.1f} ns / 350 ns ({fc_margin_pct:.1f}% margin)"
         )
-        # Regression guard: >= 40% E2E margin (<= 210 ns), Core 1 body <= 24c (160 ns)
+        # Regression guard: >= 26% E2E margin (<= 257 ns), Core 1 body <= 24c (160 ns)
         assert fc_read <= 24, f"FC Core 1 ROM read regressed: {fc_read}c > 24c"
-        assert fc_e2e_worst <= 210.0, f"FC E2E worst latency regressed: {fc_e2e_worst:.1f} ns > 210.0 ns"
+        assert fc_e2e_worst <= 257.0, f"FC E2E worst latency regressed: {fc_e2e_worst:.1f} ns > 257.0 ns"
         print("[PASS] FC  static ROM body and jitter budget check")
 
         fc_sym = "target/aun-rp2350b-fc/rp2350b_fc.sym"

@@ -207,7 +207,7 @@ after building FC for automated checks (unicorn, pyelftools, py65).
 The simulation substitutes ROM flash calls and USB registers.
 
 ### PIO0 State Machines (150 MHz)
-- **SM0 (Bus Capture, instructions `0..=5`)**: waits for `M2` rising (`GPIO 25`), samples reads immediately and delays writes by 36 extra clocks before sampling 26 bits (`A0..A14`, `/ROMSEL`, `D0..D7`, `R/W`, `M2`) with autopush, then waits for `M2` falling.
+- **SM0 (Bus Capture, instructions `0..=5`)**: waits for `M2` rising (`GPIO 25`), samples reads 9 clocks (60 ns) later, after the console has derived `/ROMSEL` from `M2` (74LS139, 38 ns maximum), and writes 29 clocks after that, sampling 26 bits (`A0..A14`, `/ROMSEL`, `D0..D7`, `R/W`, `M2`) with autopush, then waits for `M2` falling.
 - **SM1 (Data Drive, instructions `8..=12`)**: pulls 8-bit response byte from `TXF1`, switches `D0..D7` (`GPIO 16..=23`) to output, drives the byte until `M2` falls, then returns `D0..D7` to Hi-Z input.
 - **SM2 (A12 filter, instructions `13..=24`)** and **SM3 (IRQ counter and output, instructions `25..=31` and `6..=7`)** run only during a mapper 4 session. See Phase 5.
 
@@ -337,34 +337,33 @@ are processed over three subsequent reads. Validate mid-frame changes on
 hardware. Larger ROMs remain unsupported. Some iNES files do not declare their PRG RAM requirements.
 
 Run `python3 tools/test_fc_mmc1.py` after building. The compiled loop
-models small images at 45/47 clocks for writes and 78/83 for reads including deferred
-work. The modeled worst PRG response is 199.3 ns of 350 ns (43.0% margin,
-17 response clocks plus up to four clocks of polling jitter). The MMC1
-test enforces 200 ns and checks for flash accesses during bank switches.
-The existing native/CNROM 210 ns guard checks the static RXF-to-TXF
-path plus polling jitter. Its 206 ns estimate excludes two instructions
+models small images at 43 clocks for writes and 78 for reads including deferred
+work. The modeled worst PRG response is 232.7 ns of 350 ns (33.5% margin,
+15 response clocks plus up to four clocks of polling jitter). The MMC1
+test enforces 247 ns and checks for flash accesses during bank switches.
+The existing native/CNROM 257 ns guard checks the static RXF-to-TXF
+path plus polling jitter. Its 239.3 ns estimate excludes two instructions
 leaving the polling loop.
 
 ### Continuous CPU bus timing checks
 
 Run `tools/test_fc_mapper.py` and `tools/test_fc_upload.py` after the FC
 release build. They replay bus samples at 83 and 84 clocks per M2 period
-over all five polling phases, delaying writes by 36 clocks. The model
+over all five polling phases, sampling writes 29 clocks later than reads. The model
 charges queued work and the polling loop exit to each PRG response.
 It checks the bytes returned, silence on RAM and PPU cycles, and a peak
 RX FIFO depth of two entries out of four. Physical contention is excluded.
 
 | Sequence | Worst modeled response | Regression limit |
 |---|---:|---:|
-| Native boot, consecutive CHR stores and PRG page boundary | 219.3 ns | 220 ns |
-| USB CHR source switching and RAM handoff | 219.3 ns | 220 ns |
-| CNROM read-modify-write | 219.3 ns | 220 ns |
-| MMC1 serial read-modify-write | 199.3 ns | 200 ns |
-| MMC3 bank switching, RMW and IRQ register stores | 219.3 ns | 220 ns |
-| VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 206.0 ns | 210 ns |
+| Native boot, consecutive CHR stores and PRG page boundary | 252.7 ns | 267 ns |
+| USB CHR source switching and RAM handoff | 252.7 ns | 267 ns |
+| CNROM read-modify-write | 252.7 ns | 267 ns |
+| MMC1 serial read-modify-write | 232.7 ns | 247 ns |
+| MMC3 bank switching, RMW and IRQ register stores | 252.7 ns | 267 ns |
+| VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 252.7 ns | 257 ns |
 
-The loader has a 220 ns limit for every mapper. The shorter static
-check keeps its original threshold.
+The loader has a 267 ns limit for every mapper.
 
 ### Phase 5 — MMC3 banks and MMC3B IRQ pipeline
 
@@ -383,7 +382,7 @@ Run `python3 tools/test_fc_mmc3.py` after building FC. The test uploads
 a synthetic mapper 4 image, exercises consecutive stores, read-modify-write
 instructions and IRQ register aliases, and feeds the compiled ARM firmware's
 MMIO writes into the PIO model. The loader and game paths both stay within
-the 220 ns regression limit in this model.
+the 267 ns regression limit in this model.
 
 For a board check, build the diagnostic with cc65 and upload it over USB.
 
@@ -483,7 +482,7 @@ and USB CNROM retain their existing behavior.
 Run `python3 tools/test_fc_prg_ram.py` after the FC build. The compiled
 bus test checks boundaries, RMW, protection, loader restart, replacement
 and execution from RAM during mapper updates. RAM reads have a separate
-220 ns limit including polling jitter. The existing ROM limits still apply.
+267 ns limit including polling jitter. The existing ROM limits still apply.
 Banked RAM and MMC6 protection are outside this implementation.
 
 ### Phase 8 — Flash-backed game saves
@@ -600,7 +599,7 @@ uses up to six, while other mappers retain their register widths.
 
 Run `python3 tools/test_fc_large.py` for maximum-size transfers, loader
 execution, bank selection and bus timing. The larger MMC1 loop has a
-220 ns read budget. The small MMC1 loop retains its 200 ns budget.
+267 ns read budget. The small MMC1 loop has a 247 ns budget.
 
 ### Phase 12 — USB MIDI and native sound transfers
 
@@ -630,8 +629,8 @@ commands clear BUSY and set `$5100` bit 7.
 
 Run `python3 tools/test_rp2350_midi.py` after building FC and Pico 2.
 The continuous bus test in `tools/test_fc_mapper.py` covers native sound
-stores and BUSY polling. The model gives 226 ns for these register reads
-(230 ns guard) and 219.3 ns for PRG reads (220 ns guard). Verify both
+stores and BUSY polling. The model gives 272.7 ns for these register reads
+(277 ns guard) and 252.7 ns for PRG reads (267 ns guard). Verify both
 on hardware with audio running and USB active.
 
 ### USB MIDI sample banks
