@@ -9,6 +9,8 @@ on:
       - "crates/tsc-web/**"
       - "aun/**"
       - "assets/**"
+      - "web/**"
+      - "tools/build_site.sh"
       - "third_party/aun"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -53,12 +55,8 @@ jobs:
       - name: Build Aun compiler
         run: cargo build --release --manifest-path third_party/aun/Cargo.toml
 
-      - name: Build TSC-16 Web (AudioWorklet Wasm + egui Wasm)
-        working-directory: crates/tsc-web
-        run: trunk build --release --public-url ./
-
-      - name: Disable Jekyll processing
-        run: touch target/tsc-web-dist/.nojekyll
+      - name: Build the site (index, ROM transfer page and web synth)
+        run: tools/build_site.sh target/site
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -66,7 +64,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: target/tsc-web-dist
+          path: target/site
 
   deploy:
     environment:

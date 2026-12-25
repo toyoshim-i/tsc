@@ -152,6 +152,6 @@ All platforms share the same synthesis core (`aun/synth/core.aun` and `crates/ts
 
 ## 5. Where to Go Next
 
-- **Compose or design patches right away**: Open the [TSC-16 Web Synth](https://toyoshim-i.github.io/tsc/) or build the [VST3 / CLAP plugin](vst-spec.md).
+- **Compose or design patches right away**: Open the [TSC-16 Web Synth](https://toyoshim-i.github.io/tsc/synth/) or build the [VST3 / CLAP plugin](vst-spec.md).
 - **Connect MIDI or transfer banks to hardware**: Read [MIDI Implementation Chart](midi-implementation.md).
 - **Write a cartridge driver, game sound engine, or emulator**: Read [Chip Core Specification](chip-spec.md) together with [Famicom Cartridge Spec](fc-cartridge-spec.md) or [MSX Cartridge Spec](msx-cartridge-spec.md).

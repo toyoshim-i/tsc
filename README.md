@@ -6,7 +6,8 @@
 
 **TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`), and a **Web Synth** running in the browser via WebAssembly + AudioWorklet.
 
-- **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
+- **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/synth/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
+- **Send a game to the Famicom cartridge**: the [ROM transfer page](https://toyoshim-i.github.io/tsc/fc/) shows the mapper of an NES file, tells whether the cartridge can run it and transfers it over WebUSB
 
 The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`aun/`) targeting RP2350 (ARM Cortex-M33), macOS/Linux AArch64, and WebAssembly (`wasm32`). The M-VAVE FM-1 (pi32v2) build uses the same core at 44.1 kHz instead of 48 kHz, so its output differs from the reference by design.
 
@@ -32,6 +33,8 @@ The browser edition (`crates/tsc-web`) runs the Aun-compiled `wasm32` synth core
 cargo build --release --manifest-path third_party/aun/Cargo.toml
 cd crates/tsc-web && trunk serve
 ```
+
+`tools/build_site.sh` assembles the whole site (index page, ROM transfer page from `web/fc`, synth under `synth/`) in `target/site`.
 
 ---
 
@@ -163,7 +166,7 @@ Use channel 16 for chords with the default routing. In the web app, select
 the board as MIDI output and use [Send Bank](docs/midi-implementation.md#rp2350-bank-transfer)
 to load samples and routing into volatile SRAM. To test the FC or MSX cartridge without a console,
 connect USB and use the stereo line output. On FC, if a USB game is saved,
-select MIDI mode in [the uploader](tools/fc_upload.html) or run
+select MIDI mode in [the ROM transfer page](https://toyoshim-i.github.io/tsc/fc/) or run
 `python3 tools/fc_upload.py --midi` with the console off. A full power
 cycle restores the saved game. On MSX, use `python3 tools/msx_upload.py` to flash ROM images directly over USB.
 

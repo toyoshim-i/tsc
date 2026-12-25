@@ -10,9 +10,18 @@ def encode(rom):
     if len(rom) < 16 or rom[:4] != b"NES\x1a":
         raise ValueError("Expected an iNES file")
     prg, chr_count, flags, flags7 = rom[4:8]
+    nes2 = flags7 & 12 == 8
+    if not nes2 and any(rom[12:16]):
+        flags7 = 0  # old tools wrote text over bytes 7 to 15
     mapper = (flags >> 4) | (flags7 & 0xF0)
-    if mapper not in (1, 3, 4, 24, 26) or flags7 & 15 or flags & 0x0C or (mapper == 3 and flags & 2):
-        raise ValueError("Only plain iNES mapper 1, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (no CNROM battery)")
+    if mapper not in (1, 3, 4, 24, 26) or flags7 & 3 or flags & 0x0C or (mapper == 3 and flags & 2):
+        raise ValueError("Only mapper 1, 3, 4, 24 or 26 without trainer or four-screen VRAM is supported (no CNROM battery)")
+    if nes2:
+        ram, chr_ram = (sum(64 << n for n in (b & 15, b >> 4) if n) for b in rom[10:12])
+        if rom[8] & 15 or rom[9] or rom[8] >> 4 == {1: 5, 4: 1}.get(mapper):
+            raise ValueError("Unsupported NES 2.0 mapper, submapper or ROM size")
+        if ram > (0 if mapper == 3 else 8192) or chr_ram != (0 if chr_count else 8192):
+            raise ValueError("Unsupported NES 2.0 RAM size")
     if prg not in (1, 2, 4, 8, 16) or (mapper == 3 and prg > 2):
         raise ValueError("Expected power-of-two PRG up to 256 KiB (32 KiB for CNROM)")
     limit = {1: 16, 3: 64}.get(mapper, 32)

@@ -1,0 +1,52 @@
+"""The web page and tools/fc_upload.py must accept the same ROMs and build the same images. Requires Node.js."""
+import base64
+import itertools
+import json
+from hashlib import sha256
+from pathlib import Path
+import subprocess
+import sys
+sys.path.insert(0, str(Path(__file__).parent))
+from fc_upload import encode
+
+SCRIPT = """
+const {inspect, encode} = require(process.argv[1]);
+const roms = JSON.parse(require("fs").readFileSync(0));
+console.log(JSON.stringify(roms.map(text => {
+  const rom = new Uint8Array(Buffer.from(text, "base64")), info = inspect(rom);
+  if (info.reasons.length) return info.reasons;
+  const {header, data} = encode(rom, info);
+  return Buffer.concat([header, require("crypto").createHash("sha256").update(data).digest()]).toString("hex");
+})));
+"""
+
+
+def rom(mapper, prg=2, chr_count=1, flags=0, low7=0, tail=bytes(8), extra=0):
+    head = b"NES\x1a" + bytes([prg, chr_count, (mapper & 15) << 4 | flags, mapper & 0xF0 | low7]) + tail
+    return head + bytes((i * 7 + (i >> 8)) & 255 for i in range(prg * 16384 + chr_count * 8192 + extra))
+
+
+cases = [rom(m, p, c, f) for m, p, c, f in itertools.product(
+    (0, 1, 2, 3, 4, 24, 26, 69), (1, 2, 3, 16), (0, 1, 4, 16), (0, 1, 2))]
+cases += [rom(m, p, c) for m in (1, 3, 4, 24) for p, c in ((2, 32), (2, 64), (32, 1), (0, 1))]
+cases += [rom(4, flags=f) for f in (4, 8)] + [rom(4, extra=1), rom(4)[:-1], b"", b"NES", bytes(64)]
+cases += [rom(4, low7=k) for k in (1, 2)] + [rom(1, low7=4, tail=b"iskDude!"), rom(0x41, tail=b"DiskDude")]
+# NES 2.0: mapper high/submapper, ROM size high, PRG RAM, CHR RAM, timing.
+for m, c, tail in itertools.product((1, 3, 4, 24), (0, 1), (
+        (0, 0, 0, 0), (0, 0, 0, 7), (0, 0, 7, 0), (0, 0, 0x70, 0), (0, 0, 0x77, 0), (0, 0, 9, 7), (1, 0, 0, 0),
+        (0x10, 0, 0, 0), (0x50, 0, 0, 0), (0, 1, 0, 0), (0, 0x10, 0, 0), (0, 0, 0, 8), (0, 0, 7, 0x70))):
+    cases.append(rom(m, 2, c, low7=8, tail=bytes(tail) + bytes(4)))
+
+results = json.loads(subprocess.run(
+    ["node", "-e", SCRIPT, str(Path(__file__).resolve().parent.parent / "web/fc/nes.js")],
+    input=json.dumps([base64.b64encode(c).decode() for c in cases]).encode(), stdout=subprocess.PIPE, check=True).stdout)
+accepted = 0
+for case, web in zip(cases, results, strict=True):
+    try:
+        header, data = encode(case)
+    except ValueError as exc:
+        assert isinstance(web, list) and web, (case[:16].hex(), str(exc), web)
+        continue
+    assert web == (header + sha256(data).digest()).hex(), (case[:16].hex(), web)
+    accepted += 1
+print(f"[PASS] web page and CLI agree on {len(cases)} images, {accepted} accepted")

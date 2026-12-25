@@ -167,9 +167,11 @@ The host cannot specify a flash address.
 
 ### Transfer and diagnostic
 
-Install the FC firmware once. Open `http://127.0.0.1:8000/fc_upload.html`
-in a WebUSB-capable browser after starting the local server below, or use
-the CLI with PyUSB and libusb. Use iNES 1 with horizontal or vertical mirroring.
+Install the FC firmware once. Open the
+[ROM transfer page](https://toyoshim-i.github.io/tsc/fc/) in a WebUSB-capable
+browser, or use the CLI with PyUSB and libusb. The page also names the mapper
+of unsupported images and says why the cartridge cannot run them. Use iNES 1 or
+NES 2.0 with horizontal or vertical mirroring.
 PRG and CHR ROM sizes must be powers of two starting at 16 and 8 KiB respectively.
 
 | Mapper | Maximum PRG | Maximum CHR ROM |
@@ -193,12 +195,15 @@ See Phase 8 for the limits.
 ca65 tools/fc_usb_test.s -o target/fc_usb_test.o
 ld65 -t none -D __STACKSTART__=65535 target/fc_usb_test.o -o target/fc_usb_test.nes
 python3 tools/fc_upload.py --check target/fc_usb_test.nes
-# WebUSB
-python3 -m http.server 8000 --bind 127.0.0.1 --directory tools
+# Local copy of the page at http://127.0.0.1:8000/fc/
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web
 # CLI alternative (install pyusb in a virtual environment)
 python3 -m pip install pyusb
 python3 tools/fc_upload.py target/fc_usb_test.nes
 ```
+
+`python3 tools/test_fc_web.py` (Node.js) checks that the page and the CLI accept the
+same images and build the same data.
 
 The diagnostic starts yellow, reads a signature from each of four CHR
 banks and turns green on success or red on mismatch. Repeat with console
@@ -520,7 +525,7 @@ before managing saves. Backup reads the last committed Flash record.
 Restoring or deleting the mounted game replaces its RAM and rearms the
 loader. Unsaved changes to that game are lost.
 
-Use the save section in `tools/fc_upload.html` or the CLI. Select a
+Use the save section of the ROM transfer page or the CLI. Select a
 battery image to identify its save without uploading the ROM. The list
 shows the eight-digit image key and latest valid revision for each game.
 The CLI also accepts `--key 1234abcd` in place of the ROM path.

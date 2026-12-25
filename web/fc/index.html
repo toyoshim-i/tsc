@@ -3,12 +3,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TSC-16 | ファミコン ROM 転送</title>
+<link rel="icon" href="../tsc16-icon.png">
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f3efe5;color:#292622;font:16px/1.65 system-ui,sans-serif}
 main{max-width:640px;margin:9vh auto;padding:0 20px}
+a{color:#912932}
 header{border-top:8px solid #912932;padding-top:12px;display:flex;justify-content:space-between;align-items:center}
-strong{color:#912932;font:bold 24px monospace;letter-spacing:-1px}
+header a{text-decoration:none}
+header strong{color:#912932;font:bold 24px monospace;letter-spacing:-1px}
 small{font:13px monospace;letter-spacing:1px}
 h1{font-size:clamp(24px,5vw,34px);margin:30px 0 6px}
 p{margin:0 0 22px}
@@ -19,6 +22,23 @@ input::file-selector-button{background:#eee8da;margin-right:14px}
 button{width:100%;color:white;background:#912932}
 button:disabled{opacity:.45;cursor:default}
 button:enabled:hover{background:#721b24}
+#drop{display:block;border:2px dashed #b9ae9d;border-radius:10px;padding:26px 18px;text-align:center;cursor:pointer}
+#drop b{display:block;font-size:18px}
+#drop input{position:absolute;opacity:0;width:1px;height:1px}
+#drop:focus-within,#drop.over{border-color:#912932;background:#f8ece4}
+#card{margin-top:22px}
+#card h2{margin:0;font-size:20px;overflow-wrap:anywhere}
+#verdict{margin:8px 0 0;padding:10px 14px;border-radius:8px;font-weight:700;background:#dcefdc;color:#17502a}
+#verdict.no{background:#f7dcd6;color:#7d1a1f}
+#reasons{margin:10px 0 0;padding-left:22px}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 20px;margin:16px 0 0}
+dt{color:#625d53}
+dd{margin:0;overflow-wrap:anywhere}
+#card #send{margin-top:20px}
+details{margin-top:18px;font-size:15px}
+summary{cursor:pointer;color:#912932;font-weight:600}
+details p{margin:12px 0 0}
+[hidden]{display:none!important}
 progress{width:100%;accent-color:#912932;height:14px;margin:22px 0 8px}
 output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}
 footer{font-size:14px;color:#625d53;margin:18px 0}
@@ -31,20 +51,31 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 #saves output{margin:4px 0}
 </style>
 <main>
-<header><strong>TSC-16</strong><small>FC / USB</small></header>
+<header><a href="../"><strong>TSC-16</strong></a><small>FC / USB</small></header>
 <h1>ファミコン ROM 転送</h1>
-<p>Mapper 1（MMC1）、3（CNROM）、4（MMC3）、24・26（VRC6）の iNES ファイルを選択してください。MMC1・MMC3・VRC6 はPRG RAM（8 KiB）に対応します。バッテリー指定のROMは、USB給電を続けたまま本体の電源を切ると保存します。同時に電源を切ると未保存の変更が失われます。</p>
+<p>NES ファイルを選ぶと、マッパーの種類と、このカートリッジで動くかどうかを調べます。対応している ROM は USB で転送できます。ファイルが外部に送信されることはありません。</p>
 <section>
-<input id="file" type="file" accept=".nes" aria-label="ROM ファイル">
-<progress id="progress" max="65536" value="0" aria-label="転送済みバイト数"></progress>
-<output id="message" aria-live="polite">PRG 最大 256 KiB ・ CHR ROM 最大 512 KiB（マッパーによる）</output>
-<button id="send" disabled>カートリッジに接続して転送</button>
+<label id="drop"><input id="file" type="file" accept=".nes"><b>NES ファイルをここにドロップ</b>またはクリックして選択</label>
+<div id="card" hidden>
+<h2 id="title"></h2>
+<p id="verdict"></p>
+<ul id="reasons"></ul>
+<dl id="facts"></dl>
+<button id="send">カートリッジに接続して転送</button>
+</div>
+<progress id="progress" max="1" value="0" aria-label="転送済みバイト数" hidden></progress>
+<output id="message" aria-live="polite"></output>
+<details><summary>対応している ROM</summary>
+<dl id="support"></dl>
+<p>CHR ROM の代わりに CHR RAM（8 KiB）を使う ROM にも対応しています。CNROM 以外は PRG RAM（8 KiB）とバッテリーセーブを使えます。</p>
+</details>
 </section>
 <section id="saves">
 <h2>USB MIDI</h2>
 <p>本体の電源を切ってから切り替えてください。保存済みの ROM は残り、次回の電源投入でゲームに戻ります。</p>
 <button id="midi">音源モードに切り替え</button>
 <h2>セーブ管理</h2>
+<p>バッテリー付きの ROM は、USB 給電を続けたまま本体の電源を切ると保存します。同時に電源を切ると未保存の変更が失われます。</p>
 <p>USB 給電を維持して本体の電源を切ってください。バックアップの対象は Flash に保存済みの内容です。復元先が一覧にない場合は上で元の ROM を選択してください。転送は不要です。</p>
 <button id="list">保存済みの一覧を取得</button>
 <select id="saveKey" aria-label="ROM の CRC32"><option value="">対象を選択</option></select>
@@ -56,36 +87,13 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 </section>
 <footer>4 MiB 以上の Flash が必要です。0x3C0000〜0x3FFFFF の既存データは上書きされます。大容量 ROM では 0x240000〜0x3BFFFF も使用します。<br>転送開始時に実行中のゲームを停止します。保存が完了するまで USB ケーブルを抜かないでください。自動起動しない場合は本体の RESET を押してください。</footer>
 </main>
+<script src="nes.js"></script>
 <script>
 "use strict";
 const file = document.querySelector("#file"), send = document.querySelector("#send");
 const progress = document.querySelector("#progress"), message = document.querySelector("#message");
+const $ = id => document.getElementById(id);
 let image;
-function encode(rom) {
-  const [prg, chr, flags, extra] = rom.slice(4, 8);
-  const mapper = (flags >> 4) | (extra & 240);
-  if (rom.length < 16 || rom[0] !== 78 || rom[1] !== 69 || rom[2] !== 83 || rom[3] !== 26 ||
-      ![1,3,4,24,26].includes(mapper) || (flags & 12) || (mapper === 3 && (flags & 2)) || (extra & 15) || ![1,2,4,8,16].includes(prg) || (mapper === 3 && prg > 2) ||
-      ![0,1,2,4,8,16,32,64].includes(chr) || chr > (mapper === 1 ? 16 : mapper === 3 ? 64 : 32))
-    throw Error("標準の iNES Mapper 1・3・4・24・26 のみ対応しています。");
-  const split = 16 + prg * 16384;
-  if (rom.length !== split + chr * 8192) throw Error("ヘッダーとファイルサイズが一致しません。");
-  const p = Math.max(2,prg), c = Math.max(4,chr);
-  const data = new Uint8Array(p*16384+c*8192), header = new Uint8Array(64);
-  for (let i = 0; i < p*16384; i += split - 16) data.set(rom.subarray(16, split), i);
-  for (let i = p*16384; chr && i < data.length; i += chr * 8192) data.set(rom.subarray(split), i);
-  header.set([84,83,67,49,mapper,1-(flags & 1)+(flags & 2)+(chr ? 0 : 4)]);
-  if (p > 2 || c > 4) header.set([p,c],6);
-  let crc = -1;
-  for (const bytes of [header.subarray(4,8), data]) {
-    for (const byte of bytes) {
-      crc ^= byte;
-      for (let i = 0; i < 8; ++i) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-    }
-  }
-  new DataView(header.buffer).setUint32(8, ~crc, true);
-  return {data, header};
-}
 async function transfer(device, image) {
   const request = {requestType:"vendor", recipient:"interface", value:0, index:0};
   async function status() {
@@ -124,14 +132,6 @@ async function transfer(device, image) {
   }
   await waitFor(2,image.data.length);
   progress.value = image.data.length;
-}
-function crc32(data) {
-  let crc = -1;
-  for (const byte of data) {
-    crc ^= byte;
-    for (let i = 0; i < 8; ++i) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-  }
-  return ~crc >>> 0;
 }
 const hex = n => n.toString(16).padStart(8,"0");
 const view = bytes => new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
@@ -242,8 +242,8 @@ for (const button of actions) button.onclick = async () => {
     const entries = await listSaves(dev), entry = entries.get(key);
     if (action === "list") {
       const options = [...entries].map(([k,v]) => new Option(hex(k)+" ・ 第 "+v.seq+" 世代",hex(k)));
-      if (image && (image.header[5]&2)) {
-        const k = view(image.header).getUint32(8,true);
+      if (image?.battery) {
+        const k = image.key;
         if (!entries.has(k)) options.push(new Option(hex(k)+" ・ 選択した ROM（未保存）",hex(k)));
       }
       saveKey.replaceChildren(new Option("対象を選択",""), ...options);
@@ -269,8 +269,8 @@ for (const button of actions) button.onclick = async () => {
     await changeSave(dev,key,entry,buf);
     report.textContent = hex(key)+" の"+verb+"が完了しました。一覧を更新してください。";
     saveKey.replaceChildren(new Option("対象を選択",""));
-    if (image && (image.header[5]&2)) {
-      const id = hex(view(image.header).getUint32(8,true));
+    if (image?.battery) {
+      const id = hex(image.key);
       saveKey.add(new Option(id+" ・ 選択した ROM",id,true,true));
     }
   } catch (err) { report.textContent = err.message; }
@@ -279,39 +279,80 @@ for (const button of actions) button.onclick = async () => {
     controls.forEach((el,i) => el.disabled = disabled[i]);
   }
 };
+function rows(list, pairs) {
+  list.replaceChildren(...pairs.flatMap(([term, text]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = term;
+    dd.textContent = text;
+    return [dt, dd];
+  }));
+}
+rows($("support"), Object.entries(SUPPORTED).map(([id, [prg, chr]]) =>
+  [`${id}（${MAPPERS[id]}）`, `PRG ${prg} KiB・CHR ${chr} KiB まで`]));
 if (!navigator.usb) {
   actions.forEach(el => el.disabled = true);
-  message.textContent = "WebUSB 対応の Chrome または Edge で開いてください。";
-  file.disabled = true;
+  message.textContent = "このブラウザでは判定だけできます。転送には WebUSB 対応の Chrome または Edge が必要です。";
 }
-file.onchange = async () => {
+function show(rom, title) {
+  const info = inspect(rom), ok = !info.reasons.length;
+  $("title").textContent = title;
+  $("verdict").textContent = ok ? "対応しています" : "対応していません";
+  $("verdict").className = ok ? "" : "no";
+  $("reasons").replaceChildren(...info.reasons.map(text => {
+    const li = document.createElement("li");
+    li.textContent = text;
+    return li;
+  }));
+  $("reasons").hidden = ok;
+  if (ok) image = encode(rom, info);
+  const fixed = [0, 2, 3].includes(info.mapper);
+  rows($("facts"), !info.valid ? [] : [
+    ["マッパー", info.mapper + (info.name ? "（" + info.name + "）" : "") + (info.sub ? "・サブマッパー " + info.sub : "")],
+    ["PRG ROM", kib(info.prg)],
+    ["CHR", info.chr ? "ROM " + kib(info.chr) : "RAM " + kib(info.chrRam)],
+    ["ミラーリング", info.four ? "4 画面" : ok && !fixed ? "ROM が切り替え" : (info.vertical ? "垂直" : "水平") + (fixed ? "" : "（ヘッダーの値）")],
+    ["バッテリーセーブ", info.battery ? "あり" : "なし"],
+    ["形式", info.format + (info.pal ? "・PAL 用（ファミコンでは速度が変わります）" : "")],
+    ...(ok ? [["識別番号", hex(image.key)]] : []),
+  ]);
+  send.hidden = !ok;
+  send.disabled = !navigator.usb;
+  $("card").hidden = false;
+  if (ok && image.battery) saveKey.add(new Option(hex(image.key)+" ・ 選択した ROM",hex(image.key),true,true));
+}
+async function load(selected) {
+  if (!selected || file.disabled) return;
   image = null;
   saveKey.replaceChildren(new Option("対象を選択",""));
-  send.disabled = true;
-  progress.value = 0;
-  const selected = file.files[0];
-  if (!selected) return;
-  try {
-    if (selected.size > 786448) throw Error("ファイルが大きすぎます。");
-    const bytes = new Uint8Array(await selected.arrayBuffer());
-    if (selected !== file.files[0]) return;
-    image = encode(bytes);
-    progress.max = image.data.length;
-    const id = hex(view(image.header).getUint32(8,true));
-    if (image.header[5]&2) saveKey.add(new Option(id+" ・ 選択した ROM",id,true,true));
-    const mapper = image.header[4];
-    const label = {1:"MMC1", 3:"CNROM", 4:"MMC3", 24:"VRC6a", 26:"VRC6b"}[mapper];
-    message.textContent = id + " ・ " + label + " ・ PRG " + bytes[4]*16 + " KiB ・ " +
-      (bytes[5] ? "CHR ROM "+bytes[5]*8+" KiB" : "CHR RAM 8 KiB") + " ・ " +
-      (mapper === 3 ? (bytes[6]&1 ? "垂直" : "水平") + "ミラーリング" : "ミラーリング可変");
-    send.disabled = false;
-  } catch (err) { message.textContent = err.message; }
+  progress.hidden = true;
+  if (navigator.usb) message.textContent = "";
+  // Larger files are still judged from the header. No supported ROM exceeds 768 KiB.
+  if (selected.size > 16 << 20) {
+    $("card").hidden = true;
+    message.textContent = "ファイルが大きすぎます。";
+    return;
+  }
+  latest = selected;
+  const bytes = new Uint8Array(await selected.arrayBuffer());
+  if (selected === latest) show(bytes, selected.name);
+}
+let latest;
+file.onchange = () => { load(file.files[0]); file.value = ""; };
+const drop = $("drop");
+document.ondragover = ev => { ev.preventDefault(); drop.classList.add("over"); };
+document.ondragleave = ev => { if (!ev.relatedTarget) drop.classList.remove("over"); };
+document.ondrop = ev => {
+  ev.preventDefault();
+  drop.classList.remove("over");
+  load(ev.dataTransfer.files[0]);
 };
 send.onclick = async () => {
   if (image.data.length > 65536 && !confirm("大容量 ROM の転送では Flash の 0x240000〜0x3BFFFF も使用します。この範囲の既存データを上書きしてもよいですか？")) return;
   actions.forEach(el => el.disabled = true);
   send.disabled = file.disabled = true;
+  progress.max = image.data.length;
   progress.value = 0;
+  progress.hidden = false;
   let device;
   try {
     device = await navigator.usb.requestDevice({filters:[{vendorId:0x16c0,productId:0x1617}]});
@@ -319,7 +360,7 @@ send.onclick = async () => {
     if (!device.configuration) await device.selectConfiguration(1);
     await device.claimInterface(0);
     await transfer(device, image);
-    message.textContent = "CRC 検証と保存が完了しました。";
+    message.textContent = "転送が完了しました。USB を外して本体の電源を入れてください。";
   } catch (err) { message.textContent = err.message; }
   finally {
     if (device?.opened) await device.close().catch(() => {});
