@@ -94,9 +94,10 @@ def check_memory(a):
         a.store(addr, 0x5A)
         assert a.cycle(addr) == BIOS[addr - 0xE000]
     # Nothing answers for the console's own registers and memory.
-    for addr in (0, 0x7FF, 0x2002, 0x2007, 0x4015, 0x4016, 0x4017, 0x4020, 0x402F, 0x4034, 0x5000, 0x5FFF):
+    for addr in (0, 0x7FF, 0x2002, 0x2007, 0x4015, 0x4016, 0x4017, 0x4020, 0x402F, 0x4098, 0x5000, 0x5FFF):
         assert a.cycle(addr) is None, hex(addr)
     assert a.cycle(0x4033) == 0x80
+    assert a.cycle(0x4034) == a.cycle(0x4080) == 0x40  # like an open bus
 
 
 def check_mirroring(a):
@@ -274,6 +275,9 @@ def traffic(a):
             a.cycle(addr)
         elif kind == 1:
             a.store(0x4025, rng.choice((0xED, 0xE5, 0xED, 0xE9, 0xF9, 0x2D)), 5)
+        elif kind == 2 and rng.randrange(3) == 0:
+            a.store(rng.randrange(0x4040, 0x408B), rng.randrange(256), rng.randrange(2, 5))
+            a.cycle(0x4090)
         elif kind == 2:
             a.store(*rng.choice(((0x4020, 30), (0x4020, 99), (0x4022, 2), (0x4022, 3), (0x4024, 2), (0x4024, 3))))
         else:

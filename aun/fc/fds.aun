@@ -6,6 +6,7 @@
 // The image holds each side without gaps and checksums, 64 KiB apart. The
 // drive model walks the block structure and makes up the rest on the way.
 use super::chr;
+use super::wave;
 use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET, SIO_GPIO_OUT_CLR};
 use crate::synth::core::PCM;
 
@@ -23,6 +24,9 @@ const READ: u32 = 4u32;
 const CHECKSUM: u32 = 16u32;
 const READY: u32 = 64u32;
 const BYTE_IRQ: u32 = 128u32;
+
+// Upper address byte, which the CPU reads back where nothing answers.
+const OPEN_BUS: u32 = 0x40u32;
 
 // $4030. The byte interrupt is kept above the eight bits that the CPU sees.
 const TIMER_FLAG: u32 = 1u32;
@@ -57,7 +61,7 @@ const SPIN_UP: u32 = 5u32;
 const PARKED: u32 = 6u32;
 
 pub struct Adapter {
-    reply: [u32; 4],     // what $4030..$4033 read next
+    reply: [u32; 104],   // what $4030..$4097 read next
     regs: [u32; 8],      // $4020..$4027
     phase: u32,
     head: u32,           // PCM index under the head
@@ -66,13 +70,13 @@ pub struct Adapter {
     kind: u32,           // of the block under the head
     file_size: u32,      // from the last file header
     setup: u32,          // step after a store to $4025
-    changed: bool,       // the interrupt line has to follow the flags
     byte_at: u32,
     timer_at: u32,       // comes even while the timer is stopped
     period: u32,         // of the timer
     running: u32,        // the timer, 0 or 1
     sides: u32,
     side: u32,
+    changed: bool,       // the interrupt line has to follow the flags
 }
 
 pub static mut ADAPTER: Adapter;
@@ -87,11 +91,19 @@ pub fn insert(sides: u32) {
 #[cold]
 pub fn start() {
     ADAPTER.power_up();
+    wave::start_wave();
     SIO_GPIO_OE_CLR = IRQ_PIN;
     SIO_GPIO_OUT_CLR = IRQ_PIN;
     IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 5u32;
     ACTIVE = true;
 }
+
+// What the sound registers $4040..$4097 read next.
+#[inline(always)]
+pub fn show(reg: u32, value: u32) { ADAPTER.reply[reg -% 0x30u32] = OPEN_BUS | value; }
+
+#[inline(always)]
+pub fn sound_enabled() -> bool { (ADAPTER.regs[3u32] & 2u32) != 0u32 }
 
 pub fn stop() {
     ACTIVE = false;
@@ -102,6 +114,7 @@ pub fn stop() {
 impl Adapter {
     #[cold]
     fn power_up(&mut self) {
+        for i in 4u32..104u32 { self.reply[i] = OPEN_BUS; }
         self.reply[0u32] = 0u32;
         self.reply[1u32] = 0u32;
         // Bit 0 no disk, bit 1 not ready, bit 2 write protected.

@@ -4,6 +4,7 @@ pub mod chr;
 pub mod events;
 pub mod fme7;
 pub mod fds;
+pub mod wave;
 pub mod loader;
 pub mod ssg;
 pub mod store;

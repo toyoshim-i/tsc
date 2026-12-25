@@ -189,7 +189,7 @@ def check_bus_stream(fc, mapper, cycles, game_start):
         # The Disk System registers are looked up after the memory. The CPU
         # takes the data at the end of M2, about 350 ns after it rose.
         limit = cap
-        if stage and mapper == 20 and 0x4030 <= cycles[i][0] < 0x4034:
+        if stage and mapper == 20 and 0x4030 <= cycles[i][0] < 0x4098:
             stage, limit = 3, 31
         # Unlike the static RXF-to-TXF check, this includes the two
         # instructions leaving the FSTAT spin loop and any queued work.

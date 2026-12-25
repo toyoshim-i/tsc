@@ -1,0 +1,244 @@
+// Disk System sound: one 64-step wavetable channel with a modulator. The
+// accumulators run once per 16 CPU cycles, so one tick of that length renders
+// the channel exactly. A sample is the mean level over its time, then passes
+// the low-pass filter of the RAM adapter.
+use super::events;
+use super::events::{EVENTS, TAIL};
+use super::fds;
+
+// A full channel is 2.4 times a full VRC6 pulse, the ratio of the NSFPlay
+// emulator. $4089 scales it by 2/2, 2/3, 2/4 or 2/5.
+// 2.4 * 7680 / (63 * 32) with nine fraction bits.
+const MASTER_ROM: [u16; 4] = [4681u16, 3121u16, 2341u16, 1872u16];
+static mut MASTER: [u16; 4];
+const CUTOFF: i32 = 943i32; // 2 kHz with twelve fraction bits
+
+// Counter change for each table value. Value 4 clears the counter.
+const STEPS_ROM: [u8; 8] = [0u8, 1u8, 2u8, 4u8, 0u8, 124u8, 126u8, 127u8];
+static mut STEPS: [u8; 8];
+
+struct Envelope {
+    gain: u32,
+    up: u32,
+    fixed: u32,
+    speed: u32,
+    left: i32, // CPU cycles to the next step
+}
+
+struct Wave {
+    volume: Envelope,
+    sweep: Envelope,     // gain of the modulator
+    table: [u8; 64],
+    curve: [u8; 64],     // modulation table, each value twice
+    phase: u32,          // 24 bits, the upper six are the position
+    pitch: u32,          // $4082 and $4083
+    rate: u32,           // $4086 and $4087
+    rate_count: u32,     // 12 bits
+    curve_at: u32,
+    counter: u32,        // 7 bits, signed
+    speed: u32,          // $408A
+    master: u32,
+    left: u32,           // CPU cycles left in the current tick
+    level: u32,
+    frac: u32,
+    low: i32,            // filter output with six fraction bits
+    dc: i32,
+    halted: bool,        // $4083 bit 7
+    frozen: bool,        // $4083 bit 6, both envelopes
+    curve_off: bool,     // $4087 bit 7
+    writable: bool,      // $4089 bit 7, holds the output
+}
+
+static mut WAVE: Wave;
+
+#[cold]
+pub fn start_wave() {
+    for i in 0u32..4u32 { MASTER[i] = MASTER_ROM[i]; }
+    for i in 0u32..8u32 { STEPS[i] = STEPS_ROM[i]; }
+    events::discard();
+    WAVE.clear();
+}
+
+impl Envelope {
+    fn restart(&mut self, unit: u32) {
+        self.left = ((self.speed +% 1u32) *% unit) as i32;
+    }
+
+    fn write(&mut self, value: u32, unit: u32) {
+        self.speed = value & 63u32;
+        self.up = value & 64u32;
+        self.fixed = value & 128u32;
+        if self.fixed != 0u32 { self.gain = self.speed; }
+        self.restart(unit);
+    }
+
+    // A gain above 32 can only be set directly and only falls.
+    fn tick(&mut self, unit: u32) {
+        if self.fixed != 0u32 { return; }
+        self.left = self.left -% 16i32;
+        while self.left <= 0i32 {
+            self.left = self.left +% (((self.speed +% 1u32) *% unit) as i32);
+            if self.up != 0u32 {
+                if self.gain < 32u32 { self.gain = self.gain +% 1u32; }
+            } else if self.gain != 0u32 {
+                self.gain = self.gain -% 1u32;
+            }
+        }
+    }
+}
+
+impl Wave {
+    fn clear(&mut self) {
+        for i in 0u32..64u32 {
+            self.table[i] = 0u8;
+            self.curve[i] = 0u8;
+        }
+        self.phase = 0u32;
+        self.pitch = 0u32;
+        self.halted = true;
+        self.frozen = false;
+        self.rate = 0u32;
+        self.rate_count = 0u32;
+        self.curve_at = 0u32;
+        self.curve_off = true;
+        self.counter = 0u32;
+        self.speed = 0xE8u32;
+        self.master = 0u32;
+        self.writable = false;
+        self.volume.write(128u32, self.unit());
+        self.sweep.write(128u32, self.unit());
+        self.left = 0u32;
+        self.level = 0u32;
+        self.frac = 0u32;
+        self.low = 0i32;
+        self.dc = 0i32;
+    }
+
+    fn unit(&self) -> u32 { self.speed << 3u32 }
+
+    // `reg` is the low byte of the address, $40..$8F.
+    #[inline(never)]
+    fn write(&mut self, reg: u32, value: u32) {
+        if reg < 0x80u32 {
+            if self.writable {
+                self.table[reg & 63u32] = (value & 63u32) as u8;
+                fds::show(reg, value & 63u32);
+            }
+        } else if reg == 0x80u32 {
+            self.volume.write(value, self.unit());
+        } else if reg == 0x82u32 {
+            self.pitch = (self.pitch & 0xF00u32) | value;
+        } else if reg == 0x83u32 {
+            self.pitch = (self.pitch & 0xFFu32) | ((value & 15u32) << 8u32);
+            self.halted = (value & 128u32) != 0u32;
+            self.frozen = (value & 64u32) != 0u32;
+            if self.halted { self.phase = 0u32; }
+            if self.frozen {
+                self.volume.restart(self.unit());
+                self.sweep.restart(self.unit());
+            }
+        } else if reg == 0x84u32 {
+            self.sweep.write(value, self.unit());
+        } else if reg == 0x85u32 {
+            self.counter = value & 127u32;
+        } else if reg == 0x86u32 {
+            self.rate = (self.rate & 0xF00u32) | value;
+        } else if reg == 0x87u32 {
+            self.rate = (self.rate & 0xFFu32) | ((value & 15u32) << 8u32);
+            self.curve_off = (value & 128u32) != 0u32;
+            if self.curve_off { self.rate_count = 0u32; }
+        } else if reg == 0x88u32 {
+            if self.curve_off {
+                self.curve[self.curve_at] = (value & 7u32) as u8;
+                self.curve[(self.curve_at +% 1u32) & 63u32] = (value & 7u32) as u8;
+                self.curve_at = (self.curve_at +% 2u32) & 63u32;
+            }
+        } else if reg == 0x89u32 {
+            self.master = value & 3u32;
+            self.writable = (value & 128u32) != 0u32;
+        } else if reg == 0x8Au32 {
+            self.speed = value;
+        }
+    }
+
+    // $4023 bit 1 enables the channel.
+    #[inline(never)]
+    fn drain(&mut self) {
+        let head: u32 = events::queued();
+        let mut tail: u32 = TAIL;
+        let enabled: bool = fds::sound_enabled();
+        while tail != head {
+            let event: u32 = EVENTS[tail & 511u32];
+            if enabled { self.write(event & 255u32, (event >> 16u32) & 255u32); }
+            tail = tail +% 1u32;
+        }
+        TAIL = head;
+    }
+
+    // Pitch with six fraction bits: (1 + counter * gain / 1024) with the
+    // rounding of the hardware.
+    #[inline(always)]
+    fn bent_pitch(&self) -> u32 {
+        let counter: i32 = ((self.counter << 25u32) as i32) >> 25i32;
+        let mut bend: u32 = (counter *% (self.sweep.gain as i32)) as u32;
+        if (bend & 15u32) != 0u32 && (bend & 0x800u32) == 0u32 { bend = bend +% 0x20u32; }
+        self.pitch *% (((bend +% 0x400u32) >> 4u32) & 255u32)
+    }
+
+    // Advance everything by 16 CPU cycles.
+    #[inline(never)]
+    fn tick(&mut self) {
+        if !self.frozen && !self.halted && self.speed != 0u32 {
+            self.volume.tick(self.unit());
+            self.sweep.tick(self.unit());
+        }
+        if !self.curve_off {
+            self.rate_count = self.rate_count +% self.rate;
+            if self.rate_count >= 4096u32 {
+                self.rate_count = self.rate_count -% 4096u32;
+                let step: u32 = self.curve[self.curve_at] as u32;
+                self.curve_at = (self.curve_at +% 1u32) & 63u32;
+                self.counter = if step == 4u32 { 0u32 } else { (self.counter +% (STEPS[step] as u32)) & 127u32 };
+            }
+        }
+        if !self.halted { self.phase = (self.phase +% self.bent_pitch()) & 0xFFFFFFu32; }
+        if !self.writable {
+            let gain: u32 = if self.volume.gain > 32u32 { 32u32 } else { self.volume.gain };
+            self.level = (self.table[self.phase >> 18u32] as u32) *% gain;
+        }
+    }
+
+    // Mean level with six fraction bits, scaled for the output.
+    #[inline(never)]
+    fn sample(&mut self, clocks: u32) -> i32 {
+        let mut rest: u32 = clocks;
+        let mut sum: u32 = 0u32;
+        while rest > self.left {
+            sum = sum +% self.level *% self.left;
+            rest = rest -% self.left;
+            self.tick();
+            self.left = 16u32;
+        }
+        self.left = self.left -% rest;
+        sum = sum +% self.level *% rest;
+        ((sum *% (MASTER[self.master] as u32) / clocks) >> 3u32) as i32
+    }
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn render_wave(mono: &mut [i16; 32]) {
+    WAVE.drain();
+    for i in 0u32..32u32 {
+        let time: u32 = WAVE.frac +% 1789773u32;
+        let clocks: u32 = time / 48000u32;
+        WAVE.frac = time -% clocks *% 48000u32;
+        WAVE.low = WAVE.low +% (((WAVE.sample(clocks) -% WAVE.low) *% CUTOFF) >> 12i32);
+        // Remove DC. The level cannot clip.
+        let ac: i32 = (WAVE.low >> 6i32) -% (WAVE.dc >> 9i32);
+        WAVE.dc = WAVE.dc +% ac;
+        mono[i] = ac as i16;
+    }
+    fds::show(0x90u32, WAVE.volume.gain);
+    fds::show(0x92u32, WAVE.sweep.gain);
+}

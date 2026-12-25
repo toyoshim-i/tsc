@@ -978,7 +978,7 @@ const FDS_END: u32 = 0xA000u32;
 #[inline(never)]
 #[space(SramCode)]
 pub fn fds_loop(adapter: &mut fds::Adapter) {
-    let mut pending: u32 = 0u32; // $20..$25 after a store to that register
+    let mut pending: u32 = 0u32; // store to $4020..$408F
     let mut disk: u32 = fds::NONE;
     let mut now: u32 = 0u32; // CPU cycles
     loop {
@@ -990,14 +990,15 @@ pub fn fds_loop(adapter: &mut fds::Adapter) {
             let ofs: u32 = (pins +% 0x2000u32) & 0xFFFFu32;
             if likely(ofs < FDS_END) {
                 PIO0_TXF1 = PRG_CACHE[ofs] as u32;
-            } else if ofs -% 0xE030u32 < 4u32 {
+            } else if ofs -% 0xE030u32 < 104u32 {
                 let reg: u32 = ofs -% 0xE030u32;
                 PIO0_TXF1 = adapter.reply[reg];
                 if reg < 2u32 { adapter.acknowledge(reg); }
                 continue;
             }
             if pending != 0u32 {
-                adapter.write(pending, now);
+                let reg: u32 = pending & 255u32;
+                if reg < 0x40u32 { adapter.write(reg, now); } else { events::audio_write(pending); }
                 pending = 0u32;
             } else if disk != fds::NONE {
                 disk = match disk {
@@ -1034,9 +1035,10 @@ pub fn fds_loop(adapter: &mut fds::Adapter) {
             let ofs: u32 = (bus +% 0x2000u32) & 0xFFFFu32;
             if ofs < FDS_BIOS {
                 PRG_CACHE[ofs] = (bus >> 16u32) as u8;
-            } else if (ofs & 0xFFF8u32) == 0xE020u32 {
-                pending = ofs & 0x2Fu32;
-                adapter.regs[ofs & 7u32] = (bus >> 16u32) & 255u32;
+            } else if ofs -% 0xE020u32 < 0x70u32 {
+                pending = bus;
+                let reg: u32 = ofs -% 0xE020u32;
+                if reg < 8u32 { adapter.regs[reg] = (bus >> 16u32) & 255u32; }
             }
         }
     }

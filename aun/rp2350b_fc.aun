@@ -81,6 +81,8 @@ machine FcMode {
                     fc::vrc6::render_vrc6(&mut OUT_L, &mut OUT_R, &mut OUT_M);
                 } else if fc::fme7::ACTIVE {
                     fc::ssg::render_ssg(&mut OUT_M);
+                } else if fc::fds::ACTIVE {
+                    fc::wave::render_wave(&mut OUT_M);
                 } else {
                     // Game PRG and RAM occupy the native PCM and waveform store.
                     for i in 0u32..32u32 { OUT_M[i] = 0i16; }
@@ -88,7 +90,7 @@ machine FcMode {
                 // The console mixes its own sound with the mono output, so
                 // only the stereo jack gets the emulated 2A03.
                 fc::apu::render_apu(&mut GAME_MIX);
-                if fc::vrc6::ACTIVE || fc::fme7::ACTIVE {
+                if fc::vrc6::ACTIVE || fc::fme7::ACTIVE || fc::fds::ACTIVE {
                     for i in 0u32..32u32 { GAME_MIX[i] = GAME_MIX[i] +% ((OUT_M[i] as i32) >> 1i32); }
                 }
                 core::effect_block(&GAME_MIX, &mut OUT_L, &mut OUT_R);
