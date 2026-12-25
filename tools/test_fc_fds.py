@@ -17,10 +17,14 @@ IRQ = 1 << 26
 FETCH = 0xE123
 
 
+def disk_id(side, name=b"ABC "):
+    return b"\x7E" + name + bytes([0, side & 1, side >> 1, 0, 0])
+
+
 def blocks(side):
     """Blocks of a made-up disk side: volume, count and three files."""
     rng = random.Random(side)
-    out = [(b"\x01*NINTENDO-HVC*" + bytes([side])).ljust(56, b"\x11"), b"\x02\x03"]
+    out = [(b"\x01*NINTENDO-HVC*" + disk_id(side)).ljust(56, b"\x11"), b"\x02\x03"]
     for i, size in enumerate((1, 300, 40)):
         out.append(b"\x03" + bytes([i, i]) + b"FILENAME" + b"\0\x60" + size.to_bytes(2, "little") + b"\0")
         out.append(b"\x04" + rng.randbytes(size))
@@ -65,6 +69,17 @@ class Adapter:
     def idle(self, n=1):
         for _ in range(n):
             self.cycle()
+
+    def audio(self, blocks):
+        for _ in range(blocks):
+            self.fc.call("change_disk")
+
+    def ask(self, wanted, addr=0x6200):
+        """Leave a disk ID the way the BIOS does."""
+        for i, value in enumerate(wanted):
+            self.store(addr + i, value)
+        self.store(0, addr & 255)
+        self.store(1, addr >> 8)
 
     def store(self, addr, value, reads=3):
         self.cycle(addr, value)
@@ -248,6 +263,109 @@ def check_restart(a):
     assert not a.line and a.load(0x4032) & 7 == 2
 
 
+def spin_up(a):
+    """Start the motor and return the side that comes under the head."""
+    a.store(0x4025, 0x2D, 6)
+    a.audio(2)
+    start = a.now
+    while a.load(0x4032) & 2:
+        assert a.now - start < 50200
+    a.audio(2)
+    first = read_block(a, 56)
+    a.store(0x4025, 0x2E, 6)
+    assert a.load(0x4032) & 3 == 2
+    a.audio(1)
+    return next(side for side in range(4) if blocks(side)[0] == first)
+
+
+def check_side_ids():
+    a = Adapter()
+    any_disk = b"\xFF" * 10
+    assert spin_up(a) == 0
+    for side in (1, 3, 2, 0, 1):
+        a.ask(disk_id(side))
+        assert spin_up(a) == side
+    a.ask(any_disk)
+    assert spin_up(a) == 1, "the present side is good enough"
+    a.ask(disk_id(2, b"XYZ "))
+    assert spin_up(a) == 1, "no side has this ID"
+    a.ask(any_disk[:6] + b"\0\0\xFF\xFF")  # what the BIOS boots
+    assert spin_up(a) == 0
+    a.ask(any_disk[:6] + b"\1\1\xFF\xFF", 0xDFF6)
+    assert spin_up(a) == 3
+    a.store(0, 0x00)  # in the console's RAM
+    a.store(1, 0x03)
+    assert spin_up(a) == 3
+
+
+def poll(a, times):
+    for _ in range(times):
+        a.load(0x4032)
+        a.audio(25)  # once per frame
+
+
+def check_disk_change():
+    a = Adapter()
+    # The BIOS polls a few times per load and all the time while it spins up.
+    for _ in range(3):
+        poll(a, 10)
+        assert spin_up(a) == 0
+    poll(a, 15)
+    a.audio(3000)
+    poll(a, 15)
+    assert a.load(0x4032) & 1 == 0, "polls far apart"
+    a.audio(3000)
+    ejections = []
+    a.fc.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda c, t, addr, size, value, u: ejections.append(addr) if value == 0x47 else None,
+                      begin=0x20000000, end=0x20081000)
+    # A game that waits for the player sees the disk leave and come back.
+    poll(a, 22)
+    assert a.load(0x4032) & 7 == 7
+    a.store(0x4025, 0x2D, 6)
+    a.idle(60000)
+    assert a.load(0x4032) & 7 == 7, "an empty drive must not start"
+    a.store(0x4025, 0x2E, 6)
+    poll(a, 60)
+    assert a.load(0x4032) & 1
+    poll(a, 20)
+    assert a.load(0x4032) & 7 == 2
+    poll(a, 100)
+    assert a.load(0x4032) & 1 == 0, "the new disk must stay for a while"
+    assert spin_up(a) == 1, "without an ID the next side comes"
+    # The ID decides where there is one.
+    a.ask(disk_id(1))
+    poll(a, 22)
+    assert a.load(0x4032) & 1
+    a.audio(2000)
+    assert spin_up(a) == 1
+    # The motor starts in the moment of the ejection, while Core 0 still
+    # takes the drive for parked.
+    a.audio(5000)
+    for _ in range(25):
+        a.load(0x4032)
+    a.store(0x4025, 0x2D, 6)
+    phase = ejections[0] - 8 + (104 + 8) * 4
+    assert a.fc.cpu.mem_read(phase, 4) == b"\5\0\0\0"
+    a.fc.cpu.mem_write(phase, b"\6\0\0\0")
+    a.audio(1)
+    a.fc.cpu.mem_write(phase, b"\5\0\0\0")
+    assert a.load(0x4032) & 7 == 7
+    a.audio(1)
+    assert a.load(0x4032) & 7 == 2
+    a.idle(50000)
+    assert a.load(0x4032) & 7 == 0
+    a.fc.call("rearm_game")
+    a.fc.cycle(0)
+    a.boot()
+    assert spin_up(a) == 0, "a restart inserts the first side"
+
+
+def check_single_side():
+    single = Adapter(1)
+    poll(single, 100)
+    assert single.load(0x4032) & 7 == 2, "nothing to change to"
+
+
 def traffic(a):
     """Everything at once: disk and timer interrupts, their handlers and RAM stores."""
     rng = random.Random(9)
@@ -282,6 +400,10 @@ def traffic(a):
             a.store(*rng.choice(((0x4020, 30), (0x4020, 99), (0x4022, 2), (0x4022, 3), (0x4024, 2), (0x4024, 3))))
         else:
             a.idle(rng.randrange(1, 20))
+            a.cycle(0, rng.randrange(256))
+            a.cycle(1, rng.randrange(256))
+            a.cycle(FETCH)
+            a.cycle(0x4032)
 
 
 def check_timing():
@@ -324,10 +446,11 @@ def check_empty_drive():
     assert a.load(0x4032) & 7 == 7 and not a.line
 
 
-CHECKS = (check_registers, check_reads, check_writes, check_empty_drive, check_timing)
+CHECKS = (check_registers, check_reads, check_writes, check_empty_drive, check_side_ids, check_disk_change,
+          check_single_side, check_timing)
 
 if __name__ == "__main__":
     with ProcessPoolExecutor(len(CHECKS)) as pool:
         for result in [pool.submit(check) for check in CHECKS]:
             result.result()
-    print("[PASS] Disk System RAM, timer IRQ, drive status, block reads and writes, restart")
+    print("[PASS] Disk System RAM, timer IRQ, drive status, block reads and writes, side change, restart")

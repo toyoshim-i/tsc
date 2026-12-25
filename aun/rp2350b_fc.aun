@@ -82,6 +82,7 @@ machine FcMode {
                 } else if fc::fme7::ACTIVE {
                     fc::ssg::render_ssg(&mut OUT_M);
                 } else if fc::fds::ACTIVE {
+                    fc::fds::change_disk();
                     fc::wave::render_wave(&mut OUT_M);
                 } else {
                     // Game PRG and RAM occupy the native PCM and waveform store.

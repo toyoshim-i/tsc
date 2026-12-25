@@ -39,7 +39,7 @@ use crate::rp2350::hw::{
 
 static mut CNROM_MASK: u32 = 0x0003_0000u32;
 static mut MAPPER_ID: u8 = 0u8;
-static mut PRG_CACHE: [u8; 73728];
+pub static mut PRG_CACHE: [u8; 73728];
 // Volatile game RAM survives a loader restart, never a new image.
 // USB games reuse the native synth waveform area following PRG.
 const RAM_BASE: u32 = 262144u32;
@@ -993,7 +993,7 @@ pub fn fds_loop(adapter: &mut fds::Adapter) {
             } else if ofs -% 0xE030u32 < 104u32 {
                 let reg: u32 = ofs -% 0xE030u32;
                 PIO0_TXF1 = adapter.reply[reg];
-                if reg < 2u32 { adapter.acknowledge(reg); }
+                if reg < 2u32 { adapter.acknowledge(reg); } else if reg == 2u32 { adapter.polls = adapter.polls +% 1u32; }
                 continue;
             }
             if pending != 0u32 {
@@ -1039,6 +1039,8 @@ pub fn fds_loop(adapter: &mut fds::Adapter) {
                 pending = bus;
                 let reg: u32 = ofs -% 0xE020u32;
                 if reg < 8u32 { adapter.regs[reg] = (bus >> 16u32) & 255u32; }
+            } else if ofs -% 0xA000u32 < 2u32 {
+                adapter.wanted[ofs -% 0xA000u32] = (bus >> 16u32) & 255u32; // console RAM
             }
         }
     }

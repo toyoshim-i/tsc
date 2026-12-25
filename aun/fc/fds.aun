@@ -5,6 +5,7 @@
 //
 // The image holds each side without gaps and checksums, 64 KiB apart. The
 // drive model walks the block structure and makes up the rest on the way.
+use super::bus::PRG_CACHE;
 use super::chr;
 use super::wave;
 use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET, SIO_GPIO_OUT_CLR};
@@ -15,6 +16,17 @@ const BYTE_CYCLES: u32 = 149u32; // 96.4 kbit/s
 const START_CYCLES: u32 = 50000u32; // motor start to the first byte
 const IDLE_CYCLES: u32 = 0x40000000u32; // the clock wraps after four of these
 const SIDE_BYTES: u32 = 65500u32;
+
+// $4032
+const NO_DISK: u32 = 1u32;
+const NOT_READY: u32 = 2u32;
+const EMPTY: u32 = 5u32; // no disk, which also looks write protected
+
+// The disk changer counts audio blocks, 1500 per second.
+const POLLS: u32 = 20u32; // a load polls the parked drive only a few times
+const QUIET_BLOCKS: u32 = 2500u32; // longest pause between polls
+const EMPTY_BLOCKS: u32 = 1900u32; // time without a disk
+const SETTLE_BLOCKS: u32 = 5000u32; // time for the game to use a new disk
 
 const OUTGOING: u32 = 4u32; // $4024
 const CONTROL: u32 = 5u32; // $4025
@@ -76,21 +88,31 @@ pub struct Adapter {
     running: u32,        // the timer, 0 or 1
     sides: u32,
     side: u32,
+    polls: u32,          // reads of $4032
+    wanted: [u32; 2],    // $0000 and $0001: where the BIOS keeps its disk ID
     changed: bool,       // the interrupt line has to follow the flags
 }
 
+// Changes the disk side on Core 0.
+struct Changer {
+    first: u32,          // poll count when the game began to wait
+    last: u32,
+    quiet: u32,          // blocks since the last poll
+    wait: u32,           // blocks until the next change
+    empty: bool,
+}
+
 pub static mut ADAPTER: Adapter;
+static mut CHANGER: Changer;
 pub volatile static mut ACTIVE: bool = false;
 
 #[cold]
-pub fn insert(sides: u32) {
-    ADAPTER.sides = sides;
-    ADAPTER.side = 0u32;
-}
+pub fn insert(sides: u32) { ADAPTER.sides = sides; }
 
 #[cold]
 pub fn start() {
     ADAPTER.power_up();
+    CHANGER.power_up();
     wave::start_wave();
     SIO_GPIO_OE_CLR = IRQ_PIN;
     SIO_GPIO_OUT_CLR = IRQ_PIN;
@@ -119,6 +141,10 @@ impl Adapter {
         self.reply[1u32] = 0u32;
         // Bit 0 no disk, bit 1 not ready, bit 2 write protected.
         self.reply[2u32] = if self.sides == 0u32 { 0x47u32 } else { 0x42u32 };
+        self.side = 0u32;
+        self.polls = 0u32;
+        self.wanted[0u32] = 0u32;
+        self.wanted[1u32] = 0u32;
         self.reply[3u32] = 0x80u32; // battery good
         for i in 0u32..8u32 { self.regs[i] = 0u32; }
         self.phase = PARKED;
@@ -215,7 +241,7 @@ impl Adapter {
         if phase < SPIN_UP {
             // HOLD only delays the start. A disk already turning runs on.
             if (command & MOTOR) == 0u32 { self.park(); }
-        } else if command != MOTOR || self.sides == 0u32 {
+        } else if command != MOTOR || (self.reply[2u32] & NO_DISK) != 0u32 {
             self.phase = PARKED;
         } else if phase == PARKED {
             self.phase = SPIN_UP;
@@ -229,7 +255,7 @@ impl Adapter {
     #[space(SramCode)]
     fn park(&mut self) {
         self.phase = PARKED;
-        self.reply[2u32] = self.reply[2u32] | 2u32;
+        self.reply[2u32] = self.reply[2u32] | NOT_READY;
     }
 
     // A byte passes the head.
@@ -240,7 +266,7 @@ impl Adapter {
         if phase >= SPIN_UP {
             if phase == SPIN_UP {
                 self.phase = GAP;
-                self.reply[2u32] = self.reply[2u32] & 0xFDu32;
+                self.reply[2u32] = self.reply[2u32] & (NOT_READY ^ 0xFFu32);
             }
             return NONE;
         }
@@ -333,6 +359,31 @@ impl Adapter {
         self.reply[0u32] = self.reply[0u32] | BYTE_FLAG | ((command & BYTE_IRQ) << 1u32);
     }
 
+    // The side whose header has the ID, preferably the present one.
+    #[inline(never)]
+    #[space(SramCode)]
+    fn wanted_side(&self) -> u32 {
+        // Offset 0 is $6000. An ID in the console's own RAM is out of reach.
+        let id: u32 = (self.wanted[0u32] | (self.wanted[1u32] << 8u32)) -% 0x6000u32;
+        if id > 0x9FF6u32 || self.matches(id, self.side) { return self.side; }
+        for side in 0u32..self.sides {
+            if self.matches(id, side) { return side; }
+        }
+        self.side
+    }
+
+    // Compares like the BIOS, where $FF in the ID stands for any value.
+    #[inline(never)]
+    #[space(SramCode)]
+    fn matches(&self, id: u32, side: u32) -> bool {
+        let header: u32 = (side << 16u32) +% 15u32;
+        for i in 0u32..10u32 {
+            let value: u8 = PRG_CACHE[id +% i];
+            if value != 0xFFu8 && value != PCM[header +% i] { return false; }
+        }
+        true
+    }
+
     // A checksum asks for no more data.
     #[inline(never)]
     #[space(SramCode)]
@@ -358,5 +409,76 @@ impl Adapter {
             self.head = head +% 1u32;
         }
         DELIVER
+    }
+}
+
+// Call once per audio block. A game names the side that it wants in the disk
+// ID, which the BIOS keeps at ($00) while the motor starts. A game that polls
+// the parked drive waits for the player to change the disk.
+#[inline(never)]
+#[space(SramCode)]
+pub fn change_disk() {
+    if ADAPTER.sides < 2u32 { return; }
+    if ADAPTER.phase == PARKED {
+        CHANGER.watch(&mut ADAPTER);
+        return;
+    }
+    // The motor can start in the moment of an ejection.
+    if CHANGER.empty { CHANGER.close(&mut ADAPTER); }
+    CHANGER.first = ADAPTER.polls;
+    CHANGER.wait = 0u32;
+    if ADAPTER.phase == SPIN_UP {
+        let side: u32 = ADAPTER.wanted_side();
+        ADAPTER.side = side;
+        ADAPTER.head = side << 16u32;
+    }
+}
+
+impl Changer {
+    #[cold]
+    fn power_up(&mut self) {
+        self.first = 0u32;
+        self.last = 0u32;
+        self.quiet = 0u32;
+        self.wait = 0u32;
+        self.empty = false;
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn watch(&mut self, adapter: &mut Adapter) {
+        let polls: u32 = adapter.polls;
+        if polls != self.last {
+            self.last = polls;
+            self.quiet = 0u32;
+        } else if self.quiet < QUIET_BLOCKS {
+            self.quiet = self.quiet +% 1u32;
+        } else {
+            self.first = polls;
+        }
+        if self.wait != 0u32 {
+            self.wait = self.wait -% 1u32;
+            if self.wait == 0u32 {
+                self.first = polls;
+                if self.empty {
+                    // The next side helps where the ID does not decide.
+                    let next: u32 = adapter.side +% 1u32;
+                    adapter.side = if next < adapter.sides { next } else { 0u32 };
+                    self.close(adapter);
+                    self.wait = SETTLE_BLOCKS;
+                }
+            }
+        } else if polls -% self.first > POLLS {
+            adapter.reply[2u32] = adapter.reply[2u32] | EMPTY;
+            self.empty = true;
+            self.wait = EMPTY_BLOCKS;
+        }
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    fn close(&mut self, adapter: &mut Adapter) {
+        self.empty = false;
+        adapter.reply[2u32] = adapter.reply[2u32] & (EMPTY ^ 0xFFu32);
     }
 }
