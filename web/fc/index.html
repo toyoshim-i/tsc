@@ -99,7 +99,8 @@ async function transfer(device, image) {
   async function status() {
     const result = await device.controlTransferIn({...request, request:0x51}, 12);
     if (result.status !== "ok" || result.data.byteLength !== 12 || result.data.getUint32(0,true) !== 0x31435354)
-      throw Error("TSC-16 の転送プロトコルを確認できません。");
+      throw Error("TSC-16 の転送プロトコルを確認できません（応答: " + result.status + " " +
+        [...new Uint8Array(result.data?.buffer || 0)].map(x => x.toString(16).padStart(2,"0")).join("") + "）。");
     const state = result.data.getUint32(4,true), count = result.data.getUint32(8,true);
     return {state, count};
   }
@@ -118,7 +119,15 @@ async function transfer(device, image) {
     const result = await device.transferOut(1, bytes);
     if (result.status !== "ok" || result.bytesWritten !== bytes.length) throw Error("USB 転送が中断されました。");
   }
-  await status();
+  // The first request after plugging in can fail. Say so if it keeps failing.
+  for (let retry = 0;; ++retry) {
+    try { await status(); break; }
+    catch (err) {
+      if (retry === 4) throw err;
+      console.warn("status request", retry, err);
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
   if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
   await write(image.header);
   try { await waitFor(1,0); }
