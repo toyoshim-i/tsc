@@ -403,7 +403,6 @@ struct SmfSequencer {
     status: u8, // 0=idle/paused, 2=playing/fading, 128=error
     source: u32,
     flash: bool,
-    ab_loop: bool,
     paused: bool,
     header_pending: bool,
     pos: u32,
@@ -438,7 +437,6 @@ impl SmfSequencer {
             status: 0,
             source: 0,
             flash: false,
-            ab_loop: false,
             paused: false,
             header_pending: false,
             pos: 0,
@@ -575,7 +573,7 @@ impl SmfSequencer {
         if cmd != 1 {
             return;
         }
-        if self.paused && self.source == self.pending_start {
+        if self.paused && (self.source ^ self.pending_start) & 0x01FF_FFFF == 0 {
             self.paused = false;
             self.status = 2;
             let g = if self.fade == 0 {
@@ -589,7 +587,6 @@ impl SmfSequencer {
         self.stop(2, midi, chip);
         self.source = self.pending_start;
         self.flash = (self.source & 0x0100_0000) != 0;
-        self.ab_loop = (self.source & 0x0200_0000) != 0;
         self.pos = self.source & 0x00FF_FFFF;
         self.end = if self.flash {
             flash.len().min(0x0100_0000) as u32
@@ -673,14 +670,18 @@ impl SmfSequencer {
             }
             self.update_bpm();
         }
-        if kind == 6 && len == 1 && self.ab_loop {
+        if kind == 6 && len == 1 {
             let mark = self.get_byte(self.pos, flash, chip);
             if mark == b'A' {
                 self.loop_pos = self.pos + 1;
                 self.loop_tempo = self.tempo;
                 self.loop_run = self.run;
                 self.elapsed_flag = false;
-            } else if mark == b'B' && self.loop_pos != NONE && self.elapsed_flag {
+            } else if mark == b'B'
+                && self.loop_pos != NONE
+                && self.elapsed_flag
+                && self.reg_flags & 2 != 0
+            {
                 self.pos = self.loop_pos;
                 self.tempo = self.loop_tempo;
                 self.update_bpm();

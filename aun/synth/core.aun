@@ -57,7 +57,7 @@ static mut SFX_RR: [u8; 4];
 
 pub static mut SEQ_CMD: u8 = 0u8;
 pub static mut SEQ_START: u32 = 0u32;
-static mut SEQ_FLAGS: u8 = 0u8;
+pub static mut SEQ_FLAGS: u8 = 0u8;
 static mut SEQ_ADDR: u32 = 0u32;
 static mut SEQ_LO: u32 = 0u32;
 

@@ -239,7 +239,8 @@ fn command(cmd: u8) {
     }
     if cmd == 2u8 && STATUS == 2u8 { FADE = 1500u32; return; }
     if cmd != 1u8 { return; }
-    if PAUSED && SOURCE == core::SEQ_START {
+    // The loop flag may change during playback, also while paused.
+    if PAUSED && ((SOURCE ^ core::SEQ_START) & 0x01FF_FFFFu32) == 0u32 {
         PAUSED = false;
         STATUS = 2u8;
         midi::smf_gain(if FADE == 0u32 { 127u32 } else { FADE *% 127u32 / 1500u32 });
@@ -307,7 +308,7 @@ fn meta(kind: u8, len: u32) -> bool {
         if TEMPO == 0u32 { return false; }
         update_bpm();
     }
-    if kind == 6u8 && len == 1u32 && (SOURCE & 0x0200_0000u32) != 0u32 {
+    if kind == 6u8 && len == 1u32 {
         let mark: u8 = get(POS);
         if mark == 65u8 {
             LOOP = POS +% 1u32;
@@ -317,7 +318,7 @@ fn meta(kind: u8, len: u32) -> bool {
             PIN = LOOP & 0xFFFF_FF00u32;
             VALID[0u32] = false;
             VALID[1u32] = false;
-        } else if mark == 66u8 && LOOP != NONE && ELAPSED {
+        } else if mark == 66u8 && LOOP != NONE && ELAPSED && (core::SEQ_FLAGS & 2u8) != 0u8 {
             POS = LOOP;
             TEMPO = LOOP_TEMPO;
             update_bpm();

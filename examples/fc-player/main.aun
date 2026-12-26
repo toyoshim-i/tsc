@@ -751,6 +751,11 @@ fn song_entry_offset(idx: u8) -> u16 {
     (idx as u16) << 6u16 // idx * 64
 }
 
+// The sequencer looks at the loop flag whenever it reaches the end of the loop.
+fn set_loop(flags: u8) {
+    TSC_SND[0x31] = if LOOP_ON != 0u8 { flags } else { flags & 0x01u8 };
+}
+
 fn load_and_play_song(idx: u8) {
     if SONG_COUNT == 0u8 { return; }
     // 1. Stop current sequencer playback cleanly before swapping bank
@@ -790,11 +795,10 @@ fn load_and_play_song(idx: u8) {
     TSC_SND[0x41] = REV_LVL;
 
     // 4. Program SEQ_ADDR (latches on +$4A), SEQ_FLAGS, and SEQ_CMD = Play
-    let eff_flags: u8 = if LOOP_ON != 0u8 { flags } else { flags & 0x01u8 };
     TSC_SND[0x48] = smf0;
     TSC_SND[0x49] = smf1;
     TSC_SND[0x4A] = smf2;
-    TSC_SND[0x31] = eff_flags;
+    set_loop(flags);
     TSC_SND[0x30] = 1u8; // Play
 
     PLAY_SONG = idx;
@@ -1315,6 +1319,7 @@ fn handle_input() {
     // Select (0x20, without B): Toggle A/B Loop
     if (trig & 0x20u8) != 0u8 && (cur & 0x40u8) == 0u8 {
         LOOP_ON = LOOP_ON ^ 1u8;
+        set_loop(DIR_LIST[song_entry_offset(PLAY_SONG) +% 54u16]);
     }
 }
 

@@ -207,6 +207,27 @@ def test_control():
                                      '00 90 40 60 04 80 40 00') + B + EOT))
     play(fc, 0, 2)
     assert [block(fc)[2] for _ in range(15)] == [48, 48, 48, 64, 64] * 3
+    # The loop flag counts at each B. A pause does not lose the position.
+    tail = bytes.fromhex('00 90 43 60 02 80 43 00') + EOT
+    ram(fc, 0, smf(A + bytes.fromhex('00 90 30 60 02 80 30 00') + B + tail))
+    for flags, change in ((2, 0), (0, 2)):
+        play(fc, 0, flags)
+        assert block(fc)[2] == 48
+        write(fc, 0x30, 3)
+        block(fc)
+        write(fc, 0x31, change)
+        write(fc, 0x30, 1)
+        notes = [block(fc)[2] for _ in range(8)]
+        assert (67 in notes) == (change == 0), (flags, notes)
+        if change:
+            write(fc, 0x31, 0)
+            assert 67 in [block(fc)[2] for _ in range(4)]
+        write(fc, 0x30, 0)
+        block(fc)
+    ram(fc, 0, smf(A + bytes.fromhex('00 90 30 60 03 ff 51 03 03 d0 90 '
+                                     '00 90 40 60 04 80 40 00') + B + EOT))
+    play(fc, 0, 2)
+    block(fc)
     write(fc, 0x30, 2)
     fc.call("spsc_drain_to_core")
     for _ in range(750):

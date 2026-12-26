@@ -232,7 +232,7 @@ All 12 lookup tables (`SEMI[12]`, `FINE[256]`, `GT[545]`, `KT[128]`, `EXPG[256]`
 
 The FC, MSX, and Pico 2 firmware play one format 0 SMF with PPQN timing (`aun/rp2350/seq.aun`).
 Write `SEQ_ADDR` low byte first, then `SEQ_FLAGS`, then `SEQ_CMD`.
-Play captures the address and flags. The last command in a block wins.
+Play captures the address and the source flag (bit 0). The last command in a block wins.
 The game manages the song layout. Each offset points directly to an
 `MThd` header with length 6 followed by one `MTrk`. The track length
 bounds decoding. Merge format 1 tracks in tick order before uploading.
@@ -249,7 +249,7 @@ an XFER, wait for BUSY to clear before playing the new data.
 | Command | Action |
 | --- | --- |
 | 0 Stop | Release sequencer notes and clear the playback position for the next Play. |
-| 1 Play | Start at the selected header or resume the same paused source, address and flags. |
+| 1 Play | Start at the selected header or resume the same paused source and address. |
 | 2 Fadeout | Fade sequencer note volumes over 1500 blocks (1 s), then stop. |
 | 3 Pause | Freeze the event cursor and mute its notes. Synth envelopes continue to run. |
 
@@ -282,7 +282,8 @@ The bytes below exclude each event's delta time.
 
 The intro plays once. Place final note-offs before B, even if they share
 its tick. Unpaired markers and zero-tick loops do not cause a jump.
-With bit 1 clear, A and B are ordinary rehearsal marks.
+With bit 1 clear, A and B are ordinary rehearsal marks. The sequencer checks
+the bit at each B, so a player can switch the loop on or off during playback.
 
 The [Japanese SMF reference](https://github.com/yyagi8864/smfspec/blob/main/README.md#marker)
 mentions marker loops in Ys II Eternal. TSS uses A/B with a separate cursor

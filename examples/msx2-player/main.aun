@@ -926,6 +926,12 @@ fn wait_xfer_done() {
     while (TSC_SND[0x023u16] & 0x80u8) != 0u8 {}
 }
 
+// The sequencer looks at the loop flag whenever it reaches the end of the loop.
+fn set_loop(flags: u8) {
+    let lp_bit: u8 = if LOOP_ENABLED != 0u8 && (flags & 2u8) != 0u8 { 2u8 } else { 0u8 };
+    TSC_SND[0x031u16] = 1u8 | lp_bit;
+}
+
 fn load_and_play_song(idx: u8) {
     if idx >= SONG_COUNT { return; }
     // Stop current playback cleanly
@@ -954,9 +960,7 @@ fn load_and_play_song(idx: u8) {
     TSC_SND[0x048u16] = SONG_DIR[base +% 4u16];
     TSC_SND[0x049u16] = SONG_DIR[base +% 5u16];
     TSC_SND[0x04Au16] = SONG_DIR[base +% 6u16];
-    let sflags: u8 = SONG_DIR[base +% 12u16];
-    let lp_bit: u8 = if LOOP_ENABLED != 0u8 && (sflags & 2u8) != 0u8 { 2u8 } else { 0u8 };
-    TSC_SND[0x031u16] = 1u8 | lp_bit;
+    set_loop(SONG_DIR[base +% 12u16]);
     TSC_SND[0x030u16] = 1u8;
 
     PLAYING_IDX = idx;
@@ -1571,6 +1575,7 @@ fn handle_input() {
     // L: Toggle A/B Loop
     if (r4 & 0x02u8) != 0u8 {
         LOOP_ENABLED = LOOP_ENABLED ^ 1u8;
+        if PLAYING_IDX < SONG_COUNT { set_loop(SONG_DIR[((PLAYING_IDX as u16) << 6u16) +% 12u16]); }
     }
     // Q / W: Reverb level - / +
     if (r4 & 0x40u8) != 0u8 {
