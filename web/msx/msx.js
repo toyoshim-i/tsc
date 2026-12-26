@@ -4,8 +4,8 @@ if (typeof module !== "undefined") Object.assign(globalThis, require("../common/
 // tools/msx_upload.py implements the same rules. tools/test_msx_web.py compares them.
 
 const MAPPERS = {ascii8: "ASCII 8K", konami4: "コナミ（SCC なし）", scc: "コナミ SCC", ascii16: "ASCII 16K"};
-// What the firmware runs. Images up to 32 KiB need no mapper and run as ASCII8.
-const SUPPORTED = {ascii8: 0, konami4: 1, scc: 2};
+// Their numbers in the firmware. Images up to 32 KiB need no mapper and run as ASCII8.
+const MAPPER_IDS = {ascii8: 0, konami4: 1, scc: 2, ascii16: 3};
 const MAX_SIZE = 2 << 20;
 // Address of a bank register -> mappers that have it there.
 const REGISTERS = {
@@ -42,7 +42,6 @@ function inspect(rom, chosen = "") {
     info.guess = guessMapper(rom);
     info.mapper = chosen || info.guess;
     if (!info.mapper) reasons.push("マッパーを判定できませんでした。分かる場合は下で選んでください。");
-    else if (!(info.mapper in SUPPORTED)) reasons.push(`マッパー（${MAPPERS[info.mapper]}）には対応していません。`);
   } else if (startsAt(rom, 0x4000, "AB"))
     reasons.push("0000h から始まる ROM には対応していません。カートリッジが使えるのは 4000h〜BFFFh だけです。");
   else reasons.push("MSX のカートリッジ ROM ではありません（先頭に AB がありません）。");
@@ -54,7 +53,7 @@ function encode(rom, info) {
   const size = Math.ceil(rom.length / 8192) * 8192, data = new Uint8Array(Math.max(size, 32768)).fill(255);
   for (let i = 0; i + size <= data.length; i += size) data.set(rom, i);
   const header = new Uint8Array(64), view = new DataView(header.buffer);
-  header.set([84, 83, 67, 49, SUPPORTED[info.mapper]]);
+  header.set([84, 83, 67, 49, MAPPER_IDS[info.mapper]]);
   view.setUint16(6, data.length / 8192, true);
   view.setUint32(8, crc32(header.subarray(4, 8), data), true);
   return {header, data};

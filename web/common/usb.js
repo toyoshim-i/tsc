@@ -1,13 +1,15 @@
 "use strict";
 // WebUSB transfer of a ROM image to a TSC-16 cartridge (protocol TSC1).
 
+const VENDOR = 0x16c0;
+
 async function claim(device) {
   await device.open();
   if (!device.configuration) await device.selectConfiguration(1);
   await device.claimInterface(0);
 }
 async function connect(productId) {
-  const device = await navigator.usb.requestDevice({filters:[{vendorId:0x16c0,productId}]});
+  const device = await navigator.usb.requestDevice({filters:[{vendorId:VENDOR,productId}]});
   try { await claim(device); }
   catch (err) {
     await device.close().catch(() => {});
@@ -72,4 +74,13 @@ async function transfer(device, header, data) {
   }
   await waitFor(2,data.length);
   progress.value = data.length;
+}
+
+// Turn a cartridge that holds a game into a USB-MIDI synth until the next power-on.
+const MIDI_READY = "USB の再接続後に MIDI 出力先を選択してください。";
+async function enterMidi(device) {
+  if (device.configuration.interfaces.length > 1)
+    throw Error("MIDI 端子があります。ROM 転送直後は本体の電源を切り、USB を挿し直してから切り替えてください。");
+  const result = await device.controlTransferOut({requestType:"vendor", recipient:"interface", request:0x55, value:0, index:0});
+  if (result.status !== "ok") throw Error("本体の電源を切ってから再試行してください。");
 }

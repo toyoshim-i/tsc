@@ -36,6 +36,18 @@ dd{margin:0;overflow-wrap:anywhere}
 #choice p{margin:0 0 10px;font-size:14px;color:#625d53}
 #choice label{display:block;font-size:16px}
 #choice select{display:block;width:100%;margin-top:4px;padding:10px;font:inherit}
+.pan-box{margin-top:18px;padding:14px 16px;border:1px solid #cfc8bc;border-radius:10px;background:#faf6ec}
+.pan-box h3{margin:0 0 10px;font-size:16px}
+.pan-row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+.pan-row select,.pan-row input[type="text"]{flex:1;min-width:0;padding:8px 10px;font:inherit;border:1px solid #cfc8bc;border-radius:6px;background:#fff}
+.pan-row button{width:auto;flex:none;padding:8px 12px;font-size:14px}
+.pan-row .local{color:var(--accent);background:transparent;border:1px solid}
+.pan-row .local:enabled:hover{background:var(--soft)}
+.pan-ch{display:grid;grid-template-columns:112px minmax(0,1fr) 48px;gap:6px 10px;align-items:center;margin:6px 0;font-size:14px}
+.pan-ch label{color:#4d483f;white-space:nowrap}
+.pan-ch input[type="range"]{width:100%;margin:0;accent-color:var(--accent)}
+.pan-ch output{margin:0;text-align:right;font:13px monospace;color:#625d53}
+.pan-note{margin:10px 0 0;font-size:13px;color:#625d53}
 #card #send{margin-top:20px}
 details{margin-top:18px;font-size:15px}
 summary{cursor:pointer;color:var(--accent);font-weight:600}
@@ -44,12 +56,12 @@ details p{margin:12px 0 0}
 progress{width:100%;accent-color:var(--accent);height:14px;margin:22px 0 8px}
 output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}
 footer{font-size:14px;color:#625d53;margin:18px 0}
-#saves{margin-top:28px}
-#saves h2{margin:0 0 10px;font-size:21px}
-#saves select{width:100%;padding:10px;font:inherit}
-#saves button,#saves select,#saves input{margin-bottom:12px}
-#saves button{background:#454339}
-#saves #erase,.pick .local,#saves .pick .local{color:var(--accent);background:transparent;border:1px solid}
-#saves .pick{margin:0 0 12px}
-#saves .pick>*{margin:0}
-#saves output{margin:4px 0}
+.tools{margin-top:28px}
+.tools h2{margin:0 0 10px;font-size:21px}
+.tools select{width:100%;padding:10px;font:inherit}
+.tools button,.tools select,.tools input{margin-bottom:12px}
+.tools button{background:#454339}
+.tools #erase,.pick .local,.tools .pick .local{color:var(--accent);background:transparent;border:1px solid}
+.tools .pick{margin:0 0 12px}
+.tools .pick>*{margin:0}
+.tools output{margin:4px 0}

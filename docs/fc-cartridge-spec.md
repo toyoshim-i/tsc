@@ -598,7 +598,7 @@ python3 tools/fc_upload.py game.nes --delete-save --yes
 ```
 
 The transfer page keeps every supported ROM and every backup in the browser
-(IndexedDB, `web/fc/library.js`) and offers them in menus. Nothing leaves the
+(IndexedDB, `web/common/library.js`) and offers them in menus. Nothing leaves the
 browser. The CLI refuses to overwrite an existing backup file. A backup is a
 16-byte little-endian header and the payload. The header contains the magic,
 the image key, standard payload CRC32 and CRC32 of the first 12 bytes. Both
