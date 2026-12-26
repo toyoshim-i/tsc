@@ -7,6 +7,7 @@
 // silent/audible samples, two-segment pointer scanning in peek_write, and
 // BUS_L / BUS_R / BUS_M reuse for zero extra SRAM.
 use super::bus;
+use super::pan;
 use crate::synth::core::{BUS_L, BUS_M, BUS_R, SEQ_DATA};
 
 volatile static mut CTRL: u32 @ 0x50400000;
@@ -85,40 +86,11 @@ const DMC_PERIOD_ROM: [u16; 16] = [
 const DUTY_ROM: [u8; 4] = [0x02u8, 0x06u8, 0x1Eu8, 0xF9u8];
 // Cycles from the previous frame clock. The five-step sequence skips the fourth.
 const FRAME_CLOCK_ROM: [u16; 5] = [7458u16, 7456u16, 7458u16, 7458u16, 7452u16];
-// Nonlinear DAC curves, 25600 = full scale. One step of a VRC6 channel is
-// 256 on the same scale. Indexed by pulse 1 + pulse 2 and by
-// 3 * triangle + 2 * noise + DMC.
-const PULSE_DAC_ROM: [u16; 32] = [
-    0u16, 297u16, 587u16, 870u16, 1147u16, 1417u16, 1681u16, 1939u16, 2191u16, 2438u16, 2679u16, 2915u16,
-    3146u16, 3372u16, 3593u16, 3810u16, 4022u16, 4230u16, 4433u16, 4633u16, 4829u16, 5021u16, 5209u16, 5393u16,
-    5574u16, 5752u16, 5926u16, 6097u16, 6265u16, 6430u16, 6592u16, 6751u16,
-];
-const TND_DAC_ROM: [u16; 204] = [
-    0u16, 172u16, 342u16, 510u16, 678u16, 844u16, 1008u16, 1172u16, 1334u16, 1495u16, 1654u16, 1812u16,
-    1970u16, 2125u16, 2280u16, 2433u16, 2585u16, 2737u16, 2886u16, 3035u16, 3183u16, 3329u16, 3475u16, 3619u16,
-    3762u16, 3904u16, 4045u16, 4185u16, 4324u16, 4462u16, 4599u16, 4735u16, 4870u16, 5004u16, 5138u16, 5270u16,
-    5401u16, 5531u16, 5660u16, 5789u16, 5916u16, 6043u16, 6168u16, 6293u16, 6417u16, 6540u16, 6662u16, 6784u16,
-    6904u16, 7024u16, 7143u16, 7261u16, 7378u16, 7495u16, 7611u16, 7726u16, 7840u16, 7953u16, 8066u16, 8178u16,
-    8289u16, 8399u16, 8509u16, 8618u16, 8727u16, 8834u16, 8941u16, 9047u16, 9153u16, 9258u16, 9362u16, 9465u16,
-    9568u16, 9670u16, 9772u16, 9873u16, 9973u16, 10073u16, 10172u16, 10270u16, 10368u16, 10466u16, 10562u16, 10658u16,
-    10754u16, 10849u16, 10943u16, 11037u16, 11130u16, 11222u16, 11314u16, 11406u16, 11497u16, 11587u16, 11677u16, 11766u16,
-    11855u16, 11943u16, 12031u16, 12119u16, 12205u16, 12292u16, 12377u16, 12463u16, 12547u16, 12632u16, 12715u16, 12799u16,
-    12882u16, 12964u16, 13046u16, 13127u16, 13208u16, 13289u16, 13369u16, 13448u16, 13528u16, 13606u16, 13685u16, 13763u16,
-    13840u16, 13917u16, 13994u16, 14070u16, 14146u16, 14221u16, 14296u16, 14370u16, 14445u16, 14518u16, 14592u16, 14665u16,
-    14737u16, 14809u16, 14881u16, 14953u16, 15024u16, 15094u16, 15165u16, 15235u16, 15304u16, 15373u16, 15442u16, 15511u16,
-    15579u16, 15647u16, 15714u16, 15781u16, 15848u16, 15914u16, 15980u16, 16046u16, 16112u16, 16177u16, 16241u16, 16306u16,
-    16370u16, 16434u16, 16497u16, 16560u16, 16623u16, 16686u16, 16748u16, 16810u16, 16871u16, 16933u16, 16994u16, 17054u16,
-    17115u16, 17175u16, 17235u16, 17294u16, 17353u16, 17412u16, 17471u16, 17530u16, 17588u16, 17645u16, 17703u16, 17760u16,
-    17817u16, 17874u16, 17931u16, 17987u16, 18043u16, 18099u16, 18154u16, 18209u16, 18264u16, 18319u16, 18373u16, 18427u16,
-    18481u16, 18535u16, 18588u16, 18642u16, 18694u16, 18747u16, 18800u16, 18852u16, 18904u16, 18956u16, 19007u16, 19058u16,
-];
 static mut LENGTHS: [u8; 32];
 static mut NOISE_PERIOD: [u16; 16];
 static mut DMC_PERIOD: [u16; 16];
 static mut DUTY: [u8; 4];
 static mut FRAME_CLOCK: [u16; 5];
-static mut PULSE_DAC: [u16; 32];
-static mut TND_DAC: [u16; 204];
 
 #[cold]
 pub fn init_apu() {
@@ -127,8 +99,7 @@ pub fn init_apu() {
     for i in 0u32..16u32 { DMC_PERIOD[i] = DMC_PERIOD_ROM[i]; }
     for i in 0u32..4u32 { DUTY[i] = DUTY_ROM[i]; }
     for i in 0u32..5u32 { FRAME_CLOCK[i] = FRAME_CLOCK_ROM[i]; }
-    for i in 0u32..32u32 { PULSE_DAC[i] = PULSE_DAC_ROM[i]; }
-    for i in 0u32..204u32 { TND_DAC[i] = TND_DAC_ROM[i]; }
+    pan::init();
 }
 
 // A moment in the block. Every channel keeps how far it is rendered, and
@@ -255,11 +226,11 @@ impl Pulse {
         }
     }
 
-    // Add exact boxcar area up to `now` into BUS_L.
+    // Add exact boxcar stereo area up to `now` into BUS_L / BUS_R.
     // Silent channels advance phase in O(1); audible channels use zero-division
     // fast paths (pulse period >= 18, so at most 2 edges per 38-cycle sample).
     #[inline(never)]
-    fn run(&mut self, now: &Place) {
+    fn run(&mut self, slot: u32, now: &Place) {
         let first: u32 = self.at.index as u32;
         let avail: u32 = self.at.room as u32;
         let cycles: u32 = (now.time -% self.at.time) as u32;
@@ -281,6 +252,8 @@ impl Pulse {
             }
             return;
         }
+        let gl: u32 = pan::apu_l(slot);
+        let gr: u32 = pan::apu_r(slot);
         let shape: u32 = DUTY[(self.ch.control >> 6u8) as u32] as u32;
         let mut level: u32 = ((shape >> step) & 1u32) *% volume;
         let mut i: u32 = first;
@@ -306,7 +279,10 @@ impl Pulse {
                 sum = sum +% level *% rest;
                 left = period -% rest;
             }
-            if sum != 0u32 { BUS_L[i] = BUS_L[i] +% (sum as i32); }
+            if sum != 0u32 {
+                BUS_L[i] = BUS_L[i] +% ((sum *% gl) as i32);
+                BUS_R[i] = BUS_R[i] +% ((sum *% gr) as i32);
+            }
             n = n -% m;
             if n == 0u32 { break; }
             i = i +% 1u32;
@@ -366,7 +342,7 @@ impl Triangle {
         if self.length != 0u8 && (self.control & 128u8) == 0u8 { self.length = self.length -% 1u8; }
     }
 
-    // Add exact boxcar area (3 * triangle) up to `now` into BUS_R.
+    // Add exact boxcar stereo area up to `now` into BUS_L / BUS_R.
     #[inline(never)]
     fn run(&mut self, now: &Place) {
         let first: u32 = self.at.index as u32;
@@ -374,17 +350,21 @@ impl Triangle {
         let cycles: u32 = (now.time -% self.at.time) as u32;
         if cycles == 0u32 { return; }
         self.at = *now;
+        let gl: u32 = pan::apu_l(2u32);
+        let gr: u32 = pan::apu_r(2u32);
         let mut step: u32 = self.step;
         let mut level: u32 = triangle_level(step);
         let mut i: u32 = first;
         let mut room: u32 = avail;
         let mut n: u32 = cycles;
         if self.length == 0u8 || self.linear == 0u8 || self.timer < 2u32 {
-            let lv3: u32 = level *% 3u32;
-            if lv3 == 0u32 { return; }
+            if level == 0u32 { return; }
+            let ll: u32 = level *% gl;
+            let lr: u32 = level *% gr;
             loop {
                 let m: u32 = min(room, n);
-                BUS_R[i] = BUS_R[i] +% ((lv3 *% m) as i32);
+                BUS_L[i] = BUS_L[i] +% ((ll *% m) as i32);
+                BUS_R[i] = BUS_R[i] +% ((lr *% m) as i32);
                 n = n -% m;
                 if n == 0u32 { break; }
                 i = i +% 1u32;
@@ -414,7 +394,10 @@ impl Triangle {
                 sum = sum +% level *% rest;
                 left = period -% rest;
             }
-            BUS_R[i] = BUS_R[i] +% ((sum *% 3u32) as i32);
+            if sum != 0u32 {
+                BUS_L[i] = BUS_L[i] +% ((sum *% gl) as i32);
+                BUS_R[i] = BUS_R[i] +% ((sum *% gr) as i32);
+            }
             n = n -% m;
             if n == 0u32 { break; }
             i = i +% 1u32;
@@ -466,7 +449,7 @@ impl Noise {
         }
     }
 
-    // Add exact boxcar area (2 * noise) up to `now` into BUS_R.
+    // Add exact boxcar stereo area up to `now` into BUS_L / BUS_R.
     #[inline(never)]
     fn run(&mut self, now: &Place) {
         let first: u32 = self.at.index as u32;
@@ -474,8 +457,10 @@ impl Noise {
         let cycles: u32 = (now.time -% self.at.time) as u32;
         if cycles == 0u32 { return; }
         self.at = *now;
-        let volume: u32 = self.ch.volume() << 1u32;
+        let volume: u32 = self.ch.volume();
         if volume == 0u32 { return; }
+        let vl: u32 = volume *% pan::apu_l(3u32);
+        let vr: u32 = volume *% pan::apu_r(3u32);
         let period: u32 = self.ch.period;
         let tap: u32 = self.tap;
         let mut lfsr: u32 = self.lfsr;
@@ -504,7 +489,10 @@ impl Noise {
                     left = period -% part;
                 }
             }
-            if loud != 0u32 { BUS_R[i] = BUS_R[i] +% ((loud *% volume) as i32); }
+            if loud != 0u32 {
+                BUS_L[i] = BUS_L[i] +% ((loud *% vl) as i32);
+                BUS_R[i] = BUS_R[i] +% ((loud *% vr) as i32);
+            }
             n = n -% m;
             if n == 0u32 { break; }
             i = i +% 1u32;
@@ -585,13 +573,19 @@ impl Dmc {
         let cycles: u32 = (now.time -% self.at.time) as u32;
         if cycles == 0u32 { return; }
         self.at = *now;
+        let gl: u32 = pan::apu_l(4u32);
+        let gr: u32 = pan::apu_r(4u32);
         let mut left: u32 = self.left;
         let mut i: u32 = first;
         let mut room: u32 = avail;
         let mut n: u32 = cycles;
         loop {
             let m: u32 = min(min(room, n), left);
-            if self.level != 0u32 { BUS_R[i] = BUS_R[i] +% ((self.level *% m) as i32); }
+            if self.level != 0u32 {
+                let a: u32 = self.level *% m;
+                BUS_L[i] = BUS_L[i] +% ((a *% gl) as i32);
+                BUS_R[i] = BUS_R[i] +% ((a *% gr) as i32);
+            }
             left = left -% m;
             if left == 0u32 {
                 left = DMC_PERIOD[self.control & 15u8] as u32;
@@ -618,8 +612,10 @@ struct Apu {
     time: u32, // cycle number at the start of the block
     next: u32, // record to look at
     frac: u32,
-    level: i32,
-    dc: i32,
+    level_l: i32,
+    level_r: i32,
+    dc_l: i32,
+    dc_r: i32,
     five_step: bool,
     enabled: u8,
     running: bool,
@@ -658,8 +654,10 @@ impl Apu {
         self.time = 0u32;
         self.next = 0u32;
         self.frac = 0u32;
-        self.level = 0i32;
-        self.dc = 0i32;
+        self.level_l = 0i32;
+        self.level_r = 0i32;
+        self.dc_l = 0i32;
+        self.dc_r = 0i32;
     }
 
     // A write changes one channel, so only that one catches up first.
@@ -667,10 +665,10 @@ impl Apu {
     fn write(&mut self, reg: u32, value: u8) {
         let sub: u32 = reg & 3u32;
         if reg < 4u32 {
-            self.pulse1.run(&self.now);
+            self.pulse1.run(0u32, &self.now);
             self.pulse1.write(sub, value, (self.enabled & 1u8) != 0u8);
         } else if reg < 8u32 {
-            self.pulse2.run(&self.now);
+            self.pulse2.run(1u32, &self.now);
             self.pulse2.write(sub, value, (self.enabled & 2u8) != 0u8);
         } else if reg < 12u32 {
             self.triangle.run(&self.now);
@@ -694,8 +692,8 @@ impl Apu {
     // Channels that stay enabled do not change.
     fn enable(&mut self, value: u8) {
         self.enabled = value;
-        if (value & 1u8) == 0u8 { self.pulse1.run(&self.now); self.pulse1.ch.length = 0u8; }
-        if (value & 2u8) == 0u8 { self.pulse2.run(&self.now); self.pulse2.ch.length = 0u8; }
+        if (value & 1u8) == 0u8 { self.pulse1.run(0u32, &self.now); self.pulse1.ch.length = 0u8; }
+        if (value & 2u8) == 0u8 { self.pulse2.run(1u32, &self.now); self.pulse2.ch.length = 0u8; }
         if (value & 4u8) == 0u8 { self.triangle.run(&self.now); self.triangle.length = 0u8; }
         if (value & 8u8) == 0u8 { self.noise.run(&self.now); self.noise.ch.length = 0u8; }
         self.dmc.run(&self.now);
@@ -748,8 +746,8 @@ impl Apu {
 
     #[inline(never)]
     fn catch_up(&mut self) {
-        self.pulse1.run(&self.now);
-        self.pulse2.run(&self.now);
+        self.pulse1.run(0u32, &self.now);
+        self.pulse2.run(1u32, &self.now);
         self.triangle.run(&self.now);
         self.noise.run(&self.now);
         self.dmc.run(&self.now);
@@ -825,28 +823,6 @@ impl Apu {
     }
 }
 
-// Bit-exact (sum << 8) / c without hardware division for the common c = 37, 38.
-#[inline(always)]
-fn div_q8(sum: u32, c: u32) -> u32 {
-    if c == 37u32 {
-        let mut q: u32 = (sum *% 453438u32) >> 16u32;
-        if (q +% 1u32) *% 37u32 <= (sum << 8u32) { q = q +% 1u32; }
-        q
-    } else if c == 38u32 {
-        (sum *% 441506u32) >> 16u32
-    } else {
-        (sum << 8u32) / c
-    }
-}
-
-// Interpolate a DAC curve. The input has 8 fraction bits.
-#[inline(always)]
-fn dac(curve: &[u16], input: u32) -> i32 {
-    let i: u32 = input >> 8u32;
-    let base: u32 = curve[i] as u32;
-    (base +% ((((curve[i +% 1u32] as u32) -% base) *% (input & 255u32)) >> 8u32)) as i32
-}
-
 pub fn stop() {
     CTRL = 0u32;
     DMA_CTRL_TRIG = 0u32;
@@ -894,10 +870,10 @@ pub fn start() {
 #[inline(always)]
 fn min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
 
-// One block at 48 kHz without DC, 25600 = the DAC range of the console.
+// One stereo block at 48 kHz without DC, 25600 = the DAC range of the console.
 #[inline(never)]
 #[space(SramCode, recursive)]
-pub fn render_apu(out: &mut [i32; 32]) {
+pub fn render_apu(out_l: &mut [i32; 32], out_r: &mut [i32; 32]) {
     let now: u32 = 0u32 -% CLOCK_COUNT;
     let mut level: u32 = (now -% APU.time) & (CLOCK_WRAP -% 1u32);
     if level > LEVEL_MAX {
@@ -908,16 +884,22 @@ pub fn render_apu(out: &mut [i32; 32]) {
     if level < 1300u32 { APU.running = false; }
     else if level >= TARGET { APU.running = true; }
 
-    let mut dc: i32 = APU.dc;
-    let mut out_level: i32 = APU.level;
+    let mut dc_l: i32 = APU.dc_l;
+    let mut dc_r: i32 = APU.dc_r;
+    let mut lvl_l: i32 = APU.level_l;
+    let mut lvl_r: i32 = APU.level_r;
 
     if !APU.running {
         for i in 0u32..32u32 {
-            let ac: i32 = out_level -% (dc >> 9i32);
-            dc = dc +% ac;
-            out[i] = ac;
+            let acl: i32 = lvl_l -% (dc_l >> 9i32);
+            dc_l = dc_l +% acl;
+            out_l[i] = acl;
+            let acr: i32 = lvl_r -% (dc_r >> 9i32);
+            dc_r = dc_r +% acr;
+            out_r[i] = acr;
         }
-        APU.dc = dc;
+        APU.dc_l = dc_l;
+        APU.dc_r = dc_r;
         return;
     }
 
@@ -925,11 +907,17 @@ pub fn render_apu(out: &mut [i32; 32]) {
 
     for i in 0u32..32u32 {
         let c: u32 = BUS_M[i] as u32;
-        out_level = dac(&PULSE_DAC, div_q8(BUS_L[i] as u32, c)) +% dac(&TND_DAC, div_q8(BUS_R[i] as u32, c));
-        let ac: i32 = out_level -% (dc >> 9i32);
-        dc = dc +% ac;
-        out[i] = ac;
+        lvl_l = ((BUS_L[i] as u32) / c) as i32;
+        lvl_r = ((BUS_R[i] as u32) / c) as i32;
+        let acl: i32 = lvl_l -% (dc_l >> 9i32);
+        dc_l = dc_l +% acl;
+        out_l[i] = acl;
+        let acr: i32 = lvl_r -% (dc_r >> 9i32);
+        dc_r = dc_r +% acr;
+        out_r[i] = acr;
     }
-    APU.level = out_level;
-    APU.dc = dc;
+    APU.level_l = lvl_l;
+    APU.level_r = lvl_r;
+    APU.dc_l = dc_l;
+    APU.dc_r = dc_r;
 }

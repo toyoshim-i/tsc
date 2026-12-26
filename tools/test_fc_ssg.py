@@ -6,7 +6,7 @@ import struct
 
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB, CS_MODE_MCLASS
 from unicorn import UC_HOOK_CODE
-from unicorn.arm_const import UC_ARM_REG_R0
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
 
 from test_fc_upload import Device, encode, upload
 
@@ -189,7 +189,10 @@ def test():
         for _ in range(n):
             expected = chip.block()
             saved = cpu.context_save()
+            cpu.mem_write(OUT + 128, bytes(256))
             cpu.reg_write(UC_ARM_REG_R0, OUT)
+            cpu.reg_write(UC_ARM_REG_R1, OUT + 128)
+            cpu.reg_write(UC_ARM_REG_R2, OUT + 256)
             ticks = end = 0
             cpu.ctl_flush_tb()
             hook = cpu.hook_add(UC_HOOK_CODE, count)
@@ -234,6 +237,30 @@ def test():
     assert abs(measured - expected_hz) / expected_hz < 0.001, (measured, expected_hz)
     registers({7: 0, 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 8: 31, 9: 31, 10: 31, 11: 0, 12: 0, 13: 14})
     blocks(4)
+    # Verify per-channel stereo panning: Ch A (slot 5) hard L, Ch B (slot 6) center, Ch C (slot 7) hard R.
+    for ch, val in ((5, 0), (6, 64), (7, 128)):
+        fc.ctrl_transfer(0x41, 0x5A, (ch << 8) | val, 0, b"")
+    registers({7: 0x38, 0: 120, 1: 0, 2: 120, 3: 0, 4: 120, 5: 0, 8: 0, 9: 0, 10: 0})
+    blocks(180)
+    registers({8: 15, 9: 0, 10: 0})
+    blocks(4)
+    la = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
+    ra = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+    assert max(map(abs, la)) > 1500 and all(v == 0 for v in ra), (max(map(abs, la)), max(map(abs, ra)))
+    registers({8: 0, 9: 0, 10: 0})
+    blocks(180)
+    registers({8: 0, 9: 0, 10: 15})
+    blocks(4)
+    lc = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
+    rc = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+    assert all(v == 0 for v in lc) and max(map(abs, rc)) > 1500, (max(map(abs, lc)), max(map(abs, rc)))
+    registers({8: 0, 9: 0, 10: 0})
+    blocks(180)
+    registers({8: 0, 9: 15, 10: 0})
+    blocks(4)
+    lb = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
+    rb = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+    assert lb == rb and max(map(abs, lb)) > 1500
     print(f"[PASS] 5B tone, noise, envelope and mix match a CPU-cycle model: {worst} modeled clocks/block")
 
 

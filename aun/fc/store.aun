@@ -4,6 +4,7 @@ use super::bus;
 use crate::rp2350;
 use super::chr;
 use super::journal;
+use super::pan;
 use crate::synth::core;
 volatile static mut LOOKUP: u16 @ 0x00000016;
 volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
@@ -19,6 +20,8 @@ static mut GENERATION: u32 = 0u32;
 static mut EXPECTED: u32 = 0u32;
 static mut OPTIONS: u32 = 0u32;
 static mut REVERB: u32 = 0u32;
+static mut PAN_LO: u32 = 0u32;
+static mut PAN_HI: u32 = 0u32;
 pub static mut RECEIVED: u32 = 0u32;
 pub static mut STATUS: u8 = 0u8; // idle, receiving, committed, error, saves full
 static mut FLASH_FN: u32 = 0u32;
@@ -188,6 +191,7 @@ fn activate() {
     journal::detach();
     if GENERATION == 0u32 {
         bus::load_initial_prg_rom();
+        pan::init();
     } else {
         let opts: u32 = STORE[ACTIVE +% 2u32];
         if (opts & 255u32) == 20u32 {
@@ -195,6 +199,7 @@ fn activate() {
             SAVE_KEY = STORE[ACTIVE +% 3u32];
             bus::load_disk(0x14240000u32 +% ext_offset(ACTIVE), (opts >> 18u32) & 7u32, SAVE_KEY);
             set_reverb(STORE[ACTIVE +% 5u32]);
+            pan::apply_words(STORE[ACTIVE +% 6u32], STORE[ACTIVE +% 7u32]);
             return;
         }
         let large: bool = opts >= 65536u32;
@@ -207,6 +212,7 @@ fn activate() {
         let save: u32 = if battery { find_save() } else { 0u32 };
         bus::load_game(src, ((opts >> 8u32) & 1u32) as u8, opts as u8, prg, pages, SAVE_KEY, battery, save);
         set_reverb(STORE[ACTIVE +% 5u32]);
+        pan::apply_words(STORE[ACTIVE +% 6u32], STORE[ACTIVE +% 7u32]);
     }
 }
 
@@ -243,7 +249,7 @@ pub fn set_reverb(preset: u32) {
 }
 
 #[inline(never)]
-pub fn begin(opts: u32, crc: u32, reverb: u32) {
+pub fn begin(opts: u32, crc: u32, reverb: u32, pan_lo: u32, pan_hi: u32) {
     if !valid_options(opts) || GENERATION == 0xFFFF_FFFFu32 || FLASH_FN == 0u32 {
         STATUS = 3u8;
         return;
@@ -264,6 +270,8 @@ pub fn begin(opts: u32, crc: u32, reverb: u32) {
     EXPECTED = crc;
     OPTIONS = opts;
     REVERB = reverb;
+    PAN_LO = pan_lo;
+    PAN_HI = pan_hi;
     RECEIVED = 0u32;
     STATUS = 1u8;
 }
@@ -290,6 +298,8 @@ fn commit() -> bool {
     PAGE[3u32] = EXPECTED;
     PAGE[4u32] = PAGE[1u32] ^ 0xFFFF_FFFFu32;
     PAGE[5u32] = REVERB; // outside the image CRC, which names the save
+    PAGE[6u32] = PAN_LO;
+    PAGE[7u32] = PAN_HI;
     if !flash(0u32, false) || !valid(dest) { return false; }
     GENERATION = PAGE[1u32];
     ACTIVE = dest;

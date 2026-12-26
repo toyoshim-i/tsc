@@ -31,7 +31,8 @@ use synth::midi;
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
 static mut OUT_M: [i16; 32];
-static mut GAME_MIX: [i32; 32];
+static mut GAME_MIX_L: [i32; 32];
+static mut GAME_MIX_R: [i32; 32];
 static mut OVERLAY_INIT: bool = false;
 static mut OVERLAY_IS_GAME: bool = false;
 static mut FC_MODE: FcMode;
@@ -82,24 +83,21 @@ machine FcMode {
                     if !fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
                     if !fc::bus::LOADING { fc::journal::step(); }
                 }
+                // The console mixes its own sound with the mono output, so
+                // only the stereo jack gets the emulated 2A03 and panned expansion.
+                fc::apu::render_apu(&mut GAME_MIX_L, &mut GAME_MIX_R);
                 if fc::vrc6::ACTIVE {
-                    fc::vrc6::render_vrc6(&mut OUT_M);
+                    fc::vrc6::render_vrc6(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else if fc::fme7::ACTIVE {
-                    fc::ssg::render_ssg(&mut OUT_M);
+                    fc::ssg::render_ssg(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else if fc::fds::ACTIVE {
                     fc::fds::change_disk();
-                    fc::wave::render_wave(&mut OUT_M);
+                    fc::wave::render_wave(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else {
                     // Game PRG and RAM occupy the native PCM and waveform store.
                     for i in 0u32..32u32 { OUT_M[i] = 0i16; }
                 }
-                // The console mixes its own sound with the mono output, so
-                // only the stereo jack gets the emulated 2A03.
-                fc::apu::render_apu(&mut GAME_MIX);
-                if fc::vrc6::ACTIVE || fc::fme7::ACTIVE || fc::fds::ACTIVE {
-                    for i in 0u32..32u32 { GAME_MIX[i] = GAME_MIX[i] +% ((OUT_M[i] as i32) >> 1i32); }
-                }
-                core::effect_block(&GAME_MIX, &mut OUT_L, &mut OUT_R);
+                core::effect_block(&GAME_MIX_L, &GAME_MIX_R, &mut OUT_L, &mut OUT_R);
                 rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
             }
         }

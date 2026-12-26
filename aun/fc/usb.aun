@@ -2,6 +2,7 @@
 // packets. Single buffering gives hardware NAK backpressure during erase.
 use super::store;
 use super::bus;
+use super::pan;
 use crate::synth::midi;
 use crate::rp2350;
 use crate::rp2350::hw::{RESETS_RESET, RESETS_RESET_DONE};
@@ -172,6 +173,9 @@ fn setup() {
         SWITCH = true;
     } else if kind == 0x5641u32 && val < 4u32 && bus::USB_GAME && store::STATUS != 1u8 {
         store::set_reverb(val);
+    } else if kind == 0x5A41u32 && (val >> 8u32) < 8u32 && (val & 255u32) <= 128u32
+            && length == 0u32 && bus::USB_GAME && store::STATUS != 1u8 {
+        pan::set(val >> 8u32, val & 255u32);
     } else if kind == 0x0880u32 {
         DPRAM[64u32] = CONFIGURED as u32;
         n = 1u32;
@@ -275,7 +279,7 @@ pub fn poll_common() -> u32 {
             if store::STATUS == 1u8 {
                 store::receive(&PACKET);
             } else if store::STATUS == 0u8 && PACKET[0u32] == 0x3143_5354u32 {
-                store::begin(PACKET[1u32], PACKET[2u32], PACKET[3u32]);
+                store::begin(PACKET[1u32], PACKET[2u32], PACKET[3u32], PACKET[4u32], PACKET[5u32]);
             } else if store::STATUS == 0u8 {
                 store::save_command(&PACKET);
             }

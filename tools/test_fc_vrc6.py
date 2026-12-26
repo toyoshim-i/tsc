@@ -228,7 +228,10 @@ def check_audio(fc, write):
             expected.append(sample)
         cpu = fc.cpu
         saved = cpu.context_save()
+        cpu.mem_write(0x2007F080, bytes(256))
         cpu.reg_write(UC_ARM_REG_R0, 0x2007F000)
+        cpu.reg_write(UC_ARM_REG_R1, 0x2007F080)
+        cpu.reg_write(UC_ARM_REG_R2, 0x2007F100)
         ticks = end = 0
         cpu.ctl_flush_tb()
         hook = cpu.hook_add(UC_HOOK_CODE, count)
@@ -238,6 +241,39 @@ def check_audio(fc, write):
         assert ticks <= 50000, ticks
         cpu.context_restore(saved)
         assert cpu.mem_read(0x2007F000, 64) == struct.pack("<32h", *expected)
+    # Verify per-channel stereo panning (slot 5 = P0 hard L, slot 6 = Saw center, slot 7 = P1 hard R).
+    for ch, val in ((5, 0), (6, 64), (7, 128)):
+        fc.ctrl_transfer(0x41, 0x5A, (ch << 8) | val, 0, b"")
+
+    def run_stereo(regs_set):
+        for r, v in ((2, 0), (6, 0), (10, 0)):
+            write(0x9000 + (r // 4) * 4096 + r % 4, v)
+        for _ in range(180):
+            fc.cpu.mem_write(0x2007F080, bytes(256))
+            saved = fc.cpu.context_save()
+            fc.cpu.reg_write(UC_ARM_REG_R0, 0x2007F000)
+            fc.cpu.reg_write(UC_ARM_REG_R1, 0x2007F080)
+            fc.cpu.reg_write(UC_ARM_REG_R2, 0x2007F100)
+            fc.call("render_vrc6")
+            fc.cpu.context_restore(saved)
+        for r, v in regs_set:
+            write(0x9000 + (r // 4) * 4096 + r % 4, v)
+        fc.cpu.mem_write(0x2007F080, bytes(256))
+        saved = fc.cpu.context_save()
+        fc.cpu.reg_write(UC_ARM_REG_R0, 0x2007F000)
+        fc.cpu.reg_write(UC_ARM_REG_R1, 0x2007F080)
+        fc.cpu.reg_write(UC_ARM_REG_R2, 0x2007F100)
+        fc.call("render_vrc6")
+        fc.cpu.context_restore(saved)
+        return (struct.unpack("<32i", fc.cpu.mem_read(0x2007F080, 128)),
+                struct.unpack("<32i", fc.cpu.mem_read(0x2007F100, 128)))
+
+    l0, r0 = run_stereo([(0, 0x7F), (1, 40), (2, 128)])
+    assert max(map(abs, l0)) > 1000 and all(v == 0 for v in r0), (max(map(abs, l0)), max(map(abs, r0)))
+    l1, r1 = run_stereo([(4, 0x7F), (5, 40), (6, 128)])
+    assert max(map(abs, r1)) > 1000 and all(v == 0 for v in l1), (max(map(abs, l1)), max(map(abs, r1)))
+    l2, r2 = run_stereo([(8, 42), (9, 30), (10, 128)])
+    assert max(map(abs, l2)) > 1000 and l2 == r2
     print(f"[PASS] VRC6 renderer including queued writes: {worst} modeled clocks/block")
 
 

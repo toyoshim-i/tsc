@@ -1807,7 +1807,7 @@ static mut VOICE_OSC: [i16; 32];
 pub static mut BUS_L: [i32; 32];
 pub static mut BUS_R: [i32; 32];
 pub static mut BUS_M: [i32; 32];
-static mut BUS_S: [i32; 32];
+pub static mut BUS_S: [i32; 32];
 static mut PREV_Y: [i16; 32];
 
 #[hot]
@@ -3539,17 +3539,21 @@ pub fn effect_reset(level: u8, time: u8, damp: u8, predelay: u8) {
 }
 
 #[cfg(target = "rp2350b_fc")]
-pub fn effect_block(dry: &[i32; 32], out_l: &mut [i16; 32], out_r: &mut [i16; 32]) {
+pub fn effect_block(
+    dry_l: &[i32; 32],
+    dry_r: &[i32; 32],
+    out_l: &mut [i16; 32],
+    out_r: &mut [i16; 32],
+) {
     if REV_LEVEL == 0u8 {
         for n in 0u32..32u32 {
-            let s: i16 = soft_clip16(dry[n]);
-            out_l[n] = s;
-            out_r[n] = s;
+            out_l[n] = soft_clip16(dry_l[n]);
+            out_r[n] = soft_clip16(dry_r[n]);
         }
         return;
     }
     for n in 0u32..32u32 {
-        BUS_S[n] = dry[n];
+        BUS_S[n] = (dry_l[n] +% dry_r[n]) >> 1i32;
     }
     render_reverb();
     let mut rl0: i32 = RV_OL[0u32];
@@ -3558,11 +3562,11 @@ pub fn effect_block(dry: &[i32; 32], out_l: &mut [i16; 32], out_r: &mut [i16; 32
         let rl1: i32 = RV_OL[t +% 1u32];
         let rr1: i32 = RV_OR[t +% 1u32];
         let n0: u32 = t << 1u32;
-        out_l[n0] = soft_clip16(dry[n0] +% ((rl1 +% rl0) >> 1i32));
-        out_r[n0] = soft_clip16(dry[n0] +% ((rr1 +% rr0) >> 1i32));
+        out_l[n0] = soft_clip16(dry_l[n0] +% ((rl1 +% rl0) >> 1i32));
+        out_r[n0] = soft_clip16(dry_r[n0] +% ((rr1 +% rr0) >> 1i32));
         let n1: u32 = n0 | 1u32;
-        out_l[n1] = soft_clip16(dry[n1] +% rl1);
-        out_r[n1] = soft_clip16(dry[n1] +% rr1);
+        out_l[n1] = soft_clip16(dry_l[n1] +% rl1);
+        out_r[n1] = soft_clip16(dry_r[n1] +% rr1);
         rl0 = rl1;
         rr0 = rr1;
     }

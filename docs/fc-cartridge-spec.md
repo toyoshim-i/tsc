@@ -156,7 +156,10 @@ or diagnostic UF2 leaves these slots intact. There is no USB erase command.
 
 The device reports as `TSC-16 FC`. Development VID/PID `16c0:1617` is
 provisional. Interface 0 accepts a 64-byte bulk OUT header on EP1 (TSC1,
-little-endian u32 options and CRC32, reverb preset in one byte, 51 reserved bytes), followed by the payload in 64-byte packets. Options are
+little-endian u32 options and CRC32, reverb preset in byte 12, three reserved
+bytes, eight channel pan bytes in bytes 16–23 encoded as `pan + 1` in `1..=129`
+where `0` or `0xFF` falls back to default, and 40 reserved bytes), followed by
+the payload in 64-byte packets. Options are
 `mapper | (horizontal << 8) | (battery << 9) | (chr_ram << 10)`. The upper two bytes are zero for legacy 32 KiB PRG + 32 KiB CHR.
 Larger payloads store the PRG count in 16 KiB units at bits 16–23 and
 CHR count in 8 KiB units at bits 24–31. CRC32 covers all four option
@@ -260,6 +263,7 @@ aun/
 │   ├── store.aun       # Dual-slot flash storage and CRC
 │   ├── journal.aun     # Saves written while the game runs
 │   ├── nor.aun         # Flash commands that do not block
+│   ├── pan.aun         # Per-channel constant-power stereo panning (2A03 + expansion)
 │   ├── usb.aun         # Composite USB device (upload + USB-MIDI 1.0)
 │   ├── events.aun      # Expansion audio writes, Core 1 to Core 0
 │   ├── vrc6.aun        # VRC6 expansion audio + IRQ
@@ -275,14 +279,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,712 B (54.4 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **465,000 B (454.1 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,768 B (54.5 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **464,796 B (453.9 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **129,757 B (126.7 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **131,113 B (128.0 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **1,632 B free** (54.4 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **1,944 B free** (454.1 / 456.0 KiB) — **~3.4 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **1,576 B free** (54.5 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **2,148 B free** (453.9 / 456.0 KiB) — **~3.6 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying, per-channel linear 2A03 stereo synthesis (replacing the 472 B nonlinear DAC tables), and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -666,44 +670,57 @@ own.
   per sample follows the distance to the present, since console and cartridge have
   separate crystals. The sound stops when M2 stops.
 - **Channels**: both pulses with sweep, triangle, noise and DMC, with
-  envelopes, length counters and both frame sequences. A sample is the
-  mean level over its time, passed through the
-  [nonlinear mixer](https://www.nesdev.org/wiki/APU_Mixer) curves. DMC
-  fetches use the PRG banks at the time of rendering. On mapper 2, a
-  sample that runs past `$FFFF` reads the fixed bank instead of `$8000`.
-- **Level**: one volume step of a VRC6 pulse counts as 1% of the 2A03 range.
-  The 5B scales from there (Phase 14).
-- **Reverb**: the TSC-16 reverb processes the mix. Byte 12 of the upload
-  header selects off, light, medium or deep (0–3). The commit record keeps
-  it outside the image CRC, so the save key does not change. The vendor
-  request `0x41/0x56` with wValue 0–3 changes the running game only.
+  envelopes, length counters and both frame sequences. Each channel computes
+  its exact 1-CPU-cycle boxcar average and accumulates directly into the stereo
+  L and R buses with constant-power panning (`aun/fc/pan.aun`). DMC fetches use
+  the PRG banks at the time of rendering. On mapper 2, a sample that runs past
+  `$FFFF` reads the fixed bank instead of `$8000`.
+- **Level**: one volume step of a VRC6 pulse counts as 1% of the 2A03 range
+  (256 at center). The 5B and Disk System wave scale from there, keeping the
+  mono console output (`OUT_M`) unchanged while mixing panned stereo into L/R.
+- **Stereo panning**: 8 shared pan slots (`0 = hard L`, `64 = center`,
+  `128 = hard R`) cover the five 2A03 channels (slots `0..4`: Pulse 1, Pulse 2,
+  Triangle, Noise, DMC) and up to three expansion channels (slots `5..7`: VRC6
+  Pulse 1 / Saw / Pulse 2, Sunsoft 5B Ch A / B / C, or FDS Wave on slot 6).
+  The default preset (`[64, 51, 77, 38, 90, 45, 64, 83]`) arranges 2A03 as
+  `L 4 2 1 3 5 R` with a gentle L/C/R spread for expansion audio. Bytes 16–23
+  of the upload header store each slot as `pan + 1` (`1..=129`), persisted in
+  commit words `6..7` outside the image CRC so save keys do not change (`0` and
+  `0xFF` fall back to default). Vendor request `0x41/0x5A` with
+  `wValue = (ch << 8) | pan` (`ch < 8`, `pan <= 128`, `wLength = 0`) updates
+  the running game live.
+- **Reverb**: the TSC-16 reverb processes the mono sum of the panned mix and
+  adds stereo wet tails independently of the pan setting. Byte 12 of the upload
+  header selects off, light, medium or deep (0–3). The commit record keeps it
+  outside the image CRC, so the save key does not change. The vendor request
+  `0x41/0x56` with wValue 0–3 changes the running game only.
 
-All five channels compute exact 1-CPU-cycle boxcar averages with lazy
-per-channel catch-up, zero-division reciprocal scaling on common sample
-widths, two-segment pointer scanning in `peek_write`, and `BUS_L`/`BUS_R`/
-`BUS_M` scratch reuse.
+All five 2A03 channels compute exact 1-CPU-cycle boxcar averages with lazy
+per-channel catch-up, two-segment pointer scanning in `peek_write`, and
+`BUS_L`/`BUS_R`/`BUS_M` scratch reuse.
 
-The time budget of a block covers every game even with the reverb enabled:
-75,907 of 100,000 clocks with VRC6 at worst-case burst/shift-8 (2A03 28,100 +
-VRC6 20,642 + reverb 11,361 + Sigma-Delta modulator 15,804), 69,274 clocks
-with Sunsoft 5B (14,009), and 66,066 clocks with Disk System sound (10,801).
-With reverb off (`effect_block` 510 clocks), the worst case is 65,056 clocks.
-A save adds up to about 7,000 clocks to a block.
+The time budget of a block covers every game even with stereo panning and
+reverb enabled: 81,722 of 100,000 clocks with VRC6 at worst-case burst/shift-8
+(2A03 29,419 + VRC6 25,039 + reverb 11,460 + Sigma-Delta modulator 15,804),
+73,625 clocks with Sunsoft 5B (16,942), and 68,033 clocks with Disk System
+sound (11,350). With reverb off (`effect_block` 745 clocks), the worst case is
+71,007 clocks. A save adds up to about 7,000 clocks to a block.
 
-`python3 tools/test_fc_apu.py` compares the compiled renderer with a
-cycle-by-cycle model in Python (bit-exact) and verifies the PIO capture,
-all five channels, exact pitch, jump recovery and reverb presets. The budget
-uses the modeled maxima of `render_apu` for these loads:
+`python3 tools/test_fc_apu.py` compares the compiled stereo renderer with a
+cycle-by-cycle model in Python (bit-exact on both L and R) and verifies the
+PIO capture, all five channels, exact pitch, jump recovery, reverb presets and
+stereo pan persistence / live `0x5A` control. The budget uses the modeled
+maxima of `render_apu` for these loads:
 
 | Load | Clocks |
 |---|---|
-| Held tones of very high pitch | 28,100 |
-| Music: all channels rewritten 60 times a second | 23,405 |
-| The same music with 16 kHz samples through `$4011` | 26,688 |
+| Held tones of very high pitch | 29,419 |
+| Music: all channels rewritten 60 times a second | 24,560 |
+| The same music with 16 kHz samples through `$4011` | 28,331 |
 
-The test also makes dense random writes, 24 in every block (25,054 clocks).
-The reverb takes 11,361, the Disk System wave up to 10,801, Sunsoft 5B up to
-14,009, VRC6 up to 20,642 (with 290 queued writes and shift-8), and the
+The test also makes dense random writes, 24 in every block (26,326 clocks).
+The reverb takes 11,460, the Disk System wave up to 11,350, Sunsoft 5B up to
+16,942, VRC6 up to 25,039 (with 290 queued writes and shift-8), and the
 Sigma-Delta modulator 15,804.
 Tone, balance and real games need board tests.
 

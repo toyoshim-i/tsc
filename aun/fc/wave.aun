@@ -4,6 +4,7 @@
 use super::events;
 use super::events::{EVENTS, TAIL};
 use super::fds;
+use super::pan;
 
 // A full channel is 2.4 times a full VRC6 pulse, the ratio of the NSFPlay
 // emulator. $4089 scales it by 2/2, 2/3, 2/4 or 2/5.
@@ -335,7 +336,7 @@ impl Wave {
 
 #[inline(never)]
 #[space(SramCode, recursive)]
-pub fn render_wave(mono: &mut [i16; 32]) {
+pub fn render_wave(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
     if events::queued() != TAIL { WAVE.drain(); }
     WAVE.env_frac = WAVE.env_frac +% 91u32;
     let mut block_cycles: i32 = 1193i32;
@@ -366,6 +367,13 @@ pub fn render_wave(mono: &mut [i16; 32]) {
             WAVE.render_mod(mono, bent, gain_scale, WAVE.rate *% TICK_NUM);
         }
         WAVE.level = (WAVE.table[WAVE.phase >> 26u32] as u32) *% gain;
+    }
+    let gl: i32 = pan::gain_l(6u32);
+    let gr: i32 = pan::gain_r(6u32);
+    for i in 0u32..32u32 {
+        let s: i32 = mono[i] as i32;
+        mix_l[i] = mix_l[i] +% ((s *% gl) >> 9i32);
+        mix_r[i] = mix_r[i] +% ((s *% gr) >> 9i32);
     }
     fds::show(0x90u32, WAVE.volume.gain);
     fds::show(0x92u32, WAVE.sweep.gain);

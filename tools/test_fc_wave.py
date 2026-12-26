@@ -4,7 +4,7 @@ import struct
 
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB, CS_MODE_MCLASS
 from unicorn import UC_HOOK_CODE
-from unicorn.arm_const import UC_ARM_REG_R0
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
 
 from test_fc_fds import Adapter
 
@@ -239,7 +239,10 @@ def test():
         for _ in range(n):
             expected = chip.block()
             saved = cpu.context_save()
+            cpu.mem_write(OUT + 128, bytes(256))
             cpu.reg_write(UC_ARM_REG_R0, OUT)
+            cpu.reg_write(UC_ARM_REG_R1, OUT + 128)
+            cpu.reg_write(UC_ARM_REG_R2, OUT + 256)
             ticks = end = 0
             cpu.ctl_flush_tb()
             hook = cpu.hook_add(UC_HOOK_CODE, count)
@@ -295,7 +298,10 @@ def test():
     pitch_samples = []
     for _ in range(150):
         saved = cpu.context_save()
+        cpu.mem_write(OUT + 128, bytes(256))
         cpu.reg_write(UC_ARM_REG_R0, OUT)
+        cpu.reg_write(UC_ARM_REG_R1, OUT + 128)
+        cpu.reg_write(UC_ARM_REG_R2, OUT + 256)
         fc.call("render_wave")
         cpu.context_restore(saved)
         pitch_samples += struct.unpack("<32h", cpu.mem_read(OUT, 64))
@@ -309,6 +315,22 @@ def test():
     for reg, value in ((0x8A, 1), (0x80, 0x40), (0x84, 0x40), (0x86, 255), (0x87, 15), (0x82, 255), (0x83, 15), (0x89, 0)):
         write(reg, value)
     blocks(6)
+    # Verify FDS stereo panning on slot 6 (hard L, center, hard R).
+    load([63 if i < 32 else 0 for i in range(64)], [0] * 32)
+    for reg, value in ((0x89, 0), (0x80, 0xBF), (0x84, 0x80), (0x85, 0), (0x87, 0x80), (0x82, 8), (0x83, 4)):
+        write(reg, value)
+    for pan_val, mode in ((0, "L"), (64, "C"), (128, "R")):
+        fc.ctrl_transfer(0x41, 0x5A, (6 << 8) | pan_val, 0, b"")
+        blocks(1)
+        m = struct.unpack("<32h", cpu.mem_read(OUT, 64))
+        l = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
+        r = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+        if mode == "L":
+            assert max(map(abs, l)) > 1000 and all(v == 0 for v in r)
+        elif mode == "R":
+            assert all(v == 0 for v in l) and max(map(abs, r)) > 1000
+        else:
+            assert l == r and list(l) == [x >> 1 for x in m]
     print(f"[PASS] Disk System wave, modulator, envelopes and filter match a CPU-cycle model: {worst} modeled clocks/block")
 
 

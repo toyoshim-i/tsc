@@ -4,7 +4,8 @@
 // hardware divisions on the hot path.
 use super::events;
 use super::events::{EVENTS, TAIL};
-use crate::synth::core::{BUS_L, BUS_M, BUS_R};
+use super::pan;
+use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S};
 
 // Output of one channel at each 5-bit level, 1.5 dB apart. The top is 1.96
 // times a full VRC6 pulse, the ratio of the NSFPlay emulator.
@@ -42,6 +43,7 @@ struct Ssg {
     envelope_flip: u32,   // 31 on a rising ramp
     envelope: u32,        // level 0..31
     dc: i32,
+    dc_ch: [i32; 3],
     regs: [u8; 16],
     select: u8,
 }
@@ -84,6 +86,7 @@ impl Ssg {
             self.period[ch] = TICK_DEN;
             self.count[ch] = 0u32;
             self.lvl[ch] = 0u16;
+            self.dc_ch[ch] = 0i32;
         }
         self.env_mask = 0u32;
         self.select = 0u8;
@@ -224,13 +227,27 @@ impl Ssg {
         self.envelope = env;
     }
 
-    // Tight boxcar-averaged 32-sample loop for one channel into BUS_L.
+    // Tight boxcar-averaged 32-sample loop for one channel into BUS_L (mono)
+    // and panned stereo into mix_l / mix_r (slots 5, 6, 7).
     #[inline(never)]
-    fn add_channel(&mut self, ch: u32) {
+    fn add_channel(&mut self, ch: u32, mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
         let bit: u32 = 1u32 << ch;
         let use_env: bool = (self.env_mask & bit) != 0u32;
         let fixed: i32 = self.lvl[ch] as i32;
-        if !use_env && fixed == 0i32 { return; }
+        let gl: i32 = pan::gain_l(5u32 +% ch);
+        let gr: i32 = pan::gain_r(5u32 +% ch);
+        if !use_env && fixed == 0i32 {
+            let mut dc: i32 = self.dc_ch[ch];
+            if dc == 0i32 { return; }
+            for i in 0u32..32u32 {
+                let ac: i32 = 0i32 -% (dc >> 9i32);
+                dc = dc +% ac;
+                mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);
+                mix_r[i] = mix_r[i] +% ((ac *% gr) >> 9i32);
+            }
+            self.dc_ch[ch] = dc;
+            return;
+        }
 
         let p: u32 = self.period[ch];
         let mut c: u32 = self.count[ch];
@@ -240,71 +257,78 @@ impl Ssg {
 
         if tone_off != 0u32 && noise_off != 0u32 {
             if use_env {
-                for i in 0u32..32u32 { BUS_L[i] = BUS_L[i] +% BUS_R[i]; }
+                for i in 0u32..32u32 { BUS_S[i] = BUS_R[i]; }
             } else {
-                for i in 0u32..32u32 { BUS_L[i] = BUS_L[i] +% fixed; }
+                for i in 0u32..32u32 { BUS_S[i] = fixed; }
             }
-            return;
-        }
-
-        if tone_off != 0u32 {
+        } else if tone_off != 0u32 {
             // Noise only: BUS_M[i] is Q8 noise duty (0..256).
             if use_env {
                 for i in 0u32..32u32 {
                     let nq: i32 = BUS_M[i];
-                    if nq != 0i32 { BUS_L[i] = BUS_L[i] +% ((BUS_R[i] *% nq) >> 8i32); }
+                    BUS_S[i] = if nq != 0i32 { (BUS_R[i] *% nq) >> 8i32 } else { 0i32 };
                 }
             } else {
                 for i in 0u32..32u32 {
                     let nq: i32 = BUS_M[i];
-                    if nq != 0i32 { BUS_L[i] = BUS_L[i] +% ((fixed *% nq) >> 8i32); }
+                    BUS_S[i] = if nq != 0i32 { (fixed *% nq) >> 8i32 } else { 0i32 };
                 }
             }
-            return;
-        }
-
-        // Tone active (with or without noise). Fast-path no-edge samples with zero mul/div.
-        for i in 0u32..32u32 {
-            let next: u32 = c +% TICK_NUM;
-            let duty_q8: u32 = if next < p {
-                c = next;
-                t << 8u32
-            } else {
-                let mut high: u32 = if t != 0u32 { p -% c } else { 0u32 };
-                let mut rem: u32 = next -% p;
-                t = t ^ 1u32;
-                while rem >= p {
-                    if t != 0u32 { high = high +% p; }
-                    rem = rem -% p;
-                    t = t ^ 1u32;
-                }
-                if t != 0u32 { high = high +% rem; }
-                c = rem;
-                to_q8(high)
-            };
-            if duty_q8 != 0u32 {
-                let lvl: i32 = if use_env { BUS_R[i] } else { fixed };
-                if noise_off != 0u32 {
-                    let add: i32 = if duty_q8 == 256u32 { lvl } else { (lvl *% (duty_q8 as i32)) >> 8i32 };
-                    BUS_L[i] = BUS_L[i] +% add;
+        } else {
+            // Tone active (with or without noise). Fast-path no-edge samples with zero mul/div.
+            for i in 0u32..32u32 {
+                let next: u32 = c +% TICK_NUM;
+                let duty_q8: u32 = if next < p {
+                    c = next;
+                    t << 8u32
                 } else {
-                    let nq: i32 = BUS_M[i];
-                    if nq != 0i32 {
-                        let q: i32 = ((duty_q8 as i32) *% nq) >> 8i32;
-                        BUS_L[i] = BUS_L[i] +% ((lvl *% q) >> 8i32);
+                    let mut high: u32 = if t != 0u32 { p -% c } else { 0u32 };
+                    let mut rem: u32 = next -% p;
+                    t = t ^ 1u32;
+                    while rem >= p {
+                        if t != 0u32 { high = high +% p; }
+                        rem = rem -% p;
+                        t = t ^ 1u32;
+                    }
+                    if t != 0u32 { high = high +% rem; }
+                    c = rem;
+                    to_q8(high)
+                };
+                let mut add: i32 = 0i32;
+                if duty_q8 != 0u32 {
+                    let lvl: i32 = if use_env { BUS_R[i] } else { fixed };
+                    if noise_off != 0u32 {
+                        add = if duty_q8 == 256u32 { lvl } else { (lvl *% (duty_q8 as i32)) >> 8i32 };
+                    } else {
+                        let nq: i32 = BUS_M[i];
+                        if nq != 0i32 {
+                            let q: i32 = ((duty_q8 as i32) *% nq) >> 8i32;
+                            add = (lvl *% q) >> 8i32;
+                        }
                     }
                 }
+                BUS_S[i] = add;
             }
+            self.count[ch] = c;
+            if t != 0u32 { self.tone = self.tone | bit; } else { self.tone = self.tone & !bit; }
         }
 
-        self.count[ch] = c;
-        if t != 0u32 { self.tone = self.tone | bit; } else { self.tone = self.tone & !bit; }
+        let mut dc: i32 = self.dc_ch[ch];
+        for i in 0u32..32u32 {
+            let s: i32 = BUS_S[i];
+            BUS_L[i] = BUS_L[i] +% s;
+            let ac: i32 = s -% (dc >> 9i32);
+            dc = dc +% ac;
+            mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);
+            mix_r[i] = mix_r[i] +% ((ac *% gr) >> 9i32);
+        }
+        self.dc_ch[ch] = dc;
     }
 }
 
 #[inline(never)]
 #[space(SramCode, recursive)]
-pub fn render_ssg(mono: &mut [i16; 32]) {
+pub fn render_ssg(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
     if events::queued() != TAIL {
         SSG.drain();
         SSG.decode();
@@ -312,9 +336,9 @@ pub fn render_ssg(mono: &mut [i16; 32]) {
     for i in 0u32..32u32 { BUS_L[i] = 0i32; }
     if SSG.noise_off != 7u32 { SSG.fill_noise(); }
     if SSG.env_mask != 0u32 { SSG.fill_envelope(); }
-    SSG.add_channel(0u32);
-    SSG.add_channel(1u32);
-    SSG.add_channel(2u32);
+    SSG.add_channel(0u32, mix_l, mix_r);
+    SSG.add_channel(1u32, mix_l, mix_r);
+    SSG.add_channel(2u32, mix_l, mix_r);
 
     let mut dc: i32 = SSG.dc;
     for i in 0u32..32u32 {

@@ -66,11 +66,54 @@ def encode_disk(disk, bios):
 
 
 REVERB = ["off", "light", "medium", "deep"]
+PAN_PRESETS = {
+    "standard": [64, 51, 77, 38, 90, 45, 64, 83],
+    "wide": [64, 42, 86, 19, 109, 29, 64, 99],
+    "bass-center": [48, 80, 64, 35, 64, 42, 64, 86],
+    "mono": [64, 64, 64, 64, 64, 64, 64, 64],
+}
 
 
-def upload(dev, header, image, reverb=0):
-    # The setting is outside the image CRC, so it does not change the save key.
-    header = header[:12] + bytes([reverb]) + header[13:]
+def parse_pan(spec):
+    """Parse a pan preset name or 5-8 comma-separated positions (-100..100 or L/C/R)."""
+    key = spec.strip().lower()
+    if key in PAN_PRESETS:
+        return list(PAN_PRESETS[key])
+    parts = [p.strip() for p in spec.split(",")]
+    if not 5 <= len(parts) <= 8:
+        raise ValueError(f"Expected preset ({', '.join(PAN_PRESETS)}) or 5-8 pan values")
+    values = list(PAN_PRESETS["standard"])
+    for idx, part in enumerate(parts):
+        tok = part.upper()
+        if tok == "C":
+            pct = 0
+        elif tok.startswith("L") and len(tok) > 1:
+            pct = -int(tok[1:])
+        elif tok.startswith("R") and len(tok) > 1:
+            pct = int(tok[1:])
+        else:
+            pct = int(tok)
+        if not -100 <= pct <= 100:
+            raise ValueError(f"Pan value out of range (-100..100): {part}")
+        values[idx] = round(64 + pct * 64 / 100)
+    return values
+
+
+def apply_pan(dev, pan):
+    if len(pan) != 8 or any(not 0 <= v <= 128 for v in pan):
+        raise ValueError("Expected 8 pan values in 0..128")
+    for ch, val in enumerate(pan):
+        dev.ctrl_transfer(0x41, 0x5A, (ch << 8) | val, 0, b"", 5000)
+
+
+def upload(dev, header, image, reverb=0, pan=None):
+    # Audio settings are outside the image CRC, so they do not change the save key.
+    pan_bytes = header[16:24]
+    if pan is not None:
+        if len(pan) != 8 or any(not 0 <= v <= 128 for v in pan):
+            raise ValueError("Expected 8 pan values in 0..128")
+        pan_bytes = bytes(v + 1 for v in pan)
+    header = header[:12] + bytes([reverb]) + header[13:16] + pan_bytes + header[24:]
 
     def status():
         magic, state, received = struct.unpack("<4sII", dev.ctrl_transfer(0xC1, 0x51, 0, 0, 12, 5000))
@@ -204,15 +247,20 @@ def main():
     actions.add_argument("--delete-save", action="store_true")
     parser.add_argument("--bios", type=Path, metavar="FILE", help="your Disk System BIOS dump, with an FDS image or alone")
     parser.add_argument("--reverb", choices=REVERB, help="stereo jack reverb, stored with ROM or applied to the running game")
+    parser.add_argument("--pan", help="stereo jack channel pan preset (standard, wide, bass-center, mono) or 5-8 values (-100..100 or L/C/R)")
     parser.add_argument("--key", type=lambda s: int(s, 16), help="image CRC32 instead of ROM for save commands")
     parser.add_argument("--yes", action="store_true", help="confirm extended Flash use, restore or deletion")
     args = parser.parse_args()
+    try:
+        pan = parse_pan(args.pan) if args.pan else None
+    except ValueError as exc:
+        parser.error(str(exc))
     manage = args.backup or args.restore or args.delete_save
     key = args.key
     image_given = args.rom or args.bios
-    live = args.reverb and not image_given
+    live = (args.reverb or pan is not None) and not image_given
     if live and (manage or args.list_saves or args.midi or args.check):
-        parser.error("--reverb needs a ROM or no other action")
+        parser.error("--reverb/--pan needs a ROM or no other action")
     if live:
         pass
     elif args.list_saves or args.midi:
@@ -249,8 +297,11 @@ def main():
     usb.util.claim_interface(dev, 0)
     try:
         if live:
-            dev.ctrl_transfer(0x41, 0x56, REVERB.index(args.reverb), 0, b"", 5000)
-            print("Applied to the running game. Upload the ROM with --reverb to keep it.")
+            if args.reverb:
+                dev.ctrl_transfer(0x41, 0x56, REVERB.index(args.reverb), 0, b"", 5000)
+            if pan is not None:
+                apply_pan(dev, pan)
+            print("Applied to the running game. Upload the ROM with --reverb/--pan to keep it.")
         elif args.midi:
             if dev.get_active_configuration().bNumInterfaces == 1:
                 dev.ctrl_transfer(0x41, 0x55, 0, 0, b"", 5000)
@@ -269,7 +320,7 @@ def main():
             change_save(dev, key, args.restore.read_bytes() if args.restore else None)
             print("Restored" if args.restore else "Deleted", f"{key:08x}")
         else:
-            upload(dev, header, image, REVERB.index(args.reverb or "off"))
+            upload(dev, header, image, REVERB.index(args.reverb or "off"), pan=pan)
             print("Committed", args.rom or args.bios, f"CRC32 {key:08x}")
     finally:
         usb.util.release_interface(dev, 0)

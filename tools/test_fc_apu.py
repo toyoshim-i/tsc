@@ -1,5 +1,6 @@
 """Compare the emulated 2A03 with a cycle-by-cycle reference on random register writes."""
 from concurrent.futures import ProcessPoolExecutor
+import math
 from pathlib import Path
 import random
 import re
@@ -7,10 +8,11 @@ import struct
 
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
-from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
 from test_cartridge_bus import PioSM, build_fc_pio, fc_pins, parse_u32_array
 from test_fc_large import image
 from test_fc_upload import Console, Device, STORE, encode, upload
+from fc_upload import PAN_PRESETS, apply_pan, parse_pan
 
 DMA_WRITE = 0x50000184
 CLOCK_COUNT = 0x500001C8
@@ -20,8 +22,14 @@ NOISE = [4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 40
 DMC = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54]
 DUTY = ["01000000", "01100000", "01111000", "10011111"]
 TRIANGLE = list(range(15, -1, -1)) + list(range(16))
-PULSE_DAC = [0] + [round(25600 * 95.52 / (8128 / n + 100)) for n in range(1, 32)]
-TND_DAC = [0] + [round(25600 * 163.67 / (24329 / n + 100)) for n in range(1, 204)]
+PAN_GAIN = [round(256.0 * math.sqrt(2.0) * math.sin(i * math.pi / 256.0)) for i in range(129)]
+APU_WEIGHT = [256, 256, 384, 280, 120]
+
+
+def apu_gains(pan):
+    gl = [(APU_WEIGHT[i] * PAN_GAIN[128 - pan[i]] + 128) >> 8 for i in range(5)]
+    gr = [(APU_WEIGHT[i] * PAN_GAIN[pan[i]] + 128) >> 8 for i in range(5)]
+    return gl, gr
 
 
 class Pulse:
@@ -169,11 +177,11 @@ class Apu:
                 self.quarter(), self.half()
 
     def cycle(self):
-        """Return the pulse and triangle/noise/DMC DAC inputs of this cycle."""
+        """Return the five 2A03 channel levels of this cycle."""
         t, n, d = self.tri, self.noi, self.dmc
         volume = n["ctrl"] & 15 if n["ctrl"] & 16 else n["env"]
-        out = (sum(p.level() for p in self.pulses),
-               3 * TRIANGLE[t["step"]] + 2 * (volume if n["length"] and not n["lfsr"] & 1 else 0) + d["level"])
+        out = (self.pulses[0].level(), self.pulses[1].level(), TRIANGLE[t["step"]],
+               volume if n["length"] and not n["lfsr"] & 1 else 0, d["level"])
         for p in self.pulses:
             p.clock()
         if t["length"] and t["linear"] and t["period"] >= 2:
@@ -221,8 +229,8 @@ class Renderer:
         self.fc, self.cpu = fc, fc.cpu
         self.ring = int.from_bytes(self.cpu.mem_read(DMA_WRITE, 4), "little")
         assert self.ring % 16384 == 0
-        self.records = self.put = self.got = self.frac = self.dc = 0
-        self.level = 0
+        self.records = self.put = self.got = self.frac = self.dc_l = self.dc_r = 0
+        self.level_l = self.level_r = 0
         self.decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
         self.costs, self.worst = {}, 0
         self.cpu.hook_add(UC_HOOK_MEM_READ, self.no_flash, begin=0x10000000, end=0x14FFFFFF)
@@ -256,7 +264,7 @@ class Renderer:
 
     def call(self, name, *args, timed=False):
         saved = self.cpu.context_save()
-        for reg, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2), args):
+        for reg, value in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
             self.cpu.reg_write(reg, value)
         self.ticks = self.end = 0
         if timed:
@@ -321,7 +329,8 @@ def check_sound(seed, blocks, dense, held=None, load=None):
     rng = random.Random(seed)
     run = Renderer(fc)
     ref = Apu(lambda a: prg[a - 0x8000])
-    out = 0x2007F000
+    gl, gr = apu_gains(PAN_PRESETS["standard"])
+    out_l, out_r = 0x2007F000, 0x2007F080
     queue = held or [store(21, 31), store(23, rng.choice([0, 128]))]
     history = []
     peak = 0
@@ -347,39 +356,46 @@ def check_sound(seed, blocks, dense, held=None, load=None):
             words[i] = w
         level = run.put - run.got
         step = 2443665 + (level - 1800) * 4
-        run.worst = max(run.worst, run.call("render_apu", out, timed=load is not None or block % 10 == 5))
-        expected = []
+        run.worst = max(run.worst, run.call("render_apu", out_l, out_r, timed=load is not None or block % 10 == 5))
+        exp_l, exp_r = [], []
         for _ in range(32):
             cycles, run.frac = divmod(run.frac + step, 65536)
-            p = t = 0
+            sl = sr = 0
             for _ in range(cycles):
                 w = history[run.got]
                 run.got += 1
-                a, b = ref.cycle()
-                p, t = p + a, t + b
+                ch = ref.cycle()
+                sl += ch[0] * gl[0] + ch[1] * gl[1] + ch[2] * gl[2] + ch[3] * gl[3] + ch[4] * gl[4]
+                sr += ch[0] * gr[0] + ch[1] * gr[1] + ch[2] * gr[2] + ch[3] * gr[3] + ch[4] * gr[4]
                 if not w & 1 << 24 and w & 0xFFFF in range(0xC000, 0xC018):
                     ref.write(w & 31, w >> 16 & 255)
-            run.level = 0
-            for value, table in ((p * 256 // cycles, PULSE_DAC), (t * 256 // cycles, TND_DAC)):
-                i, f = divmod(value, 256)
-                run.level += table[i] + ((table[i + 1] - table[i]) * f >> 8)
-            ac = run.level - (run.dc >> 9)
-            run.dc += ac
-            expected.append(ac)
-        got = struct.unpack("<32i", run.cpu.mem_read(out, 128))
-        assert got == tuple(expected), (seed, block, got, expected)
-        peak = max(peak, max(map(abs, got)))
+            run.level_l = sl // cycles
+            run.level_r = sr // cycles
+            acl = run.level_l - (run.dc_l >> 9)
+            run.dc_l += acl
+            exp_l.append(acl)
+            acr = run.level_r - (run.dc_r >> 9)
+            run.dc_r += acr
+            exp_r.append(acr)
+        got_l = struct.unpack("<32i", run.cpu.mem_read(out_l, 128))
+        got_r = struct.unpack("<32i", run.cpu.mem_read(out_r, 128))
+        assert got_l == tuple(exp_l), (seed, block, "L", got_l, exp_l)
+        assert got_r == tuple(exp_r), (seed, block, "R", got_r, exp_r)
+        peak = max(peak, max(map(abs, got_l)), max(map(abs, got_r)))
         for w in words:
             history.append(w)
             run.feed(w)
     assert peak > 1000
     # M2 stops: the ring drains and the output settles instead of repeating.
     for _ in range(3):
-        run.call("render_apu", out)
-    a = struct.unpack("<32i", run.cpu.mem_read(out, 128))
-    run.call("render_apu", out)
-    b = struct.unpack("<32i", run.cpu.mem_read(out, 128))
-    assert len(set(b)) <= 32 and all(abs(y) <= abs(x) for x, y in zip(a, b))
+        run.call("render_apu", out_l, out_r)
+    al = struct.unpack("<32i", run.cpu.mem_read(out_l, 128))
+    ar = struct.unpack("<32i", run.cpu.mem_read(out_r, 128))
+    run.call("render_apu", out_l, out_r)
+    bl = struct.unpack("<32i", run.cpu.mem_read(out_l, 128))
+    br = struct.unpack("<32i", run.cpu.mem_read(out_r, 128))
+    assert len(set(bl)) <= 32 and all(abs(y) <= abs(x) for x, y in zip(al, bl))
+    assert len(set(br)) <= 32 and all(abs(y) <= abs(x) for x, y in zip(ar, br))
     return run.worst
 
 
@@ -389,7 +405,7 @@ def check_jump():
     upload(fc, *encode(image(3, 2, 4)))
     Console(fc).boot_game()
     run = Renderer(fc)
-    out = 0x2007F000
+    out_l, out_r = 0x2007F000, 0x2007F080
     tone = [(21, 1), (0, 0xBF), (1, 0), (2, 100), (3, 8)]
     for i in range(1900):
         run.feed(store(*tone[i // 50]) if i % 50 == 0 and i < 250 else 0x03000000)
@@ -398,10 +414,10 @@ def check_jump():
         level = 0
         for volume in (15, 5):
             for i in range(60):
-                run.call("render_apu", out)
+                run.call("render_apu", out_l, out_r)
                 for k in range(1193):
                     run.feed(store(0, 0xB0 | volume) if i == 3 and k == 9 else 0x03000000)
-            heard = max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out, 128))))
+            heard = max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out_l, 128))))
             assert heard > 300 and heard != level, (start, volume, heard)
             level, before = heard, level
         assert before > level
@@ -472,11 +488,74 @@ def tail(fc):
     run = Renderer(fc)
     for block in range(120):
         dry = [8000 if n < 8 else 0 for n in range(32)] if block == 0 else [0] * 32
-        fc.cpu.mem_write(out, struct.pack("<32i", *dry))
-        run.call("effect_block", out, out + 128, out + 192)
+        packed = struct.pack("<32i", *dry)
+        fc.cpu.mem_write(out, packed)
+        fc.cpu.mem_write(out + 128, packed)
+        run.call("effect_block", out, out + 128, out + 256, out + 320)
         if block:
-            samples += struct.unpack("<32h", fc.cpu.mem_read(out + 128, 64))
+            samples += struct.unpack("<32h", fc.cpu.mem_read(out + 256, 64))
     return samples
+
+
+def check_pan():
+    """Stored pan survives reboot, live 0x5A updates each channel, and save key stays unchanged."""
+    assert parse_pan("standard") == PAN_PRESETS["standard"]
+    assert parse_pan("wide") == PAN_PRESETS["wide"]
+    assert parse_pan("bass-center") == PAN_PRESETS["bass-center"]
+    assert parse_pan("mono") == PAN_PRESETS["mono"]
+    assert parse_pan("C,L20,R20,L40,R40") == [64, 51, 77, 38, 90, 45, 64, 83]
+    assert parse_pan("-100,100,0,-50,50,L100,C,R100") == [0, 128, 64, 32, 96, 0, 64, 128]
+
+    header, payload = encode(image(24, 2, 4))
+    custom_pan = [0, 128, 64, 16, 112, 0, 64, 128]
+
+    def measure_stereo(fc, regs):
+        Console(fc).boot_game()
+        run = Renderer(fc)
+        out_l, out_r = 0x2007F000, 0x2007F080
+        for _ in range(1900):
+            run.feed(0x03000000)
+        # Let Triangle's power-on resting DAC level (step 0 = 15) settle through the DC blocker.
+        for _ in range(180):
+            run.call("render_apu", out_l, out_r)
+            for _ in range(1193):
+                run.feed(0x03000000)
+        for i in range(1193):
+            run.feed(store(*regs[i // 30]) if i % 30 == 0 and i // 30 < len(regs) else 0x03000000)
+        buf_l, buf_r = [], []
+        for _ in range(12):
+            run.call("render_apu", out_l, out_r)
+            buf_l += struct.unpack("<32i", run.cpu.mem_read(out_l, 128))
+            buf_r += struct.unpack("<32i", run.cpu.mem_read(out_r, 128))
+            for _ in range(1193):
+                run.feed(0x03000000)
+        return buf_l, buf_r
+
+    # 1. Stored pan survives reboot and matches live 0x5A control requests.
+    fc = Device()
+    upload(fc, header, payload, 0, pan=custom_pan)
+    reloaded = Device(bytes(fc.cpu.mem_read(STORE, 0x40000)), bytes(fc.cpu.mem_read(0x14240000, 0x180000)))
+    live = Device()
+    upload(live, header, payload, 0)
+    apply_pan(live, custom_pan)
+    # Save key in commit header word 3 is unchanged by pan bytes.
+    assert reloaded.cpu.mem_read(STORE + 12, 4) == live.cpu.mem_read(STORE + 12, 4)
+    p1_regs = [(21, 1), (0, 0xBF), (1, 0), (2, 120), (3, 8)]
+    rl, rr = measure_stereo(reloaded, p1_regs)
+    ll, lr = measure_stereo(live, p1_regs)
+    assert rl == ll and rr == lr
+    # Pulse 1 was panned hard left (0): strong L, exact zero R.
+    assert max(map(abs, rl)) > 1500 and all(v == 0 for v in rr), (max(map(abs, rl)), max(map(abs, rr)))
+
+    # 2. Check hard-R (Pulse 2 = 128) and center (Triangle = 64) live switching.
+    fc2 = Device()
+    upload(fc2, header, payload, 0, pan=custom_pan)
+    p2_l, p2_r = measure_stereo(fc2, [(21, 2), (4, 0xBF), (5, 0), (6, 100), (7, 8)])
+    assert all(v == 0 for v in p2_l) and max(map(abs, p2_r)) > 1500
+    fc3 = Device()
+    upload(fc3, header, payload, 0, pan=custom_pan)
+    tri_l, tri_r = measure_stereo(fc3, [(21, 4), (8, 0xFF), (10, 90), (11, 8)])
+    assert tri_l == tri_r and max(map(abs, tri_l)) > 1500
 
 
 def check_channels():
@@ -496,13 +575,17 @@ def check_channels():
         upload(fc, *encode(rom[:16] + bytes(prg) + rom[16 + 32768:]))
         Console(fc).boot_game()
         run = Renderer(fc)
-        out = 0x2007F000
+        out_l, out_r = 0x2007F000, 0x2007F080
         for i in range(1900):
             run.feed(store(*regs[i // 30]) if i % 30 == 0 and i // 30 < len(regs) else 0x03000000)
         peak = 0
         for _ in range(12):
-            run.call("render_apu", out)
-            peak = max(peak, max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out, 128)))))
+            run.call("render_apu", out_l, out_r)
+            peak = max(
+                peak,
+                max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out_l, 128)))),
+                max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out_r, 128)))),
+            )
             for _ in range(1193):
                 run.feed(0x03000000)
         assert peak > 500, (name, peak)
@@ -511,10 +594,13 @@ def check_channels():
         if name == "dmc":
             run.feed(store(17, 0))
         for _ in range(60):
-            run.call("render_apu", out)
+            run.call("render_apu", out_l, out_r)
             for _ in range(1193):
                 run.feed(0x03000000)
-        quiet = max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out, 128))))
+        quiet = max(
+            max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out_l, 128)))),
+            max(map(abs, struct.unpack("<32i", run.cpu.mem_read(out_r, 128)))),
+        )
         assert quiet < peak // 2, (name, peak, quiet)
 
 
@@ -530,18 +616,18 @@ def check_pitch():
         upload(fc, *encode(image(3, 2, 4)))
         Console(fc).boot_game()
         run = Renderer(fc)
-        out = 0x2007F000
+        out_l, out_r = 0x2007F000, 0x2007F080
         for i in range(1800):
             run.feed(store(*regs[i // 30]) if i % 30 == 0 and i // 30 < len(regs) else 0x03000000)
         samples = []
         frac = 0
-        for _ in range(150):  # 0.1 s
-            run.call("render_apu", out)
-            samples += struct.unpack("<32i", run.cpu.mem_read(out, 128))
+        for _ in range(250):  # ~0.17 s (let DC blocker settle before measuring zero crossings)
+            run.call("render_apu", out_l, out_r)
+            samples += struct.unpack("<32i", run.cpu.mem_read(out_l, 128))
             cycles, frac = divmod(frac + 1789773 * 32, 48000)
             for _ in range(cycles):
                 run.feed(0x03000000)
-        s = samples[960:]
+        s = samples[3200:]
         crossings = [i for i in range(1, len(s)) if s[i - 1] <= 0 < s[i]]
         measured = 48000.0 * (len(crossings) - 1) / (crossings[-1] - crossings[0])
         err_pct = abs(measured - expected) / expected * 100.0
@@ -562,8 +648,10 @@ if __name__ == "__main__":
     checks += [(7, 60, False, tones(100, 80, 1, 8), music), (9, 60, False, tones(100, 80, 1, 8), pcm)]
     with ProcessPoolExecutor(6) as pool:
         clocks = [f.result() for f in [pool.submit(check_sound, *c) for c in checks]]
-    print("[PASS] 2A03 output matches the cycle reference")
+    print("[PASS] 2A03 stereo output matches the cycle reference")
     print(f"       modeled clocks/block, at most: held high tones {max(clocks[3:6])}, music {clocks[6]}, "
           f"music with 16 kHz PCM {clocks[7]} (dense random writes {max(clocks[:3])})")
     check_reverb()
     print("[PASS] reverb presets are stored with the image and can be changed live")
+    check_pan()
+    print("[PASS] stereo pan presets persist in Flash, update live via 0x5A, and keep save keys")

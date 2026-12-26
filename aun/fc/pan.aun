@@ -1,0 +1,90 @@
+// Per-channel constant-power stereo panning for Famicom game audio
+// (2A03 slots 0..4, shared expansion chip slots 5..7).
+//
+// Slot layout (0 = hard L, 64 = center, 128 = hard R):
+//   0: 2A03 Pulse 1        (default 64,  0%)
+//   1: 2A03 Pulse 2        (default 51, -20%)
+//   2: 2A03 Triangle       (default 77, +20%)
+//   3: 2A03 Noise          (default 38, -40%)
+//   4: 2A03 DMC            (default 90, +40%)
+//   5: Exp 1 (VRC6 P1 / 5B Ch A)            (default 45, -30%)
+//   6: Exp 2 (VRC6 Saw / 5B Ch B / FDS)     (default 64,  0%)
+//   7: Exp 3 (VRC6 P2 / 5B Ch C)            (default 83, +30%)
+
+// Default: L 4 2 1 3 5 R for 2A03 and gentle L/C/R spread for expansion audio.
+const DEFAULT_PAN: [u8; 8] = [64u8, 51u8, 77u8, 38u8, 90u8, 45u8, 64u8, 83u8];
+
+// Constant-power gain curve in Q8: round(256 * sqrt(2) * sin(i / 128 * pi / 2)).
+// Center (64) is exact 256 (1.0x); hard pan (128) is 362 (+3 dB).
+// Read only in cold setup functions (never on the zero-XIP render path).
+const PAN_GAIN: [u16; 129] = [
+    0u16, 4u16, 9u16, 13u16, 18u16, 22u16, 27u16, 31u16, 35u16, 40u16, 44u16, 49u16, 53u16, 58u16, 62u16, 66u16,
+    71u16, 75u16, 79u16, 84u16, 88u16, 92u16, 97u16, 101u16, 105u16, 109u16, 114u16, 118u16, 122u16, 126u16, 130u16, 134u16,
+    139u16, 143u16, 147u16, 151u16, 155u16, 159u16, 163u16, 167u16, 171u16, 175u16, 178u16, 182u16, 186u16, 190u16, 194u16, 197u16,
+    201u16, 205u16, 208u16, 212u16, 216u16, 219u16, 223u16, 226u16, 230u16, 233u16, 236u16, 240u16, 243u16, 246u16, 250u16, 253u16,
+    256u16, 259u16, 262u16, 265u16, 268u16, 271u16, 274u16, 277u16, 280u16, 283u16, 285u16, 288u16, 291u16, 293u16, 296u16, 299u16,
+    301u16, 303u16, 306u16, 308u16, 311u16, 313u16, 315u16, 317u16, 319u16, 321u16, 323u16, 325u16, 327u16, 329u16, 331u16, 333u16,
+    334u16, 336u16, 338u16, 339u16, 341u16, 342u16, 344u16, 345u16, 346u16, 348u16, 349u16, 350u16, 351u16, 352u16, 353u16, 354u16,
+    355u16, 356u16, 357u16, 357u16, 358u16, 359u16, 359u16, 360u16, 360u16, 361u16, 361u16, 361u16, 362u16, 362u16, 362u16, 362u16,
+    362u16,
+];
+
+// Per-channel 2A03 linear weights on the 25600 full-scale DAC reference.
+// Pulse = 256 matches VRC6's 1.0x reference (15 * 256 = 3840).
+const APU_WEIGHT: [u16; 5] = [256u16, 256u16, 384u16, 280u16, 120u16];
+
+// SRAM gain tables used by zero-XIP audio renderers.
+static mut PAN_L: [u32; 8];
+static mut PAN_R: [u32; 8];
+static mut APU_L: [u32; 5];
+static mut APU_R: [u32; 5];
+
+#[cold]
+pub fn set(ch: u32, value: u32) {
+    if ch >= 8u32 { return; }
+    let p: u32 = if value > 128u32 { 128u32 } else { value };
+    let gl: u32 = PAN_GAIN[128u32 -% p] as u32;
+    let gr: u32 = PAN_GAIN[p] as u32;
+    PAN_L[ch] = gl;
+    PAN_R[ch] = gr;
+    if ch < 5u32 {
+        let w: u32 = APU_WEIGHT[ch] as u32;
+        APU_L[ch] = (w *% gl +% 128u32) >> 8u32;
+        APU_R[ch] = (w *% gr +% 128u32) >> 8u32;
+    }
+}
+
+#[cold]
+pub fn init() {
+    for i in 0u32..8u32 {
+        set(i, DEFAULT_PAN[i] as u32);
+    }
+}
+
+// Decode two little-endian header words (8 bytes). Each byte stores pan + 1
+// in 1..=129; 0x00 (legacy header) and 0xFF (erased Flash) fall back to default.
+#[cold]
+pub fn apply_words(lo: u32, hi: u32) {
+    for i in 0u32..4u32 {
+        let raw: u32 = (lo >> (i << 3u32)) & 255u32;
+        let p: u32 = if raw >= 1u32 && raw <= 129u32 { raw -% 1u32 } else { DEFAULT_PAN[i] as u32 };
+        set(i, p);
+    }
+    for i in 0u32..4u32 {
+        let raw: u32 = (hi >> (i << 3u32)) & 255u32;
+        let p: u32 = if raw >= 1u32 && raw <= 129u32 { raw -% 1u32 } else { DEFAULT_PAN[4u32 +% i] as u32 };
+        set(4u32 +% i, p);
+    }
+}
+
+#[inline(always)]
+pub fn gain_l(ch: u32) -> i32 { PAN_L[ch] as i32 }
+
+#[inline(always)]
+pub fn gain_r(ch: u32) -> i32 { PAN_R[ch] as i32 }
+
+#[inline(always)]
+pub fn apu_l(ch: u32) -> u32 { APU_L[ch] }
+
+#[inline(always)]
+pub fn apu_r(ch: u32) -> u32 { APU_R[ch] }
