@@ -223,7 +223,7 @@ $("start").onclick = () => {
 $("save").onclick = () => run(message, async () => {
   await saveSongs(device, player, songs);
   await refresh();
-  message.textContent = "書き込みました。USB を外して本体の電源を入れてください。";
+  message.textContent = "書き込みました。本体の電源を入れると起動します。USB はつないだままでも構いません。";
 });
 $("undo").onclick = () => {
   songs = player.songs.slice();

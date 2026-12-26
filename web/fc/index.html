@@ -345,7 +345,7 @@ send.onclick = async () => {
     device = await connect(PRODUCT);
     if (image) await transfer(device, audio.header(image.header), image.data);
     else await installPlayer(device);
-    message.textContent = "転送が完了しました。USB を外して本体の電源を入れてください。";
+    message.textContent = "転送が完了しました。本体の電源を入れると起動します。USB はつないだままでも構いません。";
   } catch (err) { message.textContent = err.message; }
   finally {
     if (device?.opened) await device.close().catch(() => {});
