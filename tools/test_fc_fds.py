@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor
 import random
 
 from unicorn import UC_HOOK_MEM_WRITE
+from unicorn.arm_const import UC_ARM_REG_R4, UC_ARM_REG_R5
 
 from fc_upload import encode_disk
 from test_fc_mapper import check_bus_stream
@@ -15,6 +16,7 @@ BOOT = [(0xE102, None, 20), (0x5024, 20, None), (0xE102, None, 20), (0x5025, 0xA
 BOOT += [(0x205, None, None)] * 7
 IRQ = 1 << 26
 FETCH = 0xE123
+LOOP = 0x2000DE00  # free, behind the code of both overlays
 
 
 def disk_id(side, name=b"ABC "):
@@ -71,8 +73,15 @@ class Adapter:
             self.cycle()
 
     def audio(self, blocks):
-        for _ in range(blocks):
-            self.fc.call("change_disk")
+        """Audio blocks, in a small loop beside the firmware."""
+        # push {r4, r5, r6, lr}; loop: blx r5; subs r4, #1; bne loop; pop {r4, r5, r6, pc}
+        cpu = self.fc.cpu
+        saved = cpu.context_save()
+        cpu.mem_write(LOOP, bytes.fromhex("70b5 a847 013c fcd1 70bd"))
+        cpu.reg_write(UC_ARM_REG_R4, blocks)
+        cpu.reg_write(UC_ARM_REG_R5, self.fc.address("change_disk") | 1)
+        self.fc.run(LOOP)
+        cpu.context_restore(saved)
 
     def ask(self, wanted, addr=0x6200):
         """Leave a disk ID the way the BIOS does."""
@@ -301,7 +310,7 @@ def check_side_ids():
 def poll(a, times):
     for _ in range(times):
         a.load(0x4032)
-        a.audio(25)  # once per frame
+        a.audio(50)  # once per frame
 
 
 def check_disk_change():
@@ -311,10 +320,10 @@ def check_disk_change():
         poll(a, 10)
         assert spin_up(a) == 0
     poll(a, 15)
-    a.audio(3000)
+    a.audio(6000)
     poll(a, 15)
     assert a.load(0x4032) & 1 == 0, "polls far apart"
-    a.audio(3000)
+    a.audio(6000)
     ejections = []
     a.fc.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda c, t, addr, size, value, u: ejections.append(addr) if value == 0x47 else None,
                       begin=0x20000000, end=0x20081000)
@@ -336,11 +345,11 @@ def check_disk_change():
     a.ask(disk_id(1))
     poll(a, 22)
     assert a.load(0x4032) & 1
-    a.audio(2000)
+    a.audio(4000)
     assert spin_up(a) == 1
     # The motor starts in the moment of the ejection, while Core 0 still
     # takes the drive for parked.
-    a.audio(5000)
+    a.audio(10000)
     for _ in range(25):
         a.load(0x4032)
     a.store(0x4025, 0x2D, 6)

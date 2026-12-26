@@ -289,7 +289,7 @@ def run(target):
             if not image.msx:
                 image.call('seq_step')
 
-        stages = [events, image.render, image.sync, lambda: image.call('sdm_submit_block', OUT, OUT+64, OUT+128)]
+        stages = [events, image.render, image.sync, lambda: image.call('sdm_submit_block', OUT, OUT+64, OUT+128, 32)]
         counts = [image.measure(action) for action in stages]
         if label == 'SMF-return':
             assert image.cpu.mem_read(0x50000148, 4) == bytes(4)

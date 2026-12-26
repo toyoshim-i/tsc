@@ -63,9 +63,9 @@ class Chip:
             q = ((high >> 4) * 450) >> 16
             return 256 if q > 256 else q
 
-        noise_buf = [0] * 32
+        noise_buf = [0] * 16
         if (r[7] >> 3 & 7) != 7:
-            for s in range(32):
+            for s in range(16):
                 nxt = self.count[3] + 596591
                 if nxt < np:
                     self.count[3] = nxt
@@ -86,9 +86,9 @@ class Chip:
                     self.count[3] = rem
                     noise_buf[s] = to_q8(high)
 
-        env_buf = [0] * 32
+        env_buf = [0] * 16
         if any(r[8 + i] & 16 for i in range(3)):
-            for s in range(32):
+            for s in range(16):
                 if self.steps < 32 or (r[13] & 8 and not r[13] & 1):
                     self.env_frac += 84591
                     et = 2
@@ -101,7 +101,7 @@ class Chip:
                         self.steps += 1
                 env_buf[s] = LEVELS[envelope(r[13] & 15, self.steps)]
 
-        mix = [0] * 32
+        mix = [0] * 16
         for i in range(3):
             vol = r[8 + i]
             use_env = bool(vol & 16)
@@ -111,7 +111,7 @@ class Chip:
             toff = bool(r[7] >> i & 1)
             noff = bool(r[7] >> (i + 3) & 1)
             p = periods[i]
-            for s in range(32):
+            for s in range(16):
                 lvl = env_buf[s] if use_env else fixed
                 if toff and noff:
                     mix[s] += lvl
@@ -144,7 +144,7 @@ class Chip:
                             mix[s] += (lvl * q) >> 8
 
         samples = []
-        for s in range(32):
+        for s in range(16):
             sample = mix[s] - (self.dc >> 9)
             self.dc += sample
             samples.append(max(-32767, min(32767, sample)))
@@ -200,17 +200,27 @@ def test():
             cpu.hook_del(hook)
             cpu.context_restore(saved)
             worst = max(worst, ticks)
-            assert cpu.mem_read(OUT, 64) == struct.pack("<32h", *expected), (chip.regs, expected)
+            assert cpu.mem_read(OUT, 32) == struct.pack("<16h", *expected), (chip.regs, expected)
         return expected
+
+    def stereo():
+        """The panned output of a tone after a short run-in."""
+        left, right = [], []
+        blocks(5)
+        for _ in range(3):
+            blocks(1)
+            left += struct.unpack("<16i", cpu.mem_read(OUT + 128, 64))
+            right += struct.unpack("<16i", cpu.mem_read(OUT + 256, 64))
+        return left, right
 
     def registers(values):
         for reg, value in values.items():
             write(0xC000 + reg * 0x1FF, reg)
             write(0xE000 + reg * 0x1FF, value)
 
-    assert not any(blocks(2)), "Silent after start"
+    assert not any(blocks(4)), "Silent after start"
     registers({0: 3, 1: 0xF1, 2: 100, 4: 1, 6: 5, 7: 0b101010, 8: 15, 9: 9, 10: 4})
-    blocks(8)
+    blocks(16)
     write(0xC000, 0x18)  # a select value above 15 blocks the data port
     write(0xE000, 0)
     assert chip.regs[8] == 15
@@ -236,30 +246,24 @@ def test():
     expected_hz = 1789773.0 / (32.0 * 127.0)
     assert abs(measured - expected_hz) / expected_hz < 0.001, (measured, expected_hz)
     registers({7: 0, 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 8: 31, 9: 31, 10: 31, 11: 0, 12: 0, 13: 14})
-    blocks(4)
+    blocks(8)
     # Verify per-channel stereo panning: Ch A (slot 5) hard L, Ch B (slot 6) center, Ch C (slot 7) hard R.
     for ch, val in ((5, 0), (6, 64), (7, 128)):
         fc.ctrl_transfer(0x41, 0x5A, (ch << 8) | val, 0, b"")
     registers({7: 0x38, 0: 120, 1: 0, 2: 120, 3: 0, 4: 120, 5: 0, 8: 0, 9: 0, 10: 0})
-    blocks(180)
+    blocks(360)
     registers({8: 15, 9: 0, 10: 0})
-    blocks(4)
-    la = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
-    ra = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+    la, ra = stereo()
     assert max(map(abs, la)) > 1500 and all(v == 0 for v in ra), (max(map(abs, la)), max(map(abs, ra)))
     registers({8: 0, 9: 0, 10: 0})
-    blocks(180)
+    blocks(360)
     registers({8: 0, 9: 0, 10: 15})
-    blocks(4)
-    lc = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
-    rc = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+    lc, rc = stereo()
     assert all(v == 0 for v in lc) and max(map(abs, rc)) > 1500, (max(map(abs, lc)), max(map(abs, rc)))
     registers({8: 0, 9: 0, 10: 0})
-    blocks(180)
+    blocks(360)
     registers({8: 0, 9: 15, 10: 0})
-    blocks(4)
-    lb = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
-    rb = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+    lb, rb = stereo()
     assert lb == rb and max(map(abs, lb)) > 1500
     print(f"[PASS] 5B tone, noise, envelope and mix match a CPU-cycle model: {worst} modeled clocks/block")
 

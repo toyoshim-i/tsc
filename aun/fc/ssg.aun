@@ -5,7 +5,7 @@
 use super::events;
 use super::events::{EVENTS, TAIL};
 use super::pan;
-use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S};
+use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S, GAME_BLOCK};
 
 // Output of one channel at each 5-bit level, 1.5 dB apart. The top is 1.96
 // times a full VRC6 pulse, the ratio of the NSFPlay emulator.
@@ -156,7 +156,7 @@ impl Ssg {
         let np: u32 = self.noise_period;
         let mut nc: u32 = self.noise_count;
         let mut noise: u32 = self.noise;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let next: u32 = nc +% TICK_NUM;
             if next < np {
                 nc = next;
@@ -185,7 +185,7 @@ impl Ssg {
     fn fill_envelope(&mut self) {
         if self.envelope_step >= 32u32 {
             let lvl: i32 = LEVELS[self.envelope] as i32;
-            for i in 0u32..32u32 { BUS_R[i] = lvl; }
+            for i in 0u32..GAME_BLOCK { BUS_R[i] = lvl; }
             return;
         }
         let ep: u32 = self.envelope_period;
@@ -195,7 +195,7 @@ impl Ssg {
         let mut step: u32 = self.envelope_step;
         let mut flip: u32 = self.envelope_flip;
         let mut env: u32 = self.envelope;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             if step < 32u32 {
                 ef = ef +% ENV_TICK_REM;
                 let mut et: u32 = 2u32;
@@ -227,7 +227,7 @@ impl Ssg {
         self.envelope = env;
     }
 
-    // Tight boxcar-averaged 32-sample loop for one channel into BUS_L (mono)
+    // Tight boxcar-averaged loop for one channel into BUS_L (mono)
     // and panned stereo into mix_l / mix_r (slots 5, 6, 7).
     #[inline(never)]
     fn add_channel(&mut self, ch: u32, mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
@@ -239,7 +239,7 @@ impl Ssg {
         if !use_env && fixed == 0i32 {
             let mut dc: i32 = self.dc_ch[ch];
             if dc == 0i32 { return; }
-            for i in 0u32..32u32 {
+            for i in 0u32..GAME_BLOCK {
                 let ac: i32 = 0i32 -% (dc >> 9i32);
                 dc = dc +% ac;
                 mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);
@@ -257,26 +257,26 @@ impl Ssg {
 
         if tone_off != 0u32 && noise_off != 0u32 {
             if use_env {
-                for i in 0u32..32u32 { BUS_S[i] = BUS_R[i]; }
+                for i in 0u32..GAME_BLOCK { BUS_S[i] = BUS_R[i]; }
             } else {
-                for i in 0u32..32u32 { BUS_S[i] = fixed; }
+                for i in 0u32..GAME_BLOCK { BUS_S[i] = fixed; }
             }
         } else if tone_off != 0u32 {
             // Noise only: BUS_M[i] is Q8 noise duty (0..256).
             if use_env {
-                for i in 0u32..32u32 {
+                for i in 0u32..GAME_BLOCK {
                     let nq: i32 = BUS_M[i];
                     BUS_S[i] = if nq != 0i32 { (BUS_R[i] *% nq) >> 8i32 } else { 0i32 };
                 }
             } else {
-                for i in 0u32..32u32 {
+                for i in 0u32..GAME_BLOCK {
                     let nq: i32 = BUS_M[i];
                     BUS_S[i] = if nq != 0i32 { (fixed *% nq) >> 8i32 } else { 0i32 };
                 }
             }
         } else {
             // Tone active (with or without noise). Fast-path no-edge samples with zero mul/div.
-            for i in 0u32..32u32 {
+            for i in 0u32..GAME_BLOCK {
                 let next: u32 = c +% TICK_NUM;
                 let duty_q8: u32 = if next < p {
                     c = next;
@@ -314,7 +314,7 @@ impl Ssg {
         }
 
         let mut dc: i32 = self.dc_ch[ch];
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let s: i32 = BUS_S[i];
             BUS_L[i] = BUS_L[i] +% s;
             let ac: i32 = s -% (dc >> 9i32);
@@ -333,7 +333,7 @@ pub fn render_ssg(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32;
         SSG.drain();
         SSG.decode();
     }
-    for i in 0u32..32u32 { BUS_L[i] = 0i32; }
+    for i in 0u32..GAME_BLOCK { BUS_L[i] = 0i32; }
     if SSG.noise_off != 7u32 { SSG.fill_noise(); }
     if SSG.env_mask != 0u32 { SSG.fill_envelope(); }
     SSG.add_channel(0u32, mix_l, mix_r);
@@ -341,7 +341,7 @@ pub fn render_ssg(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32;
     SSG.add_channel(2u32, mix_l, mix_r);
 
     let mut dc: i32 = SSG.dc;
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let ac: i32 = BUS_L[i] -% (dc >> 9i32);
         dc = dc +% ac;
         mono[i] = (if ac > 32767i32 { 32767i32 } else if ac < -32767i32 { -32767i32 } else { ac }) as i16;

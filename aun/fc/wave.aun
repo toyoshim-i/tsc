@@ -1,10 +1,11 @@
 // Disk System sound: one 64-step wavetable channel with a modulator.
-// Rendered at 48 kHz using a tight register-resident 32-sample loop with
+// Rendered at 48 kHz using a tight register-resident loop with
 // block-rate envelope updates and zero hardware divisions.
 use super::events;
 use super::events::{EVENTS, TAIL};
 use super::fds;
 use super::pan;
+use crate::synth::core::GAME_BLOCK;
 
 // A full channel is 2.4 times a full VRC6 pulse, the ratio of the NSFPlay
 // emulator. $4089 scales it by 2/2, 2/3, 2/4 or 2/5.
@@ -17,9 +18,11 @@ const CUTOFF: i32 = 943i32; // 2 kHz with twelve fraction bits
 // Phase is 32-bit (24-bit hardware phase << 8), so exact per-sample increment
 // is bent * 596591 / 1000 = (bent * 596 + (bent * 591) / 1000) + ((bent * 591) % 1000) / 1000.
 // Modulator uses denominator 256000 (threshold 4096 * 256000 = 1048576000 < 2^32).
-// Envelope block length is 32 * 1789773 / 48000 = 1193 + 91 / 500 CPU cycles.
+// CPU cycles in a block, for the envelopes: 1789773 / 48000 per sample.
 const TICK_NUM: u32 = 596591u32;
 const MOD_THRESH: u32 = 1048576000u32; // 4096 * 256000
+const BLOCK_CYCLES: u32 = 1789773u32 *% GAME_BLOCK / 48000u32;
+const BLOCK_REST: u32 = 1789773u32 *% GAME_BLOCK % 48000u32;
 
 // Counter change for each table value. Value 4 clears the counter.
 const STEPS_ROM: [u8; 8] = [0u8, 1u8, 2u8, 4u8, 0u8, 124u8, 126u8, 127u8];
@@ -47,7 +50,7 @@ struct Wave {
     counter: u32,        // 7 bits, signed
     speed: u32,          // $408A
     master: u32,
-    env_frac: u32,       // fractional block cycles mod 500 (exact 1193 + 91/500)
+    env_frac: u32,       // block cycles in units of 1/48000
     level: u32,
     low: i32,            // filter output with six fraction bits
     dc: i32,
@@ -82,7 +85,7 @@ impl Envelope {
         self.restart(unit);
     }
 
-    // Advance one full 32-sample block (`block_cycles` = 1193 or 1194) at once.
+    // Advance one block at once.
     #[inline(never)]
     fn advance_block(&mut self, unit: u32, block_cycles: i32) {
         if self.fixed != 0u32 { return; }
@@ -235,7 +238,7 @@ impl Wave {
     fn render_held(&mut self, mono: &mut [i16; 32], scaled: i32) {
         let mut low: i32 = self.low;
         let mut dc: i32 = self.dc;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             low = low +% (((scaled -% low) *% CUTOFF) >> 12i32);
             let ac: i32 = (low >> 6i32) -% (dc >> 9i32);
             dc = dc +% ac;
@@ -276,7 +279,7 @@ impl Wave {
         let mut rem: u32 = self.phase_rem;
         let mut low: i32 = self.low;
         let mut dc: i32 = self.dc;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             rem = rem +% inc_r;
             let mut inc: u32 = inc_q;
             if rem >= 1000u32 { rem = rem -% 1000u32; inc = inc +% 1u32; }
@@ -305,7 +308,7 @@ impl Wave {
         let mut inc_r: u32 = f -% q *% 1000u32;
         let mut low: i32 = self.low;
         let mut dc: i32 = self.dc;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let rc: u32 = self.rate_count +% rate_inc;
             if rc >= MOD_THRESH {
                 let bent: u32 = self.step_mod(rc);
@@ -338,11 +341,11 @@ impl Wave {
 #[space(SramCode, recursive)]
 pub fn render_wave(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
     if events::queued() != TAIL { WAVE.drain(); }
-    WAVE.env_frac = WAVE.env_frac +% 91u32;
-    let mut block_cycles: i32 = 1193i32;
-    if WAVE.env_frac >= 500u32 {
-        WAVE.env_frac = WAVE.env_frac -% 500u32;
-        block_cycles = 1194i32;
+    WAVE.env_frac = WAVE.env_frac +% BLOCK_REST;
+    let mut block_cycles: i32 = BLOCK_CYCLES as i32;
+    if WAVE.env_frac >= 48000u32 {
+        WAVE.env_frac = WAVE.env_frac -% 48000u32;
+        block_cycles = block_cycles +% 1i32;
     }
     if !WAVE.frozen && !WAVE.halted && WAVE.speed != 0u32 {
         let unit: u32 = WAVE.unit();
@@ -370,7 +373,7 @@ pub fn render_wave(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32
     }
     let gl: i32 = pan::gain_l(6u32);
     let gr: i32 = pan::gain_r(6u32);
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let s: i32 = mono[i] as i32;
         mix_l[i] = mix_l[i] +% ((s *% gl) >> 9i32);
         mix_r[i] = mix_r[i] +% ((s *% gr) >> 9i32);

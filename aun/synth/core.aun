@@ -3302,8 +3302,9 @@ fn rv_line_write(j: u8 in 0..=7) {
     REV_L_W[j] = (w -% off) as u16;
 }
 
-#[hot]
-fn reverb_block_24k(rev_w: i32) {
+// Everything up to the values for the lines, from BUS_S.
+#[inline(always)]
+fn reverb_start() {
     rv_predelay();
     for i in 0u8..4u8 {
         rv_allpass(i);
@@ -3320,10 +3321,6 @@ fn reverb_block_24k(rev_w: i32) {
         } else {
             rv_line_read(j, damp_c, decay);
         }
-    }
-    rv_mix(rev_w);
-    for j in 0u8..8u8 {
-        rv_line_write(j);
     }
 }
 
@@ -3510,6 +3507,12 @@ pub fn chip_render_block(
 // Reverberate BUS_S into RV_OL/RV_OR at the current registers.
 #[inline(always)]
 fn render_reverb() {
+    reverb_start();
+    reverb_finish();
+}
+
+#[inline(always)]
+fn reverb_finish() {
     let watt: u16 = ((127u8 -% REV_LEVEL) as u16) << 4u16;
     let rev_w: i32 = if REV_LEVEL == 0u8 {
         0i32
@@ -3520,18 +3523,37 @@ fn render_reverb() {
     RV_OL[1u8] = REV_RL1;
     RV_OR[0u8] = REV_RR2;
     RV_OR[1u8] = REV_RR1;
-    reverb_block_24k(rev_w);
+    rv_mix(rev_w);
+    for j in 0u8..8u8 {
+        rv_line_write(j);
+    }
     REV_RL2 = RV_OL[16u8];
     REV_RL1 = RV_OL[17u8];
     REV_RR2 = RV_OR[16u8];
     REV_RR1 = RV_OR[17u8];
 }
 
+// Game sound comes in half blocks, which halves its delay. The reverb still
+// works on whole blocks: its first stages run after the second half and the
+// rest before the next half, so the wet signal is 32 samples late.
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
+pub const GAME_BLOCK: u32 = 16u32;
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
+static mut FX_IN: [i32; 32];
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
+pub static mut FX_SECOND: bool = false; // the next half block is the longer one
+
 // Use the reverb alone for a sound source outside this chip.
 #[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
 #[cold]
 pub fn effect_reset(level: u8, time: u8, damp: u8, predelay: u8) {
-    if REV_LEVEL == 0u8 { reverb_reset(); }
+    if REV_LEVEL == 0u8 {
+        reverb_reset();
+        for k in 0u32..128u32 { RV_H[k] = 0i32; }
+        for k in 0u32..32u32 { RV_S[k] = 0i32; }
+        for k in 0u32..16u32 { RV_X[k] = 0i32; }
+        FX_SECOND = false;
+    }
     REV_LEVEL = level;
     REV_TIME = time;
     REV_DAMP = damp;
@@ -3545,22 +3567,25 @@ pub fn effect_block(
     out_l: &mut [i16; 32],
     out_r: &mut [i16; 32],
 ) {
+    let first: u32 = if FX_SECOND { GAME_BLOCK } else { 0u32 };
+    FX_SECOND = first == 0u32;
     if REV_LEVEL == 0u8 {
-        for n in 0u32..32u32 {
+        for n in 0u32..GAME_BLOCK {
             out_l[n] = soft_clip16(dry_l[n]);
             out_r[n] = soft_clip16(dry_r[n]);
         }
         return;
     }
-    for n in 0u32..32u32 {
-        BUS_S[n] = (dry_l[n] +% dry_r[n]) >> 1i32;
+    if first == 0u32 { reverb_finish(); }
+    for n in 0u32..GAME_BLOCK {
+        FX_IN[first +% n] = (dry_l[n] +% dry_r[n]) >> 1i32;
     }
-    render_reverb();
-    let mut rl0: i32 = RV_OL[0u32];
-    let mut rr0: i32 = RV_OR[0u32];
-    for t in 0u32..16u32 {
-        let rl1: i32 = RV_OL[t +% 1u32];
-        let rr1: i32 = RV_OR[t +% 1u32];
+    let tick: u32 = first >> 1u32;
+    let mut rl0: i32 = RV_OL[tick];
+    let mut rr0: i32 = RV_OR[tick];
+    for t in 0u32..(GAME_BLOCK >> 1u32) {
+        let rl1: i32 = RV_OL[tick +% t +% 1u32];
+        let rr1: i32 = RV_OR[tick +% t +% 1u32];
         let n0: u32 = t << 1u32;
         out_l[n0] = soft_clip16(dry_l[n0] +% ((rl1 +% rl0) >> 1i32));
         out_r[n0] = soft_clip16(dry_r[n0] +% ((rr1 +% rr0) >> 1i32));
@@ -3569,5 +3594,9 @@ pub fn effect_block(
         out_r[n1] = soft_clip16(dry_r[n1] +% rr1);
         rl0 = rl1;
         rr0 = rr1;
+    }
+    if first != 0u32 {
+        for n in 0u32..32u32 { BUS_S[n] = FX_IN[n]; }
+        reverb_start();
     }
 }

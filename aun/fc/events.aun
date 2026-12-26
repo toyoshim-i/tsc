@@ -1,5 +1,5 @@
 // Core 1 queues complete samples of the CPU bus. Core 0 applies the
-// writes in order before rendering the next 32-sample audio block.
+// writes in order before rendering the next audio block.
 pub static mut EVENTS: [u32; 512];
 volatile static mut HEAD: u32 = 0u32;
 pub volatile static mut TAIL: u32 = 0u32;

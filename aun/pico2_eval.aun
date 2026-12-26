@@ -36,7 +36,7 @@ fn core0_audio_loop() {
         pico2::usb_midi::spsc_drain_to_core();
         rp2350::seq::seq_step();
         core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
-        rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+        rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M, 32u32);
     }
 }
 

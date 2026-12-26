@@ -5,7 +5,7 @@ use super::chr::VRC6_SUB;
 use super::events;
 use super::events::{EVENTS, TAIL};
 use super::pan;
-use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S};
+use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S, GAME_BLOCK};
 
 volatile static mut CTRL: u32 @ 0x50400000;
 const APU_ENABLE: u32 = 12u32; // SM2 and SM3 belong to apu.aun
@@ -187,7 +187,7 @@ fn render_pulse(ch: u32, slot: u32, period: u32, total_clocks: u32, add: bool) {
     if (VRC6.reg[base +% 2u32] & 128u8) == 0u8 {
         advance_block_only(ch, total_clocks, period);
         if !add {
-            for i in 0u32..32u32 {
+            for i in 0u32..GAME_BLOCK {
                 BUS_M[i] = 0i32;
                 BUS_L[i] = 0i32;
                 BUS_S[i] = 0i32;
@@ -205,7 +205,7 @@ fn render_pulse(ch: u32, slot: u32, period: u32, total_clocks: u32, add: bool) {
     let mut rem: u32 = VRC6.remain[ch];
     let mut ph: u32 = VRC6.phase[ch];
     let mut lvl: u32 = if (15u32 -% ph) <= duty { vol } else { 0u32 };
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let clocks: u32 = BUS_R[i] as u32;
         let mut sum: u32 = 0u32;
         if clocks <= rem {
@@ -267,7 +267,7 @@ fn render_saw(period: u32, total_clocks: u32) {
     let mut ph: u32 = VRC6.phase[2u32];
     let mut acc: u32 = VRC6.acc;
     let mut lvl: u32 = acc >> 3u32;
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let clocks: u32 = BUS_R[i] as u32;
         let mut sum: u32 = 0u32;
         if clocks <= rem {
@@ -331,7 +331,7 @@ pub fn render_vrc6(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32
 
     let mut frac: u32 = VRC6.frac;
     let mut total_clocks: u32 = 0u32;
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         frac = frac +% 13773u32;
         let mut c: u32 = 37u32;
         if frac >= 48000u32 {
@@ -362,7 +362,7 @@ pub fn render_vrc6(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32
         let level: i32 = ((l0 +% l1 +% l2) << 9u32) as i32;
         let lvl_l: i32 = (l0 *% (pan::gain_l(5u32) as u32) +% l1 *% (pan::gain_l(7u32) as u32) +% l2 *% (pan::gain_l(6u32) as u32)) as i32;
         let lvl_r: i32 = (l0 *% (pan::gain_r(5u32) as u32) +% l1 *% (pan::gain_r(7u32) as u32) +% l2 *% (pan::gain_r(6u32) as u32)) as i32;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let sample: i32 = level -% (dc >> 9i32);
             dc = dc +% sample;
             mono[i] = sample as i16;
@@ -387,7 +387,7 @@ pub fn render_vrc6(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32
     render_pulse(1u32, 7u32, p1, total_clocks, true);
     render_saw(p2, total_clocks);
 
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let c: u32 = BUS_R[i] as u32;
         let sample: i32 = scale_boxcar(BUS_M[i] as u32, c) -% (dc >> 9i32);
         dc = dc +% sample;

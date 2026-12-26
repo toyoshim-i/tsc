@@ -1,8 +1,8 @@
 // RP2350B 3-channel (L, R, Mono) 2nd-order Sigma-Delta PWM audio driver.
 //
 // Spec (docs/chip-spec.md):
-// - Input: 48 kHz 32-sample blocks (i16 L, R, Mono)
-// - Oversampling: x25 -> 1.2 MHz (800 PWM ticks per 32-sample block)
+// - Input: 48 kHz blocks of up to 32 samples (i16 L, R, Mono)
+// - Oversampling: x25 -> 1.2 MHz (25 PWM ticks per sample)
 // - PWM: 150 MHz / 125 = 1.2 MHz (TOP = 124, active duty 1..=123, center 62)
 // - Noise shaping: 2nd-order error feedback H(z) = 2*z^-1 - z^-2 in Q16
 // - Double-buffered DMA with packed L/R words and separate mono samples
@@ -52,7 +52,7 @@ const DMA_BUSY_BIT: u32 = 1u32 << 26u32;
 static mut SDM_DMA_CTRL_LR: u32 = DMA_CTRL_LR_S8;
 static mut SDM_DMA_CTRL_M: u32  = DMA_CTRL_M_S9;
 
-// Double buffers: 32 samples * 25 = 800 ticks per block.
+// Double buffers for up to 32 samples * 25 = 800 ticks.
 // L/R stored as interleaved u16 pairs [L0, R0, L1, R1, ...] (3200 B, 4-byte aligned)
 // so DMA Ch0 still performs single 32-bit PWM_CC writes while R uses plain strh (no RMW).
 static mut SDM_LR_BUF0: [u16; 1600];
@@ -192,6 +192,7 @@ pub fn init_pwm_sdm() {
 #[hot]
 fn modulate_ch_u16_strided(
     src: &[i16; 32],
+    frames: u32,
     dst: &mut [u16; 1600],
     start_pos: u32,
     e1_in: i32,
@@ -202,7 +203,7 @@ fn modulate_ch_u16_strided(
     let mut e1: i32 = e1_in +% 32768i32;
     let mut e2: i32 = e2_in +% 32768i32;
     let mut pos: u32 = start_pos;
-    for n in 0u32..32u32 {
+    for n in 0u32..frames {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
         #[unroll(100%)]
         for _os in 0u32..25u32 {
@@ -221,6 +222,7 @@ fn modulate_ch_u16_strided(
 #[hot]
 fn modulate_ch_u16(
     src: &[i16; 32],
+    frames: u32,
     dst: &mut [u16; 800],
     e1_in: i32,
     e2_in: i32,
@@ -230,7 +232,7 @@ fn modulate_ch_u16(
     let mut e1: i32 = e1_in +% 32768i32;
     let mut e2: i32 = e2_in +% 32768i32;
     let mut pos: u32 = 0u32;
-    for n in 0u32..32u32 {
+    for n in 0u32..frames {
         let x: i32 = (62i32 << 16i32) +% ((src[n] as i32) *% 122i32);
         #[unroll(100%)]
         for _os in 0u32..25u32 {
@@ -246,13 +248,14 @@ fn modulate_ch_u16(
     *e2_out = e2 -% 32768i32;
 }
 
-// Modulate a 32-sample 48 kHz block into the back buffer, wait for active DMA, and swap.
+// Modulate `frames` samples at 48 kHz into the back buffer, wait for active DMA, and swap.
 // Each channel runs in its own tight 3-register loop directly into DMA buffers (zero extra RAM).
 #[hot]
 pub fn sdm_submit_block(
     out_l: &[i16; 32],
     out_r: &[i16; 32],
     out_m: &[i16; 32],
+    frames: u32,
 ) {
     let use_buf1: bool = SDM_CUR_BUF != 0u8;
 
@@ -264,13 +267,13 @@ pub fn sdm_submit_block(
     let mut e2_m: i32 = SDM_E2_M;
 
     if use_buf1 {
-        modulate_ch_u16_strided(out_l, &mut SDM_LR_BUF1, 0u32, e1_l, e2_l, &mut e1_l, &mut e2_l);
-        modulate_ch_u16_strided(out_r, &mut SDM_LR_BUF1, 1u32, e1_r, e2_r, &mut e1_r, &mut e2_r);
-        modulate_ch_u16(out_m, &mut SDM_M_BUF1, e1_m, e2_m, &mut e1_m, &mut e2_m);
+        modulate_ch_u16_strided(out_l, frames, &mut SDM_LR_BUF1, 0u32, e1_l, e2_l, &mut e1_l, &mut e2_l);
+        modulate_ch_u16_strided(out_r, frames, &mut SDM_LR_BUF1, 1u32, e1_r, e2_r, &mut e1_r, &mut e2_r);
+        modulate_ch_u16(out_m, frames, &mut SDM_M_BUF1, e1_m, e2_m, &mut e1_m, &mut e2_m);
     } else {
-        modulate_ch_u16_strided(out_l, &mut SDM_LR_BUF0, 0u32, e1_l, e2_l, &mut e1_l, &mut e2_l);
-        modulate_ch_u16_strided(out_r, &mut SDM_LR_BUF0, 1u32, e1_r, e2_r, &mut e1_r, &mut e2_r);
-        modulate_ch_u16(out_m, &mut SDM_M_BUF0, e1_m, e2_m, &mut e1_m, &mut e2_m);
+        modulate_ch_u16_strided(out_l, frames, &mut SDM_LR_BUF0, 0u32, e1_l, e2_l, &mut e1_l, &mut e2_l);
+        modulate_ch_u16_strided(out_r, frames, &mut SDM_LR_BUF0, 1u32, e1_r, e2_r, &mut e1_r, &mut e2_r);
+        modulate_ch_u16(out_m, frames, &mut SDM_M_BUF0, e1_m, e2_m, &mut e1_m, &mut e2_m);
     }
 
     SDM_E1_L = e1_l;
@@ -287,28 +290,29 @@ pub fn sdm_submit_block(
     // Trigger DMA for the newly modulated buffer
     let lr_addr: u32 = if use_buf1 { addr_of(SDM_LR_BUF1) } else { addr_of(SDM_LR_BUF0) };
     let m_addr: u32 = if use_buf1 { addr_of(SDM_M_BUF1) } else { addr_of(SDM_M_BUF0) };
+    let ticks: u32 = frames *% 25u32;
     DMA_CH0_READ = lr_addr;
-    DMA_CH0_COUNT = 800u32;
+    DMA_CH0_COUNT = ticks;
     DMA_CH1_READ = m_addr;
-    DMA_CH1_COUNT = 800u32;
-    start_audio_dma(lr_addr);
+    DMA_CH1_COUNT = ticks;
+    start_audio_dma(lr_addr, ticks);
 
     SDM_CUR_BUF = if use_buf1 { 0u8 } else { 1u8 };
 }
 
 #[cfg(target = "rp2350b_fc")]
 #[hot]
-fn start_audio_dma(lr_addr: u32) {
+fn start_audio_dma(lr_addr: u32, ticks: u32) {
     // Both slices consume the same packed word. Only 8A and 7B reach pads.
     while (DMA_CH3_AL1_CTRL & DMA_BUSY_BIT) != 0u32 {}
     DMA_CH3_READ = lr_addr;
-    DMA_CH3_COUNT = 800u32;
+    DMA_CH3_COUNT = ticks;
     DMA_MULTI_CHAN_TRIGGER = 0xBu32; // leave PRG DMA Ch2 alone
 }
 
 #[cfg(not(target = "rp2350b_fc"))]
 #[hot]
-fn start_audio_dma(lr_addr: u32) {
+fn start_audio_dma(lr_addr: u32, ticks: u32) {
     DMA_CH0_CTRL_TRIG = SDM_DMA_CTRL_LR;
     DMA_CH1_CTRL_TRIG = SDM_DMA_CTRL_M;
 }

@@ -191,7 +191,7 @@ fn run_bench(base: u32) {
             let t1: u32 = DWT_CYCCNT;
             render();
             let t2: u32 = DWT_CYCCNT;
-            rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M, 32u32);
             let t3: u32 = DWT_CYCCNT;
             let i: u32 = base +% c *% 3u32;
             note(i, t1 -% t0);

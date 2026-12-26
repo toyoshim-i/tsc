@@ -8,7 +8,7 @@
 // BUS_L / BUS_R / BUS_M reuse for zero extra SRAM.
 use super::bus;
 use super::pan;
-use crate::synth::core::{BUS_L, BUS_M, BUS_R, SEQ_DATA};
+use crate::synth::core::{BUS_L, BUS_M, BUS_R, SEQ_DATA, GAME_BLOCK};
 
 volatile static mut CTRL: u32 @ 0x50400000;
 volatile static mut PROGRAM: [u32; 32] @ 0x50400048;
@@ -63,9 +63,10 @@ static mut CLOCK_SINK: u32;
 const CLOCK_WRAP: u32 = 0x0800_0000u32;
 const TIME_SHIFT: i32 = 5i32;
 
-// Play about 1 ms late. The step follows the distance to the present, so the
+// Play about 0.5 ms late. The step follows the distance to the present, so the
 // console and cartridge crystals may differ.
-const TARGET: u32 = 1800u32;
+const TARGET: u32 = 900u32;
+const LEVEL_MIN: u32 = 650u32; // a block takes at most 610 cycles
 const LEVEL_MAX: u32 = 4095u32; // Core 0 has been away for longer
 const NOMINAL: u32 = 2443665u32; // 1789773 / 48000 in 16.16
 
@@ -105,8 +106,8 @@ pub fn init_apu() {
 // A moment in the block. Every channel keeps how far it is rendered, and
 // catches up only when a write or a frame clock changes that channel.
 struct Place {
-    time: u16,  // cycles from the start of the block (<= 1220)
-    index: u8,  // output sample (0..32)
+    time: u16,  // cycles from the start of the block (<= 610)
+    index: u8,  // output sample (0..GAME_BLOCK)
     room: u8,   // cycles left in that sample (<= 41)
 }
 
@@ -737,7 +738,7 @@ impl Apu {
         while delta >= room {
             delta = delta -% room;
             idx = idx +% 1u32;
-            room = if idx < 32u32 { BUS_M[idx] as u32 } else { 255u32 };
+            room = if idx < GAME_BLOCK { BUS_M[idx] as u32 } else { 255u32 };
         }
         self.now.time = time as u16;
         self.now.index = idx as u8;
@@ -782,7 +783,7 @@ impl Apu {
     fn block(&mut self, step: u32) {
         let end: u32 = ((DMA_WRITE -% RING) >> 3u32) & (WRITES -% 1u32);
         let mut time: u32 = self.frac;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             time = (time & 0xFFFFu32) +% step;
             BUS_M[i] = (time >> 16u32) as i32;
             BUS_L[i] = 0i32;
@@ -797,7 +798,7 @@ impl Apu {
         self.noise.at = self.now;
         self.dmc.at = self.now;
 
-        let length: u32 = self.frac +% (step << 5u32);
+        let length: u32 = self.frac +% step *% GAME_BLOCK;
         let cycles: u32 = length >> 16u32;
         let mut write_at: u32 = self.peek_write(end);
 
@@ -814,7 +815,7 @@ impl Apu {
         }
         while self.frame_at <= cycles { self.frame_clock(); }
         self.now.time = cycles as u16;
-        self.now.index = 32u8;
+        self.now.index = GAME_BLOCK as u8;
         self.now.room = 0u8;
         self.catch_up();
         self.time = self.time +% cycles;
@@ -880,8 +881,8 @@ pub fn render_apu(out_l: &mut [i32; 32], out_r: &mut [i32; 32]) {
         level = TARGET;
         APU.time = now -% TARGET;
     }
-    // A block takes at most 1220 cycles. Hold the output while M2 is stopped.
-    if level < 1300u32 { APU.running = false; }
+    // Hold the output while M2 is stopped.
+    if level < LEVEL_MIN { APU.running = false; }
     else if level >= TARGET { APU.running = true; }
 
     let mut dc_l: i32 = APU.dc_l;
@@ -890,7 +891,7 @@ pub fn render_apu(out_l: &mut [i32; 32], out_r: &mut [i32; 32]) {
     let mut lvl_r: i32 = APU.level_r;
 
     if !APU.running {
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let acl: i32 = lvl_l -% (dc_l >> 9i32);
             dc_l = dc_l +% acl;
             out_l[i] = acl;
@@ -905,7 +906,7 @@ pub fn render_apu(out_l: &mut [i32; 32], out_r: &mut [i32; 32]) {
 
     APU.block(NOMINAL +% ((level -% TARGET) << 2u32));
 
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let c: u32 = BUS_M[i] as u32;
         lvl_l = ((BUS_L[i] as u32) / c) as i32;
         lvl_r = ((BUS_R[i] as u32) / c) as i32;

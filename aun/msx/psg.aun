@@ -11,7 +11,7 @@
 
 use super::bus;
 use super::pan;
-use crate::synth::core::{BUS_M, BUS_R, BUS_S, SEQ_DATA};
+use crate::synth::core::{BUS_M, BUS_R, BUS_S, SEQ_DATA, GAME_BLOCK};
 
 volatile static mut PIO1_CTRL: u32 @ 0x50300000;
 volatile static mut PIO1_PROGRAM: [u32; 32] @ 0x50300048;
@@ -232,7 +232,7 @@ impl Psg {
         let np: u32 = self.noise_period;
         let mut nc: u32 = self.noise_count;
         let mut noise: u32 = self.noise;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let next: u32 = nc +% TICK_NUM;
             if next < np {
                 nc = next;
@@ -261,7 +261,7 @@ impl Psg {
     fn fill_envelope(&mut self) {
         if self.envelope_step >= 32u32 {
             let lvl: i32 = LEVELS[self.envelope] as i32;
-            for i in 0u32..32u32 { BUS_R[i] = lvl; }
+            for i in 0u32..GAME_BLOCK { BUS_R[i] = lvl; }
             return;
         }
         let ep: u32 = self.envelope_period;
@@ -271,7 +271,7 @@ impl Psg {
         let mut step: u32 = self.envelope_step;
         let mut flip: u32 = self.envelope_flip;
         let mut env: u32 = self.envelope;
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             if step < 32u32 {
                 ef = ef +% ENV_TICK_REM;
                 let mut et: u32 = 4u32;
@@ -314,7 +314,7 @@ impl Psg {
         if !use_env && fixed == 0i32 {
             let mut dc: i32 = self.dc_ch[ch];
             if dc == 0i32 { return; }
-            for i in 0u32..32u32 {
+            for i in 0u32..GAME_BLOCK {
                 let ac: i32 = 0i32 -% (dc >> 9i32);
                 dc = dc +% ac;
                 mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);
@@ -332,24 +332,24 @@ impl Psg {
 
         if tone_off != 0u32 && noise_off != 0u32 {
             if use_env {
-                for i in 0u32..32u32 { BUS_S[i] = BUS_R[i]; }
+                for i in 0u32..GAME_BLOCK { BUS_S[i] = BUS_R[i]; }
             } else {
-                for i in 0u32..32u32 { BUS_S[i] = fixed; }
+                for i in 0u32..GAME_BLOCK { BUS_S[i] = fixed; }
             }
         } else if tone_off != 0u32 {
             if use_env {
-                for i in 0u32..32u32 {
+                for i in 0u32..GAME_BLOCK {
                     let nq: i32 = BUS_M[i];
                     BUS_S[i] = if nq != 0i32 { (BUS_R[i] *% nq) >> 8i32 } else { 0i32 };
                 }
             } else {
-                for i in 0u32..32u32 {
+                for i in 0u32..GAME_BLOCK {
                     let nq: i32 = BUS_M[i];
                     BUS_S[i] = if nq != 0i32 { (fixed *% nq) >> 8i32 } else { 0i32 };
                 }
             }
         } else {
-            for i in 0u32..32u32 {
+            for i in 0u32..GAME_BLOCK {
                 let next: u32 = c +% TICK_NUM;
                 let duty_q8: u32 = if next < p {
                     c = next;
@@ -387,7 +387,7 @@ impl Psg {
         }
 
         let mut dc: i32 = self.dc_ch[ch];
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let ac: i32 = BUS_S[i] -% (dc >> 9i32);
             dc = dc +% ac;
             mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);

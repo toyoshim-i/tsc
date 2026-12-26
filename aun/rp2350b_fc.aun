@@ -26,6 +26,7 @@ mod synth;
 mod rp2350;
 mod fc;
 use synth::core;
+use synth::core::GAME_BLOCK;
 use synth::midi;
 
 static mut OUT_L: [i16; 32];
@@ -65,7 +66,7 @@ machine FcMode {
                 rp2350::seq::seq_step();
                 core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
                 fc::bus::sync_read_mirror();
-                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M, 32u32);
             }
         }
         fn midi_poll(&mut self, bs: u32) { fc::usb::poll_midi(bs); }
@@ -81,7 +82,8 @@ machine FcMode {
                 if fc::nor::ready() {
                     let _bs: u32 = fc::usb::poll_common();
                     if !fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
-                    if !fc::bus::LOADING { fc::journal::step(); }
+                    // Saves go with the shorter half of the reverb.
+                    if !fc::bus::LOADING && !core::FX_SECOND { fc::journal::step(); }
                 }
                 // The console mixes its own sound with the mono output, so
                 // only the stereo jack gets the emulated 2A03 and panned expansion.
@@ -95,10 +97,10 @@ machine FcMode {
                     fc::wave::render_wave(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else {
                     // Game PRG and RAM occupy the native PCM and waveform store.
-                    for i in 0u32..32u32 { OUT_M[i] = 0i16; }
+                    for i in 0u32..GAME_BLOCK { OUT_M[i] = 0i16; }
                 }
                 core::effect_block(&GAME_MIX_L, &GAME_MIX_R, &mut OUT_L, &mut OUT_R);
-                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M, GAME_BLOCK);
             }
         }
         fn run_mapper(&mut self, mapper: u8) {

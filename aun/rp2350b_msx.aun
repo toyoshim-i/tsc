@@ -25,6 +25,7 @@ mod synth;
 mod rp2350;
 mod msx;
 use synth::core;
+use synth::core::GAME_BLOCK;
 use synth::midi;
 
 static mut OUT_L: [i16; 32];
@@ -61,7 +62,7 @@ machine MsxMode {
                 rp2350::seq::seq_step();
                 core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
                 msx::bus::sync_read_mirror();
-                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M, 32u32);
             }
         }
         fn midi_reset(&mut self) { midi::reset(true); }
@@ -74,7 +75,7 @@ machine MsxMode {
                 if msx::bus::MAPPER_MODE == 2u8 {
                     msx::scc::render_scc(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else {
-                    for i in 0u32..32u32 {
+                    for i in 0u32..GAME_BLOCK {
                         OUT_M[i] = 0i16;
                         GAME_MIX_L[i] = 0i32;
                         GAME_MIX_R[i] = 0i32;
@@ -82,7 +83,7 @@ machine MsxMode {
                 }
                 msx::psg::render_psg(&mut GAME_MIX_L, &mut GAME_MIX_R);
                 core::effect_block(&GAME_MIX_L, &GAME_MIX_R, &mut OUT_L, &mut OUT_R);
-                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M, GAME_BLOCK);
             }
         }
     }

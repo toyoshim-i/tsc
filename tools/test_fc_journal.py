@@ -395,7 +395,7 @@ def check_loop(mapper):
 
     def count(cpu, pc, size, user):
         blocks[0] += 1
-        if blocks[0] >= 3500:
+        if blocks[0] >= 7000:
             cpu.emu_stop()
     core1 = fc.cpu.context_save()
     hook = fc.cpu.hook_add(UC_HOOK_CODE, count, begin=ready, end=ready + 1)
@@ -404,7 +404,7 @@ def check_loop(mapper):
     fc.cpu.emu_start(fc.address("Game__run_audio") | 1, 0)
     fc.cpu.hook_del(hook)
     fc.cpu.context_restore(core1)
-    assert blocks[0] == 3500
+    assert blocks[0] == 7000
     done = fc.nor.commands[commands:]
     assert len(done) >= 3 and (mapper == 20 or (2, 0x400000) in done), done
 

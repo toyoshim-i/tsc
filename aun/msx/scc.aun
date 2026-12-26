@@ -11,7 +11,7 @@
 
 use super::bus;
 use super::pan;
-use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S};
+use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S, GAME_BLOCK};
 
 struct Scc {
     wave: [i8; 128],   // 4 x 32-byte signed waveforms (ch 4 shares ch 3 at 96..127)
@@ -136,7 +136,7 @@ impl Scc {
         let mut ph: u32 = self.phase[ch];
         let mut lvl: i32 = (self.wave[base +% ph] as i32) *% vol;
 
-        for i in 0u32..32u32 {
+        for i in 0u32..GAME_BLOCK {
             let clocks: u32 = BUS_R[i] as u32;
             let mut sum: i32 = 0i32;
             if clocks <= rem {
@@ -175,7 +175,7 @@ pub fn render_scc(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32;
     // 3,579,545 / 48,000 = 74 + 5509 / 9600 master clocks per sample.
     let mut frac: u32 = SCC.frac;
     let mut total_clocks: u32 = 0u32;
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         frac = frac +% 5509u32;
         let mut c: u32 = 74u32;
         if frac >= 9600u32 {
@@ -199,7 +199,7 @@ pub fn render_scc(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32;
     let mut dc_m: i32 = SCC.dc_m;
     let mut dc_l: i32 = SCC.dc_l;
     let mut dc_r: i32 = SCC.dc_r;
-    for i in 0u32..32u32 {
+    for i in 0u32..GAME_BLOCK {
         let c: i32 = BUS_R[i];
         // Mono SOUNDIN: 5ch max 9600 * 3 = 28800 (within i16).
         let raw_m: i32 = (BUS_M[i] *% 3i32) / c;

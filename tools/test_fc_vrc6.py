@@ -175,7 +175,7 @@ def check_audio(fc, write):
         end = pc + size
 
     # Nearly one block of continuous STA abs at 1.79 MHz.
-    for _ in range(290):
+    for _ in range(145):
         write(0xB002, 0)
     regs = bytearray(12)
     phase = [0] * 3
@@ -193,7 +193,7 @@ def check_audio(fc, write):
                 if reg == 10:
                     acc = 0
         expected = []
-        for _ in range(32):
+        for _ in range(16):
             clocks, frac = divmod(frac + 1789773, 48000)
             shift = (0, 4, 8, 8)[regs[3] >> 1 & 3]
             if regs[3] & 1:
@@ -238,9 +238,9 @@ def check_audio(fc, write):
         fc.call("render_vrc6")
         cpu.hook_del(hook)
         worst = max(worst, ticks)
-        assert ticks <= 50000, ticks
+        assert ticks <= 25000, ticks
         cpu.context_restore(saved)
-        assert cpu.mem_read(0x2007F000, 64) == struct.pack("<32h", *expected)
+        assert cpu.mem_read(0x2007F000, 32) == struct.pack("<16h", *expected)
     # Verify per-channel stereo panning (slot 5 = P0 hard L, slot 6 = Saw center, slot 7 = P1 hard R).
     for ch, val in ((5, 0), (6, 64), (7, 128)):
         fc.ctrl_transfer(0x41, 0x5A, (ch << 8) | val, 0, b"")
@@ -248,7 +248,7 @@ def check_audio(fc, write):
     def run_stereo(regs_set):
         for r, v in ((2, 0), (6, 0), (10, 0)):
             write(0x9000 + (r // 4) * 4096 + r % 4, v)
-        for _ in range(180):
+        for _ in range(360):
             fc.cpu.mem_write(0x2007F080, bytes(256))
             saved = fc.cpu.context_save()
             fc.cpu.reg_write(UC_ARM_REG_R0, 0x2007F000)
@@ -265,8 +265,8 @@ def check_audio(fc, write):
         fc.cpu.reg_write(UC_ARM_REG_R2, 0x2007F100)
         fc.call("render_vrc6")
         fc.cpu.context_restore(saved)
-        return (struct.unpack("<32i", fc.cpu.mem_read(0x2007F080, 128)),
-                struct.unpack("<32i", fc.cpu.mem_read(0x2007F100, 128)))
+        return (struct.unpack("<16i", fc.cpu.mem_read(0x2007F080, 64)),
+                struct.unpack("<16i", fc.cpu.mem_read(0x2007F100, 64)))
 
     l0, r0 = run_stereo([(0, 0x7F), (1, 40), (2, 128)])
     assert max(map(abs, l0)) > 1000 and all(v == 0 for v in r0), (max(map(abs, l0)), max(map(abs, r0)))

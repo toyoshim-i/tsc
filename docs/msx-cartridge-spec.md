@@ -275,9 +275,9 @@ and compares every byte it returns with a model.
 third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
 ```
 Measured UF2 output (`target/aun-rp2350b-msx/rp2350b_msx.uf2`):
-- **Zero-wait SRAM runtime code (`SramCode` + `ScratchYCode`)**: **61,320 B (59.9 KiB)** (4,216 B free in 64 KiB `SramCode` via `MsxMode` `Synth`/`Game` overlay; zero XIP execution on Core 0 & Core 1)
-- **SRAM data (`SramData`)**: **452,188 B (441.6 KiB)** (6,564 B free in 448 KiB `SramData`; includes 256 KiB PCM + 72 KiB PRG cache + 32 KiB Seq + 12 KiB LUTs + synth/SCC/PSG/SDM)
-- **XIP Flash image**: **98,493 B (96.2 KiB)**
+- **Zero-wait SRAM runtime code (`SramCode` + `ScratchYCode`)**: **61,340 B (59.9 KiB)** (4,196 B free in 64 KiB `SramCode` via `MsxMode` `Synth`/`Game` overlay; zero XIP execution on Core 0 & Core 1)
+- **SRAM data (`SramData`)**: **452,320 B (441.7 KiB)** (6,432 B free in 448 KiB `SramData`; includes 256 KiB PCM + 72 KiB PRG cache + 32 KiB Seq + 12 KiB LUTs + synth/SCC/PSG/SDM)
+- **XIP Flash image**: **98,617 B (96.3 KiB)**
 - **Proven max hardware stack**: **508 B**
-- **Core 0 Game-mode clock budget (100,000 clocks/block @ 150 MHz)**: SCC worst **30,496** + PSG worst **19,229** + Reverb **11,460** + ΣΔ **15,804** = **76,989 / 100,000 clocks** (23,011 free).
+- **Core 0 Game-mode clock budget (16-sample blocks, 50,000 clocks @ 150 MHz)**: SCC worst **16,336** + PSG worst **10,507** + Reverb **7,932** + ΣΔ **8,108** = **42,883 / 50,000 clocks** (7,117 free, before USB polling and SCC write bursts of about 100 clocks per write). A register write is heard 0.33–0.67 ms later.
 - **Hardware verification**: Verified on Rev 1 RP2350B MSX PCB on real MSX1 hardware (Konami4 commercial ROMs and the dual-mode MSX1 `SCREEN 2` / MSX2 `SCREEN 5` TSC-16 player in `examples/msx2-player/`). PSG snooping requires Rev 2 PCB wiring (`GPIO 30 = /IORQ` and `U_DATA /OE` active during I/O cycles) or a 2-wire Rev 1 modification.

@@ -99,11 +99,7 @@ class Chip:
         return self.out
 
     def advance_block_env(self):
-        self.env_frac += 91
-        block_cycles = 1193
-        if self.env_frac >= 500:
-            self.env_frac -= 500
-            block_cycles = 1194
+        block_cycles, self.env_frac = divmod(self.env_frac + 16 * 1789773, 48000)
         r = self.regs
         if not r[0x83] & 0xC0 and r[0x8A]:
             unit = r[0x8A] << 3
@@ -143,7 +139,7 @@ class Chip:
         gain = min(32, self.env[0x80].gain)
         if r[0x89] & 0x80:
             scaled = (self.out * scale) >> 3
-            for _ in range(32):
+            for _ in range(16):
                 self.low += (scaled - self.low) * 943 >> 12
                 sample = (self.low >> 6) - (self.dc >> 9)
                 self.dc += sample
@@ -152,7 +148,7 @@ class Chip:
         if r[0x83] & 0x80:
             self.out = self.wave[self.phase >> 26] * gain
             scaled = (self.out * scale) >> 3
-            for _ in range(32):
+            for _ in range(16):
                 self.low += (scaled - self.low) * 943 >> 12
                 sample = (self.low >> 6) - (self.dc >> 9)
                 self.dc += sample
@@ -164,7 +160,7 @@ class Chip:
         rate = r[0x86] | (r[0x87] & 15) << 8
         rate_inc = rate * 596591
         mod_on = not (r[0x87] & 0x80) and rate != 0
-        for _ in range(32):
+        for _ in range(16):
             if mod_on:
                 self.count += rate_inc
                 if self.count >= 4096 * 256000:
@@ -251,7 +247,7 @@ def test():
             cpu.context_restore(saved)
             worst = max(worst, ticks)
             peak = max(peak, *map(abs, expected))
-            got = list(struct.unpack("<32h", cpu.mem_read(OUT, 64)))
+            got = list(struct.unpack("<16h", cpu.mem_read(OUT, 32)))
             assert got == expected, (chip.regs, got, expected)
 
     def load(wave, mod):
@@ -273,16 +269,16 @@ def test():
     for master in range(4):
         for reg, value in ((0x89, master), (0x80, 0xBF), (0x82, 0x55), (0x83, 1)):
             write(reg, value)
-        blocks(20)
+        blocks(40)
     assert peak > 9000, peak
     write(0x40, 5)  # the table is locked
     for reg, value in ((0x80, 0x40), (0x8A, 3), (0x84, 0x42), (0x85, 0x7E), (0x86, 200), (0x87, 0)):
         write(reg, value)
-    blocks(40)
+    blocks(80)
     assert adapter.load(0x4090) == 0x40 | 63  # above 32 it does not rise
     assert adapter.load(0x4040) == 0x40 | 63 and adapter.load(0x4070) == 0x40
     write(0x80, 0x02)
-    blocks(30)
+    blocks(60)
     rng = random.Random(3)
     for _ in range(12):
         load([rng.randrange(256) for _ in range(64)], [rng.randrange(256) for _ in range(rng.randrange(34))])
@@ -296,7 +292,7 @@ def test():
     for reg, value in ((0x89, 0), (0x80, 0xBF), (0x84, 0x80), (0x85, 0), (0x87, 0x80), (0x82, 8), (0x83, 4)):
         write(reg, value)
     pitch_samples = []
-    for _ in range(150):
+    for _ in range(300):
         saved = cpu.context_save()
         cpu.mem_write(OUT + 128, bytes(256))
         cpu.reg_write(UC_ARM_REG_R0, OUT)
@@ -304,7 +300,7 @@ def test():
         cpu.reg_write(UC_ARM_REG_R2, OUT + 256)
         fc.call("render_wave")
         cpu.context_restore(saved)
-        pitch_samples += struct.unpack("<32h", cpu.mem_read(OUT, 64))
+        pitch_samples += struct.unpack("<16h", cpu.mem_read(OUT, 32))
         chip.block()
     s = pitch_samples[960:]
     xs = [i for i in range(1, len(s)) if s[i - 1] <= 0 < s[i]]
@@ -314,7 +310,7 @@ def test():
     # The shortest envelopes at the highest rates cost the most.
     for reg, value in ((0x8A, 1), (0x80, 0x40), (0x84, 0x40), (0x86, 255), (0x87, 15), (0x82, 255), (0x83, 15), (0x89, 0)):
         write(reg, value)
-    blocks(6)
+    blocks(12)
     # Verify FDS stereo panning on slot 6 (hard L, center, hard R).
     load([63 if i < 32 else 0 for i in range(64)], [0] * 32)
     for reg, value in ((0x89, 0), (0x80, 0xBF), (0x84, 0x80), (0x85, 0), (0x87, 0x80), (0x82, 8), (0x83, 4)):
@@ -322,9 +318,9 @@ def test():
     for pan_val, mode in ((0, "L"), (64, "C"), (128, "R")):
         fc.ctrl_transfer(0x41, 0x5A, (6 << 8) | pan_val, 0, b"")
         blocks(1)
-        m = struct.unpack("<32h", cpu.mem_read(OUT, 64))
-        l = struct.unpack("<32i", cpu.mem_read(OUT + 128, 128))
-        r = struct.unpack("<32i", cpu.mem_read(OUT + 256, 128))
+        m = struct.unpack("<16h", cpu.mem_read(OUT, 32))
+        l = struct.unpack("<16i", cpu.mem_read(OUT + 128, 64))
+        r = struct.unpack("<16i", cpu.mem_read(OUT + 256, 64))
         if mode == "L":
             assert max(map(abs, l)) > 1000 and all(v == 0 for v in r)
         elif mode == "R":

@@ -23,11 +23,11 @@ const NO_DISK: u32 = 1u32;
 const NOT_READY: u32 = 2u32;
 const EMPTY: u32 = 5u32; // no disk, which also looks write protected
 
-// The disk changer counts audio blocks, 1500 per second.
+// The disk changer counts audio blocks.
 const POLLS: u32 = 20u32; // a load polls the parked drive only a few times
-const QUIET_BLOCKS: u32 = 2500u32; // longest pause between polls
-const EMPTY_BLOCKS: u32 = 1900u32; // time without a disk
-const SETTLE_BLOCKS: u32 = 5000u32; // time for the game to use a new disk
+const QUIET_BLOCKS: u32 = 5000u32; // 1.7 s, longest pause between polls
+const EMPTY_BLOCKS: u32 = 3800u32; // 1.3 s without a disk
+const SETTLE_BLOCKS: u32 = 10000u32; // 3.3 s for the game to use a new disk
 
 const OUTGOING: u32 = 4u32; // $4024
 const CONTROL: u32 = 5u32; // $4025

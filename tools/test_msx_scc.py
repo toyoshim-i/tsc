@@ -296,12 +296,12 @@ def check_scc_and_psg():
 
     mono_samples, l_samples, r_samples = [], [], []
     worst_scc = 0
-    for _ in range(200):
+    for _ in range(400):
         ticks = reloaded.call("render_scc", OUT, OUT + 128, OUT + 256, timed=True)
         worst_scc = max(worst_scc, ticks)
-        mono_samples += struct.unpack("<32h", reloaded.cpu.mem_read(OUT, 64))
-        l_samples += struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 128, 128))
-        r_samples += struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 256, 128))
+        mono_samples += struct.unpack("<16h", reloaded.cpu.mem_read(OUT, 32))
+        l_samples += struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 128, 64))
+        r_samples += struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 256, 64))
     assert max(map(abs, mono_samples)) > 4000
     assert max(map(abs, l_samples)) > 4000 and all(v == 0 for v in r_samples)
     s = mono_samples[3200:]
@@ -315,10 +315,10 @@ def check_scc_and_psg():
     bus_write(reloaded, 0x9883, 0)
     bus_write(reloaded, 0x988B, 15)
     bus_write(reloaded, 0x988F, 0x02)  # ch 1 only
-    for _ in range(180):
+    for _ in range(360):
         reloaded.call("render_scc", OUT, OUT + 128, OUT + 256)
-    l1 = struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 128, 128))
-    r1 = struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 256, 128))
+    l1 = struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 128, 64))
+    r1 = struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 256, 64))
     assert all(v == 0 for v in l1) and max(map(abs, r1)) > 4000
 
     # Enable all 5 channels at high pitch (period=10) for worst-case clocks.
@@ -336,30 +336,30 @@ def check_scc_and_psg():
     bus_write(reloaded, 0x988F, 0x10)  # ch 4 only
     for _ in range(4):
         reloaded.call("render_scc", OUT, OUT + 128, OUT + 256)
-    m4 = struct.unpack("<32h", reloaded.cpu.mem_read(OUT, 64))
+    m4 = struct.unpack("<16h", reloaded.cpu.mem_read(OUT, 32))
     assert max(map(abs, m4)) > 4000
 
     # 3. Verify live 0x5A pan update moves Ch 0 from hard-L (0) to hard-R (128).
     reloaded.ctrl_transfer(0x41, 0x5A, (0 << 8) | 128, 0, 0)
     bus_write(reloaded, 0x988F, 0x01)
-    for _ in range(180):
+    for _ in range(360):
         reloaded.call("render_scc", OUT, OUT + 128, OUT + 256)
-    l0r = struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 128, 128))
-    r0r = struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 256, 128))
+    l0r = struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 128, 64))
+    r0r = struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 256, 64))
     assert all(v == 0 for v in l0r) and max(map(abs, r0r)) > 4000
 
     # 4. Verify reverb persistence (preset 2 was uploaded) + live 0x56 change.
     def reverb_tail(d):
-        dry = struct.pack("<32i", *[8000 if n < 8 else 0 for n in range(32)])
-        zero = bytes(128)
+        dry = struct.pack("<16i", *[8000 if n < 8 else 0 for n in range(16)])
+        zero = bytes(64)
         samples = []
-        for blk in range(80):
+        for blk in range(160):
             buf = dry if blk == 0 else zero
             d.cpu.mem_write(OUT, buf)
             d.cpu.mem_write(OUT + 128, buf)
             d.call("effect_block", OUT, OUT + 128, OUT + 256, OUT + 320)
             if blk:
-                samples += struct.unpack("<32h", d.cpu.mem_read(OUT + 256, 64))
+                samples += struct.unpack("<16h", d.cpu.mem_read(OUT + 256, 32))
         return sum(x * x for x in samples)
 
     e_rev2 = reverb_tail(reloaded)
@@ -390,11 +390,11 @@ def check_scc_and_psg():
 
     psg_l, psg_r = [], []
     worst_psg = 0
-    for _ in range(200):
+    for _ in range(400):
         reloaded.cpu.mem_write(OUT + 128, bytes(256))
         worst_psg = max(worst_psg, reloaded.call("render_psg", OUT + 128, OUT + 256, timed=True))
-        psg_l += struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 128, 128))
-        psg_r += struct.unpack("<32i", reloaded.cpu.mem_read(OUT + 256, 128))
+        psg_l += struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 128, 64))
+        psg_r += struct.unpack("<16i", reloaded.cpu.mem_read(OUT + 256, 64))
     assert max(map(abs, psg_l)) > 3000 and all(v == 0 for v in psg_r)
     sp = psg_l[3200:]
     xp = [i for i in range(1, len(sp)) if sp[i - 1] <= 0 < sp[i]]

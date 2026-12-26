@@ -229,12 +229,12 @@ The simulation substitutes ROM flash calls and USB registers.
 ## 5. Audio Sigma-Delta PWM Pipeline (`aun/rp2350/sdm.aun`)
 
 - **Clocks**: 12 MHz `XOSC` → `PLL_SYS` (`150 MHz`), `CLK_PERI = 150 MHz`. Clocks and pins are set in the `#[pre_init]` hook, before the startup code clears and copies SRAM.
-- **Modulator**: 48 kHz 32-sample blocks from `core::chip_render_block` ([chip-spec.md](chip-spec.md)), or `render_vrc6` and `render_apu` during USB games (Phase 11), oversampled ×25 to **1.2 MHz** (800 PWM ticks/block/ch).
+- **Modulator**: 48 kHz 32-sample blocks from `core::chip_render_block` ([chip-spec.md](chip-spec.md)), or 16-sample blocks from `render_vrc6` and `render_apu` during USB games (Phase 11), oversampled ×25 to **1.2 MHz** (25 PWM ticks/sample/ch). Double buffering delays a register write by one to two blocks, 0.33–0.67 ms in a game.
 - **PWM**: `DIV = 1.0`, `TOP = 124` (`150 MHz / 125 = 1.2 MHz`), active duty clamped to `1..=123` (center `62`).
 - **Noise Shaping**: 2nd-order Q16 error feedback $u[k] = x[k] + 2 e[k-1] - e[k-2]$.
 - **DMA**:
-  - **DMA Ch0** (`DREQ_PWM_WRAP8 = 40`): 800 packed `u32` words `(R << 16) | L` → `PWM_SLICE8_CC`.
-  - **DMA Ch1** (`DREQ_PWM_WRAP9 = 41`): 800 `u16` words (`Mono`) → `PWM_SLICE9_CC`.
+  - **DMA Ch0** (`DREQ_PWM_WRAP8 = 40`): 25 packed `u32` words per sample `(R << 16) | L` → `PWM_SLICE8_CC`.
+  - **DMA Ch1** (`DREQ_PWM_WRAP9 = 41`): 25 `u16` words per sample (`Mono`) → `PWM_SLICE9_CC`.
   - **DMA Ch3** (`DREQ_PWM_WRAP7 = 39`): same packed buffer as Ch0 → `PWM_SLICE7_CC`. Only 8A (left) and 7B (right) are routed. Slices 7–9 start together. A single multi-channel trigger starts channels 0, 1 and 3 per block.
   - Double-buffered (`SDM_LR_BUF0/1`, `SDM_M_BUF0/1`); Core 0 polls `DMA_BUSY` with interrupts disabled (`cpsid i`).
 
@@ -279,14 +279,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,768 B (54.5 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **464,796 B (453.9 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,792 B (54.5 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **464,928 B (454.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **131,113 B (128.0 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **131,129 B (128.1 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **1,576 B free** (54.5 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **2,148 B free** (453.9 / 456.0 KiB) — **~3.6 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying, per-channel linear 2A03 stereo synthesis (replacing the 472 B nonlinear DAC tables), and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **1,552 B free** (54.5 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **2,016 B free** (454.0 / 456.0 KiB) — **~3.5 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying, per-channel linear 2A03 stereo synthesis (replacing the 472 B nonlinear DAC tables), and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -498,7 +498,7 @@ It uses the same resident PRG and CHR layout as mapper 4.
   first count and acknowledge can lag by a CPU cycle.
 - [VRC6 audio](https://www.nesdev.org/wiki/VRC6_audio) uses two pulses
   and a sawtooth. Core 1 queues writes to `$9000–$B002` in a 512-entry
-  FIFO. Core 0 applies them at the next 32-sample boundary (48 kHz),
+  FIFO. Core 0 applies them at the next 16-sample boundary (48 kHz),
   removes DC and sends the samples to the mono output. The stereo jack gets
   them mixed with the console's own sound (Phase 11). Writes are
   dropped if the FIFO fills. Adjacent writes without a read between them
@@ -507,8 +507,8 @@ It uses the same resident PRG and CHR layout as mapper 4.
 Run `python3 tools/test_fc_vrc6.py` after building the FC firmware.
 Synthetic iNES images exercise both USB mapper IDs, register aliases,
 RMW timing, PIO IRQ cadence and restart. A CPU-clock boxcar reference checks
-the mono output buffer. The modeled renderer takes up to 20,642 clocks
-including a 290-write burst and shift-8 test mode, excluding SDM and USB.
+the mono output buffer. The modeled renderer takes up to 12,700 clocks
+per block including a 145-write burst and shift-8 test mode, excluding SDM and USB.
 Real IRQ edge timing, audio levels and game compatibility need board tests.
 
 ### Phase 7 — Volatile PRG RAM
@@ -562,8 +562,8 @@ for each game. The firmware keeps a log in one half of a region:
 - NOR flash has no wear levelling of its own. The log spreads the wear over
   the region: 100,000 erase cycles are about 100 GB per game.
 
-Core 0 issues at most one Flash command per audio block and never waits for
-it. A page takes about 7,000 clocks. Flash cannot be read during a command, so
+Core 0 issues at most one Flash command per two audio blocks and never waits
+for it. A page takes about 7,000 clocks. Flash cannot be read during a command, so
 the audio loop of a game runs from SRAM, and USB requests wait for its end.
 With USB power the firmware also writes what is left when M2 stops and before
 it replaces the image.
@@ -666,7 +666,7 @@ own.
   `SEQ_DATA`, which USB games do not use. SM3 pushes one word per CPU cycle,
   and the transfer count of DMA channel 7 is the clock. Core 1 has no extra
   work, and register writes keep their exact spacing.
-- **Rate**: Core 0 plays the records about 1 ms late. The number of cycles
+- **Rate**: Core 0 plays the records about 0.5 ms late. The number of cycles
   per sample follows the distance to the present, since console and cartridge have
   separate crystals. The sound stops when M2 stops.
 - **Channels**: both pulses with sweep, triangle, noise and DMC, with
@@ -699,12 +699,20 @@ All five 2A03 channels compute exact 1-CPU-cycle boxcar averages with lazy
 per-channel catch-up, two-segment pointer scanning in `peek_write`, and
 `BUS_L`/`BUS_R`/`BUS_M` scratch reuse.
 
-The time budget of a block covers every game even with stereo panning and
-reverb enabled: 81,722 of 100,000 clocks with VRC6 at worst-case burst/shift-8
-(2A03 29,419 + VRC6 25,039 + reverb 11,460 + Sigma-Delta modulator 15,804),
-73,625 clocks with Sunsoft 5B (16,942), and 68,033 clocks with Disk System
-sound (11,350). With reverb off (`effect_block` 745 clocks), the worst case is
-71,007 clocks. A save adds up to about 7,000 clocks to a block.
+Games render blocks of 16 samples, half of the synth's, to halve the delay of
+the sound. A block has 50,000 clocks. The reverb works on 32 samples, split
+into a longer part (7,932 clocks) and a shorter one (4,577) in alternate
+blocks. Its wet signal is 0.67 ms later than the dry one. Saves run only in the
+blocks with the shorter part.
+
+The budget covers every game even with stereo panning and reverb. The worst
+case is VRC6 with a write burst and shift-8 beside music with 16 kHz samples:
+45,324 clocks (2A03 16,584 + VRC6 12,700 + reverb 7,932 + Sigma-Delta modulator
+8,108). It is 41,926 with Sunsoft 5B (9,302) and 39,388 with Disk System sound
+(6,764). A save adds up to about 7,000 clocks to a block with the shorter part
+of the reverb, 48,969 in total. With the reverb off (404 clocks), the worst
+cases are 37,796 and 44,796 with a save. The sums exclude the rest of the loop,
+such as USB polling (below 3,000).
 
 `python3 tools/test_fc_apu.py` compares the compiled stereo renderer with a
 cycle-by-cycle model in Python (bit-exact on both L and R) and verifies the
@@ -714,14 +722,11 @@ maxima of `render_apu` for these loads:
 
 | Load | Clocks |
 |---|---|
-| Held tones of very high pitch | 29,419 |
-| Music: all channels rewritten 60 times a second | 24,560 |
-| The same music with 16 kHz samples through `$4011` | 28,331 |
+| Held tones of very high pitch | 14,703 |
+| Music: all channels rewritten 60 times a second | 14,831 |
+| The same music with 16 kHz samples through `$4011` | 16,584 |
 
-The test also makes dense random writes, 24 in every block (26,326 clocks).
-The reverb takes 11,460, the Disk System wave up to 11,350, Sunsoft 5B up to
-16,942, VRC6 up to 25,039 (with 290 queued writes and shift-8), and the
-Sigma-Delta modulator 15,804.
+The test also makes dense random writes, 24 in every block (17,751 clocks).
 Tone, balance and real games need board tests.
 
 ### Phase 11 — Resident PRG and staged CHR
@@ -854,7 +859,7 @@ reads the envelope once per sample.
 `python3 tools/test_fc_fme7.py` checks every bank command, bus timing, and the
 IRQ counter against a cycle model. `python3 tools/test_fc_ssg.py` checks the
 channel-major 48 kHz boxcar renderer and exact pitch against its reference
-model. They must match exactly. The modeled renderer takes up to 14,009
+model. They must match exactly. The modeled renderer takes up to 9,302
 clocks per block with every period at zero.
 
 ### Phase 15 — Famicom Disk System (mapper 20)
@@ -908,7 +913,7 @@ starts its effect.
 **Sound** (`$4040–$4092`): one 64-step wavetable channel with a modulator, as
 described on the [NESdev wiki](https://www.nesdev.org/wiki/FDS_audio). Stores
 go through the same FIFO as VRC6 audio, and Core 0 averages the wave over each
-48 kHz sample. The envelopes advance once per audio block (0.7 ms).
+48 kHz sample. The envelopes advance once per audio block (0.33 ms).
 
 - **Level**: a full channel is 2.4 times a full VRC6 pulse, the ratio in
   NSFPlay. As with the 5B, the balance with the console on the mono output
@@ -917,7 +922,7 @@ go through the same FIFO as VRC6 audio, and Core 0 averages the wave over each
 - An envelope step takes 8 × (speed + 1) × `$408A` cycles, as in NSFPlay and
   Mesen. The wiki has `$408A` + 1.
 - Wave memory and the gains at `$4090` and `$4092` read back up to one audio
-  block (0.7 ms) late. The other addresses from `$4034` to `$4097` return the
+  block (0.33 ms) late. The other addresses from `$4034` to `$4097` return the
   open bus value.
 
 `python3 tools/test_fc_fds.py` runs a made-up disk and BIOS. It checks memory,
@@ -925,4 +930,4 @@ timer periods, reading and writing blocks, the empty drive, side changes and a r
 replays mixed disk, timer, sound and memory traffic at bus speed.
 `python3 tools/test_fc_wave.py` checks the 48 kHz boxcar renderer and exact
 pitch against its reference model. They must match exactly. The modeled
-renderer takes up to 10,801 clocks per block with maximum modulator rate.
+renderer takes up to 6,764 clocks per block with maximum modulator rate.
