@@ -57,6 +57,9 @@ the relevant spec when it is implemented, and delete it here.
     (+7.2 dB) and soft-clips the peaks. This applies to the synth and to
     games, so the new resistor changes neither. Measured with it: the
     expansion is 0.7 to 0.9 dB below the 2A03.
+  - Loud synth passages audibly distort with the workaround. This is accepted
+    on Rev 1, because the loudness is right. Listen to the same passages on
+    the new board.
 - **Mono output (MSX)**: make `SOUNDIN` electrically equal to a Konami SCC
   cartridge: same voltage, output resistance and DC level. Then the balance
   matches the original on every machine, without tuning for any of them.
