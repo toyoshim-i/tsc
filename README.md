@@ -4,7 +4,7 @@
 
 # TSC-16 — Virtual Cartridge Expansion Sound Chip
 
-**TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`), and a **Web Synth** running in the browser via WebAssembly + AudioWorklet.
+**TSC-16** is a bit-exact, 16-voice integer DSP sound chip designed for RP2350B-based **Famicom** and **MSX** expansion cartridges, a standalone **Raspberry Pi Pico 2 USB-MIDI** evaluation board, the **M-VAVE FM-1** synthesizer, a **VST3 / CLAP** DAW plugin (`TSC-16 Cartridge Synth`), and a **Web Synth** running in the browser via WebAssembly + AudioWorklet.
 
 - **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/synth/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
 - **Send a game to the Famicom cartridge**: the [ROM transfer page](https://toyoshim-i.github.io/tsc/fc/) shows the mapper of an NES file, tells whether the cartridge can run it and transfers it over WebUSB
@@ -36,6 +36,49 @@ cd crates/tsc-web && trunk serve
 ```
 
 `tools/build_site.sh` assembles the whole site (index page, ROM transfer pages from `web/fc` and `web/msx`, song page from `web/songs` with the players of `examples/`, synth under `synth/`) in `target/site`.
+
+---
+
+## M-VAVE FM-1 Firmware
+
+`fm1/tsc16` turns the M-VAVE FM-1 into a standalone TSC-16 synthesizer, with sound editing on its panel, the built-in keyboard and speaker, and USB-MIDI. It is a 16-part multitimbral sound module whose 16 voices can be reserved per channel. It is built on [fm1-base](https://github.com/charlesvestal/fm1-base) (`third_party/fm1-base`).
+
+### 1. Building
+
+The firmware build needs [uv](https://docs.astral.sh/uv/), JieLi's Linux toolchain and three files of the AC79 SDK. `setup_toolchain.sh` fetches pinned versions of the last two:
+
+```bash
+git submodule update --init --recursive
+third_party/fm1-base/tools/setup_toolchain.sh --only jieli,ac79-sdk
+
+./fm1/tsc16/build.sh --fwsc  # firmware only: fm1/tsc16/build/tsc-16.fwsc
+./fm1/tsc16/build.sh --host  # host simulator tests only (no JieLi toolchain)
+./fm1/tsc16/build.sh         # both
+```
+
+### 2. Installing
+
+Connect the FM-1 over USB and send the package. The installer needs `mido` and `python-rtmidi`:
+
+```bash
+uv run --no-project --with mido --with python-rtmidi \
+  third_party/fm1-base/tools/fm1_install.py fm1/tsc16/build/tsc-16.fwsc
+```
+
+If the firmware does not start properly, hold **SAVE** while switching the FM-1 on. It then starts in a safe mode that leaves the synth off and waits for an update.
+
+### 3. Loading Your Own Sounds
+
+The firmware has 16 factory presets (`B00`–`B15`) and holds one bank of up to 64 patches and 256 KiB of PCM (`U00`–`U63`) in Flash. There are two ways to load a bank:
+
+- **From the Web Synth**: select the FM-1 as the MIDI output and click **Send Bank**.
+- **As a USB drive**: convert a `.tscbank` with the command below, open **GLOBAL → USB DISK** on the FM-1, turn K1 to mount the drive, copy `TSC16.BNK` to it and eject it.
+
+```bash
+cargo run --release -p tsc-ui --bin tscbank2bnk -- my.tscbank TSC16.BNK
+```
+
+See the [MIDI Implementation Chart](docs/midi-implementation.md) for channels, controllers and bank selection.
 
 ---
 
