@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+out/_tmp*
+out/msx_board.step
+out/fc_board.step
