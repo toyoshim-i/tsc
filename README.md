@@ -34,7 +34,7 @@ cargo build --release --manifest-path third_party/aun/Cargo.toml
 cd crates/tsc-web && trunk serve
 ```
 
-`tools/build_site.sh` assembles the whole site (index page, ROM transfer page from `web/fc`, synth under `synth/`) in `target/site`.
+`tools/build_site.sh` assembles the whole site (index page, ROM transfer pages from `web/fc` and `web/msx`, synth under `synth/`) in `target/site`.
 
 ---
 
@@ -168,7 +168,9 @@ to load samples and routing into volatile SRAM. To test the FC or MSX cartridge 
 connect USB and use the stereo line output. On FC, if a USB game is saved,
 select MIDI mode in [the ROM transfer page](https://toyoshim-i.github.io/tsc/fc/) or run
 `python3 tools/fc_upload.py --midi` with the console off. A full power
-cycle restores the saved game. On MSX, use `python3 tools/msx_upload.py` to flash ROM images directly over USB.
+cycle restores the saved game. On MSX, flash ROM
+images over USB with [the MSX transfer page](https://toyoshim-i.github.io/tsc/msx/)
+or `python3 tools/msx_upload.py`.
 
 ---
 

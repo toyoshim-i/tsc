@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import ctypes.util
 import pathlib
+import re
 import struct
 import time
 import zipfile
@@ -19,12 +20,17 @@ import zlib
 VID = 0x16C0
 PID = 0x1618
 
-MAPPER_IDS = {
-    "ascii8": 0,
-    "tsc16": 0,
-    "plain": 0,
-    "konami4": 1,
-    "konami": 1,
+MAX_SIZE = 2 * 1024 * 1024
+# What the firmware runs. Images up to 32 KiB need no mapper and run as ASCII8.
+MAPPER_IDS = {"ascii8": 0, "konami4": 1}
+ALIASES = {"plain": "ascii8", "tsc16": "ascii8"}
+# Address of a bank register -> mappers that have it there.
+REGISTERS = {
+    0x5000: ("scc",), 0x9000: ("scc",), 0xB000: ("scc",),
+    0x8000: ("konami4",), 0xA000: ("konami4",),
+    0x6800: ("ascii8",), 0x7800: ("ascii8",), 0x77FF: ("ascii16",),
+    0x6000: ("konami4", "ascii8", "ascii16"),
+    0x7000: ("scc", "ascii8", "ascii16"),
 }
 
 
@@ -39,48 +45,41 @@ def read_rom_spec(spec: str) -> tuple[str, bytes]:
     return p.name, p.read_bytes()
 
 
-def guess_mapper(rom: bytes) -> str:
-    if len(rom) <= 32768:
+def guess_mapper(rom: bytes) -> str | None:
+    """Guess from the bank registers that the code writes with LD (nn),A. ROM files do not name their mapper."""
+    if len(rom) <= 32768 or b"TSC16MSX" in rom[:512]:
         return "ascii8"
-    if b"TSC16MSX" in rom[:512]:
-        return "ascii8"
-    a8 = k4 = 0
-    lim = min(len(rom), 32768) - 2
-    for i in range(lim):
-        if rom[i] == 0x32:  # LD (nn), A
-            addr = rom[i + 1] | (rom[i + 2] << 8)
-            if addr in (0x6000, 0x6800, 0x7000, 0x7800):
-                a8 += 1
-            if addr in (0x6000, 0x8000, 0xA000):
-                k4 += 1
-    if k4 > a8 and k4 >= 4:
-        return "konami4"
-    return "ascii8"
+    votes = dict.fromkeys(("scc", "konami4", "ascii8", "ascii16"), 0)
+    for match in re.finditer(rb"(?=\x32(..))", rom, re.S):
+        for mapper in REGISTERS.get(int.from_bytes(match[1], "little"), ()):
+            votes[mapper] += 1
+    # ASCII8 shares two registers with ASCII16. Without its own ones it loses the tie.
+    if votes["ascii8"]:
+        votes["ascii8"] -= 1
+    best = max(votes.values())
+    return [mapper for mapper, count in votes.items() if count == best][-1] if best else None
 
 
-def encode_msx(rom: bytes, mapper: str) -> tuple[bytes, bytes, str, int]:
-    if len(rom) == 0 or len(rom) > 2 * 1024 * 1024:
-        raise ValueError(f"Unsupported ROM size: {len(rom)} bytes (must be 1 B .. 2 MiB)")
-    if mapper == "auto":
-        mapper = guess_mapper(rom)
-    mapper_id = MAPPER_IDS[mapper]
+def encode_msx(rom: bytes, mapper: str = "auto") -> tuple[bytes, bytes, str, int]:
+    """web/msx/msx.js implements the same rules. tools/test_msx_web.py compares them."""
+    if not 0 < len(rom) <= MAX_SIZE:
+        raise ValueError(f"Unsupported ROM size: {len(rom)} bytes (at most 2 MiB)")
+    if rom[:2] != b"AB":
+        if rom[0x4000:0x4002] == b"AB":
+            raise ValueError("The ROM starts at 0000h. The cartridge covers 4000h-BFFFh only")
+        raise ValueError("Not an MSX cartridge ROM: no AB header")
+    mapper = guess_mapper(rom) if mapper == "auto" else ALIASES.get(mapper, mapper)
+    if mapper is None:
+        raise ValueError("Unknown mapper. Choose one with --mapper")
+    if mapper not in MAPPER_IDS:
+        raise ValueError(f"Unsupported mapper: {mapper} (a guess, --mapper overrides it)")
 
-    # Normalize 8 KiB / 16 KiB plain ROMs to 32 KiB by mirroring
-    if len(rom) == 8192:
-        image = rom * 4
-    elif len(rom) == 16384:
-        image = rom * 2
-    elif len(rom) < 32768:
-        image = rom + b"\xFF" * (32768 - len(rom))
-    else:
-        rem = len(rom) & 0x1FFF
-        image = rom if rem == 0 else rom + b"\xFF" * (8192 - rem)
-
+    # Fill whole banks, and repeat small images over the 32 KiB that the cartridge covers.
+    image = rom + b"\xff" * (-len(rom) % 8192)
+    if len(image) < 32768:
+        image = (image * (32768 // len(image))).ljust(32768, b"\xff")
     banks = len(image) // 8192
-    if not (4 <= banks <= 256):
-        raise ValueError(f"Unsupported bank count: {banks} (expected 4..256)")
-
-    opts = mapper_id | (banks << 16)
+    opts = MAPPER_IDS[mapper] | (banks << 16)
     crc = zlib.crc32(struct.pack("<I", opts) + image) & 0xFFFFFFFF
     header = struct.pack("<4sII52x", b"TSC1", opts, crc)
     return header, image, mapper, crc
@@ -214,7 +213,7 @@ def main() -> None:
     ap.add_argument("rom", nargs="?", help="ROM path or 'archive.zip:FILE.ROM'")
     ap.add_argument(
         "--mapper",
-        choices=["auto", "ascii8", "konami4", "plain", "tsc16"],
+        choices=["auto", *MAPPER_IDS, *ALIASES],
         default="auto",
         help="Mapper mode (default: auto)",
     )
@@ -264,7 +263,10 @@ def main() -> None:
         ap.error("ROM path is required unless --status is given")
 
     name, raw = read_rom_spec(args.rom)
-    header, image, mapper, crc = encode_msx(raw, args.mapper)
+    try:
+        header, image, mapper, crc = encode_msx(raw, args.mapper)
+    except ValueError as exc:
+        ap.error(f"{name}: {exc}")
     print(f"ROM: {name} | raw={len(raw)} B -> padded={len(image)} B ({len(image)//8192}x8K) | mapper={mapper} | CRC32={crc:08x}")
     if args.check:
         return

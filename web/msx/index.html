@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSC-16 | MSX ROM 転送</title>
+<link rel="icon" href="../tsc16-icon.png">
+<link rel="stylesheet" href="../common/style.css">
+<style>:root{--accent:#1c6358;--dark:#134a42;--soft:#e3f1ed}</style>
+<main>
+<header><a href="../"><strong>TSC-16</strong></a><small>MSX / USB</small></header>
+<h1>MSX ROM 転送</h1>
+<p>MSX の ROM ファイルを選ぶと、マッパーの種類を推定し、このカートリッジで動くかどうかを調べます。対応している ROM は USB で転送できます。使った ROM はこのブラウザの中に残り、次回から一覧で選べます。ファイルが外部に送信されることはありません。</p>
+<section>
+<label id="drop"><input id="file" type="file" accept=".rom,.mx1,.mx2,.bin"><b>ROM ファイルをここにドロップ</b>またはクリックして選択</label>
+<div id="history" class="pick" hidden><select id="roms" aria-label="以前に使った ROM"></select><button id="forgetRom" class="local" aria-label="選んだ ROM を一覧から消す">消す</button></div>
+<div id="card" hidden>
+<h2 id="title"></h2>
+<p id="verdict"></p>
+<ul id="reasons"></ul>
+<dl id="facts"></dl>
+<div id="choice" hidden>
+<p><label>マッパー <select id="mapper"></select></label></p>
+<p>ROM ファイルにはマッパーの種類が書かれていないため、プログラムの中身から推定しています。起動しないときは、ほかの種類も試してください。選んだ種類は ROM と一緒に覚えます。</p>
+</div>
+<button id="send">カートリッジに接続して転送</button>
+</div>
+<progress id="progress" max="1" value="0" aria-label="転送済みバイト数" hidden></progress>
+<output id="message" aria-live="polite"></output>
+<details><summary>対応している ROM</summary>
+<dl id="support"></dl>
+<p>セーブ用の SRAM と SCC 音源には対応していません。</p>
+</details>
+</section>
+<footer>転送すると、カートリッジに入っている ROM は消えます。本体の電源を切ってから転送してください。転送が終わるまで USB ケーブルを抜かないでください。</footer>
+</main>
+<script src="../common/image.js"></script>
+<script src="../common/library.js"></script>
+<script src="../common/usb.js"></script>
+<script src="../common/page.js"></script>
+<script src="msx.js"></script>
+<script>
+"use strict";
+const PRODUCT = 0x1618;
+const library = openLibrary("tsc16-msx", 1, ["roms"]);
+const choice = $("choice"), mapper = $("mapper");
+let latest, rom, image;
+
+rows($("support"), [["マッパーなし", "32 KiB まで"],
+  ...Object.keys(SUPPORTED).map(id => [MAPPERS[id], "2 MiB まで"])]);
+if (!navigator.usb) message.textContent = "このブラウザでは判定だけできます。転送には WebUSB 対応の Chrome または Edge が必要です。";
+
+const showRoms = romMenu(library, item => load(item.blob, item.name));
+library.ready.then(() => showRoms(rom?.id));
+
+function show() {
+  const info = inspect(rom.bytes, rom.mapper), ok = !info.reasons.length;
+  image = ok ? encode(rom.bytes, info) : null;
+  showVerdict(rom.name, info.reasons, [
+    ["サイズ", kib(rom.bytes.length)],
+    ...(info.valid && !info.large ? [["マッパー", "なし"]] : []),
+    ...(ok ? [["識別番号", rom.id]] : []),
+  ]);
+  choice.hidden = !info.large;
+  mapper.replaceChildren(new Option(info.guess ? "推定: " + MAPPERS[info.guess] : "推定できません", ""),
+    ...Object.keys(SUPPORTED).map(id => new Option(MAPPERS[id], id)));
+  mapper.value = rom.mapper;
+  return ok;
+}
+// Keep only what the cartridge can run. The mapper follows the ROM.
+async function keep() {
+  const current = rom, {id, name, bytes} = rom;
+  const kept = await library.put("roms", {id, name, mapper: rom.mapper, time: Date.now(), blob: new Blob([bytes])});
+  if (rom !== current) return;
+  showRoms(id);
+  if (!kept && navigator.usb) message.textContent = NOT_KEPT;
+}
+async function load(selected, name = selected?.name) {
+  if (!selected || file.disabled) return;
+  latest = selected;
+  progress.hidden = true;
+  if (navigator.usb) message.textContent = "";
+  if (selected.size > 16 << 20) {
+    $("card").hidden = true;
+    message.textContent = "ファイルが大きすぎます。";
+    return;
+  }
+  const bytes = new Uint8Array(await selected.arrayBuffer());
+  await library.ready;
+  if (selected !== latest) return;
+  const id = hex(crc32(bytes));
+  rom = {id, name, bytes, mapper: library.get("roms", id)?.mapper || ""};
+  if (show()) await keep(); else showRoms();
+}
+mapper.onchange = () => {
+  rom.mapper = mapper.value;
+  if (show()) keep();
+};
+acceptFiles(load);
+send.onclick = async () => {
+  const controls = [send, file, roms, mapper, $("forgetRom")], disabled = controls.map(el => el.disabled);
+  controls.forEach(el => el.disabled = true);
+  let device;
+  try {
+    device = await connect(PRODUCT);
+    await transfer(device, image.header, image.data);
+    message.textContent = "転送が完了しました。USB を外して本体の電源を入れてください。";
+  } catch (err) { message.textContent = err.message; }
+  finally {
+    if (device?.opened) await device.close().catch(() => {});
+    controls.forEach((el, i) => el.disabled = disabled[i]);
+  }
+};
+</script>
+</html>

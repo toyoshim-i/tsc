@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assemble the GitHub Pages site: the index, the ROM transfer page and the web synth.
+# Assemble the GitHub Pages site: the index, the ROM transfer pages and the web synth.
 # Usage: tools/build_site.sh [out-dir]   (default: target/site, replaced)
 # Build Aun first: cargo build --release --manifest-path third_party/aun/Cargo.toml
 set -eu

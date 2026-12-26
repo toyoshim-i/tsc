@@ -1,0 +1,55 @@
+:root{--accent:#912932;--dark:#721b24;--soft:#f8ece4}
+*{box-sizing:border-box}
+body{margin:0;background:#f3efe5;color:#292622;font:16px/1.65 system-ui,sans-serif}
+main{max-width:640px;margin:9vh auto;padding:0 20px}
+a{color:var(--accent)}
+header{border-top:8px solid var(--accent);padding-top:12px;display:flex;justify-content:space-between;align-items:center}
+header a{text-decoration:none}
+header strong{color:var(--accent);font:bold 24px monospace;letter-spacing:-1px}
+small{font:13px monospace;letter-spacing:1px}
+h1{font-size:clamp(24px,5vw,34px);margin:30px 0 6px}
+p{margin:0 0 22px}
+section{border:1px solid #cfc8bc;border-radius:12px;padding:24px;background:#fffdf7}
+input{width:100%;font:inherit}
+input::file-selector-button,button{font:inherit;font-weight:600;border:none;border-radius:6px;cursor:pointer;padding:11px 16px}
+input::file-selector-button{background:#eee8da;margin-right:14px}
+button{width:100%;color:white;background:var(--accent)}
+button:disabled{opacity:.45;cursor:default}
+button:enabled:hover{background:var(--dark)}
+.pick .local:enabled:hover{background:var(--soft)}
+#drop{display:block;border:2px dashed #b9ae9d;border-radius:10px;padding:26px 18px;text-align:center;cursor:pointer}
+#drop b{display:block;font-size:18px}
+#drop input{position:absolute;opacity:0;width:1px;height:1px}
+#drop:focus-within,#drop.over{border-color:var(--accent);background:var(--soft)}
+#card{margin-top:22px}
+.pick{display:flex;gap:10px;margin-top:14px}
+.pick select{flex:1;min-width:0;padding:10px;font:inherit}
+.pick .local{width:auto;flex:none}
+#card h2{margin:0;font-size:20px;overflow-wrap:anywhere}
+#verdict{margin:8px 0 0;padding:10px 14px;border-radius:8px;font-weight:700;background:#dcefdc;color:#17502a}
+#verdict.no{background:#f7dcd6;color:#7d1a1f}
+#reasons{margin:10px 0 0;padding-left:22px}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 20px;margin:16px 0 0}
+dt{color:#625d53}
+dd{margin:0;overflow-wrap:anywhere}
+#choice{margin-top:16px}
+#choice p{margin:0 0 10px;font-size:14px;color:#625d53}
+#choice label{display:block;font-size:16px}
+#choice select{display:block;width:100%;margin-top:4px;padding:10px;font:inherit}
+#card #send{margin-top:20px}
+details{margin-top:18px;font-size:15px}
+summary{cursor:pointer;color:var(--accent);font-weight:600}
+details p{margin:12px 0 0}
+[hidden]{display:none!important}
+progress{width:100%;accent-color:var(--accent);height:14px;margin:22px 0 8px}
+output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}
+footer{font-size:14px;color:#625d53;margin:18px 0}
+#saves{margin-top:28px}
+#saves h2{margin:0 0 10px;font-size:21px}
+#saves select{width:100%;padding:10px;font:inherit}
+#saves button,#saves select,#saves input{margin-bottom:12px}
+#saves button{background:#454339}
+#saves #erase,.pick .local,#saves .pick .local{color:var(--accent);background:transparent;border:1px solid}
+#saves .pick{margin:0 0 12px}
+#saves .pick>*{margin:0}
+#saves output{margin:4px 0}

@@ -1,4 +1,5 @@
 "use strict";
+if (typeof module !== "undefined") Object.assign(globalThis, require("../common/image.js"));
 // iNES / NES 2.0 / Disk System inspection and conversion to the cartridge's USB image.
 // tools/fc_upload.py implements the same rules. tools/test_fc_web.py compares them.
 
@@ -58,17 +59,6 @@ function inspect(rom) {
   if (rom.length !== info.offset + prg + chr)
     why.push(`ファイルサイズがヘッダーと一致しません（${(info.offset + prg + chr).toLocaleString()} バイトのはずが ${rom.length.toLocaleString()} バイト）。`);
   return info;
-}
-
-const kib = bytes => bytes % 1024 ? bytes + " バイト" : bytes / 1024 + " KiB";
-
-function crc32(...parts) {
-  let crc = -1;
-  for (const bytes of parts) for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; ++i) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-  }
-  return ~crc >>> 0;
 }
 
 // Repeat smaller images to 32 KiB of PRG and CHR. CHR RAM starts cleared.

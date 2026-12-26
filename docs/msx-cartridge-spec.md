@@ -232,6 +232,20 @@ The MSX firmware reuses all shared modules in `aun/synth/*` and `aun/rp2350/*` a
 - **Core 1** (`ScratchY` `r9`, `ScratchYCode` `0x2008_1800..0x2008_1DFF`, zero-XIP): PIO0 SM0/SM1/SM2 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`) + SM3 7.04 µs `/RESET` deglitch, inline 0-wait bank-write cache-hit (`ASCII8` and `Konami4`) with `/WAIT` asserted immediately on cache miss, inline `$5FFF` unlock and `$5000–$52FF` extended I/O read/write, and Flash DMA polling.
 - **USB Flash ROM Store (`aun/msx/store.aun`)**: Programs 32 KiB–2 MiB MSX ROM images directly to `0x1004_0000` via BootROM `flash_op` while pausing Core 1 in SRAM, persisting mapper mode (`0` = ASCII8/TSC-16, `1` = Konami4) and bank wrap mask at `0x103F_F000`.
 
+### ROM Transfer (`web/msx`, `tools/msx_upload.py`)
+
+The transfer page (Chrome or Edge with WebUSB, in Japanese) and the CLI send the
+same data. A ROM file does not name its mapper, so both guess it from the
+`LD (nn),A` instructions that write to bank registers, and both let the user
+choose another one. ASCII8 and Konami without SCC are supported. ROMs guessed as
+Konami SCC or ASCII16 are refused unless a supported mapper is chosen. Battery
+SRAM is not supported. ROMs without a mapper run in ASCII8 mode, so one that
+writes to `$6000–$7FFF` can switch its own banks.
+
+The page keeps supported ROMs and the chosen mapper in the browser (IndexedDB)
+and sends nothing elsewhere. `python3 tools/test_msx_web.py` (Node.js) checks
+that the page and the CLI accept the same images and build the same data.
+
 ### Build Command & Measured Footprint
 ```bash
 third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx

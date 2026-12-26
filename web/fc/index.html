@@ -4,67 +4,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TSC-16 | ファミコン ROM 転送</title>
 <link rel="icon" href="../tsc16-icon.png">
+<link rel="stylesheet" href="../common/style.css">
 <style>
-*{box-sizing:border-box}
-body{margin:0;background:#f3efe5;color:#292622;font:16px/1.65 system-ui,sans-serif}
-main{max-width:640px;margin:9vh auto;padding:0 20px}
-a{color:#912932}
-header{border-top:8px solid #912932;padding-top:12px;display:flex;justify-content:space-between;align-items:center}
-header a{text-decoration:none}
-header strong{color:#912932;font:bold 24px monospace;letter-spacing:-1px}
-small{font:13px monospace;letter-spacing:1px}
-h1{font-size:clamp(24px,5vw,34px);margin:30px 0 6px}
-p{margin:0 0 22px}
-section{border:1px solid #cfc8bc;border-radius:12px;padding:24px;background:#fffdf7}
-input{width:100%;font:inherit}
-input::file-selector-button,button{font:inherit;font-weight:600;border:none;border-radius:6px;cursor:pointer;padding:11px 16px}
-input::file-selector-button{background:#eee8da;margin-right:14px}
-button{width:100%;color:white;background:#912932}
-button:disabled{opacity:.45;cursor:default}
-button:enabled:hover{background:#721b24}
-.pick .local:enabled:hover{background:#f8ece4}
-#drop{display:block;border:2px dashed #b9ae9d;border-radius:10px;padding:26px 18px;text-align:center;cursor:pointer}
-#drop b{display:block;font-size:18px}
-#drop input{position:absolute;opacity:0;width:1px;height:1px}
-#drop:focus-within,#drop.over{border-color:#912932;background:#f8ece4}
-#card{margin-top:22px}
-.pick{display:flex;gap:10px;margin-top:14px}
-.pick select{flex:1;min-width:0;padding:10px;font:inherit}
-.pick .local{width:auto;flex:none}
-#card h2{margin:0;font-size:20px;overflow-wrap:anywhere}
-#verdict{margin:8px 0 0;padding:10px 14px;border-radius:8px;font-weight:700;background:#dcefdc;color:#17502a}
-#verdict.no{background:#f7dcd6;color:#7d1a1f}
-#reasons{margin:10px 0 0;padding-left:22px}
-dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 20px;margin:16px 0 0}
-dt{color:#625d53}
-dd{margin:0;overflow-wrap:anywhere}
-#card #send{margin-top:20px}
-details{margin-top:18px;font-size:15px}
-summary{cursor:pointer;color:#912932;font-weight:600}
-details p{margin:12px 0 0}
-[hidden]{display:none!important}
-progress{width:100%;accent-color:#912932;height:14px;margin:22px 0 8px}
-output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}
-footer{font-size:14px;color:#625d53;margin:18px 0}
-#saves{margin-top:28px}
-#saves h2{margin:0 0 10px;font-size:21px}
-#saves select{width:100%;padding:10px;font:inherit}
-#saves button,#saves select,#saves input{margin-bottom:12px}
-#saves button{background:#454339}
-#saves #erase,.pick .local,#saves .pick .local{color:#912932;background:transparent;border:1px solid}
-#saves .pick{margin:0 0 12px}
-#saves .pick>*{margin:0}
-#saves output{margin:4px 0}
 .pan-box{margin-top:18px;padding:14px 16px;border:1px solid #ddd6c9;border-radius:10px;background:#faf6ec}
 .pan-box h3{margin:0 0 10px;font-size:16px}
 .pan-row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
 .pan-row select,.pan-row input[type="text"]{flex:1;min-width:0;padding:8px 10px;font:inherit;border:1px solid #cfc8bc;border-radius:6px;background:#fff}
 .pan-row button{width:auto;flex:none;padding:8px 12px;font-size:14px}
-.pan-row .local{color:#912932;background:transparent;border:1px solid}
-.pan-row .local:enabled:hover{background:#f8ece4}
+.pan-row .local{color:var(--accent);background:transparent;border:1px solid}
+.pan-row .local:enabled:hover{background:var(--soft)}
 .pan-ch{display:grid;grid-template-columns:112px 1fr 48px;gap:6px 10px;align-items:center;margin:6px 0;font-size:14px}
 .pan-ch label{color:#4d483f;white-space:nowrap}
-.pan-ch input[type="range"]{width:100%;margin:0;accent-color:#912932}
+.pan-ch input[type="range"]{width:100%;margin:0;accent-color:var(--accent)}
 .pan-ch output{margin:0;text-align:right;font:13px monospace;color:#625d53}
 .pan-note{margin:10px 0 0;font-size:13px;color:#625d53}
 </style>
@@ -123,13 +74,15 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 </section>
 <footer>4 MiB 以上の Flash が必要です。0x3C0000〜0x3FFFFF の既存データは上書きされます。大容量 ROM では 0x240000〜0x3BFFFF も使用します。<br>転送開始時に実行中のゲームを停止します。保存が完了するまで USB ケーブルを抜かないでください。自動起動しない場合は本体の RESET を押してください。</footer>
 </main>
+<script src="../common/image.js"></script>
+<script src="../common/library.js"></script>
+<script src="../common/usb.js"></script>
+<script src="../common/page.js"></script>
 <script src="nes.js"></script>
-<script src="library.js"></script>
 <script>
 "use strict";
-const file = document.querySelector("#file"), send = document.querySelector("#send");
-const progress = document.querySelector("#progress"), message = document.querySelector("#message");
-const $ = id => document.getElementById(id);
+const PRODUCT = 0x1617;
+const library = openLibrary("tsc16-fc", 3, ["roms", "saves", "bios", "pans"]);
 let image;
 const reverb = $("reverb");
 const PAN_PRESETS = [
@@ -289,12 +242,10 @@ async function queueLivePan(channels) {
   livePanBusy = true;
   let device;
   try {
-    const [found] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === 0x1617);
+    const [found] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === PRODUCT);
     if (!found || found.opened) { pendingPan.clear(); return; }
     device = found;
-    await device.open();
-    if (!device.configuration) await device.selectConfiguration(1);
-    await device.claimInterface(0);
+    await claim(device);
     let ok = false;
     while (pendingPan.size) {
       const batch = [...pendingPan];
@@ -317,13 +268,11 @@ async function queueLivePan(channels) {
 // Try the reverb setting on a running game if the cartridge is already permitted.
 reverb.onchange = async () => {
   if (!navigator.usb || send.disabled) return;
-  const [device] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === 0x1617);
+  const [device] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === PRODUCT);
   if (!device || device.opened) return;
   send.disabled = true;
   try {
-    await device.open();
-    if (!device.configuration) await device.selectConfiguration(1);
-    await device.claimInterface(0);
+    await claim(device);
     const result = await device.controlTransferOut({requestType:"vendor",recipient:"interface",request:0x56,value:+reverb.value,index:0});
     message.textContent = result.status === "ok" ? "起動中のゲームに反映しました。保存するには転送してください。" : "";
   } catch (err) { console.warn("reverb", err); }
@@ -332,59 +281,6 @@ reverb.onchange = async () => {
     send.disabled = false;
   }
 };
-async function transfer(device, image) {
-  const request = {requestType:"vendor", recipient:"interface", value:0, index:0};
-  async function status() {
-    const result = await device.controlTransferIn({...request, request:0x51}, 12);
-    if (result.status !== "ok" || result.data.byteLength !== 12 || result.data.getUint32(0,true) !== 0x31435354)
-      throw Error("TSC-16 の転送プロトコルを確認できません（応答: " + result.status + " " +
-        [...new Uint8Array(result.data?.buffer || 0)].map(x => x.toString(16).padStart(2,"0")).join("") + "）。");
-    const state = result.data.getUint32(4,true), count = result.data.getUint32(8,true);
-    return {state, count};
-  }
-  async function waitFor(expected, bytes) {
-    const deadline = Date.now() + 5000;
-    do {
-      const {state,count} = await status();
-      if (state === expected && count === bytes) return;
-      if (state === 4) throw Error("セーブ領域がいっぱいです。");
-      if (state === 3) throw Error("Flash 書き込みまたは CRC 検証に失敗しました。");
-      await new Promise(resolve => setTimeout(resolve, 25));
-    } while (Date.now() < deadline);
-    throw Error("カートリッジの応答がタイムアウトしました。");
-  }
-  async function write(bytes) {
-    const result = await device.transferOut(1, bytes);
-    if (result.status !== "ok" || result.bytesWritten !== bytes.length) throw Error("USB 転送が中断されました。");
-  }
-  // The first request after plugging in can fail. Say so if it keeps failing.
-  for (let retry = 0;; ++retry) {
-    try { await status(); break; }
-    catch (err) {
-      if (retry === 4) throw err;
-      console.warn("status request", retry, err);
-      await new Promise(resolve => setTimeout(resolve, 200));
-    }
-  }
-  if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
-  await write(withAudio(image.header));
-  try { await waitFor(1,0); }
-  catch (err) {
-    if ((await status()).state === 3) throw Error("カートリッジのファームウェアがこの ROM に対応していません。新しい版に更新してください。");
-    throw err;
-  }
-  for (let i = 0; i < image.data.length; i += 4096) {
-    await write(image.data.subarray(i,i+4096));
-    const {state,count} = await status();
-    if (state === 4) throw Error("セーブ領域がいっぱいです。");
-    if (state === 3) throw Error("Flash 書き込みまたは CRC 検証に失敗しました。");
-    progress.value = count;
-    message.textContent = "転送中 " + Math.floor(count / 1024) + " / " + image.data.length/1024 + " KiB";
-  }
-  await waitFor(2,image.data.length);
-  progress.value = image.data.length;
-}
-const hex = n => n.toString(16).padStart(8,"0");
 const view = bytes => new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
 function packet(magic, fields, size) {
   const buf = new Uint8Array(size), v = view(buf);
@@ -413,18 +309,10 @@ function parseBackup(buf, key) {
 const saveKey = document.querySelector("#saveKey"), archive = document.querySelector("#archive");
 const report = document.querySelector("#report");
 const actions = document.querySelectorAll("#saves button:not(.local)");
-// Menus of the ROMs and backups kept in this browser.
-const roms = $("roms"), backups = $("backups");
+// The menu of the backups kept in this browser.
+const backups = $("backups");
 const romName = key => library.get("roms",key)?.name;
 const saveLabel = (key, note) => [key,romName(key),note].filter(Boolean).join(" ・ ");
-const NOT_KEPT = "このブラウザには保存できませんでした。ページを閉じるまでは一覧から選べます。";
-function showRoms(id = "") {
-  const list = library.list("roms");
-  roms.replaceChildren(new Option("以前に使った ROM から選ぶ",""),...list.map(rom => new Option(rom.name,rom.id)));
-  roms.value = id;
-  $("forgetRom").disabled = !id;
-  $("history").hidden = !list.length;
-}
 function showBackups(id = "") {
   const list = library.list("saves");
   backups.replaceChildren(new Option(list.length ? "復元するバックアップを選ぶ" : "バックアップはまだありません",""),
@@ -444,16 +332,8 @@ async function keepBackup(buf, time) {
   setTarget(hex(key));
   return kept;
 }
+const showRoms = romMenu(library, rom => load(rom.blob, rom.name));
 library.ready.then(() => { showRoms(image ? hex(image.key) : ""); showBackups(); refreshPanPresets(); });
-roms.onchange = () => {
-  const rom = library.get("roms",roms.value);
-  $("forgetRom").disabled = !rom;
-  if (rom) load(rom.blob,rom.name);
-};
-$("forgetRom").onclick = async () => {
-  await library.remove("roms",roms.value);
-  showRoms();
-};
 backups.onchange = () => {
   const save = library.get("saves",backups.value);
   $("forgetSave").disabled = !save;
@@ -552,10 +432,7 @@ for (const button of actions) button.onclick = async () => {
   const disabled = controls.map(el => el.disabled);
   controls.forEach(el => el.disabled = true);
   try {
-    dev = await navigator.usb.requestDevice({filters:[{vendorId:0x16c0,productId:0x1617}]});
-    await dev.open();
-    if (!dev.configuration) await dev.selectConfiguration(1);
-    await dev.claimInterface(0);
+    dev = await connect(PRODUCT);
     if (action === "midi") {
       if (dev.configuration.interfaces.length > 1) {
         report.textContent = "MIDI 端子があります。ROM 転送直後は本体の電源を切り、USB を挿し直してから切り替えてください。";
@@ -607,14 +484,6 @@ for (const button of actions) button.onclick = async () => {
     $("forgetSave").disabled = !backups.value;
   }
 };
-function rows(list, pairs) {
-  list.replaceChildren(...pairs.flatMap(([term, text]) => {
-    const dt = document.createElement("dt"), dd = document.createElement("dd");
-    dt.textContent = term;
-    dd.textContent = text;
-    return [dt, dd];
-  }));
-}
 rows($("support"), [...Object.entries(SUPPORTED).map(([id, [prg, chr]]) =>
   [`${id}（${MAPPERS[id]}）`, `PRG ${prg} KiB・CHR ${chr} KiB まで`]), ["ディスクシステム", "4 面まで（BIOS が必要）"]]);
 if (!navigator.usb) {
@@ -648,21 +517,9 @@ function showRom(rom, title) {
 }
 function showCard(title, reasons, facts, mapper = -1) {
   const ok = !reasons.length;
-  $("title").textContent = title;
-  $("verdict").textContent = ok ? "対応しています" : "対応していません";
-  $("verdict").className = ok ? "" : "no";
-  $("reasons").replaceChildren(...reasons.map(text => {
-    const li = document.createElement("li");
-    li.textContent = text;
-    return li;
-  }));
-  $("reasons").hidden = ok;
-  rows($("facts"), [...facts, ...(ok ? [["識別番号", hex(image.key)]] : [])]);
+  showVerdict(title,reasons,[...facts, ...(ok ? [["識別番号", hex(image.key)]] : [])]);
   $("panBox").hidden = !ok;
   if (ok) updatePanChannelLabels(mapper);
-  send.hidden = !ok;
-  send.disabled = !navigator.usb;
-  $("card").hidden = false;
   if (ok && image.saves) saveKey.add(new Option(hex(image.key)+" ・ 選択したゲーム",hex(image.key),true,true));
 }
 async function load(selected, name = selected?.name) {
@@ -691,29 +548,15 @@ async function load(selected, name = selected?.name) {
   if (!kept && navigator.usb) message.textContent = NOT_KEPT;
 }
 let latest;
-file.onchange = () => { load(file.files[0]); file.value = ""; };
-const drop = $("drop");
-document.ondragover = ev => { ev.preventDefault(); drop.classList.add("over"); };
-document.ondragleave = ev => { if (!ev.relatedTarget) drop.classList.remove("over"); };
-document.ondrop = ev => {
-  ev.preventDefault();
-  drop.classList.remove("over");
-  load(ev.dataTransfer.files[0]);
-};
+acceptFiles(load);
 send.onclick = async () => {
   if (image.data.length > 65536 && !confirm("大容量 ROM の転送では Flash の 0x240000〜0x3BFFFF も使用します。この範囲の既存データを上書きしてもよいですか？")) return;
   actions.forEach(el => el.disabled = true);
   send.disabled = file.disabled = roms.disabled = true;
-  progress.max = image.data.length;
-  progress.value = 0;
-  progress.hidden = false;
   let device;
   try {
-    device = await navigator.usb.requestDevice({filters:[{vendorId:0x16c0,productId:0x1617}]});
-    await device.open();
-    if (!device.configuration) await device.selectConfiguration(1);
-    await device.claimInterface(0);
-    await transfer(device, image);
+    device = await connect(PRODUCT);
+    await transfer(device, withAudio(image.header), image.data);
     message.textContent = "転送が完了しました。USB を外して本体の電源を入れてください。";
   } catch (err) { message.textContent = err.message; }
   finally {
