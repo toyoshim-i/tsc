@@ -182,11 +182,11 @@ fn setup() {
         DPRAM[65u32] = store::STATUS as u32;
         DPRAM[66u32] = store::RECEIVED;
         n = 12u32;
-    } else if kind == 0x53C1u32 && val < 10u32 {
+    } else if kind == 0x53C1u32 && val < 22u32 {
         store::save_info(val, &mut PACKET);
         for i in 0u32..4u32 { DPRAM[64u32 +% i] = PACKET[i]; }
         n = 16u32;
-    } else if kind == 0x54C1u32 && val < 1280u32 {
+    } else if kind == 0x54C1u32 && val < 2816u32 {
         store::save_read(val, &mut PACKET);
         for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
         n = 64u32;

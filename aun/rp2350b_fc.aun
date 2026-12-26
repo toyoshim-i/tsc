@@ -73,10 +73,15 @@ machine FcMode {
     on Game {
         fn run_audio(&mut self) {
             while fc::bus::USB_GAME && fc::store::STATUS != 1u8 {
-                if fc::chr::lost_m2() { fc::store::power_down(); }
+                if fc::chr::lost_m2() { fc::nor::finish(); fc::store::power_down(); }
                 fc::bus::stage_chr();
-                let _bs: u32 = fc::usb::poll_common();
-                if !fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
+                // USB requests may read Flash, so they wait for a command
+                // to end. The next one starts after them.
+                if fc::nor::ready() {
+                    let _bs: u32 = fc::usb::poll_common();
+                    if !fc::bus::USB_GAME || fc::store::STATUS == 1u8 { return; }
+                    if !fc::bus::LOADING { fc::journal::step(); }
+                }
                 if fc::vrc6::ACTIVE {
                     fc::vrc6::render_vrc6(&mut OUT_M);
                 } else if fc::fme7::ACTIVE {

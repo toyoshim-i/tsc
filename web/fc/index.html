@@ -78,7 +78,7 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 <details><summary>対応している ROM</summary>
 <dl id="support"></dl>
 <p>CHR ROM の代わりに CHR RAM（8 KiB）を使う ROM にも対応しています。MMC1・MMC3・VRC6・FME-7 は PRG RAM（8 KiB）とバッテリーセーブを使えます。</p>
-<p>ディスクシステムは、手元の BIOS（8 KiB、または NES 形式で約 41 KB のファイル）を先に一度だけ選んでください。BIOS もこのブラウザの中だけに残ります。拡張音源も鳴ります。面はゲームの要求に合わせて自動で切り替わります。交換を求める画面が出たら、数秒待ってから進めてください。ディスクへのセーブには対応していません。書き込んだ内容は電源を切ると消えます。</p>
+<p>ディスクシステムは、手元の BIOS（8 KiB、または NES 形式で約 41 KB のファイル）を先に一度だけ選んでください。BIOS もこのブラウザの中だけに残ります。拡張音源も鳴ります。面はゲームの要求に合わせて自動で切り替わります。交換を求める画面が出たら、数秒待ってから進めてください。ディスクへの書き込みもカートリッジに残り、同じイメージを転送し直しても続きから遊べます。</p>
 </details>
 </section>
 <section id="saves">
@@ -86,15 +86,15 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 <p>本体の電源を切ってから切り替えてください。保存済みの ROM は残り、次回の電源投入でゲームに戻ります。</p>
 <button id="midi">音源モードに切り替え</button>
 <h2>セーブ管理</h2>
-<p>バッテリー付きの ROM は、USB 給電を続けたまま本体の電源を切ると保存します。同時に電源を切ると未保存の変更が失われます。</p>
-<p>USB 給電を維持して本体の電源を切ってください。バックアップの対象は Flash に保存済みの内容です。バックアップを取るとこのブラウザにも残り、下の一覧から復元できます。手元の .tsb ファイルも選ぶと一覧に加わります。</p>
+<p>バッテリー付きの ROM とディスクシステムのセーブは、遊んでいる間に自動でカートリッジに保存します。USB の接続は要りません。ゲームがセーブを終えてから、2 秒ほど待って電源を切ってください。バッテリー用のメモリを常に書き換えるゲームでは、5 秒ほど待つと確実です。保存できるのは 12 本までです。</p>
+<p>バックアップや復元は、USB をつないで本体の電源を切ってから行ってください。ディスクシステムのセーブは、一覧の表示と削除だけに対応しています。バックアップを取るとこのブラウザにも残り、下の一覧から復元できます。手元の .tsb ファイルも選ぶと一覧に加わります。</p>
 <button id="list">保存済みの一覧を取得</button>
 <select id="saveKey" aria-label="ROM の CRC32"><option value="">対象を選択</option></select>
 <button id="backup">バックアップしてダウンロード</button>
 <div class="pick"><select id="backups" aria-label="復元するバックアップ"></select><button id="forgetSave" class="local" aria-label="選んだバックアップを一覧から消す">消す</button></div>
 <input id="archive" type="file" accept=".tsb" aria-label="バックアップファイルを一覧に追加">
 <button id="restore">選んだバックアップを復元</button>
-<button id="erase">全世代を削除</button>
+<button id="erase">セーブを削除</button>
 <output id="report" aria-live="polite"></output>
 </section>
 <footer>4 MiB 以上の Flash が必要です。0x3C0000〜0x3FFFFF の既存データは上書きされます。大容量 ROM では 0x240000〜0x3BFFFF も使用します。<br>転送開始時に実行中のゲームを停止します。保存が完了するまで USB ケーブルを抜かないでください。自動起動しない場合は本体の RESET を押してください。</footer>
@@ -275,12 +275,13 @@ async function readUsb(dev, request, value, length) {
 }
 async function listSaves(dev) {
   const entries = new Map();
-  for (let i=0; i<10; i++) {
+  for (let i=0; i<22; i++) {
     const meta = await readUsb(dev,0x53,i,16);
-    if (meta.getUint32(0,true) !== 0x31564153) throw Error("セーブ管理に未対応です。");
+    const kind = meta.getUint32(0,true), disk = kind === 0x44564153; // SAV1 or SAVD
+    if (kind !== 0x31564153 && !disk) throw Error("セーブ管理に未対応です。");
     const seq = meta.getUint32(4,true), key = meta.getUint32(8,true);
     if (seq && seq > (entries.get(key)?.seq || 0))
-      entries.set(key,{seq,slot:i,crc:meta.getUint32(12,true)});
+      entries.set(key,{seq,slot:i,disk,crc:meta.getUint32(12,true)});
   }
   return entries;
 }
@@ -354,17 +355,18 @@ for (const button of actions) button.onclick = async () => {
     }
     const entries = await listSaves(dev), entry = entries.get(key);
     if (action === "list") {
-      const options = [...entries].map(([k,v]) => new Option(saveLabel(hex(k),"第 "+v.seq+" 世代"),hex(k)));
+      const options = [...entries].map(([k,v]) => new Option(saveLabel(hex(k),v.disk ? "ディスク" : ""),hex(k)));
       if (image?.battery) {
         const k = image.key;
         if (!entries.has(k)) options.push(new Option(hex(k)+" ・ 選択した ROM（未保存）",hex(k)));
       }
       saveKey.replaceChildren(new Option("対象を選択",""), ...options);
       saveKey.value = [...saveKey.options].some(o => o.value === selected) ? selected : "";
-      report.textContent = entries.size+" / 9 本を保存中";
+      report.textContent = entries.size+" / 12 本を保存中";
       return;
     }
     if (!entry && action !== "restore") throw Error("保存済みデータがありません。");
+    if (entry?.disk && action !== "erase") throw Error("ディスクシステムのセーブは、一覧の表示と削除だけに対応しています。");
     if (action === "backup") {
       const kept = await exportSave(dev,key,entry);
       report.textContent = hex(key)+" のダウンロードを開始しました。"+(kept ? "一覧からも復元できます。" : NOT_KEPT);

@@ -7,6 +7,7 @@
 // drive model walks the block structure and makes up the rest on the way.
 use super::bus::PRG_CACHE;
 use super::chr;
+use super::journal;
 use super::wave;
 use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET, SIO_GPIO_OUT_CLR};
 use crate::synth::core::PCM;
@@ -406,6 +407,7 @@ impl Adapter {
         let head: u32 = self.head;
         if (head & 0xFFFFu32) < SIDE_BYTES {
             PCM[head] = self.regs[OUTGOING] as u8;
+            journal::MARKS[head >> 8u32] = 1u8;
             self.head = head +% 1u32;
         }
         DELIVER

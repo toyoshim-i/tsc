@@ -1,0 +1,103 @@
+// Flash commands that do not hold up a running game. Each call returns once
+// the chip has the command. The chip cannot be read until ready() says so,
+// so everything that runs in the meantime has to be in SRAM.
+//
+// The boot ROM sets up reads that send their command every time, so the chip
+// takes other commands without leaving a read mode first.
+volatile static mut CSR: u32 @ 0x400D0000;
+volatile static mut TX: u32 @ 0x400D0004;
+volatile static mut RX: u32 @ 0x400D0008;
+
+const ENABLE: u32 = 1u32;
+const SHIFTING: u32 = 2u32;
+const SELECT: u32 = 4u32;
+const TX_FULL: u32 = 0x400u32;
+const TX_EMPTY: u32 = 0x800u32;
+const RX_EMPTY: u32 = 0x10000u32;
+const NO_REPLY: u32 = 0x0010_0000u32;
+const FAST: u32 = 3u32 << 22u32; // 50 MHz
+const SLOW: u32 = 6u32 << 22u32; // 25 MHz, for replies
+
+pub static mut PAGE: [u32; 64];
+static mut PENDING: bool = false;
+
+#[inline(never)]
+#[space(SramCode)]
+fn select(speed: u32) {
+    CSR = speed | ENABLE;
+    // The chip wants 50 ns between two commands.
+    for _i in 0u32..16u32 { let _state: u32 = CSR; }
+    while (CSR & SHIFTING) != 0u32 {}
+    CSR = speed | ENABLE | SELECT;
+}
+
+#[inline(always)]
+#[space(SramCode)]
+fn send(byte: u32) {
+    while (CSR & TX_FULL) != 0u32 {}
+    TX = NO_REPLY | (byte & 255u32);
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn release() {
+    while (CSR & (TX_EMPTY | SHIFTING)) != TX_EMPTY {}
+    CSR = SLOW | ENABLE;
+    CSR = SLOW;
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn command(code: u32, offset: u32) {
+    select(FAST);
+    send(6u32); // write enable
+    release();
+    select(FAST);
+    send(code);
+    send(offset >> 16u32);
+    send(offset >> 8u32);
+    send(offset);
+    PENDING = true;
+}
+
+// Offsets count from the start of the chip.
+#[inline(never)]
+#[space(SramCode)]
+pub fn erase_sector(offset: u32) {
+    command(0x20u32, offset);
+    release();
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn program_page(offset: u32) {
+    command(2u32, offset);
+    for i in 0u32..64u32 {
+        let word: u32 = PAGE[i];
+        send(word);
+        send(word >> 8u32);
+        send(word >> 16u32);
+        send(word >> 24u32);
+    }
+    release();
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn ready() -> bool {
+    if !PENDING { return true; }
+    select(SLOW);
+    send(5u32); // read status
+    while (CSR & TX_FULL) != 0u32 {}
+    TX = 0u32;
+    while (CSR & RX_EMPTY) != 0u32 {}
+    let status: u32 = RX;
+    release();
+    if (status & 1u32) != 0u32 { return false; }
+    PENDING = false;
+    true
+}
+
+#[inline(never)]
+#[space(SramCode)]
+pub fn finish() { while !ready() {} }

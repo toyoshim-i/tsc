@@ -5,6 +5,36 @@ from fc_upload import backup, change_save, checked_header, saves, save_command
 from test_fc_save import Device, game, launch, snapshot, upload
 
 
+def check_disk():
+    """A disk save is listed and can be deleted."""
+    import test_fc_fds as disk
+    header, image = disk.encode_disk(disk.DISK[:65500], disk.BIOS)
+    key = int.from_bytes(header[8:12], "little")
+    fc = Device()
+    upload(fc, *game(1))
+    launch(fc, 0)
+    fc.cycle(0x6000, 17)
+    fc.cycle(0x7FFF, 17)
+    upload(fc, header, image)
+    # A sweep with one page, as test_fc_journal.py writes them.
+    page = bytes(range(256))
+    words = lambda data: struct.unpack(f"<{len(data) // 4}I", data)
+
+    def mix(value, data):
+        for word in data:
+            value = (value ^ word) * 0x9E3779B1 & 0xFFFFFFFF
+            value ^= value >> 15
+        return value
+    seed = 0x811C9DC5
+    head = struct.pack("<4s4I", b"SAV2", key, 1, 1 | 256 | 512, mix(seed, [mix(seed, words(page))])) + bytes(232)
+    head += struct.pack("<I", mix(seed, words(head)))
+    fc.cpu.mem_write(0x14500000, head + page)
+    entry = saves(fc)[key]
+    assert entry[2] is None and len(saves(fc)) == 2
+    change_save(fc, key, None)
+    assert list(saves(fc)) == [int.from_bytes(game(1)[0][8:12], "little")]
+
+
 def test():
     fc = Device()
     header, payload = game(1)
@@ -45,9 +75,9 @@ def test():
     change_save(fc, key, None)
     assert not saves(fc)
     launch(fc, 0)
-    launch(Device(snapshot(fc)), 0)
+    launch(Device(*snapshot(fc)), 0)
     change_save(fc, key, data)
-    launch(Device(snapshot(fc)), 17)
+    launch(Device(*snapshot(fc)), 17)
     other = int.from_bytes(game(2)[0][8:12], "little")
     pattern = bytes(range(256)) * 32
     archive = checked_header(struct.pack("<4sII", b"TSB1", other, zlib.crc32(pattern))) + pattern
@@ -55,6 +85,7 @@ def test():
     assert backup(fc, other) == archive and backup(fc, key) == data
     change_save(fc, other, None)
     assert other not in saves(fc) and backup(fc, key) == data
+    check_disk()
     print("[PASS] USB backup, CRC, cancellation, restore and deletion across reboot")
 
 

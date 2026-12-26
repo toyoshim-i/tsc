@@ -1,6 +1,6 @@
 """Run the actual USB polling, slot storage and CPU loader against modeled hardware."""
 import struct
-from unicorn import UC_HOOK_CODE
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
 from py65.devices.mpu6502 import MPU
 from test_fc_mapper import Cartridge, STOP, TABLE, UC_ARM_REG_LR, UC_ARM_REG_SP, UC_ARM_REG_R9, UC_ARM_REG_PC
@@ -9,15 +9,97 @@ from fc_upload import encode, upload
 USB = 0x50110000
 RAM = 0x50100000
 STORE = 0x143C0000
+LOG = 0x14400000
+QMI = 0x400D0000
+
+
+class Nor:
+    """The flash chip behind the direct mode of the QMI. Nothing may read it
+    while a command runs. A command takes `delay` status reads."""
+
+    def __init__(self, cpu):
+        self.cpu = cpu
+        self.delay, self.busy, self.unlocked = 2, 0, False
+        self.command = None  # bytes since the chip select went low
+        self.commands = []   # (code, offset) of all that changed the chip
+        self.cut = None      # leaves this many commands before the power goes
+        cpu.mem_map(QMI, 4096)
+        cpu.hook_add(UC_HOOK_MEM_WRITE, self.on_write, begin=QMI, end=QMI + 4095)
+        cpu.hook_add(UC_HOOK_MEM_READ, self.on_read, begin=QMI, end=QMI + 4095)
+        self.guards = []
+
+    def on_xip(self, cpu, *args):
+        raise AssertionError(f"flash read during a command: {args}")
+
+    def guard(self, on):
+        for hook in self.guards:
+            self.cpu.hook_del(hook)
+        self.guards = [self.cpu.hook_add(kind, self.on_xip, begin=0x10000000, end=0x14FFFFFF)
+                       for kind in (UC_HOOK_MEM_READ, UC_HOOK_CODE) if on]
+
+    def on_read(self, cpu, access, addr, size, value, user):
+        if addr == QMI:
+            cpu.mem_write(addr, struct.pack("<I", 0x800))  # TX empty, a reply waits
+        elif addr == QMI + 8:
+            assert self.command == [5, 0]
+            cpu.mem_write(addr, struct.pack("<I", int(self.busy > 0)))
+            self.busy = max(0, self.busy - 1)
+            if not self.busy:
+                self.guard(False)
+
+    def on_write(self, cpu, access, addr, size, value, user):
+        if addr == QMI:
+            if value & 4 and self.command is None:
+                assert value & 1
+                self.command = []
+            elif not value & 4 and self.command is not None:
+                command, self.command = self.command, None
+                self.run(command)
+        elif addr == QMI + 4:
+            assert self.command is not None and bool(value & 0x100000) == (self.command != [5])
+            self.command.append(value & 255)
+
+    def run(self, data):
+        code = data[0]
+        if code == 5:
+            return
+        assert not self.busy
+        if code == 6:
+            assert len(data) == 1
+            self.unlocked = True
+            return
+        offset = int.from_bytes(bytes(data[1:4]), "big")
+        assert self.unlocked and 0x400000 <= offset < 0x1000000
+        self.unlocked = False
+        at = 0x14000000 + offset
+        last = False
+        if self.cut is not None:
+            if self.cut == 0:
+                return
+            self.cut -= 1
+            last = self.cut == 0  # the power goes in the middle of it
+        if code == 0x20:
+            assert len(data) == 4 and offset % 4096 == 0
+            old = bytes(self.cpu.mem_read(at, 4096))
+            self.cpu.mem_write(at, b"\xff" * 2048 + old[2048:] if last else b"\xff" * 4096)
+        else:
+            assert code == 2 and len(data) == 260 and offset % 256 == 0
+            assert self.cpu.mem_read(at, 256) == b"\xff" * 256
+            self.cpu.mem_write(at, bytes(data[4:])[:100 if last else 256])
+        self.commands.append((code, offset))
+        self.busy = self.delay
+        self.guard(self.busy > 0)
 
 
 class Device(Cartridge):
-    def __init__(self, flash=None, extended=None):
+    def __init__(self, flash=None, extended=None, log=None):
         super().__init__(legacy=False)
         u = self.cpu
-        for addr, size in [(0, 4096), (0x14240000, 0x1C0000), (0x400E0000, 4096), (RAM, 0x11000)]:
+        for addr, size in [(0, 4096), (0x14240000, 0xDC0000), (0x400E0000, 4096), (RAM, 0x11000)]:
             u.mem_map(addr, size)
         u.mem_write(STORE, flash or b"\xff" * 0x40000)
+        u.mem_write(LOG, log or b"\xff" * 0xC00000)
+        self.nor = Nor(u)
         if extended is not None:
             u.mem_write(0x14240000, extended)
         self.put(0x400E0810, 2)
@@ -30,12 +112,15 @@ class Device(Cartridge):
         self.ctrl_transfer(0, 9, 1, 0, 0)
 
     def call(self, name):
+        self.run(self.address(name))
+
+    def run(self, address):
         u = self.cpu
         saved = u.context_save()
         u.reg_write(UC_ARM_REG_R9, 0x20080000)
         u.reg_write(UC_ARM_REG_SP, 0x20081000)
         u.reg_write(UC_ARM_REG_LR, STOP | 1)
-        u.emu_start(self.address(name) | 1, STOP, count=150000000)
+        u.emu_start(address | 1, STOP, count=150000000)
         assert u.reg_read(UC_ARM_REG_PC) == STOP
         u.context_restore(saved)
         self.put(USB + 0x50, 0)
@@ -48,7 +133,7 @@ class Device(Cartridge):
             assert (flags, addr) == (0x4F46, 4)
             cpu.reg_write(UC_ARM_REG_R0, 0x103)
             return
-        assert 0x10240000 <= addr <= 0x10400000 - n and addr % n == 0
+        assert 0x10240000 <= addr <= 0x11000000 - n and addr % n == 0
         addr += 0x4000000
         if flags == 256:
             assert n == 4096

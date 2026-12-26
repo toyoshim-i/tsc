@@ -104,15 +104,21 @@ def upload(dev, header, image, reverb=0):
         state, count = status()
 
 
+SAVE_SLOTS = 22
+
+
 def saves(dev):
     entries = {}
-    for slot in range(10):
-        raw = dev.ctrl_transfer(0xC1, 0x53, slot, 0, 16, 5000)
-        magic, seq, key, crc = struct.unpack("<4sIII", raw)
-        if magic != b"SAV1":
+    for slot in range(SAVE_SLOTS):
+        try:
+            raw = dev.ctrl_transfer(0xC1, 0x53, slot, 0, 16, 5000)
+        except OSError:
+            raw = b""  # older firmware has fewer
+        if bytes(raw[:4]) not in (b"SAV1", b"SAVD"):
             raise RuntimeError("Save management requires newer FC firmware")
+        _, seq, key, crc = struct.unpack("<4sIII", raw)
         if seq and (key not in entries or seq > entries[key][0]):
-            entries[key] = (seq, slot, crc)
+            entries[key] = (seq, slot, None if bytes(raw[:4]) == b"SAVD" else crc)
     return entries
 
 
@@ -125,6 +131,8 @@ def backup(dev, key):
     if not entry:
         raise ValueError("No committed save for this image")
     _, slot, crc = entry
+    if crc is None:
+        raise ValueError("Saves of Disk System games cannot be backed up yet")
     data = b"".join(bytes(dev.ctrl_transfer(0xC1, 0x54, slot * 128 + i, 0, 64, 5000))
                     for i in range(128))
     if len(data) != 8192 or zlib.crc32(data) != crc or saves(dev).get(key) != entry:
@@ -203,7 +211,7 @@ def main():
             parser.error("A Disk System image needs --bios")
         header, image = encode_disk(rom, args.bios.read_bytes()) if disk else encode(rom)
         key = int.from_bytes(header[8:12], "little")
-        if manage and not header[5] & 2:
+        if manage and not header[5] & 2 and not (disk and args.delete_save):
             parser.error("Select a battery image")
     elif not manage or image_given or key is None or not 0 <= key <= 0xFFFFFFFF:
         parser.error("Provide a ROM or select one save with --key")
@@ -237,7 +245,7 @@ def main():
                 print("MIDI interface present. If you just uploaded a game, reconnect USB with the console off first.")
         elif args.list_saves:
             for k, (seq, _, crc) in saves(dev).items():
-                print(f"{k:08x}  revision {seq}  RAM CRC32 {crc:08x}")
+                print(f"{k:08x}  revision {seq}  " + ("Disk System" if crc is None else f"RAM CRC32 {crc:08x}"))
         elif args.backup:
             data = backup(dev, key)
             with args.backup.open("xb") as out:

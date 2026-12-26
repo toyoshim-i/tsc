@@ -1,0 +1,576 @@
+// Saves reach Flash while the game runs, because the power goes away with
+// the console. Every half second a sweep appends the pages that have changed
+// to a log, one Flash command per audio block. The game never waits. What it
+// changes behind the sweep goes into the next one. Sweeps become rarer for a
+// game that keeps changing its battery RAM all the time.
+//
+// The upper 12 MiB hold one region of 1 MiB for each of twelve games. The log
+// fills one half of a region. The other half starts with everything that
+// differs from the image, so the old half is not needed any more.
+//
+// A group is a header page and up to 64 data pages. The header is written
+// last. A sweep counts only with its last group, so a power cut at any time
+// leaves the state after an earlier sweep.
+use super::bus;
+use super::nor;
+use super::nor::PAGE;
+use super::store;
+use crate::synth::core::PCM;
+
+volatile static mut LOG: [u32; 3145728] @ 0x14400000;
+const FIRST: u32 = 0x0040_0000u32; // offset of LOG in the chip
+const REGIONS: u32 = 12u32;
+const REGION: u32 = 4096u32;       // pages
+const HALF: u32 = 2048u32;
+const GROUP: u32 = 64u32;
+const SECTOR: u32 = 16u32;
+const NONE: u32 = 0xFFFF_FFFFu32;
+
+const MAGIC: u32 = 0x3256_4153u32; // SAV2
+const LAST: u32 = 256u32;          // ends a sweep
+const DISK: u32 = 512u32;
+const SEED: u32 = 0x811C_9DC5u32;
+const PAUSE: u32 = 750u32;         // blocks between two sweeps, 0.5 s
+const LONGEST: u32 = 6000u32;      // for a game that never stops writing, 4 s
+const SPARE: u32 = 48u32;          // pages erased in advance
+
+// Words of a header
+const KEY: u32 = 1u32;
+const AGE: u32 = 2u32;
+const COUNT: u32 = 3u32;
+const DATA: u32 = 4u32;
+const PAGES: u32 = 5u32;           // 64 half words
+const CHECK: u32 = 63u32;
+
+type Word = &volatile u32;
+type Slot = &mut volatile u32;
+
+// Core 1 marks the disk pages that it changes. Battery RAM needs no marks:
+// a hash per page tells what has changed.
+pub volatile static mut MARKS: [u8; 1024];
+static mut HASHES: [u32; 32];
+
+struct Journal {
+    active: bool,
+    marked: bool,        // MARKS or HASHES
+    fresh: bool,         // this half has no complete sweep yet
+    force: bool,         // write even without a change
+    sweeping: bool,
+    open: bool,          // the sweep has a group without LAST
+    check: bool,         // compare the last page written with PAGE
+    memory: u32,         // address of page 0
+    pages: u32,
+    key: u32,
+    region: u32,         // first page
+    half: u32,           // 0 or HALF
+    age: u32,            // of this half
+    head: u32,           // page of the next header
+    count: u32,          // data pages after it
+    data: u32,           // their hash
+    erased: u32,         // pages ready to write
+    written: u32,        // LOG page of the last write
+    cursor: u32,
+    wait: u32,
+    pause: u32,          // doubles while every sweep finds changes
+    failures: u32,
+    differs: [u32; 32],  // pages that differ from the image
+    due: [u32; 32],      // pages to write even if they have not changed
+    list: [u16; 64],
+}
+
+static mut JOURNAL: Journal;
+static mut LIST: [u16; 64]; // for write_all, which must not disturb a sweep
+
+#[inline(always)]
+#[space(SramCode)]
+fn mix(hash: u32, word: u32) -> u32 {
+    let h: u32 = (hash ^ word) *% 0x9E37_79B1u32;
+    h ^ (h >> 15u32)
+}
+
+#[inline(always)]
+#[space(SramCode)]
+fn bit(set: &[u32; 32], page: u32) -> bool {
+    ((set[page >> 5u32] >> (page & 31u32)) & 1u32) != 0u32
+}
+
+#[inline(never)]
+#[space(SramCode)]
+fn hash_memory(address: u32) -> u32 {
+    let mut hash: u32 = SEED;
+    for i in 0u32..64u32 {
+        let word: Word = unsafe { Word::from_raw(address +% (i << 2u32)) };
+        hash = mix(hash, word.read());
+    }
+    hash
+}
+
+impl Journal {
+    // One step per audio block, at most one Flash command.
+    #[inline(never)]
+    #[space(SramCode)]
+    fn step(&mut self) {
+        if !self.active || !nor::ready() { return; }
+        if !self.confirm() { return; }
+        if self.sweeping {
+            self.sweep();
+        } else if self.erased < self.head +% SPARE && self.erased < HALF {
+            self.erase();
+        } else if self.wait != 0u32 {
+            self.wait = self.wait -% 1u32;
+        } else {
+            // Pages, their headers and one more to end the sweep.
+            if self.head +% self.pages +% (self.pages >> 6u32) +% 2u32 > HALF { self.turn_over(); }
+            self.sweeping = true;
+            self.open = false;
+            self.cursor = 0u32;
+        }
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    fn confirm(&mut self) -> bool {
+        if !self.check { return true; }
+        self.check = false;
+        if !self.verify() { self.restart(); return false; }
+        if !self.sweeping && !self.open { self.fresh = false; }
+        true
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    fn erase(&mut self) {
+        nor::erase_sector(FIRST +% ((self.region +% self.half +% self.erased) << 8u32));
+        self.erased = self.erased +% SECTOR;
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn turn_over(&mut self) {
+        // Keep the half with the last complete sweep.
+        if !self.fresh {
+            self.half = self.half ^ HALF;
+            self.age = self.age +% 1u32;
+        }
+        self.fresh = true;
+        self.head = 0u32;
+        self.erased = 0u32;
+        self.count = 0u32;
+        self.data = SEED;
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn restart(&mut self) {
+        self.failures = self.failures +% 1u32;
+        if self.failures > 3u32 { self.active = false; return; }
+        self.turn_over();
+        self.force = true;
+        self.sweeping = false;
+        self.open = false;
+        self.wait = 0u32;
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn verify(&self) -> bool {
+        let from: u32 = self.written << 6u32;
+        for i in 0u32..64u32 {
+            if LOG[from +% i] != PAGE[i] { return false; }
+        }
+        true
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    fn changed(&self, page: u32) -> bool {
+        if self.marked { return MARKS[page] != 0u8; }
+        hash_memory(self.memory +% (page << 8u32)) != HASHES[page]
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn sweep(&mut self) {
+        if self.count == GROUP { self.finish_group(0u32); return; }
+        // A hash is work enough for a block. Marks are not.
+        let mut left: u32 = if self.marked { 32u32 } else { 1u32 };
+        while self.cursor < self.pages {
+            let page: u32 = self.cursor;
+            if self.force || bit(&self.due, page) || self.changed(page) {
+                // The first change in a new half brings along all the others.
+                if self.fresh && !self.open && self.count == 0u32 {
+                    for i in 0u32..32u32 { self.due[i] = self.due[i] | self.differs[i]; }
+                    self.force = false;
+                    self.open = true;
+                    self.cursor = 0u32;
+                    return;
+                }
+                self.append(page);
+                return;
+            }
+            self.cursor = page +% 1u32;
+            left = left -% 1u32;
+            if left == 0u32 { return; }
+        }
+        if self.open || self.count != 0u32 {
+            self.finish_group(LAST);
+        } else {
+            self.sweeping = false;
+            self.pause = PAUSE;
+            self.wait = PAUSE;
+        }
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn append(&mut self, page: u32) {
+        let at: u32 = self.head +% self.count +% 1u32;
+        if at >= self.erased { self.erase(); return; }
+        // A later change marks the page again.
+        if self.marked { MARKS[page] = 0u8; }
+        unsafe { asm!("dmb"); }
+        let mask: u32 = 1u32 << (page & 31u32);
+        self.due[page >> 5u32] = self.due[page >> 5u32] & (mask ^ NONE);
+        self.differs[page >> 5u32] = self.differs[page >> 5u32] | mask;
+        let from: u32 = self.memory +% (page << 8u32);
+        let mut hash: u32 = SEED;
+        for i in 0u32..64u32 {
+            let source: Word = unsafe { Word::from_raw(from +% (i << 2u32)) };
+            let word: u32 = source.read();
+            PAGE[i] = word;
+            hash = mix(hash, word);
+        }
+        if !self.marked { HASHES[page] = hash; }
+        self.data = mix(self.data, hash);
+        self.list[self.count] = page as u16;
+        self.count = self.count +% 1u32;
+        self.cursor = page +% 1u32;
+        self.write(at);
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    fn finish_group(&mut self, last: u32) {
+        if self.head >= self.erased { self.erase(); return; }
+        for i in 0u32..64u32 { PAGE[i] = NONE; }
+        PAGE[0u32] = MAGIC;
+        PAGE[KEY] = self.key;
+        PAGE[AGE] = self.age;
+        PAGE[COUNT] = self.count | last | (if self.marked { DISK } else { 0u32 });
+        PAGE[DATA] = self.data;
+        for i in 0u32..32u32 {
+            let low: u32 = self.list[i << 1u32] as u32;
+            PAGE[PAGES +% i] = low | ((self.list[(i << 1u32) +% 1u32] as u32) << 16u32);
+        }
+        let mut check: u32 = SEED;
+        for i in 0u32..CHECK { check = mix(check, PAGE[i]); }
+        PAGE[CHECK] = check;
+        self.write(self.head);
+        self.head = self.head +% self.count +% 1u32;
+        self.count = 0u32;
+        self.data = SEED;
+        self.open = last == 0u32;
+        if last != 0u32 {
+            self.sweeping = false;
+            self.wait = self.pause;
+            if self.pause < LONGEST { self.pause = self.pause << 1u32; }
+        }
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    fn write(&mut self, at: u32) {
+        self.written = self.region +% self.half +% at;
+        self.check = true;
+        nor::program_page(FIRST +% (self.written << 8u32));
+    }
+}
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn step() { JOURNAL.step(); }
+
+// The rest runs from Flash while no command is pending.
+
+// Number of data pages plus flags, or NONE without a valid header.
+#[cold]
+fn header(page: u32) -> u32 {
+    let at: u32 = page << 6u32;
+    if LOG[at] != MAGIC { return NONE; }
+    let mut hash: u32 = SEED;
+    for i in 0u32..CHECK { hash = mix(hash, LOG[at +% i]); }
+    let count: u32 = LOG[at +% COUNT];
+    if hash != LOG[at +% CHECK] || (count & 255u32) > GROUP { return NONE; }
+    count
+}
+
+// End of the last complete sweep in a half, 0 without one.
+#[cold]
+fn end_of(half: u32) -> u32 {
+    let mut end: u32 = 0u32;
+    let mut at: u32 = 0u32;
+    while at < HALF {
+        let from: u32 = half +% at;
+        let head: u32 = header(from);
+        if head == NONE { break; }
+        let count: u32 = head & 255u32;
+        if at +% count >= HALF { break; }
+        if LOG[(from << 6u32) +% AGE] != LOG[(half << 6u32) +% AGE] { break; }
+        if LOG[(from << 6u32) +% KEY] != LOG[(half << 6u32) +% KEY] { break; }
+        let mut data: u32 = SEED;
+        for i in 0u32..count {
+            data = mix(data, hash_memory(0x1440_0000u32 +% ((from +% 1u32 +% i) << 8u32)));
+        }
+        if data != LOG[(from << 6u32) +% DATA] { break; }
+        at = at +% count +% 1u32;
+        if (head & LAST) != 0u32 { end = at; }
+    }
+    end
+}
+
+// The half of a region that counts, or NONE.
+#[cold]
+fn newest(region: u32) -> u32 {
+    let mut best: u32 = NONE;
+    let mut age: u32 = 0u32;
+    for i in 0u32..2u32 {
+        let half: u32 = region +% i *% HALF;
+        if header(half) != NONE && LOG[(half << 6u32) +% AGE] > age && end_of(half) != 0u32 {
+            best = half;
+            age = LOG[(half << 6u32) +% AGE];
+        }
+    }
+    best
+}
+
+// Region of a game, or a free one if `key` is new. NONE if all are in use.
+#[cold]
+pub fn region_for(key: u32) -> u32 {
+    let mut free: u32 = NONE;
+    for i in 0u32..REGIONS {
+        let region: u32 = i *% REGION;
+        // The running game may not have written to its region yet.
+        if JOURNAL.pages != 0u32 && region == JOURNAL.region && key != JOURNAL.key { continue; }
+        let half: u32 = newest(region);
+        if half == NONE {
+            if free == NONE { free = region; }
+        } else if LOG[(half << 6u32) +% KEY] == key {
+            return region;
+        }
+    }
+    free
+}
+
+// Copy the pages of a half over `memory` and note them in `differs`.
+#[cold]
+fn replay(half: u32, memory: u32, pages: u32, differs: &mut [u32; 32]) {
+    let end: u32 = end_of(half);
+    let mut at: u32 = 0u32;
+    while at < end {
+        let from: u32 = half +% at;
+        let count: u32 = LOG[(from << 6u32) +% COUNT] & 255u32;
+        for i in 0u32..count {
+            let pair: u32 = LOG[(from << 6u32) +% PAGES +% (i >> 1u32)];
+            let page: u32 = (pair >> ((i & 1u32) << 4u32)) & 0xFFFFu32;
+            if page < pages {
+                differs[page >> 5u32] = differs[page >> 5u32] | (1u32 << (page & 31u32));
+                for w in 0u32..64u32 {
+                    let word: Slot = unsafe { Slot::from_raw(memory +% (page << 8u32) +% (w << 2u32)) };
+                    word.write(LOG[((from +% 1u32 +% i) << 6u32) +% w]);
+                }
+            }
+        }
+        at = at +% count +% 1u32;
+    }
+}
+
+#[cold]
+pub fn detach() {
+    JOURNAL.active = false;
+    JOURNAL.pages = 0u32;
+}
+
+// Restore the saves of a game into its fresh memory and follow the changes
+// from now on. With `import` the memory already holds an older kind of save.
+#[cold]
+pub fn attach(key: u32, disk: bool, sides: u32, import: bool) {
+    detach();
+    for i in 0u32..32u32 { JOURNAL.differs[i] = 0u32; JOURNAL.due[i] = 0u32; }
+    for i in 0u32..1024u32 { MARKS[i] = 0u8; }
+    let region: u32 = region_for(key);
+    if region == NONE { return; }
+    let memory: u32 = addr_of(PCM) +% (if disk { 0u32 } else { bus::RAM_BASE });
+    let pages: u32 = if disk { sides << 8u32 } else { 32u32 };
+    let half: u32 = newest(region);
+    if half != NONE { replay(half, memory, pages, &mut JOURNAL.differs); }
+    JOURNAL.key = key;
+    JOURNAL.region = region;
+    JOURNAL.memory = memory;
+    JOURNAL.pages = pages;
+    JOURNAL.marked = disk;
+    let first: bool = import && half == NONE;
+    if first { JOURNAL.differs[0u32] = NONE; }
+    follow(half, first);
+}
+
+// Start with an empty half, beside the one that counts.
+#[cold]
+fn follow(newest: u32, force: bool) {
+    let region: u32 = JOURNAL.region;
+    JOURNAL.half = if newest == NONE { 0u32 } else { (newest -% region) ^ HALF };
+    JOURNAL.age = if newest == NONE { 1u32 } else { LOG[(newest << 6u32) +% AGE] +% 1u32 };
+    if !JOURNAL.marked {
+        for i in 0u32..32u32 { HASHES[i] = hash_memory(JOURNAL.memory +% (i << 8u32)); }
+    }
+    JOURNAL.fresh = true;
+    JOURNAL.force = force;
+    JOURNAL.sweeping = false;
+    JOURNAL.open = false;
+    JOURNAL.check = false;
+    JOURNAL.head = 0u32;
+    JOURNAL.erased = 0u32;
+    JOURNAL.count = 0u32;
+    JOURNAL.data = SEED;
+    JOURNAL.pause = PAUSE;
+    JOURNAL.wait = PAUSE;
+    JOURNAL.failures = 0u32;
+    JOURNAL.active = true;
+}
+
+// Write what is still missing. The game must not run. The boot ROM writes.
+#[cold]
+pub fn flush() -> bool {
+    if JOURNAL.pages == 0u32 { return true; }
+    let mut missing: bool = !JOURNAL.active || JOURNAL.sweeping || JOURNAL.check || JOURNAL.force;
+    for page in 0u32..JOURNAL.pages {
+        if JOURNAL.changed(page) {
+            missing = true;
+            if JOURNAL.marked { MARKS[page] = 0u8; }
+            JOURNAL.differs[page >> 5u32] = JOURNAL.differs[page >> 5u32] | (1u32 << (page & 31u32));
+        }
+    }
+    if !missing { return true; }
+    let region: u32 = JOURNAL.region;
+    let done: bool = write_all(region, JOURNAL.key, JOURNAL.memory, &JOURNAL.differs, if JOURNAL.marked { DISK } else { 0u32 });
+    follow(newest(region), !done);
+    done
+}
+
+#[cold]
+fn offset(page: u32) -> u32 { FIRST +% (page << 8u32) }
+
+// Fill the half that does not count with one complete sweep.
+#[cold]
+fn write_all(region: u32, key: u32, memory: u32, differs: &[u32; 32], kind: u32) -> bool {
+    let old: u32 = newest(region);
+    let half: u32 = if old == NONE { region } else { region +% ((old -% region) ^ HALF) };
+    let age: u32 = if old == NONE { 1u32 } else { LOG[(old << 6u32) +% AGE] +% 1u32 };
+    let mut head: u32 = 0u32;
+    let mut erased: u32 = 0u32;
+    let mut page: u32 = 0u32;
+    let mut last: u32 = 0u32;
+    while last == 0u32 {
+        let mut count: u32 = 0u32;
+        let mut data: u32 = SEED;
+        while page < 1024u32 && count < GROUP {
+            if bit(differs, page) {
+                let at: u32 = head +% count +% 1u32;
+                while at >= erased {
+                    if !store::program(offset(half +% erased), true) { return false; }
+                    erased = erased +% SECTOR;
+                }
+                let from: u32 = memory +% (page << 8u32);
+                for i in 0u32..64u32 {
+                    let word: Word = unsafe { Word::from_raw(from +% (i << 2u32)) };
+                    store::PAGE[i] = word.read();
+                }
+                data = mix(data, hash_memory(addr_of(store::PAGE)));
+                if !store::program(offset(half +% at), false) { return false; }
+                LIST[count] = page as u16;
+                count = count +% 1u32;
+            }
+            page = page +% 1u32;
+        }
+        if head >= erased {
+            if !store::program(offset(half +% erased), true) { return false; }
+            erased = erased +% SECTOR;
+        }
+        if page == 1024u32 { last = LAST; }
+        for i in 0u32..64u32 { store::PAGE[i] = NONE; }
+        store::PAGE[0u32] = MAGIC;
+        store::PAGE[KEY] = key;
+        store::PAGE[AGE] = age;
+        store::PAGE[COUNT] = count | last | kind;
+        store::PAGE[DATA] = data;
+        for i in 0u32..32u32 {
+            let low: u32 = LIST[i << 1u32] as u32;
+            store::PAGE[PAGES +% i] = low | ((LIST[(i << 1u32) +% 1u32] as u32) << 16u32);
+        }
+        let mut check: u32 = SEED;
+        for i in 0u32..CHECK { check = mix(check, store::PAGE[i]); }
+        store::PAGE[CHECK] = check;
+        if !store::program(offset(half +% head), false) { return false; }
+        head = head +% count +% 1u32;
+    }
+    newest(region) == half && end_of(half) == head
+}
+
+// Access over USB, for battery RAM.
+static mut SCRATCH: [u32; 32];
+
+// Put the save in region `index` into `ram`. Returns its half or NONE.
+#[cold]
+pub fn export(index: u32, ram: &mut [u32; 2048]) -> u32 {
+    let half: u32 = newest(index *% REGION);
+    if half == NONE || (LOG[(half << 6u32) +% COUNT] & DISK) != 0u32 { return NONE; }
+    for i in 0u32..2048u32 { ram[i] = 0u32; }
+    replay(half, addr_of(ram[0u32]), 32u32, &mut SCRATCH);
+    half
+}
+
+// The half that counts if region `index` belongs to a disk, or NONE.
+#[cold]
+pub fn disk(index: u32) -> u32 {
+    let half: u32 = newest(index *% REGION);
+    if half == NONE || (LOG[(half << 6u32) +% COUNT] & DISK) == 0u32 { NONE } else { half }
+}
+
+#[cold]
+pub fn key_of(half: u32) -> u32 { LOG[(half << 6u32) +% KEY] }
+
+// Changes with every sweep.
+#[cold]
+pub fn revision(half: u32) -> u32 { (LOG[(half << 6u32) +% AGE] << 12u32) | end_of(half) }
+
+// Region index of a game's save, or NONE.
+#[cold]
+pub fn find(key: u32) -> u32 {
+    let region: u32 = region_for(key);
+    if region == NONE || newest(region) == NONE { return NONE; }
+    region / REGION
+}
+
+// Replace the save of a game by 8 KiB of battery RAM.
+#[cold]
+pub fn import(key: u32, ram: &[u32; 2048]) -> bool {
+    let region: u32 = region_for(key);
+    if region == NONE { return false; }
+    for i in 0u32..32u32 { SCRATCH[i] = 0u32; }
+    SCRATCH[0u32] = NONE;
+    write_all(region, key, addr_of(ram[0u32]), &SCRATCH, 0u32)
+}
+
+// Drop the older half first, so that an interruption cannot bring it back.
+#[cold]
+pub fn remove(index: u32) -> bool {
+    let half: u32 = newest(index *% REGION);
+    if half == NONE { return true; }
+    store::program(offset(half ^ HALF), true) && store::program(offset(half), true)
+}
+
+#[cold]
+pub fn region_revision(index: u32) -> u32 { revision(newest(index *% REGION)) }
+
+// True if `key` is the game whose changes the journal follows.
+#[cold]
+pub fn follows(key: u32) -> bool { JOURNAL.pages != 0u32 && JOURNAL.key == key }

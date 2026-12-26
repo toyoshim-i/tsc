@@ -144,7 +144,8 @@ USB loader so CHR is restored on console power-up with USB still attached.
 ### USB storage and protocol
 
 **Reserve flash offsets 0x3C0000–0x3FFFFF before uploading. Back up any
-existing data there. Large transfers also use 0x240000–0x3BFFFF.** The board needs at least 4 MiB flash. Two 128 KiB
+existing data there. Large transfers also use 0x240000–0x3BFFFF, and saves
+use everything from 0x400000.** The board needs 16 MiB flash. Two 128 KiB
 slots start at 0x3C0000 and 0x3E0000. The firmware uses the RP2350
 [ROM flash API](https://github.com/raspberrypi/pico-sdk/blob/master/src/rp2_common/pico_bootrom/include/pico/bootrom.h)
 to erase and program the inactive payload (legacy 64 KiB at offset 256,
@@ -257,6 +258,8 @@ aun/
 │   ├── chr.aun         # PIO1 CHR decode, mapper and M2 output gating
 │   ├── loader.aun      # Generated 6502 bootstrap
 │   ├── store.aun       # Dual-slot flash storage and CRC
+│   ├── journal.aun     # Saves written while the game runs
+│   ├── nor.aun         # Flash commands that do not block
 │   ├── usb.aun         # Composite USB device (upload + USB-MIDI 1.0)
 │   ├── events.aun      # Expansion audio writes, Core 1 to Core 0
 │   ├── vrc6.aun        # VRC6 expansion audio + IRQ
@@ -272,14 +275,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,188 B (53.9 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **462,848 B (452.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,864 B (54.6 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **464,956 B (454.1 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **121,009 B (118.2 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **128,109 B (125.1 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **2,156 B free** (53.9 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **4,096 B free** (452.0 / 456.0 KiB) — **~6.1 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **1,480 B free** (54.6 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **1,988 B free** (454.1 / 456.0 KiB) — **~3.4 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -526,42 +529,57 @@ Banked RAM and MMC6 protection are outside this implementation.
 
 ### Phase 8 — Flash-backed game saves
 
-For an iNES battery image, Core 0 takes over the bus on M2 loss or
-before accepting a replacement ROM. It writes the 8 KiB RAM contents
-only when the CRC has changed. Keep USB power connected until the write
-completes. Cutting both supplies at once loses unsaved changes. With the
-console running, starting an upload can capture a game in the middle of
-a multi-byte save. Finish the in-game save first.
+USB is normally not connected, so the cartridge loses its power with the
+console. Saves therefore reach Flash while the game runs. This covers the
+8 KiB of battery RAM and what a Disk System game writes to its disk.
 
-The image CRC32, including mapper, mirroring and battery options, is the
-save key. Each ROM slot reserves offsets `0x11000–0x1FFFF` for five
-12 KiB records. The ten records form one pool independent of ROM slot
-selection. A record contains a 256-byte commit page followed by 8192
-bytes of RAM. The page starts with five little-endian words.
+- **What is safe**: every 0.5 seconds the firmware looks for changed pages of
+  256 bytes and writes them, so a save is in Flash about a second after the
+  last store. A game that changes its RAM all the time is written less often,
+  up to 4 seconds apart, until the changes stop.
+- **Power cuts**: whatever is not complete does not count. The cartridge then
+  starts with the state of an earlier write. A state taken in the middle of a
+  save by the game is replaced by the next one.
+- **Capacity**: twelve games. The transfer of another one is refused with
+  state 4 until a save is deleted.
+- **Key**: the image CRC32 with mapper, mirroring and battery options.
+  Transferring the same image again continues with its save.
 
-- `SAV1`, sequence number, image key, raw RAM CRC and raw combined CRC.
-- Raw CRC uses the image CRC algorithm without the final complement.
-  The combined CRC covers RAM followed by the key and sequence number.
+The Flash above 4 MiB (offsets `0x400000–0xFFFFFF`) holds one region of 1 MiB
+for each game. The firmware keeps a log in one half of a region:
 
-The firmware erases three sectors, writes and checks the payload, then
-programs the commit page. Boot selects the newest matching record with
-valid checksums. A failed save blocks replacement and retains RAM for
-retry. Older revisions can be reclaimed after a newer copy verifies.
-One spare is reserved for atomic updates, leaving capacity for nine
-distinct saved images. A tenth new key returns state 4. See Phase 9 for
-backup, restore and deletion.
+- A group is a header page and up to 64 data pages. The header has `SAV2`, the
+  key, the age of the half, the number of pages with flags for the last group
+  and for disks, a hash of the data, the page numbers and a hash of itself. It
+  is written after the data.
+- A write ends with a flagged group. Earlier groups count only together with it.
+- Each power-on, and a full half, continues in the other half. It begins with
+  all pages that differ from the image. The old half counts until then.
+- NOR flash has no wear levelling of its own. The log spreads the wear over
+  the region: 100,000 erase cycles are about 100 GB per game.
 
-Run `python3 tools/test_fc_save.py` after building. The modeled NOR tests
-cover reboot, unchanged RAM, per-image isolation, damaged records,
-failed programming, retry, capacity and recycling. Verify M2 loss,
-power retention and program timing on the physical board.
+Core 0 issues at most one Flash command per audio block and never waits for
+it. A page takes about 7,000 clocks. Flash cannot be read during a command, so
+the audio loop of a game runs from SRAM, and USB requests wait for its end.
+With USB power the firmware also writes what is left when M2 stops and before
+it replaces the image.
+
+Older firmware wrote records of 12 KiB (`SAV1`) into offsets `0x11000–0x1FFFF`
+of the image slots, and only with USB power. They are still read. The first
+start copies them to the new place, which counts from then on.
+
+`python3 tools/test_fc_journal.py` runs the compiled code against a modeled
+flash chip that refuses reads during a command. It cuts the power at every
+stage, wraps the log, and runs the whole audio loop of five mappers.
+`python3 tools/test_fc_save.py` covers the writes with USB power. Verify erase
+times and power cuts on the physical board.
 
 ### Phase 9 — USB save management
 
-Keep USB connected, finish the in-game save and switch the console off
-before managing saves. Backup reads the last committed Flash record.
-Restoring or deleting the mounted game replaces its RAM and rearms the
-loader. Unsaved changes to that game are lost.
+Keep USB connected and switch the console off before managing saves. Backup
+reads the last complete save from Flash. Restoring or deleting the mounted
+game replaces its RAM and rearms the loader. Disk System saves can be listed
+and deleted. They cannot be backed up yet.
 
 Use the save section of the ROM transfer page or the CLI. Select a
 battery image to identify its save without uploading the ROM. The list
@@ -584,8 +602,8 @@ the first 12 bytes. Both clients reject a mismatched key, size or checksum.
 
 | Request | Meaning |
 | --- | --- |
-| Vendor IN `0x53` | Record index 0–9 in wValue. Returns 16 bytes containing `SAV1`, revision (zero if invalid), key and standard payload CRC32. |
-| Vendor IN `0x54` | Read 64 bytes at wValue = record index × 128 + block number (0–127). |
+| Vendor IN `0x53` | Index in wValue: 0–9 older records, 10–21 regions. Returns 16 bytes containing `SAV1` (`SAVD` for a disk), revision (zero if empty), key and standard payload CRC32 (zero for a disk). |
+| Vendor IN `0x54` | Read 64 bytes of battery RAM at wValue = index × 128 + block number (0–127). |
 | EP1 OUT `TSR1` | Restore using a 64-byte command and 128 packets of 64 bytes. |
 | EP1 OUT `TSD1` | Delete every revision of the selected key using one 64-byte command. |
 
@@ -596,8 +614,8 @@ little-endian u32. Pad the rest with zeros. Use the ROM transfer status
 request to check completion. The firmware rejects stale revisions and
 stages the complete restore in SRAM before writing a replacement. A
 cancel or USB reset during reception leaves Flash intact. Deletion erases
-the header sectors of older copies first and the newest last. This frees
-the records for reuse and does not securely erase all payload bytes.
+the first sector of older copies first and the newest last. This frees
+the region for reuse and does not securely erase all payload bytes.
 
 Run `python3 tools/test_fc_save_usb.py` after the firmware build. It
 exercises the CLI against the compiled firmware with emulated USB and NOR.
@@ -661,6 +679,7 @@ The time budget of a block covers every game even with the reverb enabled:
 VRC6 20,642 + reverb 11,361 + Sigma-Delta modulator 15,804), 69,274 clocks
 with Sunsoft 5B (14,009), and 66,066 clocks with Disk System sound (10,801).
 With reverb off (`effect_block` 510 clocks), the worst case is 65,056 clocks.
+A save adds up to about 7,000 clocks to a block.
 
 `python3 tools/test_fc_apu.py` compares the compiled renderer with a
 cycle-by-cycle model in Python (bit-exact) and verifies the PIO capture,
@@ -840,8 +859,8 @@ it by the CPU vectors and take the last 8 KiB of PRG.
   cycles. The motor needs 50,000 cycles to the first byte. The image has no
   gaps or checksums, so the drive model makes them up. In a gap the head
   waits for bit 6 of `$4025`. Checksums always read as correct.
-- **Stores to the disk** change the copy in SRAM. They are lost when the
-  power goes off or another image is loaded.
+- **Stores to the disk** change the copy in SRAM. The changed pages go to Flash
+  like battery RAM (Phase 8). The image itself stays as it was transferred.
 
 - **Side changes** need no action by the player. While the motor starts, Core 0
   reads the 10-byte disk ID that the BIOS is about to check and brings the
@@ -874,8 +893,6 @@ go through the same FIFO as VRC6 audio, and Core 0 averages the wave over each
 - Wave memory and the gains at `$4090` and `$4092` read back up to one audio
   block (0.7 ms) late. The other addresses from `$4034` to `$4097` return the
   open bus value.
-
-Saving to Flash is not implemented yet.
 
 `python3 tools/test_fc_fds.py` runs a made-up disk and BIOS. It checks memory,
 timer periods, reading and writing blocks, the empty drive, side changes and a restart, and

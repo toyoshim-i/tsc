@@ -20,6 +20,7 @@ use super::chr;
 use super::vrc6;
 use super::fme7;
 use super::fds;
+use super::journal;
 use super::events;
 use super::apu;
 use crate::rp2350::hw::{
@@ -42,7 +43,7 @@ static mut MAPPER_ID: u8 = 0u8;
 pub static mut PRG_CACHE: [u8; 73728];
 // Volatile game RAM survives a loader restart, never a new image.
 // USB games reuse the native synth waveform area following PRG.
-const RAM_BASE: u32 = 262144u32;
+pub const RAM_BASE: u32 = 262144u32;
 // With inverted /ROMSEL, only $E000 matches the masked RAM window.
 // A disabled mapper sets a low bit outside the mask or starts at zero.
 
@@ -379,12 +380,6 @@ fn reset_game_maps() {
     MMC1_REGS[3u32] = 0u8;
 }
 
-pub fn ram_word(index: u32) -> u32 {
-    let p: u32 = RAM_BASE +% (index << 2u32);
-    (PCM[p] as u32) | ((PCM[p +% 1u32] as u32) << 8u32)
-        | ((PCM[p +% 2u32] as u32) << 16u32) | ((PCM[p +% 3u32] as u32) << 24u32)
-}
-
 static mut CHR_SRC: u32 = 0u32;
 volatile static mut REQUEST: u8 = 255u8;
 
@@ -405,7 +400,7 @@ pub fn stage_chr() {
     PRG_CACHE[MAIL +% 4u32] = page;
 }
 
-pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32, prg: u32, pages: u32) {
+pub fn load_game(src: u32, mirror: u8, mapper: u8, prg: u32, pages: u32, key: u32, battery: bool, save: u32) {
     // Slots 0..3 hold PRG, 4..7 hold CHR data for CPU-driven $2007 upload.
     if save == 0u32 {
         for i in 0u32..8192u32 { PCM[RAM_BASE +% i] = 0u8; }
@@ -416,6 +411,7 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8, save: u32, prg: u32, pages: u
         DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
         while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     }
+    if battery { journal::attach(key, false, 0u32, save != 0u32); }
     // Repeat smaller power-of-two images so fixed last banks and
     // unconnected PRG address lines need no checks in the bus loop.
     let mut offset: u32 = 0u32;
@@ -476,10 +472,10 @@ fn copy_flash(src: u32, dst: u32, count: u32) {
 // Disk System: the BIOS, then 64 KiB per side. The adapter's 32 KiB of RAM
 // takes slots 0..3 and the BIOS slot 4, so $6000..$FFFF is one array. The
 // loader copies slots 4..7 to CHR RAM, whose first contents do not matter.
-pub fn load_disk(src: u32, sides: u32) {
+pub fn load_disk(src: u32, sides: u32, key: u32) {
     for i in 0u32..65536u32 { PRG_CACHE[i] = 0u8; }
     copy_flash(src, addr_of(PRG_CACHE) +% FDS_BIOS, 8192u32);
-    if sides != 0u32 { copy_flash(src +% 8192u32, addr_of(PCM), sides << 16u32); }
+    if sides != 0u32 { copy_flash(src +% 8192u32, addr_of(PCM), sides << 16u32); journal::attach(key, true, sides, false); }
     fds::insert(sides);
     PRG_CACHE[MAIL +% 1u32] = 0u8;
     PRG_CACHE[MAIL +% 2u32] = 20u8;
