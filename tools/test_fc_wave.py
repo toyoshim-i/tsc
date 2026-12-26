@@ -181,8 +181,25 @@ class Chip:
             if self.phase_rem >= 1000:
                 self.phase_rem -= 1000
                 inc += 1
+            pos = self.phase & 0x03FFFFFF
+            idx = self.phase >> 26
+            t0 = self.wave[idx]
+            if pos + inc < 0x04000000:
+                avg_q8 = t0 << 8
+            else:
+                d0 = (0x04000000 - pos) >> 14
+                rem = inc - (0x04000000 - pos)
+                area = t0 * d0
+                ni = (idx + 1) & 63
+                while rem >= 0x04000000:
+                    area += self.wave[ni] << 12
+                    rem -= 0x04000000
+                    ni = (ni + 1) & 63
+                area += self.wave[ni] * (rem >> 14)
+                denom = inc >> 14
+                avg_q8 = (t0 << 8) if denom == 0 else (area << 8) // denom
             self.phase = (self.phase + inc) & 0xFFFFFFFF
-            scaled = (self.wave[self.phase >> 26] * gain_scale) >> 3
+            scaled = (avg_q8 * (gain_scale >> 3)) >> 8
             self.low += (scaled - self.low) * 943 >> 12
             sample = (self.low >> 6) - (self.dc >> 9)
             self.dc += sample

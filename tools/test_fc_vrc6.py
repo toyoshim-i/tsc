@@ -196,23 +196,34 @@ def check_audio(fc, write):
         for _ in range(32):
             clocks, frac = divmod(frac + 1789773, 48000)
             shift = (0, 4, 8, 8)[regs[3] >> 1 & 3]
-            for _ in range(0 if regs[3] & 1 else clocks):
-                for ch in range(3):
-                    if remaining[ch]:
-                        remaining[ch] -= 1
-                        continue
-                    _, low, high, _ = regs[4 * ch:4 * ch + 4]
-                    remaining[ch] = ((high & 15) * 256 + low) >> shift
-                    if high & 128:
-                        phase[ch] = (phase[ch] + 1) % (16 if ch < 2 else 14)
-                        if ch == 2 and phase[ch] % 2 == 0:
-                            acc = (acc + (regs[8] & 63)) % 256 if phase[ch] else 0
-            mix = acc >> 3
-            for ch in range(2):
-                ctrl = regs[4 * ch]
-                if regs[4 * ch + 2] & 128 and (ctrl & 128 or 15 - phase[ch] <= ctrl >> 4):
-                    mix += ctrl & 15
-            sample = mix * 512 - (dc >> 9)
+            if regs[3] & 1:
+                mix = (acc >> 3) if regs[10] & 128 else 0
+                for ch in range(2):
+                    ctrl = regs[4 * ch]
+                    if regs[4 * ch + 2] & 128 and (ctrl & 128 or 15 - phase[ch] <= ctrl >> 4):
+                        mix += ctrl & 15
+                level = mix * 512
+            else:
+                area = 0
+                for _ in range(clocks):
+                    for ch in range(3):
+                        if remaining[ch]:
+                            remaining[ch] -= 1
+                            continue
+                        _, low, high, _ = regs[4 * ch:4 * ch + 4]
+                        remaining[ch] = ((high & 15) * 256 + low) >> shift
+                        if high & 128:
+                            phase[ch] = (phase[ch] + 1) % (16 if ch < 2 else 14)
+                            if ch == 2 and phase[ch] % 2 == 0:
+                                acc = (acc + (regs[8] & 63)) % 256 if phase[ch] else 0
+                    mix = (acc >> 3) if regs[10] & 128 else 0
+                    for ch in range(2):
+                        ctrl = regs[4 * ch]
+                        if regs[4 * ch + 2] & 128 and (ctrl & 128 or 15 - phase[ch] <= ctrl >> 4):
+                            mix += ctrl & 15
+                    area += mix
+                level = (area << 9) // clocks
+            sample = level - (dc >> 9)
             dc += sample
             expected.append(sample)
         cpu = fc.cpu

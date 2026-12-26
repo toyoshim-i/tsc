@@ -1,6 +1,7 @@
 // Sunsoft 5B sound (mapper 69), a YM2149F at half the CPU clock.
-// Channel-major 48 kHz renderer: each generator runs its own tiny zero-spill
-// 32-sample loop into a small scratch buffer, with zero hardware divisions.
+// Channel-major 48 kHz boxcar-averaged renderer with exact rational stepping
+// (596591 / 256000 = 1789773 / (48000 * 16), zero pitch/rate drift) and zero
+// hardware divisions on the hot path.
 use super::events;
 use super::events::{EVENTS, TAIL};
 use crate::synth::core::{BUS_L, BUS_M, BUS_R};
@@ -20,16 +21,18 @@ const TICK_NUM: u32 = 596591u32;
 const TICK_DEN: u32 = 256000u32;
 const NOISE_DEN: u32 = 512000u32;
 const ENV_TICK_REM: u32 = 84591u32; // 596591 - 2 * 256000
+// Q8 conversion of high_time / TICK_NUM: (high_time >> 4) * 450 >> 16 ~= high_time * 256 / 596591.
+const INV_TICK_MUL: u32 = 450u32;
 
 struct Ssg {
-    period: [u32; 3],     // in 16.16 ticks
-    count: [u32; 3],      // in 16.16 ticks
+    period: [u32; 3],     // in 1/256000 ticks
+    count: [u32; 3],
     lvl: [u16; 3],
     tone: u32,            // bits 0..2
     tone_off: u32,
     noise_off: u32,
     env_mask: u32,
-    noise_period: u32,    // in 16.16 noise ticks
+    noise_period: u32,    // in 1/512000 noise ticks
     noise_count: u32,
     noise: u32,           // 17-bit shift register
     envelope_period: u32, // raw 1..65535 ticks
@@ -65,6 +68,13 @@ fn clamp_env_period(p: u32) -> u32 { if p == 0u32 { 1u32 } else { p } }
 fn fixed_level(vol_reg: u32) -> u16 {
     let fixed: u32 = vol_reg & 15u32;
     if fixed == 0u32 { 0u16 } else { LEVELS[(fixed << 1u32) | 1u32] }
+}
+
+// Convert high duration in [0..TICK_NUM] to Q8 duty [0..256].
+#[inline(always)]
+fn to_q8(high_time: u32) -> u32 {
+    let q: u32 = ((high_time >> 4u32) *% INV_TICK_MUL) >> 16u32;
+    if q > 256u32 { 256u32 } else { q }
 }
 
 impl Ssg {
@@ -137,19 +147,32 @@ impl Ssg {
         if self.envelope_count >= ep { self.envelope_count = ep -% 1u32; }
     }
 
+    // Boxcar-averaged noise gate in Q8 (0..256) into BUS_M.
     #[inline(never)]
     fn fill_noise(&mut self) {
         let np: u32 = self.noise_period;
         let mut nc: u32 = self.noise_count;
         let mut noise: u32 = self.noise;
         for i in 0u32..32u32 {
-            nc = nc +% TICK_NUM;
-            while nc >= np {
-                nc = nc -% np;
-                let tap: u32 = 0u32 -% (noise & 1u32);
-                noise = (noise >> 1u32) ^ (tap & 0x12000u32);
+            let next: u32 = nc +% TICK_NUM;
+            if next < np {
+                nc = next;
+                BUS_M[i] = ((noise & 1u32) << 8u32) as i32;
+            } else {
+                let mut high: u32 = if (noise & 1u32) != 0u32 { np -% nc } else { 0u32 };
+                let mut rem: u32 = next -% np;
+                let tap0: u32 = 0u32 -% (noise & 1u32);
+                noise = (noise >> 1u32) ^ (tap0 & 0x12000u32);
+                while rem >= np {
+                    if (noise & 1u32) != 0u32 { high = high +% np; }
+                    rem = rem -% np;
+                    let tap: u32 = 0u32 -% (noise & 1u32);
+                    noise = (noise >> 1u32) ^ (tap & 0x12000u32);
+                }
+                if (noise & 1u32) != 0u32 { high = high +% rem; }
+                nc = rem;
+                BUS_M[i] = to_q8(high) as i32;
             }
-            BUS_M[i] = (noise & 1u32) as i32;
         }
         self.noise_count = nc;
         self.noise = noise;
@@ -201,7 +224,7 @@ impl Ssg {
         self.envelope = env;
     }
 
-    // Tight zero-spill 32-sample loop for one channel.
+    // Tight boxcar-averaged 32-sample loop for one channel into BUS_L.
     #[inline(never)]
     fn add_channel(&mut self, ch: u32) {
         let bit: u32 = 1u32 << ch;
@@ -224,37 +247,52 @@ impl Ssg {
             return;
         }
 
-        if noise_off != 0u32 {
+        if tone_off != 0u32 {
+            // Noise only: BUS_M[i] is Q8 noise duty (0..256).
             if use_env {
                 for i in 0u32..32u32 {
-                    c = c +% TICK_NUM;
-                    while c >= p { c = c -% p; t = t ^ 1u32; }
-                    if t != 0u32 { BUS_L[i] = BUS_L[i] +% BUS_R[i]; }
+                    let nq: i32 = BUS_M[i];
+                    if nq != 0i32 { BUS_L[i] = BUS_L[i] +% ((BUS_R[i] *% nq) >> 8i32); }
                 }
             } else {
                 for i in 0u32..32u32 {
-                    c = c +% TICK_NUM;
-                    while c >= p { c = c -% p; t = t ^ 1u32; }
-                    if t != 0u32 { BUS_L[i] = BUS_L[i] +% fixed; }
+                    let nq: i32 = BUS_M[i];
+                    if nq != 0i32 { BUS_L[i] = BUS_L[i] +% ((fixed *% nq) >> 8i32); }
                 }
             }
-        } else if tone_off != 0u32 {
-            if use_env {
-                for i in 0u32..32u32 {
-                    if BUS_M[i] != 0i32 { BUS_L[i] = BUS_L[i] +% BUS_R[i]; }
-                }
+            return;
+        }
+
+        // Tone active (with or without noise). Fast-path no-edge samples with zero mul/div.
+        for i in 0u32..32u32 {
+            let next: u32 = c +% TICK_NUM;
+            let duty_q8: u32 = if next < p {
+                c = next;
+                t << 8u32
             } else {
-                for i in 0u32..32u32 {
-                    if BUS_M[i] != 0i32 { BUS_L[i] = BUS_L[i] +% fixed; }
+                let mut high: u32 = if t != 0u32 { p -% c } else { 0u32 };
+                let mut rem: u32 = next -% p;
+                t = t ^ 1u32;
+                while rem >= p {
+                    if t != 0u32 { high = high +% p; }
+                    rem = rem -% p;
+                    t = t ^ 1u32;
                 }
-            }
-        } else {
-            for i in 0u32..32u32 {
-                c = c +% TICK_NUM;
-                while c >= p { c = c -% p; t = t ^ 1u32; }
-                if t != 0u32 && BUS_M[i] != 0i32 {
-                    let lvl: i32 = if use_env { BUS_R[i] } else { fixed };
-                    BUS_L[i] = BUS_L[i] +% lvl;
+                if t != 0u32 { high = high +% rem; }
+                c = rem;
+                to_q8(high)
+            };
+            if duty_q8 != 0u32 {
+                let lvl: i32 = if use_env { BUS_R[i] } else { fixed };
+                if noise_off != 0u32 {
+                    let add: i32 = if duty_q8 == 256u32 { lvl } else { (lvl *% (duty_q8 as i32)) >> 8i32 };
+                    BUS_L[i] = BUS_L[i] +% add;
+                } else {
+                    let nq: i32 = BUS_M[i];
+                    if nq != 0i32 {
+                        let q: i32 = ((duty_q8 as i32) *% nq) >> 8i32;
+                        BUS_L[i] = BUS_L[i] +% ((lvl *% q) >> 8i32);
+                    }
                 }
             }
         }

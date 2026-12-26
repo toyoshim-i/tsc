@@ -59,15 +59,32 @@ class Chip:
         if self.count[4] >= ep:
             self.count[4] = ep - 1
 
+        def to_q8(high):
+            q = ((high >> 4) * 450) >> 16
+            return 256 if q > 256 else q
+
         noise_buf = [0] * 32
         if (r[7] >> 3 & 7) != 7:
             for s in range(32):
-                self.count[3] += 596591
-                while self.count[3] >= np:
-                    self.count[3] -= np
+                nxt = self.count[3] + 596591
+                if nxt < np:
+                    self.count[3] = nxt
+                    noise_buf[s] = (self.seed & 1) << 8
+                else:
+                    high = (np - self.count[3]) if (self.seed & 1) else 0
+                    rem = nxt - np
                     bit = self.seed & 1
                     self.seed = self.seed >> 1 ^ (bit << 16) ^ (bit << 13)
-                noise_buf[s] = self.seed & 1
+                    while rem >= np:
+                        if self.seed & 1:
+                            high += np
+                        rem -= np
+                        bit = self.seed & 1
+                        self.seed = self.seed >> 1 ^ (bit << 16) ^ (bit << 13)
+                    if self.seed & 1:
+                        high += rem
+                    self.count[3] = rem
+                    noise_buf[s] = to_q8(high)
 
         env_buf = [0] * 32
         if any(r[8 + i] & 16 for i in range(3)):
@@ -93,14 +110,38 @@ class Chip:
                 continue
             toff = bool(r[7] >> i & 1)
             noff = bool(r[7] >> (i + 3) & 1)
+            p = periods[i]
             for s in range(32):
-                if not toff:
-                    self.count[i] += 596591
-                    while self.count[i] >= periods[i]:
-                        self.count[i] -= periods[i]
+                lvl = env_buf[s] if use_env else fixed
+                if toff and noff:
+                    mix[s] += lvl
+                elif toff:
+                    if noise_buf[s]:
+                        mix[s] += (lvl * noise_buf[s]) >> 8
+                else:
+                    nxt = self.count[i] + 596591
+                    if nxt < p:
+                        self.count[i] = nxt
+                        dq = self.tone[i] << 8
+                    else:
+                        high = (p - self.count[i]) if self.tone[i] else 0
+                        rem = nxt - p
                         self.tone[i] ^= 1
-                if (toff or self.tone[i]) and (noff or noise_buf[s]):
-                    mix[s] += env_buf[s] if use_env else fixed
+                        while rem >= p:
+                            if self.tone[i]:
+                                high += p
+                            rem -= p
+                            self.tone[i] ^= 1
+                        if self.tone[i]:
+                            high += rem
+                        self.count[i] = rem
+                        dq = to_q8(high)
+                    if dq:
+                        if noff:
+                            mix[s] += lvl if dq == 256 else (lvl * dq) >> 8
+                        elif noise_buf[s]:
+                            q = (dq * noise_buf[s]) >> 8
+                            mix[s] += (lvl * q) >> 8
 
         samples = []
         for s in range(32):

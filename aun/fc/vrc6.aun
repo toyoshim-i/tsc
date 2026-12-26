@@ -174,6 +174,7 @@ fn advance_block_only(ch: u32, total_clocks: u32, period: u32) {
     VRC6.remain[ch] = count *% period -% elapsed -% 1u32;
 }
 
+// Exact 1-CPU-cycle boxcar area for a VRC6 pulse channel into BUS_L.
 #[inline(never)]
 fn render_pulse(ch: u32, period: u32, total_clocks: u32, add: bool) {
     let base: u32 = ch << 2u32;
@@ -183,32 +184,44 @@ fn render_pulse(ch: u32, period: u32, total_clocks: u32, add: bool) {
         return;
     }
     let c: u32 = VRC6.reg[base] as u32;
-    let vol: i32 = (c & 15u32) as i32;
+    let vol: u32 = c & 15u32;
     let duty: u32 = if (c & 128u32) != 0u32 { 15u32 } else { c >> 4u32 };
+    let cyc_period: u32 = period << 4u32;
+    let cyc_area: u32 = (duty +% 1u32) *% vol *% period;
     let mut rem: u32 = VRC6.remain[ch];
     let mut ph: u32 = VRC6.phase[ch];
+    let mut lvl: u32 = if (15u32 -% ph) <= duty { vol } else { 0u32 };
     for i in 0u32..32u32 {
         let clocks: u32 = BUS_R[i] as u32;
+        let mut sum: u32 = 0u32;
         if clocks <= rem {
             rem = rem -% clocks;
+            sum = lvl *% clocks;
         } else {
-            let elapsed: u32 = clocks -% rem -% 1u32;
-            if elapsed < period {
-                rem = period -% elapsed -% 1u32;
-                ph = (ph +% 1u32) & 15u32;
-            } else {
-                let count: u32 = elapsed / period +% 1u32;
-                rem = count *% period -% elapsed -% 1u32;
-                ph = (ph +% count) & 15u32;
+            sum = lvl *% rem;
+            let mut rest: u32 = clocks -% rem;
+            while rest > cyc_period {
+                sum = sum +% cyc_area;
+                rest = rest -% cyc_period;
             }
+            ph = (ph +% 1u32) & 15u32;
+            lvl = if (15u32 -% ph) <= duty { vol } else { 0u32 };
+            while rest > period {
+                sum = sum +% lvl *% period;
+                rest = rest -% period;
+                ph = (ph +% 1u32) & 15u32;
+                lvl = if (15u32 -% ph) <= duty { vol } else { 0u32 };
+            }
+            sum = sum +% lvl *% rest;
+            rem = period -% rest;
         }
-        let out: i32 = if (15u32 -% ph) <= duty { vol } else { 0i32 };
-        if add { BUS_L[i] = BUS_L[i] +% out; } else { BUS_L[i] = out; }
+        if add { BUS_L[i] = BUS_L[i] +% (sum as i32); } else { BUS_L[i] = sum as i32; }
     }
     VRC6.remain[ch] = rem;
     VRC6.phase[ch] = ph;
 }
 
+// Exact 1-CPU-cycle boxcar area for the VRC6 sawtooth channel into BUS_L.
 #[inline(never)]
 fn render_saw(period: u32, total_clocks: u32) {
     if (VRC6.reg[10u32] & 128u8) == 0u8 {
@@ -216,42 +229,66 @@ fn render_saw(period: u32, total_clocks: u32) {
         return;
     }
     let rate: u32 = (VRC6.reg[8u32] as u32) & 63u32;
+    let cyc_period: u32 = period *% 14u32;
+    let mut cyc_sum: u32 = 0u32;
+    if cyc_period < 38u32 {
+        let mut a: u32 = 0u32;
+        for _k in 0u32..6u32 {
+            a = (a +% rate) & 255u32;
+            cyc_sum = cyc_sum +% ((a >> 3u32) << 1u32);
+        }
+        cyc_sum = cyc_sum *% period;
+    }
     let mut rem: u32 = VRC6.remain[2u32];
     let mut ph: u32 = VRC6.phase[2u32];
     let mut acc: u32 = VRC6.acc;
+    let mut lvl: u32 = acc >> 3u32;
     for i in 0u32..32u32 {
         let clocks: u32 = BUS_R[i] as u32;
-        let mut ticks: u32 = 0u32;
+        let mut sum: u32 = 0u32;
         if clocks <= rem {
             rem = rem -% clocks;
+            sum = lvl *% clocks;
         } else {
-            let elapsed: u32 = clocks -% rem -% 1u32;
-            if elapsed < period {
-                rem = period -% elapsed -% 1u32;
-                ticks = 1u32;
-            } else {
-                ticks = elapsed / period +% 1u32;
-                rem = ticks *% period -% elapsed -% 1u32;
+            sum = lvl *% rem;
+            let mut rest: u32 = clocks -% rem;
+            while rest > cyc_period {
+                sum = sum +% cyc_sum;
+                rest = rest -% cyc_period;
             }
-        }
-        if ticks != 0u32 {
-            let total: u32 = ph +% ticks;
-            if total >= 14u32 {
-                let mut np: u32 = total -% 14u32;
-                if np >= 14u32 { np = np -% ((np / 14u32) *% 14u32); }
-                ph = np;
-                acc = ((np >> 1u32) *% rate) & 255u32;
-            } else {
-                let steps: u32 = (ticks +% (ph & 1u32)) >> 1u32;
-                ph = total;
-                acc = (acc +% steps *% rate) & 255u32;
+            ph = ph +% 1u32;
+            if ph == 14u32 { ph = 0u32; acc = 0u32; }
+            else if (ph & 1u32) == 0u32 { acc = (acc +% rate) & 255u32; }
+            lvl = acc >> 3u32;
+            while rest > period {
+                sum = sum +% lvl *% period;
+                rest = rest -% period;
+                ph = ph +% 1u32;
+                if ph == 14u32 { ph = 0u32; acc = 0u32; }
+                else if (ph & 1u32) == 0u32 { acc = (acc +% rate) & 255u32; }
+                lvl = acc >> 3u32;
             }
+            sum = sum +% lvl *% rest;
+            rem = period -% rest;
         }
-        BUS_L[i] = BUS_L[i] +% ((acc >> 3u32) as i32);
+        BUS_L[i] = BUS_L[i] +% (sum as i32);
     }
     VRC6.remain[2u32] = rem;
     VRC6.phase[2u32] = ph;
     VRC6.acc = acc;
+}
+
+// Bit-exact (sum << 9) / c without hardware division for c = 37, 38.
+#[inline(always)]
+fn scale_boxcar(sum: u32, c: u32) -> i32 {
+    let s2: u32 = sum << 1u32;
+    if c == 37u32 {
+        let mut q: u32 = (s2 *% 453438u32) >> 16u32;
+        if (q +% 1u32) *% 37u32 <= (sum << 9u32) { q = q +% 1u32; }
+        q as i32
+    } else {
+        ((s2 *% 441506u32) >> 16u32) as i32
+    }
 }
 
 #[inline(never)]
@@ -275,11 +312,32 @@ pub fn render_vrc6(mono: &mut [i16; 32]) {
             frac = frac -% 48000u32;
             c = 38u32;
         }
-        if halted { c = 0u32; }
         BUS_R[i] = c as i32;
         total_clocks = total_clocks +% c;
     }
     VRC6.frac = frac;
+
+    let mut dc: i32 = VRC6.dc;
+    if halted {
+        let mut mix: u32 = 0u32;
+        if (VRC6.reg[2u32] & 128u8) != 0u8 {
+            let c0: u32 = VRC6.reg[0u32] as u32;
+            if (15u32 -% VRC6.phase[0u32]) <= (c0 >> 4u32) || (c0 & 128u32) != 0u32 { mix = mix +% (c0 & 15u32); }
+        }
+        if (VRC6.reg[6u32] & 128u8) != 0u8 {
+            let c1: u32 = VRC6.reg[4u32] as u32;
+            if (15u32 -% VRC6.phase[1u32]) <= (c1 >> 4u32) || (c1 & 128u32) != 0u32 { mix = mix +% (c1 & 15u32); }
+        }
+        if (VRC6.reg[10u32] & 128u8) != 0u8 { mix = mix +% (VRC6.acc >> 3u32); }
+        let level: i32 = (mix << 9u32) as i32;
+        for i in 0u32..32u32 {
+            let sample: i32 = level -% (dc >> 9i32);
+            dc = dc +% sample;
+            mono[i] = sample as i16;
+        }
+        VRC6.dc = dc;
+        return;
+    }
 
     let p0: u32 = (((((VRC6.reg[2u32] as u32) & 15u32) << 8u32) | (VRC6.reg[1u32] as u32)) >> shift) +% 1u32;
     let p1: u32 = (((((VRC6.reg[6u32] as u32) & 15u32) << 8u32) | (VRC6.reg[5u32] as u32)) >> shift) +% 1u32;
@@ -289,9 +347,8 @@ pub fn render_vrc6(mono: &mut [i16; 32]) {
     render_pulse(1u32, p1, total_clocks, true);
     render_saw(p2, total_clocks);
 
-    let mut dc: i32 = VRC6.dc;
     for i in 0u32..32u32 {
-        let sample: i32 = (BUS_L[i] << 9i32) -% (dc >> 9i32);
+        let sample: i32 = scale_boxcar(BUS_L[i] as u32, BUS_R[i] as u32) -% (dc >> 9i32);
         dc = dc +% sample;
         mono[i] = sample as i16;
     }

@@ -367,18 +367,12 @@ def check_sound(seed, blocks, dense, held=None, load=None):
             run.dc += ac
             expected.append(ac)
         got = struct.unpack("<32i", run.cpu.mem_read(out, 128))
+        assert got == tuple(expected), (seed, block, got, expected)
         peak = max(peak, max(map(abs, got)))
-        # Verify the 48 kHz sample-point renderer stays bounded and tracks the cycle reference.
-        assert max(map(abs, got)) <= 26000, (seed, block, got)
         for w in words:
             history.append(w)
             run.feed(w)
     assert peak > 1000
-    # Verify waveform energy stays close to the 1-cycle reference across all loads.
-    if held is not None and load is None:
-        ref_rms = (sum(x * x for x in expected) / 32) ** 0.5
-        got_rms = (sum(x * x for x in got) / 32) ** 0.5
-        assert got_rms > 200 and abs(got_rms - ref_rms) < max(1200, ref_rms * 0.25), (seed, got_rms, ref_rms)
     # M2 stops: the ring drains and the output settles instead of repeating.
     for _ in range(3):
         run.call("render_apu", out)

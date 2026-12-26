@@ -244,7 +244,31 @@ impl Wave {
         self.dc = dc;
     }
 
-    // Tight zero-spill loop when modulator is off. Exact 596591/1000 phase step.
+    // Boxcar average over [phase..phase+inc) across 64-step wavetable (step = 1 << 26).
+    // Fast-paths intra-step samples with zero division; returns Q8 table value (0..16128).
+    #[inline(always)]
+    fn boxcar_sample(&self, phase: u32, inc: u32) -> u32 {
+        let pos: u32 = phase & 0x03FF_FFFFu32;
+        let idx: u32 = phase >> 26u32;
+        let t0: u32 = self.table[idx] as u32;
+        if pos +% inc < 0x0400_0000u32 {
+            return t0 << 8u32;
+        }
+        let d0: u32 = (0x0400_0000u32 -% pos) >> 14u32;
+        let mut rem: u32 = inc -% (0x0400_0000u32 -% pos);
+        let mut sum: u32 = t0 *% d0;
+        let mut next_idx: u32 = (idx +% 1u32) & 63u32;
+        while rem >= 0x0400_0000u32 {
+            sum = sum +% ((self.table[next_idx] as u32) << 12u32);
+            rem = rem -% 0x0400_0000u32;
+            next_idx = (next_idx +% 1u32) & 63u32;
+        }
+        sum = sum +% (self.table[next_idx] as u32) *% (rem >> 14u32);
+        let denom: u32 = inc >> 14u32;
+        if denom == 0u32 { t0 << 8u32 } else { (sum << 8u32) / denom }
+    }
+
+    // Tight loop when modulator is off. Exact 596591/1000 phase step + boxcar average.
     #[inline(never)]
     fn render_plain(&mut self, mono: &mut [i16; 32], inc_q: u32, inc_r: u32, gain_scale: u32) {
         let mut phase: u32 = self.phase;
@@ -255,8 +279,9 @@ impl Wave {
             rem = rem +% inc_r;
             let mut inc: u32 = inc_q;
             if rem >= 1000u32 { rem = rem -% 1000u32; inc = inc +% 1u32; }
+            let avg_q8: u32 = self.boxcar_sample(phase, inc);
             phase = phase +% inc;
-            let scaled: i32 = (((self.table[phase >> 26u32] as u32) *% gain_scale) >> 3u32) as i32;
+            let scaled: i32 = ((avg_q8 *% (gain_scale >> 3u32)) >> 8u32) as i32;
             low = low +% (((scaled -% low) *% CUTOFF) >> 12i32);
             let ac: i32 = (low >> 6i32) -% (dc >> 9i32);
             dc = dc +% ac;
@@ -268,7 +293,7 @@ impl Wave {
         self.dc = dc;
     }
 
-    // Modulated loop: exact 596591/256000 modulator tick and 596591/1000 phase step.
+    // Modulated loop: exact 596591/256000 modulator tick + 596591/1000 phase step + boxcar average.
     #[inline(never)]
     fn render_mod(&mut self, mono: &mut [i16; 32], bent_in: u32, gain_scale: u32, rate_inc: u32) {
         let mut phase: u32 = self.phase;
@@ -293,8 +318,9 @@ impl Wave {
             rem = rem +% inc_r;
             let mut inc: u32 = inc_q;
             if rem >= 1000u32 { rem = rem -% 1000u32; inc = inc +% 1u32; }
+            let avg_q8: u32 = self.boxcar_sample(phase, inc);
             phase = phase +% inc;
-            let scaled: i32 = (((self.table[phase >> 26u32] as u32) *% gain_scale) >> 3u32) as i32;
+            let scaled: i32 = ((avg_q8 *% (gain_scale >> 3u32)) >> 8u32) as i32;
             low = low +% (((scaled -% low) *% CUTOFF) >> 12i32);
             let ac: i32 = (low >> 6i32) -% (dc >> 9i32);
             dc = dc +% ac;
