@@ -24,7 +24,7 @@ else
     echo "FAIL cargo test (see $LOG/cargo_test.log)"; fail=1
 fi
 
-for t in tools/test_cartridge_bus.py tools/test_rp2350_*.py tools/test_fc_*.py; do
+for t in tools/test_cartridge_bus.py tools/test_rp2350_*.py tools/test_fc_*.py tools/test_msx_*.py; do
     n=$(basename "$t" .py)
     if $UV "$t" > "$LOG/$n.log" 2>&1; then
         echo "ok   $n"

@@ -187,6 +187,15 @@ The MSX cartridge operates as an **upward-compatible ASCII8 (8 KiB × 4-page) ma
 - Write `$7000–$77FF`: select 8 KiB bank for Page 4 (`$8000–$9FFF`)
 - Write `$7800–$7FFF`: select 8 KiB bank for Page 5 (`$A000–$BFFF`)
 
+### Other Mappers (USB-Uploaded ROMs)
+The upload selects the mapper. Extended I/O exists only with ASCII8. A bank miss holds `/WAIT` while the bank loads, as above.
+
+| Mapper | Bank registers (writes) | After reset |
+| --- | --- | --- |
+| Konami without SCC | `$6000`, `$8000`, `$A000` (8 KiB each): the page written to. `$4000` is fixed | Banks 0–3 |
+| Konami SCC | `$5000`, `$7000`, `$9000`, `$B000` (2 KiB each): the page written to. `$3F` in `$9000` opens the SCC at `$9800–$9FFF` | Banks 0–3, SCC closed |
+| ASCII16 | `$6000–$67FF` selects 16 KiB at `$4000`, `$7000–$77FF` at `$8000`. A miss loads up to two 8 KiB pages | Bank 0 in both |
+
 ### System Block (`$5000`, Extended Mode)
 Identical layout to Famicom ([fc-cartridge-spec.md](fc-cartridge-spec.md)):
 
@@ -230,21 +239,21 @@ Core 0 initializes PIO0 and launches Core 1 **before** loading the initial 32 Ki
 The MSX firmware reuses all shared modules in `aun/synth/*` and `aun/rp2350/*` and adds `aun/msx/{bus,store,usb}.aun` + `aun/rp2350b_msx.aun`:
 - **Core 0** (`ScratchX` `r9`, interrupts disabled, zero-XIP `SramCode` with `#[swap_boundary(SramCode)]` `MsxMode` `Synth`/`Game` overlay):
   - **`Synth` mode** (`MAPPER_MODE == 0` ASCII8/TSC-16 or after `0x41/0x55` MIDI switch): Composite USB poll (`msx::usb::poll_common` / `poll_midi`) → SPSC drain (`msx::bus::spsc_drain_to_core`) → `msx::bus::service_xfer` → `rp2350::seq::seq_step` → `synth::core::chip_render_block` → `msx::bus::sync_read_mirror` (768 B zero-XIP `EXT_READ_MIRROR` for `$5000–$52FF`) → `rp2350::sdm::sdm_submit_block`.
-  - **`Game` mode** (`MAPPER_MODE == 1` Konami4 or `MAPPER_MODE == 2` Konami SCC): Vendor USB poll (`msx::usb::poll_common`, supporting live reverb `0x41/0x56`, live pan `0x41/0x5A`, and temporary MIDI switch `0x41/0x55`) → `msx::scc::render_scc` (Konami `051649` 5ch wavetable, exact `3,579,545 / 48,000 = 74 + 5509/9600` clocks/sample boxcar average, mono full-scale to `OUT_M`/`SOUNDIN` + panned stereo slots `0..4` to `GAME_MIX_L/R`) → `msx::psg::render_psg` (PIO1 SM0 + DMA Ch6 snooped `OUT $A0/$A1` internal PSG, panned stereo slots `5..7` to `GAME_MIX_L/R` only, requires `GPIO 30 = /IORQ` and `U_DATA /OE` active during I/O cycles; stays idle on unmodified Rev 1 via internal pull-up on `GPIO 30`) → `synth::core::effect_block` → `rp2350::sdm::sdm_submit_block`.
-- **Core 1** (`ScratchY` `r9`, `ScratchYCode` `0x2008_1800..0x2008_1DFF`, zero-XIP): PIO0 SM0/SM1/SM2 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`) + SM3 7.04 µs `/RESET` deglitch, inline 0-wait bank-write cache-hit (`ASCII8`, `Konami4`, and `Konami SCC` `$5000/$7000/$9000/$B000` with `($9000 & 0x3F) == 0x3F` SCC window enable + `$9800–$987F` wave RAM readback mirror) with `/WAIT` asserted immediately on cache miss, inline `$5FFF` unlock and `$5000–$52FF` extended I/O read/write, and Flash DMA polling.
-- **USB Flash ROM Store (`aun/msx/store.aun`)**: Programs 32 KiB–2 MiB MSX ROM images directly to `0x1004_0000` via BootROM `flash_op` while pausing Core 1 in SRAM, persisting mapper mode (`0` = ASCII8/TSC-16, `1` = Konami4, `2` = Konami SCC), bank wrap mask, reverb preset (header byte 12 → word 4), and 8-slot constant-power stereo pan settings (header bytes 16–23 encoded as `pan + 1` in `1..=129` → words 5–6, outside ROM CRC) at `0x103F_F000`.
+  - **`Game` mode** (`MAPPER_MODE == 1` Konami4, `2` Konami SCC or `3` ASCII16): Vendor USB poll (`msx::usb::poll_common`, supporting live reverb `0x41/0x56`, live pan `0x41/0x5A`, and temporary MIDI switch `0x41/0x55`) → `msx::scc::render_scc` (Konami `051649` 5ch wavetable, exact `3,579,545 / 48,000 = 74 + 5509/9600` clocks/sample boxcar average, mono full-scale to `OUT_M`/`SOUNDIN` + panned stereo slots `0..4` to `GAME_MIX_L/R`) → `msx::psg::render_psg` (PIO1 SM0 + DMA Ch6 snooped `OUT $A0/$A1` internal PSG, panned stereo slots `5..7` to `GAME_MIX_L/R` only, requires `GPIO 30 = /IORQ` and `U_DATA /OE` active during I/O cycles; stays idle on unmodified Rev 1 via internal pull-up on `GPIO 30`) → `synth::core::effect_block` → `rp2350::sdm::sdm_submit_block`.
+- **Core 1** (`ScratchY` `r9`, `ScratchYCode` `0x2008_1800..0x2008_1DFF`, zero-XIP): PIO0 SM0/SM1/SM2 MSX bus service (`/SLTSL + /MREQ + /RD|/WR`) + SM3 7.04 µs `/RESET` deglitch, inline 0-wait bank-write cache-hit (`ASCII8`, `Konami4`, `ASCII16`, and `Konami SCC` `$5000/$7000/$9000/$B000` with `($9000 & 0x3F) == 0x3F` SCC window enable + `$9800–$987F` wave RAM readback mirror) with `/WAIT` asserted immediately on cache miss, inline `$5FFF` unlock and `$5000–$52FF` extended I/O read/write, and Flash DMA polling.
+- **USB Flash ROM Store (`aun/msx/store.aun`)**: Programs 32 KiB–2 MiB MSX ROM images directly to `0x1004_0000` via BootROM `flash_op` while pausing Core 1 in SRAM, persisting mapper mode (`0` = ASCII8/TSC-16, `1` = Konami4, `2` = Konami SCC, `3` = ASCII16), bank wrap mask, reverb preset (header byte 12 → word 4), and 8-slot constant-power stereo pan settings (header bytes 16–23 encoded as `pan + 1` in `1..=129` → words 5–6, outside ROM CRC) at `0x103F_F000`.
 
 ### ROM Transfer & Audio Controls (`web/msx`, `tools/msx_upload.py`)
 
 The transfer page (Chrome or Edge with WebUSB, in Japanese) and the CLI send the
 same data. A ROM file does not name its mapper, so both guess it from the
 `LD (nn),A` instructions that write to bank registers, and both let the user
-choose another one. ASCII8, Konami without SCC, and original Konami SCC (`051649`,
-ch 4/5 shared waveform) are supported. ASCII16 and battery SRAM are not supported.
+choose another one. ASCII8, ASCII16, Konami without SCC, and original Konami SCC
+(`051649`, ch 4/5 shared waveform) are supported. Battery SRAM is not supported.
 ROMs without a mapper run in ASCII8 mode, so one that writes to `$6000–$7FFF` can
 switch its own banks.
 
-For Konami SCC and Konami4 images, both the web page and CLI support independent
+For every mapper but ASCII8, both the web page and CLI support independent
 stereo-jack reverb (`0..3`, live `0x41/0x56`) and 8-slot per-channel constant-power
 pseudo-stereo panning (slots `0..4` = SCC ch 1–5 defaulting to `L 4 2 1 3 5 R`,
 slots `5..7` = snooped PSG Ch A–C defaulting to `L / C / R`, live `0x41/0x5A`,
@@ -258,15 +267,17 @@ The page keeps supported ROMs (with chosen mapper) and pan user sets in the brow
 checks that the page and the CLI accept the same images and build the same data,
 and `python3 tools/test_msx_scc.py` verifies the compiled SCC/PSG renderers, PIO1
 snooper, stereo panning, reverb, Flash persistence, and USB-MIDI switch.
+`python3 tools/test_msx_mapper.py` runs the compiled Core 1 bus loop for each mapper
+and compares every byte it returns with a model.
 
 ### Build Command & Measured Footprint
 ```bash
 third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
 ```
 Measured UF2 output (`target/aun-rp2350b-msx/rp2350b_msx.uf2`):
-- **Zero-wait SRAM runtime code (`SramCode` + `ScratchYCode`)**: **61,768 B (60.3 KiB)** (3,768 B free in 64 KiB `SramCode` via `MsxMode` `Synth`/`Game` overlay; zero XIP execution on Core 0 & Core 1)
+- **Zero-wait SRAM runtime code (`SramCode` + `ScratchYCode`)**: **61,320 B (59.9 KiB)** (4,216 B free in 64 KiB `SramCode` via `MsxMode` `Synth`/`Game` overlay; zero XIP execution on Core 0 & Core 1)
 - **SRAM data (`SramData`)**: **452,188 B (441.6 KiB)** (6,564 B free in 448 KiB `SramData`; includes 256 KiB PCM + 72 KiB PRG cache + 32 KiB Seq + 12 KiB LUTs + synth/SCC/PSG/SDM)
-- **XIP Flash image**: **98,897 B (96.6 KiB)**
+- **XIP Flash image**: **98,493 B (96.2 KiB)**
 - **Proven max hardware stack**: **508 B**
-- **Core 0 Game-mode clock budget (100,000 clocks/block @ 150 MHz)**: SCC worst **29,877** + PSG worst **15,802** + Reverb **11,460** + ΣΔ **15,804** = **72,943 / 100,000 clocks** (27,057 free).
+- **Core 0 Game-mode clock budget (100,000 clocks/block @ 150 MHz)**: SCC worst **30,496** + PSG worst **19,229** + Reverb **11,460** + ΣΔ **15,804** = **76,989 / 100,000 clocks** (23,011 free).
 - **Hardware verification**: Verified on Rev 1 RP2350B MSX PCB on real MSX1 hardware (Konami4 commercial ROMs and the dual-mode MSX1 `SCREEN 2` / MSX2 `SCREEN 5` TSC-16 player in `examples/msx2-player/`). PSG snooping requires Rev 2 PCB wiring (`GPIO 30 = /IORQ` and `U_DATA /OE` active during I/O cycles) or a 2-wire Rev 1 modification.

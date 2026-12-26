@@ -21,8 +21,8 @@ VID = 0x16C0
 PID = 0x1618
 
 MAX_SIZE = 2 * 1024 * 1024
-# What the firmware runs. Images up to 32 KiB need no mapper and run as ASCII8.
-MAPPER_IDS = {"ascii8": 0, "konami4": 1, "scc": 2}
+# Their numbers in the firmware. Images up to 32 KiB need no mapper and run as ASCII8.
+MAPPER_IDS = {"ascii8": 0, "konami4": 1, "scc": 2, "ascii16": 3}
 ALIASES = {"plain": "ascii8", "tsc16": "ascii8"}
 REVERB = ["off", "light", "medium", "deep"]
 PAN_PRESETS = {
@@ -78,8 +78,6 @@ def encode_msx(rom: bytes, mapper: str = "auto") -> tuple[bytes, bytes, str, int
     mapper = guess_mapper(rom) if mapper == "auto" else ALIASES.get(mapper, mapper)
     if mapper is None:
         raise ValueError("Unknown mapper. Choose one with --mapper")
-    if mapper not in MAPPER_IDS:
-        raise ValueError(f"Unsupported mapper: {mapper} (a guess, --mapper overrides it)")
 
     # Fill whole banks, and repeat small images over the 32 KiB that the cartridge covers.
     image = rom + b"\xff" * (-len(rom) % 8192)

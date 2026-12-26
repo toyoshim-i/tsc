@@ -928,7 +928,7 @@ def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
     """Statically measure worst-case Core 1 cycles in core1_msx_bus_loop for:
       1) inline bank-write cache HIT (RXF2 dispatch -> PRG_PAGE_SLOT store -> loop back)
       2) inline bank-write cache MISS up to SIO_GPIO_OUT_CLR (/WAIT assert)
-    Both Konami4 and ASCII8 inline paths are checked; fails if either falls back to a call before hit or /WAIT."""
+    Every mapper's inline path is checked; fails if either falls back to a call before hit or /WAIT."""
     with open(asm_path, "r") as f:
         lines = f.readlines()
 
@@ -970,8 +970,8 @@ def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
     assert rx2_entry is not None, "MSX RXF2 dispatch branch not found in core1_msx_bus_loop"
 
     # Walk all acyclic paths from rx2_entry into:
-    #  - cache hit: `strb r12, [r10, r0]` followed by `b <loop_head>`
-    #  - cache miss: `movt r0, #0x2000` + `str r0, [r1, #0]` before `bl ...ascii8_switch_miss`
+    #  - any write served without a call (bank hit, SCC register): `b <loop_head>`
+    #  - cache miss: `movt r0, #0x2000` + `str r0, [r1, #0]` before `bl ...switch_miss`
     worst_hit = 0
     worst_miss = 0
 
@@ -987,24 +987,16 @@ def measure_msx_bank_write(asm_path: str) -> Tuple[int, int]:
             # Miss /WAIT store (`str r0, [r1, #0]` right after `movt r0, #0x2000`)
             if op == "str" and k > 0 and insns[k - 1] == "movt r0, #0x2000":
                 c_wait = c + insn_cycles(ins, taken_branch=False)
-                if any("ascii8_switch_miss" in x for x in insns[k + 1 :]):
+                if any("switch_miss" in x for x in insns[k + 1 :]):
                     worst_miss = max(worst_miss, c_wait)
-                return
-            # Hit store (register-indexed `strb ..., [r<base>, r<idx>]` into PRG_PAGE_SLOT)
-            # followed by unconditional jump back to the main loop head
-            if op == "strb" and re.search(r"\[r(?!9,)\d+, r\d+\]", ins):
-                c_hit = c + insn_cycles(ins, taken_branch=False)
-                if k + 1 < len(insns) and insns[k + 1].startswith("b "):
-                    c_hit += insn_cycles(insns[k + 1], taken_branch=True)
-                worst_hit = max(worst_hit, c_hit)
                 return
             if op == "bl":
                 # Cold path (e.g. handle_msx_ext_write) - not a bank switch
                 return
             if op == "b":
                 tgt = ins.split()[1]
-                # Stop if jumping back to main loop head (out-of-range write)
                 if bidx.get(tgt, 9999) < bidx[rx2_entry]:
+                    worst_hit = max(worst_hit, c + insn_cycles(ins, taken_branch=True))
                     return
                 dfs(tgt, c + insn_cycles(ins, taken_branch=True), visited)
                 return
@@ -1123,10 +1115,11 @@ def measure_msx_ext_io_read(asm_path: str) -> int:
         i for i, (lbl, ins) in enumerate(blocks)
         if any(x.startswith("beq ") and x.split()[1] == lbl for x in ins)
     )
-    # Locate the ext-I/O range check block (`sub ..., #20480` -> 0x5000)
+    # Locate the check for the 2 KiB register window, the first after the spin loop.
+    # Inside it, the walk covers the registers and the ROM behind them.
     ext_chk_idx = next(
         i for i, (_, ins) in enumerate(blocks)
-        if any("#20480" in x for x in ins)
+        if i > spin_idx and any(x.startswith("cmp") and x.endswith("#2048") for x in ins)
     )
 
     worst_ext = 0
@@ -1155,7 +1148,7 @@ def measure_msx_ext_io_read(asm_path: str) -> int:
             if op.startswith("b") and op != "bl":
                 tgt = ins.split()[1]
                 if idx == ext_chk_idx:
-                    # Only take the `blo` branch into the $5000..$52FF ext I/O path
+                    # Only take the `blo` branch into the window
                     dfs(tgt, c + insn_cycles(ins, taken_branch=True), True, vis)
                     return
                 if bidx.get(tgt, 0) > spin_idx and not (idx == spin_idx + 1 and op == "beq"):

@@ -36,21 +36,25 @@ static mut BANK_TO_SLOT: [u8; 256]; // O(1) bank->slot lookup for banks 0..=255 
 // Active page table for MSX Page 2..=5 ($4000..$BFFF) -> slot 0..=8
 static mut PRG_PAGE_SLOT: [u8; 4];
 static mut PRG_SPARE_SLOT: u8 = 4u8;
-pub static mut MAPPER_MODE: u8 = 0u8;      // 0 = ASCII8 / TSC-16, 1 = Konami4, 2 = Konami SCC
+pub static mut MAPPER_MODE: u8 = 0u8;      // 0 = ASCII8 / TSC-16, 1 = Konami4, 2 = Konami SCC, 3 = ASCII16
 pub static mut BANK_MASK: u16 = 0x07FFu16; // Power-of-two bank wrap mask (default 16 MiB)
 pub volatile static mut GAME_MODE: bool = false; // true = MSX game audio (SCC/PSG), false = TSC-16 synth/MIDI
 pub volatile static mut PSG_RESET_REQ: bool = false;
 pub volatile static mut FLASH_PAUSE_REQ: bool = false;
 pub volatile static mut FLASH_PAUSED: bool = false;
 
-// Konami SCC (051649) state owned by Core 1: active when ($9000 & 0x3F) == 0x3F.
-static mut SCC_ACTIVE: bool = false;
+// One 2 KiB window over the ROM can answer reads with registers: the SCC while
+// $9000 holds $3F, or the extended I/O while it is unlocked. No mapper has both,
+// so ROM reads need a single check. 0 is closed, as the slot starts at $4000.
+static mut WINDOW: u16 = 0u16;
+const WINDOW_SIZE: u16 = 0x0800u16;
+const SCC_WINDOW: u16 = 0x9800u16;
+const EXT_WINDOW: u16 = 0x5000u16;
 static mut SCC_WAVE_MIRROR: [u8; 128];
 
 // ---------------------------------------------------------------------------
 // Extended I/O Unlock & System / XFER Registers (Core 1 owned)
 // ---------------------------------------------------------------------------
-static mut EXT_IO_UNLOCKED: bool = false;
 static mut UNLOCK_ARMED: bool = false; // True after writing $55 to $5FFF
 
 volatile static mut SYS_STATUS: u8 = 0u8;      // bit0=READY, bit1=BANK_BUSY, bit7=ERROR
@@ -197,7 +201,7 @@ const FSTAT_BUS_EMPTY: u32 = FSTAT_RX0_EMPTY | FSTAT_RX2_EMPTY | FSTAT_RX3_EMPTY
 // ---------------------------------------------------------------------------
 #[cold]
 pub fn init_msx_pio() {
-    EXT_IO_UNLOCKED = false;
+    WINDOW = 0u16;
     UNLOCK_ARMED = false;
     SYS_STATUS = 0u8; // READY=0 until Core 0 finishes load_initial_msx_rom()
     SYS_ERRCODE = 0u8;
@@ -283,15 +287,18 @@ fn dma_ch2_start_8k(bnum: u16, slot: u8) {
     }
 }
 
+// Bank of each page after a reset. ASCII16 selects its bank 0 for both halves.
+#[inline(always)]
+fn initial_bank(page: u8) -> u8 { if MAPPER_MODE == 3u8 { page & 1u8 } else { page } }
+
 #[inline(never)]
 #[space(SramCode)]
 pub fn load_initial_msx_rom() {
     SYST_RVR = 0x00FF_FFFFu32;
     SYST_CVR = 0u32;
     SYST_CSR = 5u32; // Enable Core 0 SysTick (150 MHz) for DMA timing diagnostics
-    EXT_IO_UNLOCKED = false;
+    WINDOW = 0u16;
     UNLOCK_ARMED = false;
-    SCC_ACTIVE = false;
     PSG_RESET_REQ = true;
     for i in 0u32..128u32 { SCC_WAVE_MIRROR[i] = 0u8; }
     SPSC_HEAD = 0u32;
@@ -312,7 +319,7 @@ pub fn load_initial_msx_rom() {
         dma_ch2_start_8k(page as u16, page);
         while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
         DIAG_LAST_DMA_CYC = (t0 -% SYST_CVR) & 0x00FF_FFFFu32;
-        PRG_PAGE_SLOT[page] = page;
+        PRG_PAGE_SLOT[page] = initial_bank(page);
         PRG_SLOT_BANK[page] = page as u16;
         BANK_TO_SLOT[page] = page;
     }
@@ -352,7 +359,7 @@ pub fn diag_snapshot(out: &mut [u32; 16]) {
         | (((PRG_SLOT_BANK[5u8] as u32) & 0xFFu32) << 8u32)
         | (((PRG_SLOT_BANK[6u8] as u32) & 0xFFu32) << 16u32)
         | (((PRG_SLOT_BANK[7u8] as u32) & 0xFFu32) << 24u32);
-    out[12u32] = (if EXT_IO_UNLOCKED { 1u32 } else { 0u32 })
+    out[12u32] = (if WINDOW == EXT_WINDOW { 1u32 } else { 0u32 })
         | ((REG_XFER_CTRL as u32) << 8u32)
         | ((SND_STATUS_BUS as u32) << 16u32)
         | ((rp2350::seq::STATUS as u32) << 24u32);
@@ -403,6 +410,11 @@ pub fn scc_pop_event() -> u32 {
 pub fn spsc_drain_to_core() {
     let mut tail: u32 = SPSC_TAIL;
     let head: u32 = SPSC_HEAD;
+    if MAPPER_MODE == 2u8 {
+        // In MIDI mode a running game may still write to its SCC.
+        SPSC_TAIL = head;
+        return;
+    }
     if tail != head {
         // Clear XFER_ERROR bit7 on any sound register write
         let sb: u8 = SND_STATUS_BUS & 0x7Fu8;
@@ -490,11 +502,10 @@ fn alloc_victim_slot() -> u8 {
     victim
 }
 
-// Cache-miss handler for ASCII8/Konami4 bank switches.
-// Caller MUST already have asserted /WAIT (SIO_GPIO_OUT_CLR = WAIT_PIN_MASK) inline.
+// Load a bank into the cache and map it. /WAIT must be low already.
 #[inline(never)]
 #[space(SramCode)]
-fn ascii8_switch_miss(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
+fn load_page(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
     while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     poll_dma_completions();
 
@@ -513,47 +524,91 @@ fn ascii8_switch_miss(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
         BANK_TO_SLOT[bnum] = slot;
     }
     PRG_PAGE_SLOT[p_idx] = slot;
-    unsafe { asm!("dmb"); }
+}
 
-    // If the Z80 already entered the next read cycle and stalled on /WAIT,
-    // drive its response byte onto D0..D7 BEFORE releasing /WAIT.
+// The byte that the slot returns for an address in $4000..$BFFF.
+#[inline(always)]
+fn read_byte(addr: u16) -> u32 {
+    if unlikely((addr -% WINDOW) < WINDOW_SIZE) {
+        if WINDOW == SCC_WINDOW {
+            let off: u32 = (addr & 0xFFu16) as u32;
+            return if off < 0x80u32 { SCC_WAVE_MIRROR[off] as u32 } else { 0xFFu32 };
+        }
+        if addr < 0x5300u16 { return EXT_READ_MIRROR[(addr -% EXT_WINDOW) as u32] as u32; }
+    }
+    let p_idx: u32 = (((addr -% 0x4000u16) >> 13u16) & 3u16) as u32;
+    let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
+    let ofs: u32 = (addr & 0x1FFFu16) as u32;
+    PRG_CACHE[(slot << 13u32) +% ofs] as u32
+}
+
+// Release /WAIT. If the Z80 already stalled in a read cycle, drive its byte
+// onto D0..D7 first.
+#[inline(never)]
+#[space(SramCode)]
+fn release_wait() {
+    unsafe { asm!("dmb"); }
     if (PIO0_FSTAT & FSTAT_RX0_EMPTY) == 0u32 {
         let bus: u32 = PIO0_RXF0;
         if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
-            let raddr: u16 = (bus & 0xFFFFu32) as u16;
-            let rel: u16 = raddr -% 0x4000u16;
-            if rel < 0x8000u16 {
-                if unlikely(SCC_ACTIVE && (raddr -% 0x9800u16) < 0x0800u16) {
-                    let off: u32 = (raddr & 0xFFu16) as u32;
-                    PIO0_TXF1 = if off < 0x80u32 { SCC_WAVE_MIRROR[off] as u32 } else { 0xFFu32 };
-                } else if (raddr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
-                    PIO0_TXF1 = EXT_READ_MIRROR[(raddr -% 0x5000u16) as u32] as u32;
-                } else {
-                    let rp_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
-                    let rslot: u32 = PRG_PAGE_SLOT[rp_idx] as u32;
-                    let rofs: u32 = (raddr & 0x1FFFu16) as u32;
-                    PIO0_TXF1 = PRG_CACHE[(rslot << 13u32) +% rofs] as u32;
-                }
+            let addr: u16 = (bus & 0xFFFFu32) as u16;
+            if (addr -% 0x4000u16) < 0x8000u16 {
+                PIO0_TXF1 = read_byte(addr);
                 // Let PIO SM1 (3 cycles = 20 ns) drive D0..D7 before releasing /WAIT
                 unsafe { asm!("nop\nnop\nnop\nnop"); }
             }
         }
     }
-    SIO_GPIO_OUT_SET = WAIT_PIN_MASK; // Release /WAIT -> 74LVC1G07 Hi-Z
+    SIO_GPIO_OUT_SET = WAIT_PIN_MASK; // 74LVC1G07 Hi-Z
 }
 
-// Synchronous ASCII8/Konami4 bank switch (used by boot guard cold path).
+// Cache misses. The caller has asserted /WAIT inline, before the call.
+#[inline(never)]
 #[space(SramCode)]
-fn ascii8_switch_page(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
-    if likely(bnum < 256u16) {
-        let hit: u8 = BANK_TO_SLOT[bnum];
-        if likely(hit != 0xFFu8) {
-            PRG_PAGE_SLOT[p_idx] = hit;
-            return;
-        }
+fn switch_miss(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
+    load_page(p_idx, bnum, addr);
+    release_wait();
+}
+
+// Map the half that is cached first, so that loading the other cannot evict it.
+#[inline(never)]
+#[space(SramCode)]
+fn switch_miss_16k(upper: bool, bnum: u16, addr: u16) {
+    let page: u8 = if upper { 2u8 } else { 0u8 };
+    let lo: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
+    let hi: u8 = BANK_TO_SLOT[(bnum & 0xFFu16) | 1u16];
+    if lo != 0xFFu8 { PRG_PAGE_SLOT[page] = lo; }
+    if hi != 0xFFu8 { PRG_PAGE_SLOT[page | 1u8] = hi; }
+    if lo == 0xFFu8 { load_page((page as| u8 in 0..=3) as! u8 in 0..=3, bnum, addr); }
+    if hi == 0xFFu8 { load_page(((page | 1u8) as| u8 in 0..=3) as! u8 in 0..=3, bnum | 1u16, addr); }
+    release_wait();
+}
+
+// Select an 8 KiB bank. Zero-wait on a cache hit.
+#[inline(always)]
+fn select_bank(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
+    let hit: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
+    if likely(hit != 0xFFu8) {
+        PRG_PAGE_SLOT[p_idx] = hit;
+    } else {
+        SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
+        switch_miss(p_idx, bnum, addr);
     }
-    SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
-    ascii8_switch_miss(p_idx, bnum, addr);
+}
+
+// Select a 16 KiB bank for $4000..$7FFF or $8000..$BFFF.
+#[inline(always)]
+fn select_bank_16k(upper: bool, bnum: u16, addr: u16) {
+    let lo: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
+    let hi: u8 = BANK_TO_SLOT[(bnum & 0xFFu16) | 1u16];
+    if likely(lo != 0xFFu8 && hi != 0xFFu8) {
+        let page: u8 = if upper { 2u8 } else { 0u8 };
+        PRG_PAGE_SLOT[page] = lo;
+        PRG_PAGE_SLOT[page | 1u8] = hi;
+    } else {
+        SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
+        switch_miss_16k(upper, bnum, addr);
+    }
 }
 
 // Asynchronous Extended-Mode bank switch ($5010..$5012, no /WAIT).
@@ -755,107 +810,86 @@ pub fn service_xfer() {
     start_dma_ch4(src, start +% dst, len);
 }
 
+// SCC registers repeat every 256 bytes. Reads need the waveforms at once.
+#[inline(always)]
+fn scc_write(off: u8, data: u8) {
+    if off < 0x80u8 {
+        SCC_WAVE_MIRROR[off] = data;
+        spsc_push_reg(off as u16, data);
+    } else if off < 0xA0u8 {
+        spsc_push_reg((0x80u8 | (off & 0x0Fu8)) as u16, data);
+    } else if off >= 0xE0u8 {
+        spsc_push_reg(0xE0u16, data);
+    }
+}
+
+// Apply a write according to the mapper. The slot also gets writes outside $4000..$BFFF.
+#[inline(always)]
+fn mapper_write(addr: u16, data: u8) {
+    let mapper: u8 = MAPPER_MODE;
+    if mapper == 0u8 {
+        if likely((addr -% 0x6000u16) < 0x2000u16) {
+            // ASCII8: $6000/$6800/$7000/$7800 select a bank for pages 0..3
+            let p_idx: u8 = (((addr -% 0x6000u16) >> 11u16) as u8) as| u8 in 0..=3;
+            let bnum: u16 = if WINDOW == EXT_WINDOW { data as u16 } else { (data as u16) & BANK_MASK };
+            select_bank(p_idx as! u8 in 0..=3, bnum, addr);
+        } else {
+            handle_msx_ext_write(addr, data);
+        }
+    } else if mapper == 2u8 {
+        // Konami SCC: $5000/$7000/$9000/$B000 (2 KiB each) select a bank for their page
+        if likely((addr & 0x1800u16) == 0x1000u16) {
+            let rel: u16 = addr -% 0x4000u16;
+            if rel >= 0x8000u16 { return; }
+            let p_idx: u8 = ((rel >> 13u16) as u8) as| u8 in 0..=3;
+            if p_idx == 2u8 {
+                WINDOW = if (data & 0x3Fu8) == 0x3Fu8 { SCC_WINDOW } else { 0u16 };
+            }
+            select_bank(p_idx as! u8 in 0..=3, (data as u16) & BANK_MASK, addr);
+        } else if WINDOW == SCC_WINDOW && (addr -% SCC_WINDOW) < WINDOW_SIZE {
+            scc_write((addr & 0xFFu16) as u8, data);
+        }
+    } else if mapper == 1u8 {
+        // Konami4: $4000..$5FFF is fixed, $6000/$8000/$A000 select a bank for their page
+        if likely((addr -% 0x6000u16) < 0x6000u16) {
+            let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
+            select_bank(p_idx as! u8 in 0..=3, (data as u16) & BANK_MASK, addr);
+        }
+    } else {
+        // ASCII16: $6000 selects $4000..$7FFF, $7000 selects $8000..$BFFF (2 KiB each)
+        if likely((addr & 0xE800u16) == 0x6000u16) {
+            select_bank_16k((addr & 0x1000u16) != 0u16, ((data as u16) << 1u16) & BANK_MASK & 0xFFu16, addr);
+        }
+    }
+}
+
+// A write that came before the first bank was loaded.
 #[inline(never)]
 #[space(SramCode)]
 fn handle_msx_write(bus: u32) {
-    if (bus & (1u32 << 28u32)) == 0u32 {
-        // /RESET asserted
-        EXT_IO_UNLOCKED = false;
-        UNLOCK_ARMED = false;
-        return;
-    }
-    if (bus & (1u32 << 25u32)) != 0u32 || (bus & (1u32 << 27u32)) != 0u32 {
-        // Not a memory write (/MREQ=1 or /WR=1)
-        return;
-    }
+    if (bus & MSX_ROM_WRITE_MASK) != MSX_ROM_WRITE_VAL { return; }
     let addr: u16 = (bus & 0xFFFFu32) as u16;
-    if (addr -% 0x4000u16) >= 0x8000u16 {
-        return;
-    }
-    let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
-    if MAPPER_MODE == 2u8 {
-        // Konami SCC (051649): $5000/$7000/$9000/$B000 bank select; $9800..$9FFF SCC registers
-        if SCC_ACTIVE && (addr -% 0x9800u16) < 0x0800u16 {
-            let off: u8 = (addr & 0xFFu16) as u8;
-            if off < 0x80u8 {
-                SCC_WAVE_MIRROR[off] = data;
-                spsc_push_reg(off as u16, data);
-            } else if off < 0xA0u8 {
-                spsc_push_reg((0x80u8 | (off & 0x0Fu8)) as u16, data);
-            } else if off >= 0xE0u8 {
-                spsc_push_reg(0xE0u16, data);
-            }
-        } else if (addr & 0x1800u16) == 0x1000u16 {
-            let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
-            if p_idx == 2u8 {
-                SCC_ACTIVE = (data & 0x3Fu8) == 0x3Fu8;
-            }
-            ascii8_switch_page(p_idx as! u8 in 0..=3, (data as u16) & BANK_MASK, addr);
-        }
-        let widx: u8 = (DIAG_WR_CNT & 3u32) as u8;
-        DIAG_WR_LOG[widx] = ((addr as u32) << 16u32) | (data as u32);
-        DIAG_WR_CNT = DIAG_WR_CNT +% 1u32;
-        return;
-    }
-    if MAPPER_MODE == 1u8 {
-        // Konami4 (without SCC): $4000..$5FFF fixed to bank 0; $6000/$8000/$A000 switch pages 1..3
-        if addr >= 0x6000u16 {
-            let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
-            ascii8_switch_page(p_idx as! u8 in 0..=3, (data as u16) & BANK_MASK, addr);
-        }
-        let widx: u8 = (DIAG_WR_CNT & 3u32) as u8;
-        DIAG_WR_LOG[widx] = ((addr as u32) << 16u32) | (data as u32);
-        DIAG_WR_CNT = DIAG_WR_CNT +% 1u32;
-        return;
-    }
-    let widx: u8 = (DIAG_WR_CNT & 3u32) as u8;
-    DIAG_WR_LOG[widx] = ((addr as u32) << 16u32) | (data as u32);
-    DIAG_WR_CNT = DIAG_WR_CNT +% 1u32;
-    if addr == 0x5FFFu16 {
-        // Extended I/O Unlock sequence ($55 -> $AA unlocks; $00 relocks)
-        if data == 0x55u8 {
-            UNLOCK_ARMED = true;
-        } else if data == 0xAAu8 && UNLOCK_ARMED {
-            EXT_IO_UNLOCKED = true;
-            UNLOCK_ARMED = false;
-        } else {
-            UNLOCK_ARMED = false;
-            if data == 0x00u8 {
-                EXT_IO_UNLOCKED = false;
-            }
-        }
-    } else if (addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
-        if addr < 0x5100u16 {
-            handle_sys_write((addr & 0xFFu16) as u8, data);
-        } else {
-            handle_snd_write(addr -% 0x5100u16, data);
-        }
-    } else if (addr -% 0x6000u16) < 0x2000u16 {
-        // Standard ASCII8 mapper writes ($6000/$6800/$7000/$7800)
-        let p_idx: u8 = (((addr -% 0x6000u16) >> 11u16) as u8) as| u8 in 0..=3;
-        let bnum: u16 = if EXT_IO_UNLOCKED { data as u16 } else { (data as u16) & BANK_MASK };
-        ascii8_switch_page(p_idx as! u8 in 0..=3, bnum, addr);
-    }
+    mapper_write(addr, ((bus >> 16u32) & 0xFFu32) as u8);
 }
 
 #[inline(never)]
 #[space(ScratchYCode)]
 fn handle_msx_ext_write(addr: u16, data: u8) {
-    if likely((addr -% 0x5100u16) < 0x0200u16 && EXT_IO_UNLOCKED) {
+    if likely((addr -% 0x5100u16) < 0x0200u16 && WINDOW == EXT_WINDOW) {
         handle_snd_write(addr -% 0x5100u16, data);
     } else if addr == 0x5FFFu16 {
         if data == 0x55u8 {
             UNLOCK_ARMED = true;
         } else if data == 0xAAu8 && UNLOCK_ARMED {
-            EXT_IO_UNLOCKED = true;
+            WINDOW = EXT_WINDOW;
             UNLOCK_ARMED = false;
         } else {
             UNLOCK_ARMED = false;
             if data == 0x00u8 {
-                EXT_IO_UNLOCKED = false;
+                WINDOW = 0u16;
             }
         }
-    } else if (addr -% 0x5000u16) < 0x0100u16 && EXT_IO_UNLOCKED {
+    } else if (addr -% 0x5000u16) < 0x0100u16 && WINDOW == EXT_WINDOW {
         handle_sys_write((addr & 0xFFu16) as u8, data);
     }
 }
@@ -880,19 +914,7 @@ fn wait_for_initial_rom_ready() {
             while (PIO0_FSTAT & FSTAT_RX2_EMPTY) == 0u32 {
                 handle_msx_write(PIO0_RXF2);
             }
-            // Service the paused bus cycle before releasing /WAIT so D0..D7 is valid immediately
-            let bus: u32 = PIO0_RXF0;
-            if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
-                let addr: u16 = (bus & 0xFFFFu32) as u16;
-                let rel: u16 = addr -% 0x4000u16;
-                if rel < 0x8000u16 {
-                    let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
-                    let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
-                    let ofs: u32 = (addr & 0x1FFFu16) as u32;
-                    PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
-                }
-            }
-            SIO_GPIO_OUT_SET = WAIT_PIN_MASK; // Release /WAIT -> 74LVC1G07 Hi-Z
+            release_wait();
             return;
         }
     }
@@ -904,9 +926,8 @@ fn wait_for_initial_rom_ready() {
 #[inline(never)]
 #[space(SramCode)]
 fn reset_msx_banks() {
-    EXT_IO_UNLOCKED = false;
+    WINDOW = 0u16;
     UNLOCK_ARMED = false;
-    SCC_ACTIVE = false;
     PSG_RESET_REQ = true;
     for i in 0u32..128u32 { SCC_WAVE_MIRROR[i] = 0u8; }
     if MAPPER_MODE == 2u8 {
@@ -916,7 +937,8 @@ fn reset_msx_banks() {
     poll_dma_completions();
     let mut waited: bool = false;
     for page in 0u8..4u8 {
-        let hit: u8 = BANK_TO_SLOT[page];
+        let bnum: u8 = initial_bank(page);
+        let hit: u8 = BANK_TO_SLOT[bnum];
         if hit != 0xFFu8 {
             PRG_PAGE_SLOT[page] = hit;
         } else {
@@ -924,32 +946,10 @@ fn reset_msx_banks() {
                 SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
                 waited = true;
             }
-            let slot: u8 = alloc_victim_slot();
-            dma_ch2_start_8k(page as u16, slot);
-            while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
-            PRG_SLOT_BANK[slot] = page as u16;
-            BANK_TO_SLOT[page] = slot;
-            PRG_PAGE_SLOT[page] = slot;
+            load_page((page as| u8 in 0..=3) as! u8 in 0..=3, bnum as u16, 0u16);
         }
     }
-    unsafe { asm!("dmb"); }
-    if waited {
-        if (PIO0_FSTAT & FSTAT_RX0_EMPTY) == 0u32 {
-            let bus: u32 = PIO0_RXF0;
-            if (bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL {
-                let raddr: u16 = (bus & 0xFFFFu32) as u16;
-                let rel: u16 = raddr -% 0x4000u16;
-                if rel < 0x8000u16 {
-                    let rp_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
-                    let rslot: u32 = PRG_PAGE_SLOT[rp_idx] as u32;
-                    let rofs: u32 = (raddr & 0x1FFFu16) as u32;
-                    PIO0_TXF1 = PRG_CACHE[(rslot << 13u32) +% rofs] as u32;
-                    unsafe { asm!("nop\nnop\nnop\nnop"); }
-                }
-            }
-        }
-        SIO_GPIO_OUT_SET = WAIT_PIN_MASK;
-    }
+    if waited { release_wait(); }
 }
 
 // ---------------------------------------------------------------------------
@@ -976,83 +976,19 @@ pub fn core1_msx_bus_loop() {
 
         if unlikely((st & FSTAT_RX2_EMPTY) == 0u32) {
             // Inline bank-switch fast path: zero function call on cache hit (~20 cyc),
-            // and inline /WAIT assertion BEFORE calling ascii8_switch_miss (~150 ns) on miss.
+            // and inline /WAIT assertion BEFORE calling switch_miss (~150 ns) on miss.
             let bus: u32 = PIO0_RXF2;
             if likely((bus & MSX_ROM_WRITE_MASK) == MSX_ROM_WRITE_VAL) {
                 let addr: u16 = (bus & 0xFFFFu32) as u16;
                 let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
-                if MAPPER_MODE == 2u8 {
-                    if likely((addr -% 0x4000u16) < 0x8000u16) {
-                        if unlikely(SCC_ACTIVE && (addr -% 0x9800u16) < 0x0800u16) {
-                            let off: u8 = (addr & 0xFFu16) as u8;
-                            if off < 0x80u8 {
-                                SCC_WAVE_MIRROR[off] = data;
-                                spsc_push_reg(off as u16, data);
-                            } else if off < 0xA0u8 {
-                                spsc_push_reg((0x80u8 | (off & 0x0Fu8)) as u16, data);
-                            } else if off >= 0xE0u8 {
-                                spsc_push_reg(0xE0u16, data);
-                            }
-                        } else if likely((addr & 0x1800u16) == 0x1000u16) {
-                            let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
-                            if p_idx == 2u8 {
-                                SCC_ACTIVE = (data & 0x3Fu8) == 0x3Fu8;
-                            }
-                            let bnum: u16 = (data as u16) & BANK_MASK;
-                            let hit: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
-                            if likely(hit != 0xFFu8) {
-                                PRG_PAGE_SLOT[p_idx] = hit;
-                            } else {
-                                SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
-                                ascii8_switch_miss(p_idx as! u8 in 0..=3, bnum, addr);
-                            }
-                        }
-                    }
-                } else if MAPPER_MODE == 1u8 {
-                    if likely((addr -% 0x6000u16) < 0x6000u16) {
-                        let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
-                        let bnum: u16 = (data as u16) & BANK_MASK;
-                        let hit: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
-                        if likely(hit != 0xFFu8) {
-                            PRG_PAGE_SLOT[p_idx] = hit;
-                        } else {
-                            SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
-                            ascii8_switch_miss(p_idx as! u8 in 0..=3, bnum, addr);
-                        }
-                    }
-                } else if likely((addr -% 0x6000u16) < 0x2000u16) {
-                    let p_idx: u8 = (((addr -% 0x6000u16) >> 11u16) as u8) as| u8 in 0..=3;
-                    let bnum: u16 = if EXT_IO_UNLOCKED { data as u16 } else { (data as u16) & BANK_MASK };
-                    let hit: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
-                    if likely(hit != 0xFFu8) {
-                        PRG_PAGE_SLOT[p_idx] = hit;
-                    } else {
-                        SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
-                        ascii8_switch_miss(p_idx as! u8 in 0..=3, bnum, addr);
-                    }
-                } else {
-                    handle_msx_ext_write(addr, data);
-                }
+                mapper_write(addr, data);
             }
         } else if likely((st & FSTAT_RX0_EMPTY) == 0u32) {
             let bus: u32 = PIO0_RXF0;
             if likely((bus & MSX_ROM_READ_MASK) == MSX_ROM_READ_VAL) {
                 // Fast path: Memory Read (/RESET=1, /MREQ=0, /RD=0)
                 let addr: u16 = (bus & 0xFFFFu32) as u16;
-                let rel: u16 = addr -% 0x4000u16;
-                if likely(rel < 0x8000u16) {
-                    if unlikely(SCC_ACTIVE && (addr -% 0x9800u16) < 0x0800u16) {
-                        let off: u32 = (addr & 0xFFu16) as u32;
-                        PIO0_TXF1 = if off < 0x80u32 { SCC_WAVE_MIRROR[off] as u32 } else { 0xFFu32 };
-                    } else if unlikely((addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED) {
-                        PIO0_TXF1 = EXT_READ_MIRROR[(addr -% 0x5000u16) as u32] as u32;
-                    } else {
-                        let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
-                        let slot: u32 = PRG_PAGE_SLOT[p_idx] as u32;
-                        let ofs: u32 = (addr & 0x1FFFu16) as u32;
-                        PIO0_TXF1 = PRG_CACHE[(slot << 13u32) +% ofs] as u32;
-                    }
-                }
+                if likely((addr -% 0x4000u16) < 0x8000u16) { PIO0_TXF1 = read_byte(addr); }
             }
         } else {
             // MSX /RESET asserted (or Core 0 flash-pause wakeup)

@@ -86,7 +86,7 @@ class MsxDevice:
         u.hook_add(UC_HOOK_CODE, self._rom, begin=0x100, end=0x105)
         u.mem_write(0x40020008, struct.pack("<I", 0xFFFFFFFF))  # RESETS_RESET_DONE
         u.mem_write(0x400E0810, struct.pack("<I", 1))  # FLASH_LOCK
-        # DMA Ch2 memcpy stub: load_initial_msx_rom / ascii8_switch_miss
+        # DMA Ch2 memcpy stub: load_initial_msx_rom / load_page
         u.hook_add(UC_HOOK_MEM_WRITE, self._dma_ch2, begin=0x5000008C, end=0x5000008F)
         # RP2350 DMA_ABORT self-clears once channels stop
         u.hook_add(UC_HOOK_MEM_READ, lambda cpu, *a: cpu.mem_write(0x50000464, b"\0\0\0\0"), begin=0x50000464, end=0x50000467)
@@ -380,9 +380,9 @@ def check_scc_and_psg():
             psg_pos += 1
         reloaded.cpu.mem_write(DMA_CH6_WRITE, struct.pack("<I", psg_ring + (psg_pos % 256) * 4))
 
-    # Ch A (slot 5, pan=0 hard L) at period=127 (440.40 Hz), Ch B/C off; regs 14/15 ignored.
+    # Ch A (slot 5, pan=0 hard L) at period=254 (440.40 Hz), Ch B/C off; regs 14/15 ignored.
     psg_out(7, 0x3E)
-    psg_out(0, 127)
+    psg_out(0, 254)
     psg_out(1, 0)
     psg_out(8, 15)
     psg_out(14, 0xAA)  # joystick port, must be ignored
@@ -399,7 +399,7 @@ def check_scc_and_psg():
     sp = psg_l[3200:]
     xp = [i for i in range(1, len(sp)) if sp[i - 1] <= 0 < sp[i]]
     psg_hz = 48000.0 * (len(xp) - 1) / (xp[-1] - xp[0])
-    psg_exp = 1789773.0 / (32.0 * 127.0)
+    psg_exp = 1789773.0 / (16.0 * 254.0)
     assert abs(psg_hz - psg_exp) / psg_exp < 0.001, (psg_hz, psg_exp)
 
     # Worst-case PSG clocks (all 3 tone + noise + fast envelope)
@@ -412,6 +412,13 @@ def check_scc_and_psg():
     # 6. Verify 0x41/0x55 temporarily switches SCC cartridge to USB-MIDI composite mode
     #    while keeping Flash metadata intact (cold reboot restores SCC game mode).
     reloaded.ctrl_transfer(0x41, 0x55, 0, 0, 0)
+    # The game may still run. Its SCC writes must not reach the synth registers.
+    hits = []
+    hook = reloaded.cpu.hook_add(UC_HOOK_CODE, lambda *a: hits.append(1), begin=find_fn("chip_write_reg"), end=find_fn("chip_write_reg"))
+    bus_write(reloaded, 0x988F, 0x1F)
+    reloaded.call("spsc_drain_to_core")
+    reloaded.cpu.hook_del(hook)
+    assert not hits
     for _ in range(155):
         reloaded.cpu.mem_write(USB + 0x50, struct.pack("<I", 0))
         reloaded.cpu.mem_write(USB + 0x58, struct.pack("<I", 0))

@@ -70,10 +70,9 @@ impl Scc {
                 } else {
                     self.period[ch] = (cur & 0x0FFu32) | (((val & 0x0Fu8) as u32) << 8u32);
                 }
-                if (self.deform & 0x20u8) != 0u8 {
-                    self.phase[ch] = 0u32;
-                    self.remain[ch] = 0u32;
-                }
+                // A frequency write restarts the current step.
+                self.remain[ch] = self.eff_period(ch);
+                if (self.deform & 0x20u8) != 0u8 { self.phase[ch] = 0u32; }
             } else if sub < 15u32 {
                 self.vol[sub -% 10u32] = val & 0x0Fu8;
             } else {

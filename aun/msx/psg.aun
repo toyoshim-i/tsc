@@ -45,10 +45,12 @@ type Word = &volatile u32;
 static mut RING: u32 = 0u32;
 static mut TAIL: u32 = 0u32;
 
-// Exact MSX PSG clock ratio: 1,789,773 / (48,000 * 16) = 596,591 / 256,000 ticks/sample.
+// One tick is 8 clocks: a tone of period n flips every n ticks, so it sounds at
+// 1,789,773 / (16 * n) Hz. The 5B of the Famicom divides its clock by two first.
+// 1,789,773 / (48,000 * 8) = 596,591 / 128,000 ticks/sample.
 const TICK_NUM: u32 = 596591u32;
-const TICK_DEN: u32 = 256000u32;
-const NOISE_DEN: u32 = 512000u32;
+const TICK_DEN: u32 = 128000u32;
+const NOISE_DEN: u32 = 256000u32;
 const ENV_TICK_REM: u32 = 84591u32;
 const INV_TICK_MUL: u32 = 450u32;
 
@@ -272,8 +274,8 @@ impl Psg {
         for i in 0u32..32u32 {
             if step < 32u32 {
                 ef = ef +% ENV_TICK_REM;
-                let mut et: u32 = 2u32;
-                if ef >= TICK_DEN { ef = ef -% TICK_DEN; et = 3u32; }
+                let mut et: u32 = 4u32;
+                if ef >= TICK_DEN { ef = ef -% TICK_DEN; et = 5u32; }
                 ec = ec +% et;
                 while ec >= ep {
                     ec = ec -% ep;

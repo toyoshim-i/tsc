@@ -80,9 +80,7 @@ class Image:
         assert cpu.reg_read(UC_ARM_REG_PC) == STOP, fn
 
     def write(self, reg, value):
-        # MSX inlines the register queue in the main loop. Use its compiled
-        # application function, after opening the block snapshot.
-        self.call('apply_event' if self.msx else 'chip_write_reg', reg, value)
+        self.call('chip_write_reg', reg, value)
 
     def data(self, target, data):
         for reg in (80, 81, 82):
@@ -96,19 +94,12 @@ class Image:
 
     def sync(self):
         # Copy the telemetry and the voice registers into the page the host reads.
-        # The page itself lives above the output buffers here.
-        page = OUT + 1024
-        if self.msx:
-            self.call('chip_sync_read_mirror', page, 768)
-            self.call('seq_sync_read_mirror', page)
-        elif 'sync_read_mirror' in self.fn:
+        if 'sync_read_mirror' in self.fn:
             self.call('sync_read_mirror')
 
     def setup(self, voices, width=2, length=1024, mode=1, filt=0, heavy=False,
               link=0, pitch=69, noise=False, send=0, rate=48000):
         self.cpu.mem_write(0x20000000, self.blank)
-        if self.msx:
-            self.call('ev_begin_block')
         patch = bytearray(64)
         patch[0] = 255 if noise else 0
         patch[2:9] = bytes([0, 112, filt, 0, 127, 0, send])
