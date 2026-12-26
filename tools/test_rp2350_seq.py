@@ -4,6 +4,7 @@ import struct
 from unicorn import UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ
 from test_rp2350_midi import Device, RAM, call, config, pico_device, render, reset_bus, sysex
 from seq_midi import messages
+from test_rp2350_bank import bank
 
 DMA = 0x50000140
 XIP = 0x10000000
@@ -101,6 +102,44 @@ def test_xfer():
         play(fc, dst, 0)
         assert block(fc) == (2, 128, 67)
     print('[PASS] Flash to two RAM offsets via XFER, concurrent playing and BUSY bits')
+
+
+def test_bank():
+    fc = board()
+    old, new = bytearray(bank()), bytearray(bank())
+    for slot in (7, 9):
+        old[1088 + slot * 64 + 20] = 100  # EG0 release
+    # Samples of the new bank which are easy to hear with the old patches
+    new[9280:] = bytes([0, 127]) * ((len(new) - 9280) // 2)
+
+    def load(data):
+        fc.cpu.mem_write(XIP + 0x80000, bytes(data))
+        for i in range(3):
+            write(fc, 0x20 + i, 0x80000 >> (8 * i) & 255)
+        write(fc, 0x23, 0x84)
+        outputs = []
+        while fc.cycle(0x5100) & 1:
+            fc.call('service_xfer')
+            outputs.append(render(fc))
+            src, dst, n, ctrl = struct.unpack('<4I', fc.cpu.mem_read(0x50000100, 16))
+            fc.cpu.mem_write(dst, bytes(fc.cpu.mem_read(src, n)))
+        assert len(outputs) == 6
+        return outputs
+
+    load(old)
+    write(fc, 0x41, 127)
+    ram(fc, 0, smf(bytes.fromhex('00 c1 07 00 91 3c 7f 90 00 81 3c 00') + EOT))
+    play(fc, 0, 0)
+    for _ in range(100):
+        block(fc)
+        render(fc)
+    write(fc, 0x30, 0)
+    block(fc)
+    # The note rings on after Stop, but not into the next bank.
+    assert all(any(render(fc)) for _ in range(8))
+    assert not any(map(any, load(new)))
+    assert not any(any(render(fc)) for _ in range(100))
+    print('[PASS] A bank load ends ringing notes and the reverb')
 
 
 def test_usb():
@@ -261,6 +300,7 @@ def test_restart():
 if __name__ == '__main__':
     test_ram()
     test_xfer()
+    test_bank()
     test_usb()
     test_stream()
     test_control()

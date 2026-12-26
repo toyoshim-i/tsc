@@ -60,7 +60,7 @@ The Sound Block is addressed by byte offsets `+$000..=+$1FF` relative to a host-
 | `+$004–$006` | R | `MASTER_PEAK_L/R/M` | Synth core readback: master L/R/Mono peak (0–127) with peak-hold & decay (−1 per 2 blocks) |
 | `+$007` | R | `SCOPE_SEQ` | Synth core readback: wrapping `u8` block counter incremented on each `SCOPE_WAVE` update |
 | `+$020–$022` | W | `XFER_SRC` | Flash physical address (24-bit, byte units) |
-| `+$023` | R/W | `XFER_CTRL` | W: bit7=1 start, bit0–2 target (0 PCM, 1 Sample Table, 2 Patch, 3 Seq, 4 `.tscbnk` bulk load); R: bit7=`BUSY` |
+| `+$023` | R/W | `XFER_CTRL` | W: bit7=1 start, bit0–2 target (0 PCM, 1 Sample Table, 2 Patch, 3 Seq, 4 `.tscbnk` bulk load, which stops all voices and empties the reverb first); R: bit7=`BUSY` |
 | `+$024–$027` | W | `XFER_LEN` | Transfer length in bytes (4-byte register area reserved, effective 24-bit; ignored for target 4) |
 | `+$028–$02A` | W | `XFER_DST` | Byte offset within target region (PCM uses lower 18 bits for 256 KB; ignored for target 4) |
 | `+$030` | W | `SEQ_CMD` | 0 Stop, 1 Play, 2 Fadeout, 3 Pause |

@@ -781,6 +781,8 @@ pub fn service_xfer() {
         }
         rp2350::seq::quiesce();
         midi::BANK_BLOCKED = true;
+        // Voices still releasing would play the new samples.
+        core::chip_silence();
         XFER_BNK_SRC = src;
         XFER_BNK_STAGE = 1u8;
         start_dma_ch4(src, addr_of(midi::HEADER), 64u32);

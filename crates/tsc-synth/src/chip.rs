@@ -207,6 +207,14 @@ impl SoundChip {
         self.scope_wave = [0; 64];
     }
 
+    /// Stops every voice at once and empties the reverb, before their data changes.
+    pub fn silence(&mut self) {
+        for v in &mut self.voices {
+            v.stop();
+        }
+        self.reverb.reset();
+    }
+
     fn update_voice_mirror(&mut self, voice_idx: usize, field: u16, value: u8) {
         if field > reg::voice::LINK {
             return;

@@ -960,6 +960,7 @@ impl TscMsxCart {
                 self.xfer_ctrl = ctrl & 0x7F;
                 return;
             }
+            self.chip.silence();
             self.midi.header.copy_from_slice(hdr);
             self.midi
                 .meta

@@ -1079,6 +1079,13 @@ fn stop_voice(v: u8 in 0..=15) {
     V_KEY_HELD[v] = false;
 }
 
+// Stops every voice at once and empties the reverb, before their data changes.
+#[cold]
+pub fn chip_silence() {
+    for v in 0u8..16u8 { stop_voice(v); }
+    reverb_reset();
+}
+
 // Ends the FM pairing whose carrier is voice c. The modulator stops unless
 // keep_mod is set because it is being keyed on.
 fn end_fm_pair(c: u8 in 0..=15, keep_mod: bool) {
