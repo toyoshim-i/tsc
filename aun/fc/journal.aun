@@ -79,7 +79,6 @@ struct Journal {
 }
 
 static mut JOURNAL: Journal;
-static mut LIST: [u16; 64]; // for write_all, which must not disturb a sweep
 
 #[inline(always)]
 #[space(SramCode)]
@@ -459,63 +458,111 @@ pub fn flush() -> bool {
 #[cold]
 fn offset(page: u32) -> u32 { FIRST +% (page << 8u32) }
 
-// Fill the half that does not count with one complete sweep.
-#[cold]
-fn write_all(region: u32, key: u32, memory: u32, differs: &[u32; 32], kind: u32) -> bool {
-    let old: u32 = newest(region);
-    let half: u32 = if old == NONE { region } else { region +% ((old -% region) ^ HALF) };
-    let age: u32 = if old == NONE { 1u32 } else { LOG[(old << 6u32) +% AGE] +% 1u32 };
-    let mut head: u32 = 0u32;
-    let mut erased: u32 = 0u32;
-    let mut page: u32 = 0u32;
-    let mut last: u32 = 0u32;
-    while last == 0u32 {
-        let mut count: u32 = 0u32;
-        let mut data: u32 = SEED;
-        while page < 1024u32 && count < GROUP {
-            if bit(differs, page) {
-                let at: u32 = head +% count +% 1u32;
-                while at >= erased {
-                    if !store::program(offset(half +% erased), true) { return false; }
-                    erased = erased +% SECTOR;
-                }
-                let from: u32 = memory +% (page << 8u32);
-                for i in 0u32..64u32 {
-                    let word: Word = unsafe { Word::from_raw(from +% (i << 2u32)) };
-                    store::PAGE[i] = word.read();
-                }
-                data = mix(data, hash_memory(addr_of(store::PAGE)));
-                if !store::program(offset(half +% at), false) { return false; }
-                LIST[count] = page as u16;
-                count = count +% 1u32;
-            }
-            page = page +% 1u32;
+// Writes one complete sweep into the half that does not count. The boot ROM
+// does the work, so the game must not run.
+struct Writer {
+    half: u32,
+    key: u32,
+    age: u32,
+    kind: u32,
+    head: u32,
+    count: u32,
+    data: u32,
+    erased: u32,
+    list: [u16; 64],
+}
+
+static mut WRITER: Writer;
+
+impl Writer {
+    #[cold]
+    fn open(&mut self, region: u32, key: u32, kind: u32) {
+        let old: u32 = newest(region);
+        self.half = if old == NONE { region } else { region +% ((old -% region) ^ HALF) };
+        self.age = if old == NONE { 1u32 } else { LOG[(old << 6u32) +% AGE] +% 1u32 };
+        self.key = key;
+        self.kind = kind;
+        self.head = 0u32;
+        self.count = 0u32;
+        self.data = SEED;
+        self.erased = 0u32;
+    }
+
+    // Write store::PAGE.
+    #[cold]
+    fn program(&mut self, at: u32) -> bool {
+        while at >= self.erased {
+            if !store::program(offset(self.half +% self.erased), true) { return false; }
+            self.erased = self.erased +% SECTOR;
         }
-        if head >= erased {
-            if !store::program(offset(half +% erased), true) { return false; }
-            erased = erased +% SECTOR;
-        }
-        if page == 1024u32 { last = LAST; }
+        store::program(offset(self.half +% at), false)
+    }
+
+    // Add store::PAGE as `page` of the memory.
+    #[cold]
+    fn put(&mut self, page: u32) -> bool {
+        // The header needs PAGE for itself, so a full group ends right here.
+        self.data = mix(self.data, hash_memory(addr_of(store::PAGE)));
+        if !self.program(self.head +% self.count +% 1u32) { return false; }
+        self.list[self.count] = page as u16;
+        self.count = self.count +% 1u32;
+        self.count < GROUP || self.end(0u32)
+    }
+
+    #[cold]
+    fn end(&mut self, last: u32) -> bool {
         for i in 0u32..64u32 { store::PAGE[i] = NONE; }
         store::PAGE[0u32] = MAGIC;
-        store::PAGE[KEY] = key;
-        store::PAGE[AGE] = age;
-        store::PAGE[COUNT] = count | last | kind;
-        store::PAGE[DATA] = data;
+        store::PAGE[KEY] = self.key;
+        store::PAGE[AGE] = self.age;
+        store::PAGE[COUNT] = self.count | last | self.kind;
+        store::PAGE[DATA] = self.data;
         for i in 0u32..32u32 {
-            let low: u32 = LIST[i << 1u32] as u32;
-            store::PAGE[PAGES +% i] = low | ((LIST[(i << 1u32) +% 1u32] as u32) << 16u32);
+            let low: u32 = self.list[i << 1u32] as u32;
+            store::PAGE[PAGES +% i] = low | ((self.list[(i << 1u32) +% 1u32] as u32) << 16u32);
         }
         let mut check: u32 = SEED;
         for i in 0u32..CHECK { check = mix(check, store::PAGE[i]); }
         store::PAGE[CHECK] = check;
-        if !store::program(offset(half +% head), false) { return false; }
-        head = head +% count +% 1u32;
+        if !self.program(self.head) { return false; }
+        self.head = self.head +% self.count +% 1u32;
+        self.count = 0u32;
+        self.data = SEED;
+        last == 0u32 || end_of(self.half) == self.head
     }
-    newest(region) == half && end_of(half) == head
 }
 
-// Access over USB, for battery RAM.
+#[cold]
+fn write_all(region: u32, key: u32, memory: u32, differs: &[u32; 32], kind: u32) -> bool {
+    WRITER.open(region, key, kind);
+    for page in 0u32..1024u32 {
+        if bit(differs, page) {
+            for i in 0u32..64u32 {
+                let word: Word = unsafe { Word::from_raw(memory +% (page << 8u32) +% (i << 2u32)) };
+                store::PAGE[i] = word.read();
+            }
+            if !WRITER.put(page) { return false; }
+        }
+    }
+    WRITER.end(LAST)
+}
+
+// Restore a disk save page by page. It counts from finish_disk() on.
+#[cold]
+pub fn begin_disk(key: u32) -> bool {
+    let region: u32 = region_for(key);
+    if region == NONE { return false; }
+    WRITER.open(region, key, DISK);
+    true
+}
+
+#[cold]
+pub fn put_disk(page: u32) -> bool { WRITER.put(page) }
+
+#[cold]
+pub fn finish_disk() -> bool { WRITER.end(LAST) }
+
+// Access over USB.
 static mut SCRATCH: [u32; 32];
 
 // Put the save in region `index` into `ram`. Returns its half or NONE.
@@ -528,12 +575,40 @@ pub fn export(index: u32, ram: &mut [u32; 2048]) -> u32 {
     half
 }
 
-// The half that counts if region `index` belongs to a disk, or NONE.
+// Prepare a disk save for reading. `map` receives one bit for each of the 1024
+// pages and then, in their order, where the saved pages are in the log.
+// Returns the half, or NONE for a region without a disk save.
 #[cold]
-pub fn disk(index: u32) -> u32 {
+pub fn map_disk(index: u32, map: &mut [u32; 2048]) -> u32 {
     let half: u32 = newest(index *% REGION);
-    if half == NONE || (LOG[(half << 6u32) +% COUNT] & DISK) == 0u32 { NONE } else { half }
+    if half == NONE || (LOG[(half << 6u32) +% COUNT] & DISK) == 0u32 { return NONE; }
+    for i in 0u32..32u32 { map[i] = 0u32; }
+    // Later groups replace earlier ones. Sort by page in the upper half.
+    let end: u32 = end_of(half);
+    let mut at: u32 = 0u32;
+    while at < end {
+        let from: u32 = half +% at;
+        let count: u32 = LOG[(from << 6u32) +% COUNT] & 255u32;
+        for i in 0u32..count {
+            let pair: u32 = LOG[(from << 6u32) +% PAGES +% (i >> 1u32)];
+            let page: u32 = (pair >> ((i & 1u32) << 4u32)) & 1023u32;
+            map[page >> 5u32] = map[page >> 5u32] | (1u32 << (page & 31u32));
+            map[1024u32 +% page] = from +% 1u32 +% i;
+        }
+        at = at +% count +% 1u32;
+    }
+    let mut n: u32 = 32u32;
+    for page in 0u32..1024u32 {
+        if ((map[page >> 5u32] >> (page & 31u32)) & 1u32) != 0u32 {
+            map[n] = map[1024u32 +% page];
+            n = n +% 1u32;
+        }
+    }
+    half
 }
+
+#[cold]
+pub fn log_word(page: u32, word: u32) -> u32 { LOG[(page << 6u32) +% word] }
 
 #[cold]
 pub fn key_of(half: u32) -> u32 { LOG[(half << 6u32) +% KEY] }

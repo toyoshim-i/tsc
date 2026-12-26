@@ -11,7 +11,7 @@ import time
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from unicorn.arm_const import UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R9, UC_ARM_REG_SP
 
-from fc_upload import upload
+from fc_upload import backup, change_save, saves, upload
 from test_fc_save import legacy_record
 from test_fc_upload import Device, LOG, STORE, encode
 
@@ -343,6 +343,17 @@ def check_disk():
     fc = reboot(fc)
     ram = Memory(fc, base, size, marks[0])
     assert ram.read() == want
+    # Through a backup, with groups that replace pages of the first sweep.
+    (key, entry), = saves(fc).items()
+    archive = backup(fc, key)
+    pages = [i for i in range(1024) if archive[16 + i // 8] >> i % 8 & 1]
+    assert len(pages) == entry[2] > 900
+    assert archive[144:] == b"".join(want[i * 256:i * 256 + 256] for i in pages)
+    change_save(fc, key, None)
+    assert ram.read() != want and not saves(fc)
+    change_save(fc, key, archive)
+    assert ram.read() == want
+    assert Memory(reboot(fc), base, size, marks[0]).read() == want
     # Cut off a sweep of three groups.
     state = flash(a.fc)
     change = [(side * 65536 + 256, rng.randbytes(12000)) for side in range(3)]

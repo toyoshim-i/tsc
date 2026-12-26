@@ -190,6 +190,10 @@ fn setup() {
         store::save_read(val, &mut PACKET);
         for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
         n = 64u32;
+    } else if kind == 0x57C1u32 && val < 4098u32 && (DPRAM[1u32] & 0xFF00u32) >= 0xA00u32 && (DPRAM[1u32] & 0xFF00u32) < 0x1600u32 {
+        store::disk_read((DPRAM[1u32] >> 8u32) & 255u32, val, &mut PACKET);
+        for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
+        n = 64u32;
     } else if kind == 0x5241u32 {
         store::cancel();
     } else {

@@ -82,10 +82,11 @@ function encode(rom, info) {
   return sign(header, data, info.battery);
 }
 
-function sign(header, data, battery) {
+// `saves`: the cartridge can keep saves for this image.
+function sign(header, data, saves) {
   const key = crc32(header.subarray(4, 8), data);
   new DataView(header.buffer).setUint32(8, key, true);
-  return {data, header, key, battery};
+  return {data, header, key, saves};
 }
 
 // A Disk System side holds 65,500 bytes and goes out in 64 KiB.
@@ -118,7 +119,7 @@ function encodeDisk(bios, bytes, info = {offset: 0, sides: 0}) {
   for (let i = 0; i < info.sides; ++i)
     data.set(bytes.subarray(info.offset + i * SIDE, info.offset + (i + 1) * SIDE), 8192 + i * 65536);
   header.set([84, 83, 67, 49, 20, 0, info.sides * 4, 1]);
-  return sign(header, data, false);
+  return sign(header, data, info.sides > 0);
 }
 
 if (typeof module !== "undefined") module.exports = {inspect, encode, findBios, isDisk, inspectDisk, encodeDisk};

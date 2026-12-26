@@ -223,8 +223,9 @@ pub fn boot() {
 }
 
 pub fn cancel() {
-    if STATUS == 1u8 && !RESTORING { activate(); }
+    if STATUS == 1u8 && (!RESTORING || (DISK && REMOUNT)) { activate(); }
     RESTORING = false;
+    DISK = false;
     STATUS = 0u8;
     RECEIVED = 0u32;
 }
@@ -241,6 +242,7 @@ pub fn set_reverb(preset: u32) {
     }
 }
 
+#[inline(never)]
 pub fn begin(opts: u32, crc: u32, reverb: u32) {
     if !valid_options(opts) || GENERATION == 0xFFFF_FFFFu32 || FLASH_FN == 0u32 {
         STATUS = 3u8;
@@ -294,6 +296,7 @@ fn commit() -> bool {
     true
 }
 
+#[inline(never)]
 pub fn receive(packet: &[u32; 16]) {
     if STATUS != 1u8 { return; }
     if RESTORING { import_packet(packet); return; }
@@ -314,7 +317,9 @@ pub fn receive(packet: &[u32; 16]) {
 // EP0 exposes validated record metadata and bounded 64-byte reads.
 // The host checks the payload CRC again after assembling a backup.
 // Indices 0..9 are the older records, 10..21 the journal regions.
-static mut COPY: u32 = 0u32; // region index in IMPORT, 0 without one
+// IMPORT caches a region: its battery RAM, or the map of a disk save.
+static mut COPY: u32 = 0u32; // index, 0 without one
+const MAPPED: u32 = 64u32;   // a disk
 
 pub fn save_info(index: u32, out: &mut [u32; 16]) {
     out[0u32] = SAVE_MAGIC;
@@ -332,15 +337,16 @@ pub fn save_info(index: u32, out: &mut [u32; 16]) {
         out[3u32] = STORE[pos +% 3u32] ^ 0xFFFF_FFFFu32;
         return;
     }
-    // Disks can be listed and deleted, but they do not fit into a backup.
-    let disk: u32 = journal::disk(index -% 10u32);
+    COPY = 0u32;
+    let disk: u32 = journal::map_disk(index -% 10u32, &mut IMPORT);
     if disk != NOWHERE {
+        COPY = index | MAPPED;
         out[0u32] = DISK_MAGIC;
         out[1u32] = journal::revision(disk);
         out[2u32] = journal::key_of(disk);
+        out[3u32] = count_pages();
         return;
     }
-    COPY = 0u32;
     let half: u32 = journal::export(index -% 10u32, &mut IMPORT);
     if half == NOWHERE { return; }
     COPY = index;
@@ -368,10 +374,44 @@ pub fn save_read(block: u32, out: &mut [u32; 16]) {
     for i in 0u32..16u32 { out[i] = IMPORT[from +% i]; }
 }
 
+// A disk save reads as 128 bytes with a bit per page of 256 bytes, then the
+// pages with a set bit in their order.
+#[cold]
+pub fn disk_read(index: u32, block: u32, out: &mut [u32; 16]) {
+    for i in 0u32..16u32 { out[i] = 0u32; }
+    if RESTORING { return; }
+    if COPY != (index | MAPPED) {
+        COPY = 0u32;
+        if journal::map_disk(index -% 10u32, &mut IMPORT) == NOWHERE { return; }
+        COPY = index | MAPPED;
+    }
+    if block < 2u32 {
+        for i in 0u32..16u32 { out[i] = IMPORT[(block << 4u32) +% i]; }
+        return;
+    }
+    let page: u32 = (block -% 2u32) >> 2u32;
+    if page >= count_pages() { return; }
+    let from: u32 = ((block -% 2u32) & 3u32) << 4u32;
+    for i in 0u32..16u32 { out[i] = journal::log_word(IMPORT[32u32 +% page], from +% i); }
+}
+
+fn count_pages() -> u32 {
+    let mut n: u32 = 0u32;
+    for i in 0u32..32u32 {
+        let mut word: u32 = IMPORT[i];
+        while word != 0u32 { word = word & (word -% 1u32); n = n +% 1u32; }
+    }
+    n
+}
+
 const NOWHERE: u32 = 0xFFFF_FFFFu32;
 const DISK_MAGIC: u32 = 0x4456_4153u32; // SAVD
 static mut IMPORT: [u32; 2048];
 static mut RESTORING: bool = false;
+static mut DISK: bool = false;       // restoring a disk save
+static mut NEXT: u32 = 0u32;         // its next page
+static mut SUM: u32 = 0u32;          // CRC so far
+static mut REMOUNT: bool = false;    // the mounted game is the one
 static mut TARGET: u32 = 0u32;
 static mut REVISION: u32 = 0u32;
 
@@ -444,12 +484,73 @@ pub fn save_command(packet: &[u32; 16]) {
     if packet[0u32] == 0x3152_5354u32 {
         RESTORING = true;
         STATUS = 1u8;
+    } else if packet[0u32] == 0x3252_5354u32 { // TSR2
+        STATUS = begin_disk();
     } else if packet[0u32] == 0x3144_5354u32 {
         STATUS = manage(false);
     }
 }
 
+// The two packets with the page bits come first, then four for each page.
+#[cold]
+fn begin_disk() -> u8 {
+    let index: u32 = journal::find(TARGET);
+    let revision: u32 = if index != NOWHERE { journal::region_revision(index) } else { 0u32 };
+    if revision != REVISION { return 3u8; }
+    REMOUNT = journal::follows(TARGET);
+    if REMOUNT {
+        // The journal writes to the same half. Cancelling loads the game again.
+        bus::takeover();
+        if !journal::flush() { bus::resume_game(); return 3u8; }
+        journal::detach();
+    }
+    if !journal::begin_disk(TARGET) {
+        if REMOUNT { activate(); }
+        return 4u8;
+    }
+    NEXT = 0u32;
+    SUM = 0xFFFF_FFFFu32;
+    RESTORING = true;
+    DISK = true;
+    1u8
+}
+
+fn skip_pages() {
+    while NEXT < 1024u32 && ((IMPORT[NEXT >> 5u32] >> (NEXT & 31u32)) & 1u32) == 0u32 { NEXT = NEXT +% 1u32; }
+}
+
+#[cold]
+fn disk_packet(packet: &[u32; 16]) -> u8 {
+    for i in 0u32..16u32 { SUM = crc_word(SUM, packet[i]); }
+    let at: u32 = RECEIVED;
+    RECEIVED = at +% 64u32;
+    if at < 128u32 {
+        for i in 0u32..16u32 { IMPORT[(at >> 2u32) +% i] = packet[i]; }
+        if RECEIVED != 128u32 { return 1u8; }
+    } else {
+        let start: u32 = ((at -% 128u32) & 255u32) >> 2u32;
+        for i in 0u32..16u32 { PAGE[start +% i] = packet[i]; }
+        if (RECEIVED & 255u32) != 128u32 { return 1u8; }
+        if !journal::put_disk(NEXT) { return 3u8; }
+        NEXT = NEXT +% 1u32;
+    }
+    skip_pages();
+    if NEXT < 1024u32 { return 1u8; }
+    if (SUM ^ 0xFFFF_FFFFu32) != EXPECTED || !journal::finish_disk() { return 3u8; }
+    2u8
+}
+
+#[cold]
 fn import_packet(packet: &[u32; 16]) {
+    if DISK {
+        STATUS = disk_packet(packet);
+        if STATUS != 1u8 {
+            RESTORING = false;
+            DISK = false;
+            if REMOUNT { activate(); }
+        }
+        return;
+    }
     let start: u32 = RECEIVED >> 2u32;
     for i in 0u32..16u32 { IMPORT[start +% i] = packet[i]; }
     RECEIVED = RECEIVED +% 64u32;

@@ -5,10 +5,17 @@ from fc_upload import backup, change_save, checked_header, saves, save_command
 from test_fc_save import Device, game, launch, snapshot, upload
 
 
+def disk_archive(key, pages):
+    """A backup with `pages` = {number: 256 bytes}."""
+    data = sum(1 << page for page in pages).to_bytes(128, "little")
+    data += b"".join(pages[page] for page in sorted(pages))
+    return checked_header(struct.pack("<4sII", b"TSB2", key, zlib.crc32(data))) + data
+
+
 def check_disk():
-    """A disk save is listed and can be deleted."""
+    """Disk saves: backup, restore, cancellation and deletion, mounted or not."""
     import test_fc_fds as disk
-    header, image = disk.encode_disk(disk.DISK[:65500], disk.BIOS)
+    header, image = disk.encode_disk(disk.DISK[:2 * 65500], disk.BIOS)
     key = int.from_bytes(header[8:12], "little")
     fc = Device()
     upload(fc, *game(1))
@@ -16,23 +23,64 @@ def check_disk():
     fc.cycle(0x6000, 17)
     fc.cycle(0x7FFF, 17)
     upload(fc, header, image)
-    # A sweep with one page, as test_fc_journal.py writes them.
-    page = bytes(range(256))
-    words = lambda data: struct.unpack(f"<{len(data) // 4}I", data)
+    battery = int.from_bytes(game(1)[0][8:12], "little")
+    base = 0x20000000 + bytes(fc.cpu.mem_read(0x20000000, 0x80000)).index(image[8192:8192 + 256])
 
-    def mix(value, data):
-        for word in data:
-            value = (value ^ word) * 0x9E3779B1 & 0xFFFFFFFF
-            value ^= value >> 15
-        return value
-    seed = 0x811C9DC5
-    head = struct.pack("<4s4I", b"SAV2", key, 1, 1 | 256 | 512, mix(seed, [mix(seed, words(page))])) + bytes(232)
-    head += struct.pack("<I", mix(seed, words(head)))
-    fc.cpu.mem_write(0x14500000, head + page)
-    entry = saves(fc)[key]
-    assert entry[2] is None and len(saves(fc)) == 2
+    def mounted(fc, pages):
+        want = bytearray(image[8192:])
+        for page, data in pages.items():
+            want[page * 256:page * 256 + 256] = data
+        return bytes(fc.cpu.mem_read(base, len(want))) == want
+
+    def rejected(fc, archive, seq):
+        """Send a restore that must fail in its last packet or before."""
+        fc.ctrl_transfer(0x41, 0x52, 0, 0, b"")
+        fc.write(1, save_command(key, seq, archive))
+        fc.write(1, archive[16:-1] + bytes([archive[-1] ^ 1]))
+        state = struct.unpack("<4sII", fc.ctrl_transfer(0xC1, 0x51, 0, 0, 12))[1]
+        fc.ctrl_transfer(0x41, 0x52, 0, 0, b"")
+        return state == 3
+
+    assert mounted(fc, {})
+    few = {page: bytes([page & 255, 1]) * 128 for page in (0, 31, 32, 300, 511)}
+    # Exactly one group, more than one, a single page and none.
+    many = {page: bytes([page & 255, 2]) * 128 for page in range(5, 5 + 64 * 7, 7)}
+    more = {page: bytes([page & 255, 3]) * 128 for page in range(200)}
+    for pages in (few, many, more, {3: b"one!" * 64}, {}, few):
+        archive = disk_archive(key, pages)
+        change_save(fc, key, archive)
+        assert saves(fc)[key][2:] == (len(pages), True) and battery in saves(fc)
+        assert mounted(fc, pages) and backup(fc, key) == archive
+        assert mounted(Device(*full(fc)), pages)
+    kept, seq = backup(fc, key), saves(fc)[key][0]
+    other = disk_archive(key, more)
+    assert rejected(fc, other, seq) and rejected(fc, other, seq + 1)
+    assert mounted(fc, few) and backup(fc, key) == kept
+    for size in (0, 64, 128, 128 + 64, 128 + 256 * 64, len(other) - 16 - 64):
+        fc.write(1, save_command(key, seq, other))
+        fc.write(1, other[16:16 + size])
+        assert mounted(Device(*full(fc)), few), size  # power gone here
+        fc.ctrl_transfer(0x41, 0x52, 0, 0, b"")
+        assert mounted(fc, few) and backup(fc, key) == kept, size
+    # Another game is mounted.
+    upload(fc, *game(1))
+    launch(fc, 17)
+    change_save(fc, key, other)
+    launch(fc, 17)
+    assert backup(fc, key) == other
     change_save(fc, key, None)
-    assert list(saves(fc)) == [int.from_bytes(game(1)[0][8:12], "little")]
+    assert list(saves(fc)) == [battery]
+    fc = Device(*full(fc))
+    change_save(fc, key, kept)
+    upload(fc, header, image)
+    assert mounted(fc, few)
+    change_save(fc, key, None)
+    assert mounted(fc, {}) and list(saves(fc)) == [battery]
+
+
+def full(fc):
+    store, _, log = snapshot(fc)
+    return store, bytes(fc.cpu.mem_read(0x14240000, 0x180000)), log
 
 
 def test():

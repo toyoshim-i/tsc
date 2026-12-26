@@ -275,14 +275,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,864 B (54.6 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **464,956 B (454.1 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,712 B (54.4 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **465,000 B (454.1 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
 | `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
 | `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
 | `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **128,109 B (125.1 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **129,757 B (126.7 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **1,480 B free** (54.6 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **1,988 B free** (454.1 / 456.0 KiB) — **~3.4 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **1,632 B free** (54.4 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **1,944 B free** (454.1 / 456.0 KiB) — **~3.4 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -578,13 +578,13 @@ times and power cuts on the physical board.
 
 Keep USB connected and switch the console off before managing saves. Backup
 reads the last complete save from Flash. Restoring or deleting the mounted
-game replaces its RAM and rearms the loader. Disk System saves can be listed
-and deleted. They cannot be backed up yet.
+game replaces its RAM or disk and rearms the loader.
 
 Use the save section of the ROM transfer page or the CLI. Select a
-battery image to identify its save without uploading the ROM. The list
+battery image or a disk to identify its save without uploading it. The list
 shows the eight-digit image key and latest valid revision for each game.
-The CLI also accepts `--key 1234abcd` in place of the ROM path.
+The CLI also accepts `--key 1234abcd` in place of the image path, and needs
+`--bios` with a disk image.
 
 ```bash
 python3 tools/fc_upload.py --list-saves
@@ -595,25 +595,34 @@ python3 tools/fc_upload.py game.nes --delete-save --yes
 
 The transfer page keeps every supported ROM and every backup in the browser
 (IndexedDB, `web/fc/library.js`) and offers them in menus. Nothing leaves the
-browser. The CLI refuses to overwrite an existing backup file. A backup contains
-a 16-byte little-endian header followed by exactly 8192 RAM bytes. The
-header contains `TSB1`, the image key, standard payload CRC32 and CRC32 of
-the first 12 bytes. Both clients reject a mismatched key, size or checksum.
+browser. The CLI refuses to overwrite an existing backup file. A backup is a
+16-byte little-endian header and the payload. The header contains the magic,
+the image key, standard payload CRC32 and CRC32 of the first 12 bytes. Both
+clients reject a mismatched key, size or checksum.
+
+| Magic | Payload |
+| --- | --- |
+| `TSB1` | 8192 bytes of battery RAM |
+| `TSB2` | What a game changed on its disk: 128 bytes with one bit for each of 1024 pages, least significant bit first, then the 256 bytes of each page with a set bit, in ascending order. A side has 256 pages. |
 
 | Request | Meaning |
 | --- | --- |
-| Vendor IN `0x53` | Index in wValue: 0–9 older records, 10–21 regions. Returns 16 bytes containing `SAV1` (`SAVD` for a disk), revision (zero if empty), key and standard payload CRC32 (zero for a disk). |
+| Vendor IN `0x53` | Index in wValue: 0–9 older records, 10–21 regions. Returns 16 bytes containing `SAV1` (`SAVD` for a disk), revision (zero if empty), key and standard payload CRC32 (the number of changed pages for a disk). |
 | Vendor IN `0x54` | Read 64 bytes of battery RAM at wValue = index × 128 + block number (0–127). |
+| Vendor IN `0x57` | Read 64 bytes of a `TSB2` payload at block wValue. The index is in the high byte of wIndex. |
 | EP1 OUT `TSR1` | Restore using a 64-byte command and 128 packets of 64 bytes. |
+| EP1 OUT `TSR2` | Restore a disk using a 64-byte command and the `TSB2` payload. |
 | EP1 OUT `TSD1` | Delete every revision of the selected key using one 64-byte command. |
 
 Send cancel before the command. The command starts with the four-byte
 magic, key, expected revision (zero for a new save), payload CRC32
 (zero for deletion) and CRC32 over the first 16 bytes. All integers are
 little-endian u32. Pad the rest with zeros. Use the ROM transfer status
-request to check completion. The firmware rejects stale revisions and
-stages the complete restore in SRAM before writing a replacement. A
-cancel or USB reset during reception leaves Flash intact. Deletion erases
+request to check completion. The firmware rejects stale revisions. It stages
+battery RAM in SRAM before writing a replacement. The pages of a disk go
+straight into the unused half of the region, and the last header follows
+after the CRC matches. In both cases the old save counts until the
+restore is complete, also after a cancel, a USB reset or a power cut. Deletion erases
 the first sector of older copies first and the newest last. This frees
 the region for reuse and does not securely erase all payload bytes.
 

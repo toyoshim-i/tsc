@@ -118,7 +118,7 @@ def saves(dev):
             raise RuntimeError("Save management requires newer FC firmware")
         _, seq, key, crc = struct.unpack("<4sIII", raw)
         if seq and (key not in entries or seq > entries[key][0]):
-            entries[key] = (seq, slot, None if bytes(raw[:4]) == b"SAVD" else crc)
+            entries[key] = (seq, slot, crc, bytes(raw[:4]) == b"SAVD")
     return entries
 
 
@@ -130,14 +130,24 @@ def backup(dev, key):
     entry = saves(dev).get(key)
     if not entry:
         raise ValueError("No committed save for this image")
-    _, slot, crc = entry
-    if crc is None:
-        raise ValueError("Saves of Disk System games cannot be backed up yet")
-    data = b"".join(bytes(dev.ctrl_transfer(0xC1, 0x54, slot * 128 + i, 0, 64, 5000))
-                    for i in range(128))
-    if len(data) != 8192 or zlib.crc32(data) != crc or saves(dev).get(key) != entry:
+    _, slot, crc, disk = entry
+    if disk:
+        # The last field is the number of changed pages.
+        data = b"".join(bytes(dev.ctrl_transfer(0xC1, 0x57, i, slot << 8, 64, 5000)) for i in range(2 + crc * 4))
+        crc = zlib.crc32(data)
+    else:
+        data = b"".join(bytes(dev.ctrl_transfer(0xC1, 0x54, slot * 128 + i, 0, 64, 5000)) for i in range(128))
+    archive = checked_header(struct.pack("<4sII", b"TSB2" if disk else b"TSB1", key, crc)) + data
+    if len(archive) != backup_size(archive) or zlib.crc32(data) != crc or saves(dev).get(key) != entry:
         raise RuntimeError("Save changed or failed CRC during backup")
-    return checked_header(struct.pack("<4sII", b"TSB1", key, crc)) + data
+    return archive
+
+
+def backup_size(archive):
+    """TSB1 holds 8 KiB of battery RAM. TSB2 holds a bit for each of 1024 disk pages and the pages set."""
+    if archive[:4] != b"TSB2":
+        return 8208
+    return 144 + 256 * int.from_bytes(archive[16:144], "little").bit_count()
 
 
 def save_command(key, seq, archive):
@@ -146,9 +156,10 @@ def save_command(key, seq, archive):
             raise ValueError("No committed save for this image")
         op, crc = b"TSD1", 0
     else:
-        op = b"TSR1"
+        magic = b"TSB2" if archive[:4] == b"TSB2" else b"TSB1"
+        op = b"TSR2" if magic == b"TSB2" else b"TSR1"
         crc = zlib.crc32(archive[16:])
-        if len(archive) != 8208 or archive[:16] != checked_header(struct.pack("<4sII", b"TSB1", key, crc)):
+        if len(archive) != backup_size(archive) or archive[:16] != checked_header(struct.pack("<4sII", magic, key, crc)):
             raise ValueError("Backup has the wrong image key, length or checksum")
     return checked_header(struct.pack("<4sIII", op, key, seq, crc)).ljust(64, b"\0")
 
@@ -160,10 +171,12 @@ def change_save(dev, key, archive):
     try:
         if dev.write(1, command, 5000) != 64:
             raise RuntimeError("Short save command")
-        for count in ([0] if archive is None else [0, 4096, 8192]):
-            if count and dev.write(1, archive[16 + count - 4096:16 + count], 5000) != 4096:
+        size = len(archive) - 16 if archive else 0
+        for start in range(-4096, size, 4096):
+            count = min(start + 4096, size)
+            if count and dev.write(1, archive[16 + start:16 + count], 5000) != count - start:
                 raise RuntimeError("Short save write")
-            expected = 2 if archive is None or count == 8192 else 1
+            expected = 2 if count == size else 1
             deadline = time.monotonic() + 5
             while True:
                 magic, state, received = struct.unpack("<4sII", dev.ctrl_transfer(0xC1, 0x51, 0, 0, 12, 5000))
@@ -173,6 +186,7 @@ def change_save(dev, key, archive):
                     raise RuntimeError("Save storage full")
                 if state == 3 or time.monotonic() > deadline:
                     raise RuntimeError("Save command failed or revision changed")
+                time.sleep(0.005)
     except Exception:
         dev.ctrl_transfer(0x41, 0x52, 0, 0, b"", 5000)
         raise
@@ -211,8 +225,8 @@ def main():
             parser.error("A Disk System image needs --bios")
         header, image = encode_disk(rom, args.bios.read_bytes()) if disk else encode(rom)
         key = int.from_bytes(header[8:12], "little")
-        if manage and not header[5] & 2 and not (disk and args.delete_save):
-            parser.error("Select a battery image")
+        if manage and not header[5] & 2 and not disk:
+            parser.error("Select a battery image or a disk")
     elif not manage or image_given or key is None or not 0 <= key <= 0xFFFFFFFF:
         parser.error("Provide a ROM or select one save with --key")
     if image_given and not manage and header[6:8] != bytes(2):
@@ -244,8 +258,8 @@ def main():
             else:
                 print("MIDI interface present. If you just uploaded a game, reconnect USB with the console off first.")
         elif args.list_saves:
-            for k, (seq, _, crc) in saves(dev).items():
-                print(f"{k:08x}  revision {seq}  " + ("Disk System" if crc is None else f"RAM CRC32 {crc:08x}"))
+            for k, (seq, _, crc, disk) in saves(dev).items():
+                print(f"{k:08x}  revision {seq}  " + (f"Disk System, {crc * 256} bytes changed" if disk else f"RAM CRC32 {crc:08x}"))
         elif args.backup:
             data = backup(dev, key)
             with args.backup.open("xb") as out:
