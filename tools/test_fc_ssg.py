@@ -32,7 +32,7 @@ class Chip:
 
     def __init__(self):
         self.regs = [0] * 16
-        self.select = self.clock = self.dc = self.frac = self.steps = self.half = 0
+        self.select = self.clock = self.dc = self.frac = self.steps = self.half = self.env_frac = 0
         self.tone = [0] * 3
         self.count = [0] * 5
         self.seed = 1
@@ -48,9 +48,9 @@ class Chip:
 
     def block(self):
         r = self.regs
-        periods = [max(1, r[2 * i] | (r[2 * i + 1] & 15) << 8) << 16 for i in range(3)]
-        np = max(1, r[6] & 31) << 16
-        ep = max(1, r[11] | r[12] << 8) << 16
+        periods = [max(1, r[2 * i] | (r[2 * i + 1] & 15) << 8) * 256000 for i in range(3)]
+        np = max(1, r[6] & 31) * 512000
+        ep = max(1, r[11] | r[12] << 8)
         for i in range(3):
             if self.count[i] >= periods[i]:
                 self.count[i] = periods[i] - 1
@@ -62,7 +62,7 @@ class Chip:
         noise_buf = [0] * 32
         if (r[7] >> 3 & 7) != 7:
             for s in range(32):
-                self.count[3] += 76364
+                self.count[3] += 596591
                 while self.count[3] >= np:
                     self.count[3] -= np
                     bit = self.seed & 1
@@ -73,7 +73,12 @@ class Chip:
         if any(r[8 + i] & 16 for i in range(3)):
             for s in range(32):
                 if self.steps < 32 or (r[13] & 8 and not r[13] & 1):
-                    self.count[4] += 152727
+                    self.env_frac += 84591
+                    et = 2
+                    if self.env_frac >= 256000:
+                        self.env_frac -= 256000
+                        et = 3
+                    self.count[4] += et
                     while self.count[4] >= ep:
                         self.count[4] -= ep
                         self.steps += 1
@@ -90,7 +95,7 @@ class Chip:
             noff = bool(r[7] >> (i + 3) & 1)
             for s in range(32):
                 if not toff:
-                    self.count[i] += 152727
+                    self.count[i] += 596591
                     while self.count[i] >= periods[i]:
                         self.count[i] -= periods[i]
                         self.tone[i] ^= 1
@@ -176,6 +181,16 @@ def test():
             values[rng.choice((1, 3, 5, 12))] = 0
         registers(values)
         blocks(rng.randrange(1, 4))
+    # Verify exact hardware pitch: 1789773 / (32 * period) Hz (period=127 -> 440.40 Hz).
+    registers({7: 0x3E, 0: 127, 1: 0, 8: 15, 9: 0, 10: 0})
+    pitch_samples = []
+    for _ in range(150):
+        pitch_samples += blocks(1)
+    s = pitch_samples[960:]
+    xs = [i for i in range(1, len(s)) if s[i - 1] <= 0 < s[i]]
+    measured = 48000.0 * (len(xs) - 1) / (xs[-1] - xs[0])
+    expected_hz = 1789773.0 / (32.0 * 127.0)
+    assert abs(measured - expected_hz) / expected_hz < 0.001, (measured, expected_hz)
     registers({7: 0, 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 8: 31, 9: 31, 10: 31, 11: 0, 12: 0, 13: 14})
     blocks(4)
     print(f"[PASS] 5B tone, noise, envelope and mix match a CPU-cycle model: {worst} modeled clocks/block")

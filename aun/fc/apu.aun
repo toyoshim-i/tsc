@@ -144,8 +144,8 @@ struct Channel {
 
 impl Channel {
     fn clear(&mut self) {
-        self.period = 4u32;
-        self.left = 4u32;
+        self.period = 4u32 << 16u32;
+        self.left = 4u32 << 16u32;
         self.length = 0u8;
         self.control = 0u8;
         self.env_level = 0u8;
@@ -212,7 +212,7 @@ impl Pulse {
 
     fn set_timer(&mut self, timer: u32) {
         self.timer = timer;
-        self.ch.period = (timer +% 1u32) << 1u32;
+        self.ch.period = (timer +% 1u32) << 17u32;
         self.muted = timer < 8u32 || self.sweep_goal() > 2047u32;
     }
 
@@ -298,7 +298,7 @@ impl Triangle {
     fn clear(&mut self) {
         self.at = 0u32;
         self.timer = 0u32;
-        self.left = 4u32;
+        self.left = 4u32 << 16u32;
         self.step = 0u32;
         self.length = 0u8;
         self.control = 0u8;
@@ -339,7 +339,7 @@ impl Triangle {
             if v != 0i32 { for i in start..end { BUS_R[i] = BUS_R[i] +% v; } }
             return;
         }
-        let period: u32 = self.timer +% 1u32;
+        let period: u32 = (self.timer +% 1u32) << 16u32;
         let mut left: u32 = self.left;
         let mut step: u32 = self.step;
         for i in start..end {
@@ -388,7 +388,7 @@ impl Noise {
         if reg == 0u32 {
             self.ch.control = value;
         } else if reg == 2u32 {
-            self.ch.period = NOISE_PERIOD[value & 15u8] as u32;
+            self.ch.period = (NOISE_PERIOD[value & 15u8] as u32) << 16u32;
             self.tap = if (value & 128u8) != 0u8 { 6u32 } else { 1u32 };
         } else if reg == 3u32 {
             self.ch.env_start = true;
@@ -450,7 +450,7 @@ struct Dmc {
 impl Dmc {
     fn clear(&mut self) {
         self.at = 0u32;
-        self.left = 428u32;
+        self.left = 428u32 << 16u32;
         self.level = 0u32;
         self.bits = 8u32;
         self.bytes = 0u32;
@@ -508,7 +508,7 @@ impl Dmc {
             if lvl != 0i32 { for i in start..end { BUS_R[i] = BUS_R[i] +% lvl; } }
             return;
         }
-        let period: u32 = DMC_PERIOD[self.control & 15u8] as u32;
+        let period: u32 = (DMC_PERIOD[self.control & 15u8] as u32) << 16u32;
         let mut left: u32 = self.left;
         for i in start..end {
             if m < left {
@@ -754,7 +754,6 @@ pub fn render_apu(out: &mut [i32; 32]) {
     let length: u32 = APU.frac +% (step << 5u32);
     let total_cycles: u32 = length >> 16u32;
     APU.frac = length & 0xFFFFu32;
-    let m: u32 = (total_cycles +% 16u32) >> 5u32;
 
     for i in 0u32..32u32 {
         BUS_L[i] = 0i32;
@@ -774,7 +773,7 @@ pub fn render_apu(out: &mut [i32; 32]) {
             // Convert cycle offset to sample index (approx cycles / 37.3 = cycles * 1757 >> 16).
             let mut pos: u32 = (APU.frame_at *% 1757u32) >> 16u32;
             if pos > 32u32 { pos = 32u32; }
-            APU.frame_clock(pos, m);
+            APU.frame_clock(pos, step);
         } else {
             let word: Word = unsafe { Word::from_raw(RING +% (APU.next << 3u32)) };
             let bus: u32 = word.read();
@@ -783,13 +782,13 @@ pub fn render_apu(out: &mut [i32; 32]) {
             if reg < 24u32 {
                 let mut pos: u32 = (write_at *% 1757u32) >> 16u32;
                 if pos > 32u32 { pos = 32u32; }
-                APU.write(reg, (bus >> 16u32) as u8, write_at, pos, m);
+                APU.write(reg, (bus >> 16u32) as u8, write_at, pos, step);
             }
             write_at = APU.peek_write(end);
         }
     }
 
-    APU.catch_up_all(32u32, m);
+    APU.catch_up_all(32u32, step);
 
     for i in 0u32..32u32 {
         out_level = (PULSE_DAC[BUS_L[i] as u32] as i32) +% (TND_DAC[BUS_R[i] as u32] as i32);

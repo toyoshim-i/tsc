@@ -15,9 +15,11 @@ const LEVELS_ROM: [u16; 32] = [
 ];
 static mut LEVELS: [u16; 32];
 
-// 1789773 / (48000 * 16) = 2.3304336 ticks/sample in 16.16 fixed point.
-const TICK_Q16: u32 = 152727u32;
-const HALF_Q16: u32 = 76364u32;
+// Exact ratio: 1789773 / (48000 * 16) = 596591 / 256000 ticks/sample (zero error).
+const TICK_NUM: u32 = 596591u32;
+const TICK_DEN: u32 = 256000u32;
+const NOISE_DEN: u32 = 512000u32;
+const ENV_TICK_REM: u32 = 84591u32; // 596591 - 2 * 256000
 
 struct Ssg {
     period: [u32; 3],     // in 16.16 ticks
@@ -30,8 +32,9 @@ struct Ssg {
     noise_period: u32,    // in 16.16 noise ticks
     noise_count: u32,
     noise: u32,           // 17-bit shift register
-    envelope_period: u32, // in 16.16 ticks
+    envelope_period: u32, // raw 1..65535 ticks
     envelope_count: u32,
+    envelope_frac: u32,   // mod 256000 carry (exact 596591/256000)
     envelope_step: u32,   // 0..31, 32 = holding
     envelope_flip: u32,   // 31 on a rising ramp
     envelope: u32,        // level 0..31
@@ -50,7 +53,13 @@ pub fn start_ssg() {
 }
 
 #[inline(always)]
-fn clamp_period(p: u32) -> u32 { (if p == 0u32 { 1u32 } else { p }) << 16u32 }
+fn clamp_tone_period(p: u32) -> u32 { (if p == 0u32 { 1u32 } else { p }) *% TICK_DEN }
+
+#[inline(always)]
+fn clamp_noise_period(p: u32) -> u32 { (if p == 0u32 { 1u32 } else { p }) *% NOISE_DEN }
+
+#[inline(always)]
+fn clamp_env_period(p: u32) -> u32 { if p == 0u32 { 1u32 } else { p } }
 
 #[inline(always)]
 fn fixed_level(vol_reg: u32) -> u16 {
@@ -62,7 +71,7 @@ impl Ssg {
     fn clear(&mut self) {
         for i in 0u32..16u32 { self.regs[i] = 0u8; }
         for ch in 0u32..3u32 {
-            self.period[ch] = 0x10000u32;
+            self.period[ch] = TICK_DEN;
             self.count[ch] = 0u32;
             self.lvl[ch] = 0u16;
         }
@@ -71,10 +80,11 @@ impl Ssg {
         self.tone = 0u32;
         self.tone_off = 0u32;
         self.noise_off = 0u32;
-        self.noise_period = 0x10000u32;
+        self.noise_period = NOISE_DEN;
         self.noise_count = 0u32;
         self.noise = 1u32;
-        self.envelope_period = 0x10000u32;
+        self.envelope_period = 1u32;
+        self.envelope_frac = 0u32;
         self.restart_envelope();
         self.dc = 0i32;
     }
@@ -108,7 +118,7 @@ impl Ssg {
     fn decode(&mut self) {
         let mut emask: u32 = 0u32;
         for ch in 0u32..3u32 {
-            let p: u32 = clamp_period((((self.regs[(ch << 1u32) +% 1u32] as u32) & 15u32) << 8u32) | (self.regs[ch << 1u32] as u32));
+            let p: u32 = clamp_tone_period((((self.regs[(ch << 1u32) +% 1u32] as u32) & 15u32) << 8u32) | (self.regs[ch << 1u32] as u32));
             self.period[ch] = p;
             if self.count[ch] >= p { self.count[ch] = p -% 1u32; }
             let r: u32 = self.regs[8u32 +% ch] as u32;
@@ -116,13 +126,13 @@ impl Ssg {
             self.lvl[ch] = fixed_level(r);
         }
         self.env_mask = emask;
-        let np: u32 = clamp_period((self.regs[6u32] as u32) & 31u32);
+        let np: u32 = clamp_noise_period((self.regs[6u32] as u32) & 31u32);
         self.noise_period = np;
         if self.noise_count >= np { self.noise_count = np -% 1u32; }
         let r7: u32 = self.regs[7u32] as u32;
         self.tone_off = r7 & 7u32;
         self.noise_off = (r7 >> 3u32) & 7u32;
-        let ep: u32 = clamp_period((self.regs[11u32] as u32) | ((self.regs[12u32] as u32) << 8u32));
+        let ep: u32 = clamp_env_period((self.regs[11u32] as u32) | ((self.regs[12u32] as u32) << 8u32));
         self.envelope_period = ep;
         if self.envelope_count >= ep { self.envelope_count = ep -% 1u32; }
     }
@@ -133,7 +143,7 @@ impl Ssg {
         let mut nc: u32 = self.noise_count;
         let mut noise: u32 = self.noise;
         for i in 0u32..32u32 {
-            nc = nc +% HALF_Q16;
+            nc = nc +% TICK_NUM;
             while nc >= np {
                 nc = nc -% np;
                 let tap: u32 = 0u32 -% (noise & 1u32);
@@ -155,12 +165,16 @@ impl Ssg {
         let ep: u32 = self.envelope_period;
         let shape: u8 = self.regs[13u32];
         let mut ec: u32 = self.envelope_count;
+        let mut ef: u32 = self.envelope_frac;
         let mut step: u32 = self.envelope_step;
         let mut flip: u32 = self.envelope_flip;
         let mut env: u32 = self.envelope;
         for i in 0u32..32u32 {
             if step < 32u32 {
-                ec = ec +% TICK_Q16;
+                ef = ef +% ENV_TICK_REM;
+                let mut et: u32 = 2u32;
+                if ef >= TICK_DEN { ef = ef -% TICK_DEN; et = 3u32; }
+                ec = ec +% et;
                 while ec >= ep {
                     ec = ec -% ep;
                     step = step +% 1u32;
@@ -181,6 +195,7 @@ impl Ssg {
             BUS_R[i] = LEVELS[env] as i32;
         }
         self.envelope_count = ec;
+        self.envelope_frac = ef;
         self.envelope_step = step;
         self.envelope_flip = flip;
         self.envelope = env;
@@ -212,13 +227,13 @@ impl Ssg {
         if noise_off != 0u32 {
             if use_env {
                 for i in 0u32..32u32 {
-                    c = c +% TICK_Q16;
+                    c = c +% TICK_NUM;
                     while c >= p { c = c -% p; t = t ^ 1u32; }
                     if t != 0u32 { BUS_L[i] = BUS_L[i] +% BUS_R[i]; }
                 }
             } else {
                 for i in 0u32..32u32 {
-                    c = c +% TICK_Q16;
+                    c = c +% TICK_NUM;
                     while c >= p { c = c -% p; t = t ^ 1u32; }
                     if t != 0u32 { BUS_L[i] = BUS_L[i] +% fixed; }
                 }
@@ -235,7 +250,7 @@ impl Ssg {
             }
         } else {
             for i in 0u32..32u32 {
-                c = c +% TICK_Q16;
+                c = c +% TICK_NUM;
                 while c >= p { c = c -% p; t = t ^ 1u32; }
                 if t != 0u32 && BUS_M[i] != 0i32 {
                     let lvl: i32 = if use_env { BUS_R[i] } else { fixed };

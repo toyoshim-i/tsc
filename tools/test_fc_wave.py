@@ -26,7 +26,7 @@ class Chip:
         self.regs = {r: 0 for r in range(0x80, 0x8B)}
         self.regs.update({0x80: 0x80, 0x83: 0x80, 0x84: 0x80, 0x87: 0x80, 0x8A: 0xE8})
         self.env = {0x80: Envelope(), 0x84: Envelope()}
-        self.phase = self.count = self.counter = 0
+        self.phase = self.phase_rem = self.count = self.counter = self.env_frac = 0
         for reg in self.env:
             self.env[reg].reg = 0x80
             self.restart(reg)
@@ -52,7 +52,7 @@ class Chip:
             self.restart(reg)
         elif reg == 0x83:
             if value & 0x80:
-                self.phase = 0
+                self.phase = self.phase_rem = 0
             if value & 0x40:
                 for env in self.env:
                     self.restart(env)
@@ -99,6 +99,11 @@ class Chip:
         return self.out
 
     def advance_block_env(self):
+        self.env_frac += 91
+        block_cycles = 1193
+        if self.env_frac >= 500:
+            self.env_frac -= 500
+            block_cycles = 1194
         r = self.regs
         if not r[0x83] & 0xC0 and r[0x8A]:
             unit = r[0x8A] << 3
@@ -110,7 +115,7 @@ class Chip:
                         continue
                 elif env.gain == 0:
                     continue
-                env.left -= 1193
+                env.left -= block_cycles
                 if env.left > 0:
                     continue
                 period = ((env.reg & 63) + 1) * unit
@@ -121,14 +126,13 @@ class Chip:
                 else:
                     env.gain = max(0, env.gain - steps)
 
-    def calc_inc(self):
+    def calc_bent(self):
         r = self.regs
         bend = self.counter * self.env[0x84].gain
         if bend & 15 and not bend & 0x800:
             bend += 32
         bend = ((bend + 0x400) >> 4) & 255
-        bent = (r[0x82] | (r[0x83] & 15) << 8) * bend
-        return (bent * 2386) >> 10
+        return (r[0x82] | (r[0x83] & 15) << 8) * bend
 
     def block(self):
         self.advance_block_env()
@@ -146,7 +150,7 @@ class Chip:
                 samples.append(sample)
             return samples
         if r[0x83] & 0x80:
-            self.out = self.wave[self.phase >> 18] * gain
+            self.out = self.wave[self.phase >> 26] * gain
             scaled = (self.out * scale) >> 3
             for _ in range(32):
                 self.low += (scaled - self.low) * 943 >> 12
@@ -154,29 +158,36 @@ class Chip:
                 self.dc += sample
                 samples.append(sample)
             return samples
-        inc = self.calc_inc()
+        bent = self.calc_bent()
+        inc_q, inc_r = bent * 596 + (bent * 591) // 1000, (bent * 591) % 1000
         gain_scale = gain * scale
         rate = r[0x86] | (r[0x87] & 15) << 8
-        rate_inc = (rate * 2386) >> 10
+        rate_inc = rate * 596591
         mod_on = not (r[0x87] & 0x80) and rate != 0
         for _ in range(32):
             if mod_on:
                 self.count += rate_inc
-                if self.count >= 4096:
-                    while self.count >= 4096:
-                        self.count -= 4096
+                if self.count >= 4096 * 256000:
+                    while self.count >= 4096 * 256000:
+                        self.count -= 4096 * 256000
                         step = self.mod[0]
                         self.mod = self.mod[1:] + [step]
                         self.counter = 0 if step == 4 else self.counter + (0, 1, 2, 4, 0, -4, -2, -1)[step]
                         self.counter = (self.counter + 64) % 128 - 64
-                    inc = self.calc_inc()
-            self.phase = (self.phase + inc) & 0xFFFFFF
-            scaled = (self.wave[self.phase >> 18] * gain_scale) >> 3
+                    bent = self.calc_bent()
+                    inc_q, inc_r = bent * 596 + (bent * 591) // 1000, (bent * 591) % 1000
+            self.phase_rem += inc_r
+            inc = inc_q
+            if self.phase_rem >= 1000:
+                self.phase_rem -= 1000
+                inc += 1
+            self.phase = (self.phase + inc) & 0xFFFFFFFF
+            scaled = (self.wave[self.phase >> 26] * gain_scale) >> 3
             self.low += (scaled - self.low) * 943 >> 12
             sample = (self.low >> 6) - (self.dc >> 9)
             self.dc += sample
             samples.append(sample)
-        self.out = self.wave[self.phase >> 18] * gain
+        self.out = self.wave[self.phase >> 26] * gain
         return samples
 
 
@@ -260,6 +271,23 @@ def test():
                 write(reg, rng.choice((rng.randrange(256), rng.randrange(16), rng.randrange(128))))
             blocks(rng.randrange(1, 5))
             assert adapter.load(0x4092) == 0x40 | chip.env[0x84].gain
+    # Verify exact hardware pitch: 1789773 * pitch / 2^22 Hz (pitch=1032 -> 440.37 Hz).
+    load([63 if i < 32 else 0 for i in range(64)], [0] * 32)
+    for reg, value in ((0x89, 0), (0x80, 0xBF), (0x84, 0x80), (0x85, 0), (0x87, 0x80), (0x82, 8), (0x83, 4)):
+        write(reg, value)
+    pitch_samples = []
+    for _ in range(150):
+        saved = cpu.context_save()
+        cpu.reg_write(UC_ARM_REG_R0, OUT)
+        fc.call("render_wave")
+        cpu.context_restore(saved)
+        pitch_samples += struct.unpack("<32h", cpu.mem_read(OUT, 64))
+        chip.block()
+    s = pitch_samples[960:]
+    xs = [i for i in range(1, len(s)) if s[i - 1] <= 0 < s[i]]
+    measured = 48000.0 * (len(xs) - 1) / (xs[-1] - xs[0])
+    expected_hz = 1789773.0 * 1032.0 / (1 << 22)
+    assert abs(measured - expected_hz) / expected_hz < 0.001, (measured, expected_hz)
     # The shortest envelopes at the highest rates cost the most.
     for reg, value in ((0x8A, 1), (0x80, 0x40), (0x84, 0x40), (0x86, 255), (0x87, 15), (0x82, 255), (0x83, 15), (0x89, 0)):
         write(reg, value)

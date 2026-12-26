@@ -374,11 +374,11 @@ def check_sound(seed, blocks, dense, held=None, load=None):
             history.append(w)
             run.feed(w)
     assert peak > 1000
-    # Verify per-channel audio (pulse1, pulse2, triangle, noise, DMC) against the cycle reference.
+    # Verify waveform energy stays close to the 1-cycle reference across all loads.
     if held is not None and load is None:
         ref_rms = (sum(x * x for x in expected) / 32) ** 0.5
         got_rms = (sum(x * x for x in got) / 32) ** 0.5
-        assert got_rms > 200 and abs(got_rms - ref_rms) < max(2500, ref_rms * 0.8), (seed, got_rms, ref_rms)
+        assert got_rms > 200 and abs(got_rms - ref_rms) < max(1200, ref_rms * 0.25), (seed, got_rms, ref_rms)
     # M2 stops: the ring drains and the output settles instead of repeating.
     for _ in range(3):
         run.call("render_apu", out)
@@ -524,9 +524,40 @@ def check_channels():
         assert quiet < peak // 2, (name, peak, quiet)
 
 
+def check_pitch():
+    """Verify exact 2A03 pitch (within 0.1%) for Pulse 1, Pulse 2 and Triangle."""
+    cases = [
+        ("pulse1 A4", [(21, 1), (0, 0xBF), (1, 0), (2, 253), (3, 8)], 1789773.0 / (16.0 * 254.0)),
+        ("pulse2 A5", [(21, 2), (4, 0xBF), (5, 0), (6, 126), (7, 8)], 1789773.0 / (16.0 * 127.0)),
+        ("triangle A3", [(21, 4), (8, 0xFF), (10, 253), (11, 8)], 1789773.0 / (32.0 * 254.0)),
+    ]
+    for name, regs, expected in cases:
+        fc = Device()
+        upload(fc, *encode(image(3, 2, 4)))
+        Console(fc).boot_game()
+        run = Renderer(fc)
+        out = 0x2007F000
+        for i in range(1800):
+            run.feed(store(*regs[i // 30]) if i % 30 == 0 and i // 30 < len(regs) else 0x03000000)
+        samples = []
+        frac = 0
+        for _ in range(150):  # 0.1 s
+            run.call("render_apu", out)
+            samples += struct.unpack("<32i", run.cpu.mem_read(out, 128))
+            cycles, frac = divmod(frac + 1789773 * 32, 48000)
+            for _ in range(cycles):
+                run.feed(0x03000000)
+        s = samples[960:]
+        crossings = [i for i in range(1, len(s)) if s[i - 1] <= 0 < s[i]]
+        measured = 48000.0 * (len(crossings) - 1) / (crossings[-1] - crossings[0])
+        err_pct = abs(measured - expected) / expected * 100.0
+        assert err_pct < 0.1, f"{name}: pitch error {err_pct:.3f}% (got {measured:.3f} Hz, expected {expected:.3f} Hz)"
+
+
 if __name__ == "__main__":
     check_capture()
     check_channels()
+    check_pitch()
     check_jump()
     print("[PASS] the recorder sees every cycle and the same writes as Core 1")
     checks = [(1, 90, False), (2, 90, False), (3, 40, True)]
