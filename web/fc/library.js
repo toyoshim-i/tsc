@@ -1,8 +1,8 @@
 "use strict";
-// ROMs, save backups and the Disk System BIOS kept in this browser. Each item is {id, name, time, blob, ...}.
+// ROMs, save backups, Disk System BIOS and pan sets kept in this browser. Each item is {id, name, time, ...}.
 // Without IndexedDB they last until the page is closed.
 const library = (() => {
-  const items = {roms: new Map(), saves: new Map(), bios: new Map()};
+  const items = {roms: new Map(), saves: new Map(), bios: new Map(), pans: new Map()};
   let db = null;
   const result = req => new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
@@ -10,7 +10,7 @@ const library = (() => {
   });
   const ready = (async () => {
     try {
-      const req = indexedDB.open("tsc16-fc", 2);
+      const req = indexedDB.open("tsc16-fc", 3);
       req.onupgradeneeded = () => Object.keys(items)
         .filter(kind => !req.result.objectStoreNames.contains(kind))
         .forEach(kind => req.result.createObjectStore(kind, {keyPath: "id"}));

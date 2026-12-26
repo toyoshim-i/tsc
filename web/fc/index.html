@@ -55,6 +55,18 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 #saves .pick{margin:0 0 12px}
 #saves .pick>*{margin:0}
 #saves output{margin:4px 0}
+.pan-box{margin-top:18px;padding:14px 16px;border:1px solid #ddd6c9;border-radius:10px;background:#faf6ec}
+.pan-box h3{margin:0 0 10px;font-size:16px}
+.pan-row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+.pan-row select,.pan-row input[type="text"]{flex:1;min-width:0;padding:8px 10px;font:inherit;border:1px solid #cfc8bc;border-radius:6px;background:#fff}
+.pan-row button{width:auto;flex:none;padding:8px 12px;font-size:14px}
+.pan-row .local{color:#912932;background:transparent;border:1px solid}
+.pan-row .local:enabled:hover{background:#f8ece4}
+.pan-ch{display:grid;grid-template-columns:112px 1fr 48px;gap:6px 10px;align-items:center;margin:6px 0;font-size:14px}
+.pan-ch label{color:#4d483f;white-space:nowrap}
+.pan-ch input[type="range"]{width:100%;margin:0;accent-color:#912932}
+.pan-ch output{margin:0;text-align:right;font:13px monospace;color:#625d53}
+.pan-note{margin:10px 0 0;font-size:13px;color:#625d53}
 </style>
 <main>
 <header><a href="../"><strong>TSC-16</strong></a><small>FC / USB</small></header>
@@ -70,7 +82,19 @@ footer{font-size:14px;color:#625d53;margin:18px 0}
 <dl id="facts"></dl>
 <p><label>ステレオ端子のリバーブ
 <select id="reverb"><option value="0">なし</option><option value="1">弱</option><option value="2">中</option><option value="3">強</option></select></label></p>
-<p>ステレオ端子からは、ファミコン内蔵音源と拡張音源を合わせた音が出ます。リバーブの設定は ROM と一緒に保存します。起動中のゲームでは、USB をつないだまま変えると、その場で効き方を試せます。</p>
+<div id="panBox" class="pan-box">
+<h3>ステレオ端子の疑似ステレオ（パン）</h3>
+<div class="pan-row">
+<select id="panPreset" aria-label="パンのプリセットまたはユーザーセット"></select>
+<button id="deletePan" type="button" class="local" disabled>削除</button>
+</div>
+<div class="pan-row">
+<input id="panName" type="text" maxlength="40" placeholder="ユーザーセット名" aria-label="ユーザーセット名">
+<button id="savePan" type="button" class="local">保存</button>
+</div>
+<div id="panChannels"></div>
+<p class="pan-note">各チャンネルの定位を L〜C〜R で調整できます（スライダーをダブルクリックで中央に戻ります）。リバーブとパンの設定は ROM と一緒に保存します。起動中のゲームでは、USB をつないだまま変えると、その場で試せます。</p>
+</div>
 <button id="send">カートリッジに接続して転送</button>
 </div>
 <progress id="progress" max="1" value="0" aria-label="転送済みバイト数" hidden></progress>
@@ -108,13 +132,189 @@ const progress = document.querySelector("#progress"), message = document.querySe
 const $ = id => document.getElementById(id);
 let image;
 const reverb = $("reverb");
-// The setting follows the image CRC, so it does not change the save key.
-function withReverb(header) {
+const PAN_PRESETS = [
+  {id: "standard", name: "標準（L 4 2 1 3 5 R）", values: [64, 51, 77, 38, 90, 45, 64, 83]},
+  {id: "wide", name: "ワイド", values: [64, 42, 86, 19, 109, 29, 64, 99]},
+  {id: "bass", name: "ベース中央", values: [48, 80, 64, 35, 64, 42, 64, 86]},
+  {id: "mono", name: "モノラル", values: [64, 64, 64, 64, 64, 64, 64, 64]},
+];
+const BASE_CH_LABELS = ["1: 矩形波1", "2: 矩形波2", "3: 三角波", "4: ノイズ", "5: DPCM"];
+const panValues = PAN_PRESETS[0].values.slice();
+const panPreset = $("panPreset"), panName = $("panName");
+const savePanBtn = $("savePan"), deletePanBtn = $("deletePan");
+const panRows = [], panInputs = [], panOutputs = [], panLabels = [];
+let currentMapper = -1;
+
+function formatPan(v) {
+  const pct = Math.round((v - 64) * 100 / 64);
+  if (pct === 0) return "C";
+  return (pct < 0 ? "L" : "R") + Math.abs(pct);
+}
+function samePan(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === 8 && b.length === 8 && a.every((x, i) => x === b[i]);
+}
+function findMatchingPan() {
+  for (const p of PAN_PRESETS) if (samePan(p.values, panValues)) return "preset:" + p.id;
+  for (const u of library.list("pans")) if (samePan(u.values, panValues)) return "user:" + u.id;
+  return "custom";
+}
+function refreshPanPresets(selected = findMatchingPan()) {
+  const users = library.list("pans");
+  const groups = [];
+  const gBuiltin = document.createElement("optgroup");
+  gBuiltin.label = "プリセット";
+  for (const p of PAN_PRESETS) gBuiltin.append(new Option(p.name, "preset:" + p.id));
+  groups.push(gBuiltin);
+  if (users.length) {
+    const gUser = document.createElement("optgroup");
+    gUser.label = "ユーザーセット";
+    for (const u of users) gUser.append(new Option(u.name, "user:" + u.id));
+    groups.push(gUser);
+  }
+  if (selected === "custom") groups.push(new Option("カスタム（未保存）", "custom"));
+  panPreset.replaceChildren(...groups);
+  panPreset.value = selected;
+  const isUser = selected.startsWith("user:");
+  deletePanBtn.disabled = !isUser;
+  if (isUser) {
+    const u = library.get("pans", selected.slice(5));
+    if (u) panName.value = u.name;
+  }
+}
+function updatePanSliders() {
+  for (let i = 0; i < 8; i++) {
+    panInputs[i].value = panValues[i];
+    panOutputs[i].textContent = formatPan(panValues[i]);
+  }
+}
+function updatePanChannelLabels(mapper) {
+  currentMapper = mapper;
+  let exp = [null, null, null];
+  if (mapper === 24 || mapper === 26) exp = ["VRC6 矩形波1", "VRC6 ノコギリ波", "VRC6 矩形波2"];
+  else if (mapper === 69) exp = ["5B Ch A", "5B Ch B", "5B Ch C"];
+  else if (mapper === 20) exp = [null, "FDS 波形", null];
+  for (let i = 0; i < 3; i++) {
+    const label = exp[i];
+    panRows[5 + i].hidden = !label;
+    if (label) panLabels[5 + i].textContent = label;
+  }
+}
+{
+  const host = $("panChannels");
+  for (let i = 0; i < 8; i++) {
+    const row = document.createElement("div");
+    row.className = "pan-ch";
+    const label = document.createElement("label");
+    label.htmlFor = "panCh" + i;
+    label.textContent = i < 5 ? BASE_CH_LABELS[i] : "拡張 " + (i - 4);
+    const input = document.createElement("input");
+    input.id = "panCh" + i;
+    input.type = "range";
+    input.min = "0";
+    input.max = "128";
+    input.step = "1";
+    input.value = String(panValues[i]);
+    const out = document.createElement("output");
+    out.textContent = formatPan(panValues[i]);
+    input.oninput = () => {
+      panValues[i] = +input.value;
+      out.textContent = formatPan(panValues[i]);
+      refreshPanPresets();
+      queueLivePan([i]);
+    };
+    input.ondblclick = () => {
+      if (panValues[i] === 64) return;
+      panValues[i] = 64;
+      input.value = "64";
+      out.textContent = "C";
+      refreshPanPresets();
+      queueLivePan([i]);
+    };
+    row.append(label, input, out);
+    host.append(row);
+    panRows.push(row);
+    panLabels.push(label);
+    panInputs.push(input);
+    panOutputs.push(out);
+  }
+  refreshPanPresets("preset:standard");
+  updatePanChannelLabels(-1);
+}
+panPreset.onchange = () => {
+  const val = panPreset.value;
+  let target = null;
+  if (val.startsWith("preset:")) target = PAN_PRESETS.find(p => p.id === val.slice(7))?.values;
+  else if (val.startsWith("user:")) {
+    const u = library.get("pans", val.slice(5));
+    target = u?.values;
+    if (u) panName.value = u.name;
+  }
+  if (!target) return;
+  for (let i = 0; i < 8; i++) panValues[i] = target[i];
+  updatePanSliders();
+  refreshPanPresets(val);
+  queueLivePan([0, 1, 2, 3, 4, 5, 6, 7]);
+};
+savePanBtn.onclick = async () => {
+  const name = panName.value.trim();
+  if (!name) { message.textContent = "ユーザーセット名を入力してください。"; panName.focus(); return; }
+  const existing = library.list("pans").find(u => u.name === name);
+  const id = existing ? existing.id : (crypto.randomUUID?.() || ("u" + Date.now() + Math.random().toString(36).slice(2, 8)));
+  const kept = await library.put("pans", {id, name, time: Date.now(), values: panValues.slice()});
+  refreshPanPresets("user:" + id);
+  message.textContent = "ユーザーセット「" + name + "」を" + (existing ? "上書き保存" : "保存") + "しました。" + (kept ? "" : NOT_KEPT);
+};
+deletePanBtn.onclick = async () => {
+  if (!panPreset.value.startsWith("user:")) return;
+  const id = panPreset.value.slice(5);
+  const u = library.get("pans", id);
+  if (!u || !confirm("ユーザーセット「" + u.name + "」を削除しますか？")) return;
+  await library.remove("pans", id);
+  panName.value = "";
+  refreshPanPresets();
+  message.textContent = "ユーザーセット「" + u.name + "」を削除しました。";
+};
+// Audio settings follow the image CRC, so they do not change the save key.
+function withAudio(header) {
   const packet = header.slice();
   packet[12] = +reverb.value;
+  for (let i = 0; i < 8; i++) packet[16 + i] = panValues[i] + 1;
   return packet;
 }
-// Try the setting on a running game if the cartridge is already permitted.
+const pendingPan = new Set();
+let livePanBusy = false;
+async function queueLivePan(channels) {
+  for (const ch of channels) pendingPan.add(ch);
+  if (livePanBusy || !navigator.usb || send.disabled) return;
+  livePanBusy = true;
+  let device;
+  try {
+    const [found] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === 0x1617);
+    if (!found || found.opened) { pendingPan.clear(); return; }
+    device = found;
+    await device.open();
+    if (!device.configuration) await device.selectConfiguration(1);
+    await device.claimInterface(0);
+    let ok = false;
+    while (pendingPan.size) {
+      const batch = [...pendingPan];
+      pendingPan.clear();
+      for (const ch of batch) {
+        const result = await device.controlTransferOut({
+          requestType: "vendor", recipient: "interface", request: 0x5A,
+          value: (ch << 8) | panValues[ch], index: 0,
+        });
+        if (result.status === "ok") ok = true;
+      }
+    }
+    if (ok) message.textContent = "起動中のゲームにパン設定を反映しました。保存するには転送してください。";
+  } catch (err) { console.warn("pan", err); pendingPan.clear(); }
+  finally {
+    if (device?.opened) await device.close().catch(() => {});
+    livePanBusy = false;
+  }
+}
+// Try the reverb setting on a running game if the cartridge is already permitted.
 reverb.onchange = async () => {
   if (!navigator.usb || send.disabled) return;
   const [device] = (await navigator.usb.getDevices()).filter(d => d.vendorId === 0x16c0 && d.productId === 0x1617);
@@ -167,7 +367,7 @@ async function transfer(device, image) {
     }
   }
   if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
-  await write(withReverb(image.header));
+  await write(withAudio(image.header));
   try { await waitFor(1,0); }
   catch (err) {
     if ((await status()).state === 3) throw Error("カートリッジのファームウェアがこの ROM に対応していません。新しい版に更新してください。");
@@ -244,7 +444,7 @@ async function keepBackup(buf, time) {
   setTarget(hex(key));
   return kept;
 }
-library.ready.then(() => { showRoms(image ? hex(image.key) : ""); showBackups(); });
+library.ready.then(() => { showRoms(image ? hex(image.key) : ""); showBackups(); refreshPanPresets(); });
 roms.onchange = () => {
   const rom = library.get("roms",roms.value);
   $("forgetRom").disabled = !rom;
@@ -431,7 +631,7 @@ async function showDisk(bytes, title) {
   showCard(title,info.reasons,[
     ["種類", info.sides ? "ディスクシステム" : "ディスクシステムの BIOS（ディスクなしで起動します）"],
     ...(info.sides ? [["ディスク", info.sides + " 面"]] : []),
-  ]);
+  ], 20);
 }
 function showRom(rom, title) {
   const info = inspect(rom), ok = !info.reasons.length;
@@ -444,9 +644,9 @@ function showRom(rom, title) {
     ["ミラーリング", info.four ? "4 画面" : ok && !fixed ? "ROM が切り替え" : (info.vertical ? "垂直" : "水平") + (fixed ? "" : "（ヘッダーの値）")],
     ["バッテリーセーブ", info.battery ? "あり" : "なし"],
     ["形式", info.format + (info.pal ? "・PAL 用（ファミコンでは速度が変わります）" : "")],
-  ]);
+  ], info.valid ? info.mapper : -1);
 }
-function showCard(title, reasons, facts) {
+function showCard(title, reasons, facts, mapper = -1) {
   const ok = !reasons.length;
   $("title").textContent = title;
   $("verdict").textContent = ok ? "対応しています" : "対応していません";
@@ -458,6 +658,8 @@ function showCard(title, reasons, facts) {
   }));
   $("reasons").hidden = ok;
   rows($("facts"), [...facts, ...(ok ? [["識別番号", hex(image.key)]] : [])]);
+  $("panBox").hidden = !ok;
+  if (ok) updatePanChannelLabels(mapper);
   send.hidden = !ok;
   send.disabled = !navigator.usb;
   $("card").hidden = false;
