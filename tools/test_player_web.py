@@ -230,6 +230,8 @@ for (const [product, own] of [[FC, [[8, 16], [16, 16 + 48 * 64]]], [MSX, [[0x100
 }
 assert.equal(limitOf(layout, new Uint8Array(SECTOR)), 32);
 (async () => {
+  // A page from before a change of the directory does not touch the cartridge.
+  await assert.rejects(imageOf({...PLAYERS[MSX], tags: [[0x7f0, "TSCD"]]}), /再読み込み/);
   await assert.rejects(bankImage(new Uint8Array(20000)));
   await assert.rejects(bankImage(Buffer.from("{")));
   const {bank: image, cut} = await bankImage(fs.readFileSync(process.argv[2]));

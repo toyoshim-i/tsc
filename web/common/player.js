@@ -70,6 +70,8 @@ const playerText = (value, size) =>
   value.normalize("NFKC").toUpperCase().replace(/[^\x20-\x5f]/g, "").trim().slice(0, size).trim();
 const roundUp = size => Math.ceil(size / SECTOR) * SECTOR;
 const limitOf = (layout, sector) => layout.limit ? sector[layout.limit] || 32 : MAX_SONGS;
+const tagged = (layout, sector) => layout.tags.every(([at, tag]) => text(viewOf(sector), at, tag.length) === tag.replace("\0", ""))
+  && sector[layout.count] <= Math.min(MAX_SONGS, limitOf(layout, sector));
 const checkOf = (layout, sector) => {
   const copy = sector.slice();
   copy.fill(0, layout.check, layout.check + 4);
@@ -144,18 +146,16 @@ async function readPlayer(device) {
   const layout = PLAYERS[device.productId], active = await activeImage(device);
   if (active === null) return null;
   const {saves} = active;
-  const tagged = sector => layout.tags.every(([at, tag]) => text(viewOf(sector), at, tag.length) === tag.replace("\0", "")
-    && sector[layout.count] <= Math.min(MAX_SONGS, limitOf(layout, sector)));
   const sector = await readFlash(device, layout.base, SECTOR);
   // Tools other than this page leave the check at zero.
   const check = viewOf(sector).getUint32(layout.check, true);
-  if (tagged(sector) && (!check || check === checkOf(layout, sector))) {
+  if (tagged(layout, sector) && (!check || check === checkOf(layout, sector))) {
     const word = viewOf(await readFlash(device, layout.base + (layout.build & ~63), 64));
     return {layout, sector, installed: true, limit: limitOf(layout, sector), saves, active: active.options === 0, build: word.getUint32(layout.build & 63, true),
       songs: await readSongs(device, layout, sector, saves)};
   }
   const copy = await readFlash(device, layout.copy, SECTOR);
-  const usable = tagged(copy) && viewOf(copy).getUint32(layout.check, true) === checkOf(layout, copy);
+  const usable = tagged(layout, copy) && viewOf(copy).getUint32(layout.check, true) === checkOf(layout, copy);
   const songs = usable ? await readSongs(device, layout, copy, saves) : [];
   return {layout, sector: null, installed: false, saves, active: false, build: 0,
     songs: songs.filter(song => song.bankSize && song.smfSize
@@ -271,7 +271,10 @@ async function saveSongs(device, player, songs, progressed = () => {}) {
 const imageOf = async layout => {
   const response = await fetch(layout.image, {cache: "no-cache"});
   if (!response.ok) throw Error("プレイヤーのデータを取得できませんでした。");
-  return new Uint8Array(await response.arrayBuffer());
+  const image = new Uint8Array(await response.arrayBuffer());
+  // A page that stayed open gets the current player, and may not know it.
+  if (!tagged(layout, image)) throw Error("このページは古くなっています。再読み込みしてから、もう一度接続してください。");
+  return image;
 };
 const isCurrent = async player =>
   player.build === viewOf(await imageOf(player.layout)).getUint32(player.layout.build, true);
@@ -301,6 +304,8 @@ async function installPlayer(device) {
     viewOf(header).setUint32(8, crc32(header.subarray(4, 8), image), true);
     await transfer(device, header, image);
   }
+  const written = await readPlayer(device); // null with older firmware
+  if (written && !written.installed) throw Error("書き込んだプレイヤーを確認できませんでした。もう一度書き込んでください。");
   return player ? player.songs.length : 0;
 }
 

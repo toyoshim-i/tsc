@@ -112,7 +112,7 @@ async function refresh() {
   message.textContent = "カートリッジの内容を読んでいます…";
   player = await readPlayer(device);
   if (!player) throw Error(OLD_FIRMWARE);
-  player.current = player.installed && await isCurrent(player);
+  player.current = await isCurrent(player) && player.installed;
   songs = player.songs.slice();
   dirty = false;
   message.textContent = "";
