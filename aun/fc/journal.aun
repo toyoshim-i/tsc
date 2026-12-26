@@ -4,7 +4,8 @@
 // changes behind the sweep goes into the next one. Sweeps become rarer for a
 // game that keeps changing its battery RAM all the time.
 //
-// The upper 12 MiB hold one region of 1 MiB for each of twelve games. The log
+// The upper 12 MiB hold one region of 1 MiB for each of twelve games, less
+// what the songs of the native player take from the end. The log
 // fills one half of a region. The other half starts with everything that
 // differs from the image, so the old half is not needed any more.
 //
@@ -18,8 +19,8 @@ use super::store;
 use crate::synth::core::PCM;
 
 volatile static mut LOG: [u32; 3145728] @ 0x14400000;
-const FIRST: u32 = 0x0040_0000u32; // offset of LOG in the chip
-const REGIONS: u32 = 12u32;
+pub const FIRST: u32 = 0x0040_0000u32; // offset of LOG in the chip
+pub const REGIONS: u32 = 12u32;
 const REGION: u32 = 4096u32;       // pages
 const HALF: u32 = 2048u32;
 const GROUP: u32 = 64u32;
@@ -346,18 +347,41 @@ fn newest(region: u32) -> u32 {
 #[cold]
 pub fn region_for(key: u32) -> u32 {
     let mut free: u32 = NONE;
+    let limit: u32 = REGIONS -% store::song_regions();
     for i in 0u32..REGIONS {
         let region: u32 = i *% REGION;
         // The running game may not have written to its region yet.
         if JOURNAL.pages != 0u32 && region == JOURNAL.region && key != JOURNAL.key { continue; }
         let half: u32 = newest(region);
         if half == NONE {
-            if free == NONE { free = region; }
+            if free == NONE && i < limit { free = region; }
         } else if LOG[(half << 6u32) +% KEY] == key {
             return region;
         }
     }
     free
+}
+
+// One bit for each region in use, also by a game that has not saved yet.
+#[cold]
+pub fn saved() -> u32 {
+    let mut bits: u32 = 0u32;
+    for i in 0u32..REGIONS {
+        let region: u32 = i *% REGION;
+        if (JOURNAL.pages != 0u32 && region == JOURNAL.region) || newest(region) != NONE { bits = bits | (1u32 << i); }
+    }
+    bits
+}
+
+// True if the directory keeps these bytes of the chip for songs and no save is there.
+#[cold]
+pub fn for_songs(from: u32, end: u32) -> bool {
+    let first: u32 = (from -% FIRST) >> 20u32;
+    if first < REGIONS -% store::song_regions() { return false; }
+    for i in first..((end -% FIRST +% 0xF_FFFFu32) >> 20u32) {
+        if newest(i *% REGION) != NONE { return false; }
+    }
+    true
 }
 
 // Copy the pages of a half over `memory` and note them in `differs`.

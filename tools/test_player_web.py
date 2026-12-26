@@ -108,6 +108,40 @@ const titles = player => player.songs.map(song => song.title);
   assert.deepEqual(titles(player), [third.title, "AGAIN", first.title]);
   assert(player.songs.every(song => song.bankSize && song.smfSize));
 
+  // Songs beyond the first area share the room with the saves.
+  if (product === FC) {
+    assert.equal(player.saves, 0);
+    await assert.rejects(writeFlash(device, 0xff0000, new Uint8Array(1)));
+    await assert.rejects(writeFlash(device, 0x23f000, new Uint8Array(0x1c2000)));
+    const extra = {title: "EXTRA", composer: "", files: {bank: added[1].files.bank.slice(), smf: added[1].files.smf.slice()}};
+    extra.files.bank[70] ^= 1;
+    extra.files.smf[extra.files.smf.length - 5] ^= 1;
+    const before = player.songs, area = layout.songs[1];
+    layout.songs[1] = Math.max(...before.flatMap(song => [song.bank + song.bankSize, song.smf + song.smfSize].map(roundUp)));
+    const full = [];
+    for (let i = 0; ; ++i) { // fill what is left between the songs
+      const bank = extra.files.bank.slice();
+      bank[80] = i;
+      full.push({...extra, files: {bank, smf: extra.files.smf}});
+      const {songs} = planSongs(layout, [...before, ...full], player.saves);
+      if (songs.at(-1).bank >= 0x400000) break;
+    }
+    await saveSongs(device, player, [...before, ...full]);
+    player = await readPlayer(device);
+    const high = player.songs.at(-1);
+    assert(high.bank + roundUp(high.bankSize) === 0x1000000 || high.smf >= 0x400000);
+    assert.equal(player.sector[layout.reserved], 1);
+    const found = await readFlash(device, high.bank, Math.ceil(high.bankSize / 64) * 64);
+    assert.deepEqual(Buffer.from(found.subarray(0, high.bankSize)), Buffer.from(full.at(-1).files.bank));
+    await installPlayer(device); // an update keeps the regions
+    player = await readPlayer(device);
+    assert.equal(player.sector[layout.reserved], 1);
+    await saveSongs(device, player, before);
+    player = await readPlayer(device);
+    assert.equal(player.sector[layout.reserved], 0);
+    layout.songs[1] = area;
+  }
+
   // The firmware refuses its own area, saves and games.
   for (const at of [0x3f000, 0x240000, 0x3c0000])
     await assert.rejects(writeFlash(device, at, new Uint8Array(1)), /Flash|対応/);
@@ -159,6 +193,25 @@ assert.equal(planSongs(layout, songs(8)), null);
 // A gap in the middle is used again.
 const kept = plan.songs.filter((_, i) => i !== 3), next = planSongs(layout, [...kept, songs(9)[8]]);
 assert.equal(next.songs.at(-1).bank, plan.songs[3].bank);
+// More songs go down from the end, above the saves.
+const spaces = saves => songSpace(layout, saves).slice(1).flat();
+assert.deepEqual(spaces(null), []);
+assert.deepEqual(spaces(0), [0x500000, 0x1000000]); // room for one save
+assert.deepEqual(spaces(5), [0x700000, 0x1000000]); // that is the second region
+assert.deepEqual(spaces(7), [0x800000, 0x1000000]);
+assert.deepEqual(spaces(0x7ff), [0x1000000, 0x1000000]);
+assert.deepEqual(spaces(0xfff), [0x1000000, 0x1000000]);
+const more = planSongs(layout, songs(12), 7);
+assert.equal(more.blobs.at(-1).at, 0x1000000 - 5 * 274432);
+assert.deepEqual([more.regions, more.games], [2, 7]);
+assert.equal(more.free, 0x1f0000 - 7 * 274432 - 4096 + 8 * MEGA - 5 * 274432);
+assert.equal(planSongs(layout, songs(32), 0xf).games, 1);
+assert.equal(planSongs(layout, songs(32), 0x1f), null);
+for (const {at, bytes} of more.blobs)
+  assert(more.blobs.every(other => other.at === at || other.at >= at + bytes.length || other.at + other.bytes.length <= at));
+// Its new place is used again as well.
+const rest = more.songs.filter((_, i) => i !== 8);
+assert.equal(planSongs(layout, [...rest, songs(13)[12]], 7).songs.at(-1).bank, more.songs[8].bank);
 (async () => {
   await assert.rejects(bankImage(new Uint8Array(20000)));
   await assert.rejects(bankImage(Buffer.from("{")));

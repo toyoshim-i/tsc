@@ -66,5 +66,5 @@ markers plays once. The next one starts when the last sound has died away. The f
 | `0x1000_0000..0x1003_FFFF` | 256 KiB | RP2350B Famicom firmware (`aun/rp2350b_fc.aun`) |
 | `0x1004_0000..0x1004_1FFF` | 8 KiB | Native Page 0 (`$6000..$7FFF`): Song Directory + CHR-RAM tileset |
 | `0x1004_2000..0x1004_9FFF` | 32 KiB | Native Pages 1..4 (`$8000..$FFFF`): Compiled 6502 player (`main.bin`) |
-| `0x1005_0000..0x1023_FFFF` | 1.94 MiB | Packed `.tscbnk` and `.mid` payloads (continues at `0x1040_0000` if larger) |
+| `0x1005_0000..0x1023_FFFF` | 1.94 MiB | Packed `.tscbnk` and `.mid` payloads (more go down from the end, in place of battery saves) |
 | `0x1024_0000..0x103F_FFFF` | 1.75 MiB | Reserved for FC USB game slots & battery saves |

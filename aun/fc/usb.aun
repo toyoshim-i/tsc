@@ -198,14 +198,15 @@ fn setup() {
         store::disk_read((DPRAM[1u32] >> 8u32) & 255u32, val, &mut PACKET);
         for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
         n = 64u32;
-    } else if kind == 0x58C1u32 && store::in_area(val) {
-        store::area_read(val, &mut PACKET);
+    } else if kind == 0x58C1u32 && store::in_area(val | ((DPRAM[1u32] & 0x300u32) << 8u32)) {
+        // The high byte of wIndex extends wValue.
+        store::area_read(val | ((DPRAM[1u32] & 0x300u32) << 8u32), &mut PACKET);
         for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
         n = 64u32;
     } else if kind == 0x59C1u32 {
         store::area_info(&mut PACKET);
-        for i in 0u32..2u32 { DPRAM[64u32 +% i] = PACKET[i]; }
-        n = 8u32;
+        for i in 0u32..3u32 { DPRAM[64u32 +% i] = PACKET[i]; }
+        n = 12u32;
     } else if kind == 0x5241u32 {
         store::cancel();
     } else {

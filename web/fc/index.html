@@ -196,7 +196,7 @@ async function changeSave(dev,key,entry,buf) {
         const state = status.getUint32(4,true);
         if (status.getUint32(0,true) !== 0x31435354) throw Error("機器を確認してください。");
         if (state === (count < size ? 1 : 2) && status.getUint32(8,true) === count) break;
-        if (state === 4) throw Error("セーブ領域がいっぱいです。");
+        if (state === 4) throw Error("セーブ領域がいっぱいです。使わないセーブか、音楽プレイヤーの曲を減らしてください。");
         if (state === 3 || Date.now() > deadline) throw Error("保存に失敗したか、対象の世代が変わりました。");
         await new Promise(resolve => setTimeout(resolve,25));
       }

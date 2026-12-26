@@ -32,7 +32,7 @@ async function transfer(device, header, data) {
     return {state, count};
   }
   function check(state) {
-    if (state === 4) throw Error("セーブ領域がいっぱいです。");
+    if (state === 4) throw Error("セーブ領域がいっぱいです。使わないセーブか、音楽プレイヤーの曲を減らしてください。");
     if (state === 3) throw Error("Flash 書き込みまたは CRC 検証に失敗しました。");
   }
   async function waitFor(expected, bytes) {

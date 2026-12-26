@@ -144,8 +144,8 @@ USB loader so CHR is restored on console power-up with USB still attached.
 ### USB storage and protocol
 
 **Reserve flash offsets 0x3C0000–0x3FFFFF before uploading. Back up any
-existing data there. Large transfers also use 0x240000–0x3BFFFF, and saves
-use everything from 0x400000.** The board needs 16 MiB flash. Two 128 KiB
+existing data there. Large transfers also use 0x240000–0x3BFFFF. Saves, and
+songs of the music player, use everything from 0x400000.** The board needs 16 MiB flash. Two 128 KiB
 slots start at 0x3C0000 and 0x3E0000. The firmware uses the RP2350
 [ROM flash API](https://github.com/raspberrypi/pico-sdk/blob/master/src/rp2_common/pico_bootrom/include/pico/bootrom.h)
 to erase and program the inactive payload (legacy 64 KiB at offset 256,
@@ -546,7 +546,7 @@ console. Saves therefore reach Flash while the game runs. This covers the
 - **Power cuts**: whatever is not complete does not count. The cartridge then
   starts with the state of an earlier write. A state taken in the middle of a
   save by the game is replaced by the next one.
-- **Capacity**: twelve games. The transfer of another one is refused with
+- **Capacity**: twelve games, less one for each MiB of songs above 4 MiB. The transfer of another one is refused with
   state 4 until a save is deleted.
 - **Key**: the image CRC32 with mapper, mirroring and battery options.
   Transferring the same image again continues with its save.
@@ -646,17 +646,24 @@ call its mapper TSC-16. It has its own area, so games leave it and its songs alo
 | `0x040000–0x049FFF` | The player. Its first sector holds the song directory, with the CRC32 of the sector at byte 12, taken with that word zero. |
 | `0x04F000–0x04FFFF` | A copy of the first sector |
 | `0x050000–0x23FFFF` | Sound banks and MIDI files of the songs, each from a new sector |
+| `0x400000–0xFFFFFF` | More songs, from the end down, in the regions that the saves leave to them |
+
+Byte 9 of the directory is the number of 1 MiB regions at the end of the Flash
+that belong to the songs. New saves go into the first free region below them.
+The larger number of the directory and its copy counts. The page sets it before
+it writes a song there, and always leaves room for the save of one more game.
 
 | Request | Meaning |
 | --- | --- |
-| Vendor IN `0x59` | Returns 8 bytes: `TSF1` and the options of the active image. Zero is the player. |
-| Vendor IN `0x58` | Read 64 bytes at the chip offset 64 × block number, with the block number in wValue (`0x1000–0x8FFF`). |
+| Vendor IN `0x59` | Returns 12 bytes: `TSF1`, the options of the active image (zero is the player) and a bit for each region in use by a save. |
+| Vendor IN `0x58` | Read 64 bytes at the chip offset 64 × block number, with the block number in wValue and the high byte of wIndex. Covers `0x040000–0x23FFFF` and `0x400000–0xFFFFFF`. |
 | EP1 OUT `TSF1` | Write a range using a 64-byte command and the data. |
 
 The command holds the magic, the chip offset, the length, the CRC32 of the data
 and the CRC32 of these 16 bytes, as little-endian u32 padded with zeros. Offset and
 length are multiples of 4 KiB. Send cancel first and use the ROM transfer status
-request, as for an image. Any other range is refused.
+request, as for an image. Ranges are inside `0x040000–0x23FFFF`, or in the regions
+of the songs as long as no save is there. Any other range is refused.
 
 A `TSC1` image with zero options and no payload starts the player instead of the
 last game. It takes the older image slot like any image.

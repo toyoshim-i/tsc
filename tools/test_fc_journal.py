@@ -6,7 +6,9 @@ while a command is pending.
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import random
+import struct
 import time
+import zlib
 
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from unicorn.arm_const import UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R9, UC_ARM_REG_SP
@@ -288,6 +290,63 @@ def check_capacity():
         assert Memory(fc).read()[:300] == bytes([seed]) * 300
 
 
+def check_songs():
+    """The songs of the native player take regions from the end."""
+    fc = Device()
+
+    def reserve(count, sector=0x14040000):
+        fc.cpu.mem_write(sector, b"TSC16FC\0" + bytes([1, count]))
+
+    def write(at, data):
+        command = b"TSF1" + struct.pack("<3I", at, len(data), zlib.crc32(data))
+        fc.ctrl_transfer(0x41, 0x52, 0, 0, b"")
+        fc.write(1, (command + struct.pack("<I", zlib.crc32(command))).ljust(64, b"\0"))
+        if fc.ctrl_transfer(0xC1, 0x51, 0, 0, 12)[4] == 3:
+            return False
+        fc.write(1, data)
+        assert fc.ctrl_transfer(0xC1, 0x51, 0, 0, 12)[4] == 2
+        assert fc.cpu.mem_read(0x14000000 + at, len(data)) == data
+        return True
+
+    def save(seed):
+        upload(fc, *game(seed))
+        Memory(fc).write(0, bytes([seed]) * 300)
+        fc.call("power_down")
+
+    def used():
+        return fc.ctrl_transfer(0xC1, 0x59, 0, 0, 12)[8:]
+
+    data = random.Random(3).randbytes(8192)
+    assert not write(0xFFE000, data)
+    reserve(9, 0x1404F000)  # only the copy is left
+    assert write(0xFFE000, data) and write(0x700000, data)
+    assert not write(0x6FF000, data) and not write(0x3FF000, data)
+    save(1)
+    save(2)
+    # This game has not saved yet, but its region counts.
+    upload(fc, *game(3))
+    assert used() == bytes([7, 0, 0, 0])
+    Memory(fc).write(0, b"\3" * 300)
+    # Its first save goes to Flash before songs can take the region.
+    reserve(10)
+    assert not write(0x6FE000, data) and not write(0x600000, data) and write(0x700000, data)
+    try:
+        upload(fc, *game(4))
+    except RuntimeError as exc:
+        assert "full" in str(exc)
+    else:
+        raise AssertionError("The other regions belong to the songs")
+    for seed in (1, 2, 3):  # also the one in a region that the songs claim
+        upload(fc, *game(seed))
+        assert Memory(fc).read()[:300] == bytes([seed]) * 300
+    assert fc.cpu.mem_read(0x14FFE000, 8192) == data
+    # Without the songs their regions are free again.
+    reserve(0)
+    reserve(0, 0x1404F000)
+    save(4)
+    assert used() == bytes([15, 0, 0, 0])
+
+
 def check_disk():
     """The drive marks what it writes, and all four sides come back."""
     import test_fc_fds as disk
@@ -430,7 +489,7 @@ def find_ram(fc, mapper):
 
 
 CHECKS = [(check_basics,), (check_speed,), (check_wrap,), (check_busy_game,), (check_bad_chip,), (check_old_saves,),
-          (check_capacity,), (check_disk,)] + [(check_cuts, i) for i in range(3)] + [(check_loop, m) for m in (1, 4, 24, 69, 20)]
+          (check_capacity,), (check_songs,), (check_disk,)] + [(check_cuts, i) for i in range(3)] + [(check_loop, m) for m in (1, 4, 24, 69, 20)]
 
 
 def timed(check, *args):

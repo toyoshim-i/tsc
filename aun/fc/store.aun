@@ -13,9 +13,12 @@ volatile static mut STORE: [u32; 65536] @ 0x143C0000;
 // save records at their original offsets for in-place firmware updates.
 volatile static mut EXT: [u32; 393216] @ 0x14240000;
 // The native player and its songs, up to the extents. Images never use it.
+// More songs share the upper Flash with the saves (journal.aun).
 const AREA_START: u32 = 0x0004_0000u32;
 const AREA_END: u32 = 0x0024_0000u32;
-volatile static mut AREA: [u32; 524288] @ 0x14040000;
+const COPY_START: u32 = 0x0004_F000u32; // of the first sector
+const CHIP_END: u32 = 0x0100_0000u32;
+volatile static mut CHIP: [u32; 4194304] @ 0x14000000;
 const STRIDE: u32 = 32768u32; // words
 const MAGIC: u32 = 0x3143_5354u32; // TSC1
 pub static mut PAGE: [u32; 64];
@@ -372,39 +375,64 @@ fn finish_range() {
 }
 
 fn range_crc() -> u32 {
-    let base: u32 = (TARGET -% AREA_START) >> 2u32;
+    let base: u32 = TARGET >> 2u32;
     let words: u32 = LENGTH >> 2u32;
     let mut crc: u32 = 0xFFFF_FFFFu32;
-    for i in 0u32..words { crc = crc_word(crc, AREA[base +% i]); }
+    for i in 0u32..words { crc = crc_word(crc, CHIP[base +% i]); }
     crc ^ 0xFFFF_FFFFu32
 }
 
 #[cold]
 fn begin_range(length: u32) -> u8 {
-    if ((TARGET | length) & 4095u32) != 0u32 || length == 0u32 || length > AREA_END -% AREA_START
-        || TARGET < AREA_START || TARGET > AREA_END -% length || FLASH_FN == 0u32 { return 3u8; }
+    if ((TARGET | length) & 4095u32) != 0u32 || length == 0u32 || length > CHIP_END
+        || TARGET < AREA_START || TARGET > CHIP_END -% length || FLASH_FN == 0u32 { return 3u8; }
+    let end: u32 = TARGET +% length;
+    if end > AREA_END && TARGET < journal::FIRST { return 3u8; }
     if !stop_game() { return 3u8; }
+    // Stopping may have written the first save of the game.
+    if end > AREA_END && !journal::for_songs(TARGET, end) {
+        activate();
+        return 3u8;
+    }
     LENGTH = length;
     RANGE = true;
     1u8
 }
 
+// Regions of 1 MiB at the end of the chip that the directory keeps for songs.
+fn songs_at(sector: u32) -> u32 {
+    let at: u32 = sector >> 2u32;
+    let n: u32 = (CHIP[at +% 2u32] >> 8u32) & 255u32;
+    if CHIP[at] != 0x3143_5354u32 || CHIP[at +% 1u32] != 0x0043_4636u32 || n > journal::REGIONS { 0u32 } else { n } // TSC16FC
+}
+
+// The copy counts too, as the player may be missing or half written.
+#[cold]
+pub fn song_regions() -> u32 {
+    let a: u32 = songs_at(AREA_START);
+    let b: u32 = songs_at(COPY_START);
+    if a > b { a } else { b }
+}
+
 // Blocks of 64 bytes from the start of the chip.
 pub fn in_area(block: u32) -> bool {
-    block >= (AREA_START >> 6u32) && block < (AREA_END >> 6u32)
+    (block >= (AREA_START >> 6u32) && block < (AREA_END >> 6u32))
+        || (block >= (journal::FIRST >> 6u32) && block < (CHIP_END >> 6u32))
 }
 
 #[cold]
 pub fn area_read(block: u32, out: &mut [u32; 16]) {
-    let from: u32 = (block -% (AREA_START >> 6u32)) << 4u32;
-    for i in 0u32..16u32 { out[i] = AREA[from +% i]; }
+    let from: u32 = block << 4u32;
+    for i in 0u32..16u32 { out[i] = CHIP[from +% i]; }
 }
 
-// The magic of the range command and the active image. Zero is the player.
+// The magic of the range command, the active image (zero is the player) and
+// one bit for each region with a save.
 #[cold]
 pub fn area_info(out: &mut [u32; 16]) {
     out[0u32] = RANGE_MAGIC;
     out[1u32] = active_options();
+    out[2u32] = journal::saved();
 }
 const RANGE_MAGIC: u32 = 0x3146_5354u32; // TSF1
 

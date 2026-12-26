@@ -189,9 +189,10 @@ function showSongs() {
     li.append(number, names, moves);
     return li;
   }));
-  const plan = planSongs(player.layout, songs);
-  $("space").textContent = `${songs.length} / ${MAX_SONGS} 曲 ・ ` + (!plan ? "空きが足りません。使わない曲を削除してください。"
-    : `${dirty ? "書き込んだ後の" : ""}空き ${plan.free < MEGA ? Math.floor(plan.free / 1024) + " KiB" : (plan.free / MEGA).toFixed(1) + " MiB"}`)
+  const plan = planSongs(player.layout, songs, player.saves);
+  $("space").textContent = `${songs.length} / ${MAX_SONGS} 曲 ・ ` + (!plan ? "空きが足りません。使わない曲を削除してください。" + (player.layout.shared && player.saves === null ? "カートリッジのファームウェアを更新すると、もっと入ります。" : "")
+    : `${dirty ? "書き込んだ後の" : ""}空き ${plan.free < MEGA ? Math.floor(plan.free / 1024) + " KiB" : (plan.free / MEGA).toFixed(1) + " MiB"}`
+      + (plan.games === null ? (player.layout.shared ? "（カートリッジのファームウェアを更新すると、もっと入ります）" : "") : `（ゲームのセーブと共用。新しくセーブできるゲームはあと ${plan.games} 本）`))
     + (songs.length ? "" : " ・ 曲はまだありません。下で追加してください。");
   $("save").disabled = !dirty || !plan;
   $("undo").disabled = !dirty;

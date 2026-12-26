@@ -319,11 +319,12 @@ def append_region_uf2(blocks: List[bytearray], base_addr: int, data: bytes) -> N
         blocks.append(make_uf2_block(base_addr + off, data[off : off + 256]))
 
 
-def build_page0(dir_entries: bytes) -> bytes:
+def build_page0(dir_entries: bytes, regions: int = 0) -> bytes:
     """Build the 8 KiB Native Page 0 ($6000..$7FFF) with the song directory."""
     page0 = bytearray(8192)
     page0[0:8] = b"TSC16FC\x00"
     page0[8] = len(dir_entries) // 64
+    page0[9] = regions  # of 1 MiB at the end of the Flash that saves must not use
     # The player shows the first title without a number if there are no songs.
     entries = bytes(dir_entries) or b"NO SONGS".ljust(48)
     page0[0x0010 : 0x0010 + len(entries)] = entries
@@ -366,19 +367,22 @@ def pack_fc_uf2(
         prg_bytes = compile_fc_player(pathlib.Path(td))
 
     # Layout songs in Flash (avoiding 0x1024_0000..0x103F_FFFF reserved for USB EXT/STORE)
-    cursor = SONG_DATA_ADDR
+    # Games keep their saves from 0x1040_0000 up, so more songs go down from the end.
+    cursor, top = SONG_DATA_ADDR, FLASH_LIMIT
     dir_entries = bytearray()
     song_regions: List[Tuple[int, bytes]] = []
 
     def alloc_blob(blob: bytes) -> int:
-        nonlocal cursor
+        nonlocal cursor, top
         aligned_len = (len(blob) + 4095) & ~4095
-        if cursor < EXT_START and cursor + aligned_len > EXT_START:
-            cursor = HIGH_FLASH_START
-        if cursor + aligned_len > FLASH_LIMIT:
-            raise RuntimeError("Total song data exceeds 16 MiB Flash capacity")
-        addr = cursor
-        cursor += aligned_len
+        if cursor + aligned_len <= EXT_START:
+            addr = cursor
+            cursor += aligned_len
+        else:
+            top -= aligned_len
+            if top < HIGH_FLASH_START:
+                raise RuntimeError("Total song data exceeds 16 MiB Flash capacity")
+            addr = top
         song_regions.append((addr, blob))
         return addr
 
@@ -414,7 +418,7 @@ def pack_fc_uf2(
             f" | SMF @ 0x{smf_off:06X} ({len(smf):5d} B) | {'A/B Loop' if has_ab else 'One-Shot'}"
         )
 
-    page0 = build_page0(dir_entries)
+    page0 = build_page0(dir_entries, (FLASH_LIMIT - top + (1 << 20) - 1) >> 20)
     append_region_uf2(blocks, PAGE0_ADDR, page0)
     append_region_uf2(blocks, PRG_ADDR, prg_bytes)
     for addr, blob in song_regions:
