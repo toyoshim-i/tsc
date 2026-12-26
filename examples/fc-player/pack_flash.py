@@ -24,6 +24,7 @@ import pathlib
 import struct
 import subprocess
 import tempfile
+import zlib
 from typing import List, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -318,6 +319,31 @@ def append_region_uf2(blocks: List[bytearray], base_addr: int, data: bytes) -> N
         blocks.append(make_uf2_block(base_addr + off, data[off : off + 256]))
 
 
+def build_page0(dir_entries: bytes) -> bytes:
+    """Build the 8 KiB Native Page 0 ($6000..$7FFF) with the song directory."""
+    page0 = bytearray(8192)
+    page0[0:8] = b"TSC16FC\x00"
+    page0[8] = len(dir_entries) // 64
+    # The player shows the first title without a number if there are no songs.
+    entries = bytes(dir_entries) or b"NO SONGS".ljust(48)
+    page0[0x0010 : 0x0010 + len(entries)] = entries
+    chr_bg = build_chr_bg()
+    chr_spr = build_chr_spr()
+    assert len(chr_bg) == 2048 and len(chr_spr) == 256
+    page0[0x0810 : 0x0810 + 2048] = chr_bg
+    page0[0x1010 : 0x1010 + 256] = chr_spr
+    return bytes(page0)
+
+
+def build_image() -> bytes:
+    """Build the player without songs, as the web pages install it."""
+    with tempfile.TemporaryDirectory(prefix="tsc16_fc_player_") as td:
+        image = bytearray(build_page0(b"") + compile_fc_player(pathlib.Path(td)))
+    # The pages compare this word to offer updates.
+    struct.pack_into("<I", image, 0x1FFC, zlib.crc32(image))
+    return bytes(image)
+
+
 def pack_fc_uf2(
     songs: List[Tuple[str, str, bytes, bytes]],
     out_uf2: pathlib.Path,
@@ -325,8 +351,8 @@ def pack_fc_uf2(
     clear_usb_slots: bool = True,
     dump_flash: pathlib.Path | None = None,
 ) -> None:
-    if not (1 <= len(songs) <= 32):
-        raise ValueError(f"Expected 1..32 songs, got {len(songs)}")
+    if len(songs) > 32:
+        raise ValueError(f"Expected up to 32 songs, got {len(songs)}")
 
     msx_mod = _load_msx_packer()
     fw_uf2 = ensure_fc_firmware(rebuild_fw)
@@ -388,18 +414,8 @@ def pack_fc_uf2(
             f" | SMF @ 0x{smf_off:06X} ({len(smf):5d} B) | {'A/B Loop' if has_ab else 'One-Shot'}"
         )
 
-    # Assemble 8 KiB Native Page 0 ($6000..$7FFF)
-    page0 = bytearray(8192)
-    page0[0:8] = b"TSC16FC\x00"
-    page0[8] = len(songs)
-    page0[0x0010 : 0x0010 + len(dir_entries)] = dir_entries
-    chr_bg = build_chr_bg()
-    chr_spr = build_chr_spr()
-    assert len(chr_bg) == 2048 and len(chr_spr) == 256
-    page0[0x0810 : 0x0810 + 2048] = chr_bg
-    page0[0x1010 : 0x1010 + 256] = chr_spr
-
-    append_region_uf2(blocks, PAGE0_ADDR, bytes(page0))
+    page0 = build_page0(dir_entries)
+    append_region_uf2(blocks, PAGE0_ADDR, page0)
     append_region_uf2(blocks, PRG_ADDR, prg_bytes)
     for addr, blob in song_regions:
         append_region_uf2(blocks, addr, blob)
@@ -458,7 +474,16 @@ def main() -> None:
         default=REPO_ROOT / "target" / "fc-player" / "tsc16_fc_demo.uf2",
         help="Output UF2 path",
     )
+    ap.add_argument(
+        "--image",
+        type=pathlib.Path,
+        help="Only write the player without songs, for the web pages",
+    )
     args = ap.parse_args()
+    if args.image:
+        args.image.parent.mkdir(parents=True, exist_ok=True)
+        args.image.write_bytes(build_image())
+        return
 
     msx_mod = _load_msx_packer()
     songs: List[Tuple[str, str, bytes, bytes]] = []

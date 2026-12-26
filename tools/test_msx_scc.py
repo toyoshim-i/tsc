@@ -59,7 +59,7 @@ class MsxDevice:
         for addr, size in [
             (0x00000000, 0x1000),
             (0x10000000, 0x400000),
-            (0x14000000, 0x400000),
+            (0x14000000, 0x1000000),
             (0x20000000, 0x82000),
             (0x40020000, 0x1000),
             (0x400D0000, 0x1000),
@@ -122,15 +122,18 @@ class MsxDevice:
             flags, addr, n, buf = r0, r1, r2, r3
             if flags == 0x100:
                 fill = b"\xff" * n
-                cpu.mem_write(addr, fill)
-                cpu.mem_write(addr + 0x04000000, fill)
+                self._store(addr, fill)
             else:
                 data = bytes(cpu.mem_read(buf, n))
-                cpu.mem_write(addr, data)
-                cpu.mem_write(addr + 0x04000000, data)
+                self._store(addr, data)
             cpu.reg_write(UC_ARM_REG_R0, 0)
         else:
             cpu.reg_write(UC_ARM_REG_R0, 0)
+
+    def _store(self, addr, data):
+        if addr < 0x10400000:
+            self.cpu.mem_write(addr, data)
+        self.cpu.mem_write(addr + 0x04000000, data)
 
     def _count(self, cpu, pc, size, user):
         if pc not in self.costs:
@@ -185,15 +188,18 @@ class MsxDevice:
         header = header[:12] + bytes([reverb]) + header[13:16] + pan_bytes + header[24:]
         self.ctrl_transfer(0x00, 0x09, 1, 0, 0)
         self.ctrl_transfer(0x41, 0x52, 0, 0, 0)
-        for pkt in [header] + [data[i:i + 64] for i in range(0, len(data), 64)]:
-            self.cpu.mem_write(RAM + 0x180, pkt)
+        self.write(header + data)
+        self.call("sync_overlay")
+        st = struct.unpack("<4sII", self.ctrl_transfer(0xC1, 0x51, 0, 0, 12))
+        assert st == (b"TSC1", 2, len(data)), st
+
+    def write(self, data):
+        for i in range(0, len(data), 64):
+            self.cpu.mem_write(RAM + 0x180, data[i:i + 64])
             self.cpu.mem_write(RAM + 35 * 4, struct.pack("<I", 64))
             self.cpu.mem_write(USB + 0x50, struct.pack("<I", 0))
             self.cpu.mem_write(USB + 0x58, struct.pack("<I", 8))
             self.call("poll_common")
-        self.call("sync_overlay")
-        st = struct.unpack("<4sII", self.ctrl_transfer(0xC1, 0x51, 0, 0, 12))
-        assert st == (b"TSC1", 2, len(data)), st
 
     def diag(self):
         return struct.unpack("<16I", self.ctrl_transfer(0xC1, 0x53, 0, 0, 64))

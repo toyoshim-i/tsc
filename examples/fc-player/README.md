@@ -16,6 +16,10 @@ A native Famicom (`RP2A03` / 6502) music player and real-time telemetry monitor 
   - Boots idle (`[DIR] STOP`) so live USB-MIDI playback can be monitored immediately without SMF interference
   - Strict VBlank NMI blitter (`< 2,000` cycles worst-case inside the 2,273-cycle NTSC VBlank window)
 
+## Install from the Browser
+
+The [song page](https://toyoshim-i.github.io/tsc/songs/) installs the player over USB and adds, sorts and deletes songs without a new UF2. `pack_flash.py --image OUT` writes the image without songs that the page installs.
+
 ## Build & Pack UF2
 
 ### 1. Built-in 3-Song FM+PSG Demo UF2

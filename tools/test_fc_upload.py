@@ -9,6 +9,7 @@ from fc_upload import encode, upload
 USB = 0x50110000
 RAM = 0x50100000
 STORE = 0x143C0000
+AREA = 0x14040000  # the native player and its songs
 LOG = 0x14400000
 QMI = 0x400D0000
 
@@ -95,10 +96,11 @@ class Device(Cartridge):
     def __init__(self, flash=None, extended=None, log=None):
         super().__init__(legacy=False)
         u = self.cpu
-        for addr, size in [(0, 4096), (0x14240000, 0xDC0000), (0x400E0000, 4096), (RAM, 0x11000)]:
+        for addr, size in [(0, 4096), (AREA, 0x200000), (0x14240000, 0xDC0000), (0x400E0000, 4096), (RAM, 0x11000)]:
             u.mem_map(addr, size)
         u.mem_write(STORE, flash or b"\xff" * 0x40000)
         u.mem_write(LOG, log or b"\xff" * 0xC00000)
+        u.mem_write(AREA, bytes(u.mem_read(0x10040000, 0xC0000)) + b"\xff" * 0x140000)
         self.nor = Nor(u)
         if extended is not None:
             u.mem_write(0x14240000, extended)
@@ -133,8 +135,8 @@ class Device(Cartridge):
             assert (flags, addr) == (0x4F46, 4)
             cpu.reg_write(UC_ARM_REG_R0, 0x103)
             return
-        assert 0x10240000 <= addr <= 0x11000000 - n and addr % n == 0
-        addr += 0x4000000
+        assert 0x10040000 <= addr <= 0x11000000 - n and addr % n == 0
+        cached, addr = addr, addr + 0x4000000
         if flags == 256:
             assert n == 4096
             cpu.mem_write(addr, b"\xff" * n)
@@ -142,6 +144,8 @@ class Device(Cartridge):
             assert flags == 0x10100 and n == 256
             assert cpu.mem_read(addr, n) == b"\xff" * n
             cpu.mem_write(addr, bytes(cpu.mem_read(buf, n)))
+        if cached < 0x10100000:
+            cpu.mem_write(cached, bytes(cpu.mem_read(addr, n)))
         cpu.reg_write(UC_ARM_REG_R0, 0)
 
     def ctrl_transfer(self, kind, req, val, idx, data, timeout=0):

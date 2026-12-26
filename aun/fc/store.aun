@@ -12,6 +12,10 @@ volatile static mut STORE: [u32; 65536] @ 0x143C0000;
 // Large payloads use two 768 KiB extents. Keep all TSC1 headers and
 // save records at their original offsets for in-place firmware updates.
 volatile static mut EXT: [u32; 393216] @ 0x14240000;
+// The native player and its songs, up to the extents. Images never use it.
+const AREA_START: u32 = 0x0004_0000u32;
+const AREA_END: u32 = 0x0024_0000u32;
+volatile static mut AREA: [u32; 524288] @ 0x14040000;
 const STRIDE: u32 = 32768u32; // words
 const MAGIC: u32 = 0x3143_5354u32; // TSC1
 pub static mut PAGE: [u32; 64];
@@ -58,7 +62,7 @@ fn flash_at(offset: u32, erase: bool) -> bool {
 #[inline(never)]
 #[space(SramCode)]
 pub fn program(offset: u32, erase: bool) -> bool {
-    if FLASH_FN == 0u32 || offset < 0x0024_0000u32 || offset >= 0x0100_0000u32 { return false; }
+    if FLASH_FN == 0u32 || offset < AREA_START || offset >= 0x0100_0000u32 { return false; }
     let addr: u32 = 0x1000_0000u32 +% offset;
     let flags: u32 = if erase { 0x100u32 } else { 0x10100u32 };
     let len: u32 = if erase { 4096u32 } else { 256u32 };
@@ -83,6 +87,7 @@ fn ext_offset(slot: u32) -> u32 {
 }
 
 fn payload_size(opts: u32) -> u32 {
+    if opts == NATIVE { return 0u32; }
     if opts < 65536u32 { return 65536u32; }
     let units: u32 = ((opts >> 15u32) & 510u32) +% (opts >> 24u32);
     units << 13u32
@@ -94,13 +99,17 @@ fn checksum(slot: u32, opts: u32) -> u32 {
         let base: u32 = ext_offset(slot) >> 2u32;
         let words: u32 = payload_size(opts) >> 2u32;
         for i in 0u32..words { crc = crc_word(crc, EXT[base +% i]); }
-    } else {
+    } else if opts != NATIVE {
         for i in 0u32..16384u32 { crc = crc_word(crc, STORE[slot +% 64u32 +% i]); }
     }
     crc ^ 0xFFFF_FFFFu32
 }
 
+// A record without a payload. It starts the native player instead of a game.
+const NATIVE: u32 = 0u32;
+
 fn valid_options(opts: u32) -> bool {
+    if opts == NATIVE { return true; }
     let mapper: u32 = opts & 0xF8FFu32;
     // Disk System: 8 KiB of BIOS in the CHR field, 0..4 sides as PRG.
     if mapper == 20u32 { return (opts & 0xFF03_FF00u32) == 0x0100_0000u32 && opts < 0x0111_0000u32; }
@@ -176,20 +185,21 @@ pub fn power_down() {
 // Flash image intact. A cold boot or another upload restores game mode.
 pub fn enter_midi() -> bool {
     if STATUS == 1u8 || !bus::LOADING { return false; }
-    bus::takeover();
-    if !journal::flush() {
-        bus::resume_game();
+    if !stop_game() {
         STATUS = 3u8;
         return false;
     }
-    journal::detach();
     bus::USB_GAME = false;
     true
 }
 
+fn active_options() -> u32 {
+    if GENERATION == 0u32 { NATIVE } else { STORE[ACTIVE +% 2u32] }
+}
+
 fn activate() {
     journal::detach();
-    if GENERATION == 0u32 {
+    if active_options() == NATIVE {
         bus::load_initial_prg_rom();
         pan::init();
     } else {
@@ -232,8 +242,20 @@ pub fn cancel() {
     if STATUS == 1u8 && (!RESTORING || (DISK && REMOUNT)) { activate(); }
     RESTORING = false;
     DISK = false;
+    RANGE = false;
     STATUS = 0u8;
     RECEIVED = 0u32;
+}
+
+// Free the bus and the Flash for an upload.
+fn stop_game() -> bool {
+    bus::takeover();
+    if !journal::flush() {
+        bus::resume_game();
+        return false;
+    }
+    journal::detach();
+    true
 }
 
 // Reverb for the stereo jack: 0 off, 1 light, 2 medium, 3 deep. Images from
@@ -254,13 +276,10 @@ pub fn begin(opts: u32, crc: u32, reverb: u32, pan_lo: u32, pan_hi: u32) {
         STATUS = 3u8;
         return;
     }
-    bus::takeover();
-    if !journal::flush() {
-        bus::resume_game();
+    if !stop_game() {
         STATUS = 3u8;
         return;
     }
-    journal::detach();
     let saves: bool = (opts & BATTERY) != 0u32 || ((opts & 255u32) == 20u32 && (opts >> 18u32) != 64u32);
     if saves && journal::region_for(crc) == 0xFFFF_FFFFu32 {
         activate();
@@ -274,9 +293,18 @@ pub fn begin(opts: u32, crc: u32, reverb: u32, pan_lo: u32, pan_hi: u32) {
     PAN_HI = pan_hi;
     RECEIVED = 0u32;
     STATUS = 1u8;
+    if opts == NATIVE {
+        STATUS = if flash(0u32, true) && commit() { 2u8 } else { 3u8 };
+        activate();
+    }
 }
 
 fn write_payload(off: u32) -> bool {
+    if RANGE {
+        let addr: u32 = TARGET +% off -% 256u32;
+        if (addr & 4095u32) == 0u32 && !program(addr, true) { return false; }
+        return program(addr, false);
+    }
     if OPTIONS >= 65536u32 {
         let addr: u32 = 0x0024_0000u32 +% ext_offset(ACTIVE ^ STRIDE) +% off -% 256u32;
         if off == 256u32 && !flash(0u32, true) { return false; }
@@ -318,11 +346,58 @@ pub fn receive(packet: &[u32; 16]) {
     let off: u32 = RECEIVED;
     if !write_payload(off) {
         STATUS = 3u8;
+    } else if RANGE {
+        if off == LENGTH { STATUS = if range_crc() == EXPECTED { 2u8 } else { 3u8 }; }
     } else if off == payload_size(OPTIONS) {
         STATUS = if commit() { 2u8 } else { 3u8 };
     }
-    if STATUS != 1u8 { activate(); }
+    if STATUS != 1u8 {
+        RANGE = false;
+        activate();
+    }
 }
+
+// The host manages the player and its songs in whole sectors. It keeps the
+// directory in order, so an interrupted write only loses the new song.
+static mut RANGE: bool = false; // receiving TARGET..TARGET + LENGTH
+static mut LENGTH: u32 = 0u32;
+
+fn range_crc() -> u32 {
+    let base: u32 = (TARGET -% AREA_START) >> 2u32;
+    let words: u32 = LENGTH >> 2u32;
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..words { crc = crc_word(crc, AREA[base +% i]); }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+#[cold]
+fn begin_range(length: u32) -> u8 {
+    if ((TARGET | length) & 4095u32) != 0u32 || length == 0u32 || length > AREA_END -% AREA_START
+        || TARGET < AREA_START || TARGET > AREA_END -% length || FLASH_FN == 0u32 { return 3u8; }
+    if !stop_game() { return 3u8; }
+    LENGTH = length;
+    RANGE = true;
+    1u8
+}
+
+// Blocks of 64 bytes from the start of the chip.
+pub fn in_area(block: u32) -> bool {
+    block >= (AREA_START >> 6u32) && block < (AREA_END >> 6u32)
+}
+
+#[cold]
+pub fn area_read(block: u32, out: &mut [u32; 16]) {
+    let from: u32 = (block -% (AREA_START >> 6u32)) << 4u32;
+    for i in 0u32..16u32 { out[i] = AREA[from +% i]; }
+}
+
+// The magic of the range command and the active image. Zero is the player.
+#[cold]
+pub fn area_info(out: &mut [u32; 16]) {
+    out[0u32] = RANGE_MAGIC;
+    out[1u32] = active_options();
+}
+const RANGE_MAGIC: u32 = 0x3146_5354u32; // TSF1
 
 // EP0 exposes validated record metadata and bounded 64-byte reads.
 // The host checks the payload CRC again after assembling a backup.
@@ -496,6 +571,8 @@ pub fn save_command(packet: &[u32; 16]) {
         STATUS = 1u8;
     } else if packet[0u32] == 0x3252_5354u32 { // TSR2
         STATUS = begin_disk();
+    } else if packet[0u32] == RANGE_MAGIC {
+        STATUS = begin_range(REVISION);
     } else if packet[0u32] == 0x3144_5354u32 {
         STATUS = manage(false);
     }
@@ -510,9 +587,7 @@ fn begin_disk() -> u8 {
     REMOUNT = journal::follows(TARGET);
     if REMOUNT {
         // The journal writes to the same half. Cancelling loads the game again.
-        bus::takeover();
-        if !journal::flush() { bus::resume_game(); return 3u8; }
-        journal::detach();
+        if !stop_game() { return 3u8; }
     }
     if !journal::begin_disk(TARGET) {
         if REMOUNT { activate(); }

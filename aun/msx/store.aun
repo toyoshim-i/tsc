@@ -18,6 +18,7 @@ volatile static mut LOOKUP: u16 @ 0x00000016;
 volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
 // Uncached XIP aliases (0x1400_0000 + Flash offset)
 volatile static mut ROM_XIP: [u32; 524288] @ 0x14040000;   // 2 MiB @ 0x1004_0000
+volatile static mut CHIP_XIP: [u32; 4194304] @ 0x14000000; // the whole 16 MiB
 volatile static mut META_XIP: [u32; 64] @ 0x143FF000;      // Commit record @ 0x103F_F000
 
 const ROM_BASE: u32 = 0x1004_0000u32;
@@ -31,6 +32,7 @@ static mut REVERB: u32 = 0u32;
 static mut PAN_LO: u32 = 0u32;
 static mut PAN_HI: u32 = 0u32;
 static mut TOTAL_BYTES: u32 = 0u32;
+static mut RANGE: u32 = 0u32; // receiving the player or songs to this offset, not an image
 pub static mut RECEIVED: u32 = 0u32;
 pub static mut STATUS: u8 = 0u8; // 0=idle, 1=receiving, 2=committed, 3=error
 static mut FLASH_FN: u32 = 0u32;
@@ -186,6 +188,7 @@ pub fn cancel() {
         bus::resume_core1_from_flash();
     }
     STATUS = 0u8;
+    RANGE = 0u32;
     RECEIVED = 0u32;
 }
 
@@ -214,6 +217,55 @@ pub fn begin(opts: u32, crc: u32, reverb: u32, pan_lo: u32, pan_hi: u32) {
     TOTAL_BYTES = (opts >> 16u32) << 13u32;
     RECEIVED = 0u32;
     STATUS = 1u8;
+}
+
+// The image area, and the songs of the player above the first 4 MiB, which
+// images leave alone.
+fn in_area(offset: u32) -> bool {
+    (offset >= 0x0004_0000u32 && offset < 0x0024_0000u32) || (offset >= 0x0040_0000u32 && offset < 0x0100_0000u32)
+}
+
+pub fn readable(block: u32) -> bool { in_area(block << 6u32) }
+
+// Blocks of 64 bytes from the start of the chip.
+#[cold]
+pub fn area_read(block: u32, out: &mut [u32; 16]) {
+    for i in 0u32..16u32 { out[i] = CHIP_XIP[(block << 4u32) +% i]; }
+}
+
+// Magic, offset, length and data CRC, then the CRC of these words. The host
+// manages the player and its songs in whole sectors.
+const RANGE_MAGIC: u32 = 0x3146_5354u32; // TSF1
+
+#[cold]
+pub fn begin_range(packet: &[u32; 16]) {
+    let offset: u32 = packet[1u32];
+    let length: u32 = packet[2u32];
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..4u32 { crc = crc_word(crc, packet[i]); }
+    if (crc ^ 0xFFFF_FFFFu32) != packet[4u32] || packet[0u32] != RANGE_MAGIC
+        || ((offset | length) & 4095u32) != 0u32 || length == 0u32 || length > 0x00C0_0000u32
+        || !in_area(offset) || !in_area(offset +% length -% 1u32)
+        || (offset < 0x0024_0000u32) != (offset +% length <= 0x0024_0000u32) || FLASH_FN == 0u32 {
+        STATUS = 3u8;
+        return;
+    }
+    psg::stop();
+    bus::pause_core1_for_flash();
+    rp2350::seq::quiesce();
+    RANGE = offset;
+    EXPECTED = packet[3u32];
+    TOTAL_BYTES = length;
+    RECEIVED = 0u32;
+    STATUS = 1u8;
+}
+
+#[space(SramCode)]
+fn range_matches() -> bool {
+    let words: u32 = TOTAL_BYTES >> 2u32;
+    let mut crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0u32..words { crc = crc_word(crc, CHIP_XIP[(RANGE >> 2u32) +% i]); }
+    (crc ^ 0xFFFF_FFFFu32) == EXPECTED
 }
 
 #[inline(never)]
@@ -247,16 +299,19 @@ pub fn receive(packet: &[u32; 16]) {
     if (RECEIVED & 255u32) != 0u32 { return; }
 
     let page_off: u32 = RECEIVED -% 256u32;
-    let addr: u32 = ROM_BASE +% page_off;
+    let addr: u32 = if RANGE != 0u32 { 0x1000_0000u32 +% RANGE +% page_off } else { ROM_BASE +% page_off };
     if (page_off & 4095u32) == 0u32 && !flash_op(addr, true) {
         STATUS = 3u8;
     } else if !flash_op(addr, false) {
         STATUS = 3u8;
     } else if RECEIVED == TOTAL_BYTES {
-        STATUS = if commit() { 2u8 } else { 3u8 };
+        let done: bool = if RANGE != 0u32 { range_matches() } else { commit() };
+        STATUS = if done { 2u8 } else { 3u8 };
     }
 
     if STATUS != 1u8 {
+        if RANGE != 0u32 && bus::GAME_MODE { psg::start(); }
+        RANGE = 0u32;
         configure_fast_xip();
         bus::load_initial_msx_rom();
         bus::resume_core1_from_flash();

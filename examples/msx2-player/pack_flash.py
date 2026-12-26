@@ -22,6 +22,7 @@ import pathlib
 import struct
 import subprocess
 import tempfile
+import zlib
 from typing import List, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -649,15 +650,8 @@ def build_player_aun(out_dir: pathlib.Path) -> bytes:
     return code
 
 
-def pack_flash_rom(
-    player_code: bytes,
-    songs: List[Tuple[str, str, bytes, bytes]],
-    out_path: pathlib.Path,
-) -> None:
-    if len(songs) > 32:
-        raise ValueError("Maximum 32 songs supported in Bank 0 directory")
-
-    # Banks 0..3 (32 KiB): Bank 0 = header + font + song dir; Banks 1..3 = Aun player @ $6000
+def build_player_banks(player_code: bytes) -> bytearray:
+    """Build banks 0..3 (32 KiB): header, font and empty song directory, then the player @ $6000."""
     flash = bytearray(0x8000)
     # Bank 0 ($4000..$5FFF -> Flash 0x0000..0x1FFF)
     flash[0:2] = b"AB"
@@ -673,6 +667,26 @@ def pack_flash_rom(
 
     # Song Directory Header @ $47F0 -> Flash 0x07F0
     flash[0x07F0:0x07F4] = b"TSCD"
+    return flash
+
+
+def build_image() -> bytes:
+    """Build the player without songs, as the web pages install it."""
+    image = build_player_banks(build_player_aun(REPO_ROOT / "target" / "msx2-player"))
+    # The pages compare this word to offer updates.
+    struct.pack_into("<I", image, 0x07E0, zlib.crc32(image))
+    return bytes(image)
+
+
+def pack_flash_rom(
+    player_code: bytes,
+    songs: List[Tuple[str, str, bytes, bytes]],
+    out_path: pathlib.Path,
+) -> None:
+    if len(songs) > 32:
+        raise ValueError("Maximum 32 songs supported in Bank 0 directory")
+
+    flash = build_player_banks(player_code)
     flash[0x07F4] = len(songs)
 
     def align256() -> int:
@@ -735,7 +749,16 @@ def main() -> None:
         default=str(REPO_ROOT / "target" / "msx2-player" / "tsc16_player_demo.rom"),
         help="Output MSX2 Flash ROM path",
     )
+    ap.add_argument(
+        "--image",
+        type=pathlib.Path,
+        help="Only write the player without songs, for the web pages",
+    )
     args = ap.parse_args()
+    if args.image:
+        args.image.parent.mkdir(parents=True, exist_ok=True)
+        args.image.write_bytes(build_image())
+        return
 
     out_path = pathlib.Path(args.output)
     player_code = build_player_aun(REPO_ROOT / "target" / "msx2-player")

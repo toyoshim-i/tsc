@@ -229,6 +229,16 @@ fn setup() {
         bus::diag_snapshot(&mut snap);
         for i in 0u32..16u32 { DPRAM[64u32 +% i] = snap[i]; }
         n = 64u32;
+    } else if kind == 0x58C1u32 && store::readable(val | ((DPRAM[1u32] & 0x300u32) << 8u32)) {
+        // 64 bytes of the player and its songs. The high byte of wIndex extends wValue.
+        store::area_read(val | ((DPRAM[1u32] & 0x300u32) << 8u32), &mut PACKET);
+        for i in 0u32..16u32 { DPRAM[64u32 +% i] = PACKET[i]; }
+        n = 64u32;
+    } else if kind == 0x59C1u32 {
+        // The magic of the range command, and the mapper. Zero runs the player.
+        DPRAM[64u32] = 0x3146_5354u32;
+        DPRAM[65u32] = bus::MAPPER_MODE as u32;
+        n = 8u32;
     } else if kind == 0x5241u32 {
         // Vendor cancel / reset store state
         store::cancel();
@@ -320,6 +330,8 @@ pub fn poll_common() -> u32 {
                 store::receive(&PACKET);
             } else if store::STATUS == 0u8 && PACKET[0u32] == 0x3143_5354u32 {
                 store::begin(PACKET[1u32], PACKET[2u32], PACKET[3u32], PACKET[4u32], PACKET[5u32]);
+            } else if store::STATUS == 0u8 {
+                store::begin_range(&PACKET);
             }
         }
         arm_out();

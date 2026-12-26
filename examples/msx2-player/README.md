@@ -23,6 +23,10 @@ Build the Aun compiler in release mode from the repository root (a Rust toolchai
 
 ---
 
+## Install from the Browser
+
+The [song page](https://toyoshim-i.github.io/tsc/songs/) installs the player on the RP2350B cartridge over USB and adds, sorts and deletes songs without a new ROM image. `pack_flash.py --image OUT` writes the image without songs that the page installs.
+
 ## Building a ROM Image
 
 ### 1. Built-In 3-Song Demo ROM

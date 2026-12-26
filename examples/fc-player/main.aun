@@ -752,6 +752,7 @@ fn song_entry_offset(idx: u8) -> u16 {
 }
 
 fn load_and_play_song(idx: u8) {
+    if SONG_COUNT == 0u8 { return; }
     // 1. Stop current sequencer playback cleanly before swapping bank
     TSC_SND[0x30] = 0u8; // SEQ_CMD = Stop
 
@@ -1000,8 +1001,13 @@ fn queue_title() {
     let base: u16 = song_entry_offset(PLAY_SONG);
     // Row 2, Col 1..29 (29 chars): "01:TITLE..."
     if nt_begin(2u8, 1u8, 29u8) {
-        push_dec2(PLAY_SONG +% 1u8);
-        nt_push(0x1Au8); // ':'
+        if SONG_COUNT != 0u8 {
+            push_dec2(PLAY_SONG +% 1u8);
+            nt_push(0x1Au8); // ':'
+        } else {
+            // Without songs the first entry holds a notice.
+            nt_push(0u8); nt_push(0u8); nt_push(0u8);
+        }
         let mut i: u8 = 0u8;
         while i < 26u8 {
             nt_push(ascii_to_tile(DIR_LIST[base +% (i as u16)]));
@@ -1327,7 +1333,7 @@ pub fn main() {
 
     // 2. Read song directory count from Page 0 ($6000)
     let cnt: u8 = DIR_HDR[8];
-    SONG_COUNT = if cnt >= 1u8 && cnt <= 32u8 { cnt } else { 1u8 };
+    SONG_COUNT = if cnt <= 32u8 { cnt } else { 0u8 };
     CUR_SONG = 0u8;
     PLAY_SONG = 0u8;
     LIST_TOP = 0u8;
