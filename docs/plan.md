@@ -13,6 +13,19 @@ the relevant spec when it is implemented, and delete it here.
   - On the current Famicom board `C41` sits in front of the opening of
     `J3`, so a plug does not fit. Use USB, or solder wires to the three
     signal pads at the rear of `J3`.
+- **USB differential pair isolation (Famicom)**: keep `RP_USB_D_P` and
+  `RP_USB_D_N` away from PPU/CHR bus and PWM traces, routed as a tightly
+  coupled pair with GND guard traces on both sides (or over an unbroken
+  inner GND plane if moving to 4 layers).
+  - On the current 2-layer 1.2 mm Famicom board, `H[2]` (`PPU_A12`, driven
+    by `74LVC245A`) runs parallel to `RP_USB_D_N` only for 9.35 mm on
+    `B.Cu` at 0.39 mm pitch (0.19 mm gap), and `H[8]` (`CHR_B14`) runs
+    parallel to `RP_USB_D_P` only for 6.66 mm on `B.Cu` at 0.45 mm pitch
+    (0.25 mm gap), with `H[6]` (`CHR_B12`) and `PWM_*` also within 0.5 mm.
+    While the console runs, asymmetric crosstalk causes `SE1` / CRC /
+    bit-stuff errors that stall the RP2350 USB receiver (within ~1 s on
+    high-CHR-activity games, longer on quieter games; 0 errors with
+    console power off).
 
 ## Idea: Game Boy expansion sound cartridge
 
