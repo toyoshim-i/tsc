@@ -13,19 +13,28 @@ the relevant spec when it is implemented, and delete it here.
   - On the current Famicom board `C41` sits in front of the opening of
     `J3`, so a plug does not fit. Use USB, or solder wires to the three
     signal pads at the rear of `J3`.
-- **USB differential pair isolation (Famicom)**: keep `RP_USB_D_P` and
-  `RP_USB_D_N` away from PPU/CHR bus and PWM traces, routed as a tightly
-  coupled pair with GND guard traces on both sides (or over an unbroken
-  inner GND plane if moving to 4 layers).
+- **USB differential pair isolation (Famicom)**: route `RP_USB_D_P` and
+  `RP_USB_D_N` as a tightly coupled pair on one layer, away from the
+  PPU/CHR bus and PWM traces, with GND guard traces on both sides (or over
+  an unbroken inner GND plane if moving to 4 layers). Place the 27 ohm
+  series resistors `R8` and `R9` right beside the RP2350B.
   - On the current 2-layer 1.2 mm Famicom board, `H[2]` (`PPU_A12`, driven
-    by `74LVC245A`) runs parallel to `RP_USB_D_N` only for 9.35 mm on
-    `B.Cu` at 0.39 mm pitch (0.19 mm gap), and `H[8]` (`CHR_B14`) runs
-    parallel to `RP_USB_D_P` only for 6.66 mm on `B.Cu` at 0.45 mm pitch
-    (0.25 mm gap), with `H[6]` (`CHR_B12`) and `PWM_*` also within 0.5 mm.
-    While the console runs, asymmetric crosstalk causes `SE1` / CRC /
-    bit-stuff errors that stall the RP2350 USB receiver (within ~1 s on
-    high-CHR-activity games, longer on quieter games; 0 errors with
-    console power off).
+    by `74LVC245A`) runs parallel to `RP_USB_D_N` only for about 6 mm on
+    `B.Cu` at a 0.2 mm gap, and `H[8]` (`CHR_B14`) runs parallel to
+    `RP_USB_D_P` only for about 2 mm on `B.Cu` at a 0.25 mm gap. `H[6]`
+    (`CHR_B12`) crosses both on `F.Cu`, and `PWM_M` and `PWM_L` have vias
+    within 0.25 mm.
+  - `R8` and `R9` sit at the connector, so these runs are on the MCU side.
+    `RP_USB_D_P` is on `F.Cu` and `RP_USB_D_N` on `B.Cu` for the last
+    5 mm or more before them.
+  - While the console runs, the RP2350 stops receiving from the host, with
+    CRC and bit-stuff errors, until the host resets the port. Asymmetric
+    crosstalk is the likely cause, not yet proven. The time to failure
+    depends on the game: a median of 0.08 s and at most 0.65 s with an MMC1
+    game, much longer with a VRC6 game. There are no errors with the
+    console off.
+  - To prove it, compare the time to failure with a test ROM that holds
+    `PPU_A12` still and one that toggles it.
 
 ## Idea: Game Boy expansion sound cartridge
 
