@@ -499,7 +499,8 @@ It uses the same resident PRG and CHR layout as mapper 4.
 - [VRC6 audio](https://www.nesdev.org/wiki/VRC6_audio) uses two pulses
   and a sawtooth. Core 1 queues writes to `$9000–$B002` in a 512-entry
   FIFO. Core 0 applies them at the next 16-sample boundary (48 kHz),
-  removes DC and sends the samples to the mono output. The stereo jack gets
+  removes DC and sends the samples to the mono output, raised by 7.2 dB for
+  the Rev 1 mixer ([plan](plan.md)). The stereo jack gets
   them mixed with the console's own sound (Phase 11). Writes are
   dropped if the FIFO fills. Adjacent writes without a read between them
   (6502 RMW) retain only the last deferred update.

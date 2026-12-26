@@ -180,11 +180,31 @@ const RESET_USBCTRL_BIT: u32    = 1u32 << 28u32;
 // ---------------------------------------------------------------------------
 #[cold]
 pub fn init_clocks_150mhz() {
+    start_crystal();
+    init_pll_150mhz();
+}
+
+// Workaround for the Rev 1 Famicom board: bus activity adds false edges to the
+// crystal clock (docs/plan.md). The widest range drives the crystal hardest.
+// It is not specified for 12 MHz, so start in the proper range, and change it
+// before the PLL locks.
+#[cold]
+pub fn init_clocks_150mhz_strong_crystal() {
+    start_crystal();
+    XOSC_CTRL = 0x00FA_BAA3u32;            // FREQ_RANGE 40_100MHZ
+    init_pll_150mhz();
+}
+
+#[cold]
+fn start_crystal() {
     // 1. Start 12 MHz crystal oscillator (XOSC)
     XOSC_STARTUP = 47u32;                  // ~1 ms startup delay at 12 MHz
     XOSC_CTRL = 0x00FA_BAA0u32;            // ENABLE (0xFAB) + FREQ_RANGE 1_15MHZ (0xAA0)
     while (XOSC_STATUS & 0x8000_0000u32) == 0u32 {}
+}
 
+#[cold]
+fn init_pll_150mhz() {
     // 2. Switch CLK_REF to XOSC (SRC = 2)
     CLK_REF_CTRL = 2u32;
     while (CLK_REF_SELECTED & 4u32) == 0u32 {}
