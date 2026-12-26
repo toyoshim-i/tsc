@@ -107,13 +107,13 @@ async function readFlash(device, at, size) {
   }
   return out;
 }
-function writeFlash(device, at, bytes) {
+function writeFlash(device, at, bytes, progressed) {
   const data = new Uint8Array(roundUp(bytes.length)).fill(255), header = new Uint8Array(64), view = viewOf(header);
   data.set(bytes);
   putText(view, 0, "TSF1", 4);
   [at, data.length, crc32(data)].forEach((x, i) => view.setUint32(4 + i * 4, x, true));
   view.setUint32(16, crc32(header.subarray(0, 16)), true);
-  return transfer(device, header, data);
+  return transfer(device, header, data, progressed);
 }
 
 // Sizes come from the files themselves, so directories from other tools work too.
@@ -209,7 +209,7 @@ function planSongs(layout, songs, saves = null) {
     share("bank", song.crcs[0], song.bankSize, song.bank);
     share("smf", song.crcs[1], song.smfSize, song.smf);
   }
-  const place = (kind, bytes, crc) => {
+  const place = (kind, bytes, crc, title) => {
     const key = [kind, crc, bytes.length].join();
     if (known.has(key)) return known.get(key);
     const size = roundUp(bytes.length), fits = ([from, to]) => to - from >= size;
@@ -217,14 +217,14 @@ function planSongs(layout, songs, saves = null) {
     if (!low && !high) return null;
     const at = low ? low[0] : high[1] - size;
     used.push([at, bytes.length]);
-    blobs.push({at, bytes});
+    blobs.push({at, bytes, kind, title});
     known.set(key, at - layout.origin);
     return at - layout.origin;
   };
   const list = songs.map(song => {
     if (!song.files) return song;
     const {bank, smf} = song.files, crcs = [crc32(bank), crc32(smf)];
-    return {title: song.title, composer: song.composer, crcs, bank: place("bank", bank, crcs[0]), smf: place("smf", smf, crcs[1]),
+    return {title: song.title, composer: song.composer, crcs, bank: place("bank", bank, crcs[0], song.title), smf: place("smf", smf, crcs[1], song.title),
       bankSize: bank.length, smfSize: smf.length, flags: hasLoop(smf) ? 3 : 1, reverb: Math.min(127, bank[12])};
   });
   if (list.some(song => song.bank === null || song.smf === null)) return null;
@@ -246,7 +246,8 @@ async function writeDirectory(device, layout, first, songs, regions) {
 }
 // Make these the songs of the installed player. New ones hold their files.
 // The directory never names a file that is not complete.
-async function saveSongs(device, player, songs) {
+// `progressed` gets the bytes of all files that are written, their sum and the current file.
+async function saveSongs(device, player, songs, progressed = () => {}) {
   const {layout, sector} = player, plan = planSongs(layout, songs, player.saves);
   if (songs.length > MAX_SONGS) throw Error(`曲は ${MAX_SONGS} 曲までです。`);
   if (!plan) throw Error("カートリッジの空きが足りません。使わない曲を削除してください。");
@@ -255,7 +256,13 @@ async function saveSongs(device, player, songs) {
   // Free what goes away, and keep the saves off the new regions.
   if (plan.blobs.length && (kept.length < player.songs.length || (layout.shared && regions !== sector[layout.reserved])))
     await writeDirectory(device, layout, sector, kept, regions);
-  for (const {at, bytes} of plan.blobs) await writeFlash(device, at, bytes);
+  const total = plan.blobs.reduce((sum, {bytes}) => sum + roundUp(bytes.length), 0);
+  let done = 0;
+  for (const blob of plan.blobs) {
+    progressed(done, total, blob);
+    await writeFlash(device, blob.at, blob.bytes, count => progressed(done + count, total, blob));
+    done += roundUp(blob.bytes.length);
+  }
   await writeDirectory(device, layout, sector, plan.songs);
 }
 

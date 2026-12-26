@@ -17,7 +17,8 @@ async function connect(...products) {
   }
   return device;
 }
-async function transfer(device, header, data) {
+// `progressed` gets the number of bytes that the cartridge has.
+async function transfer(device, header, data, progressed = () => {}) {
   const progress = $("progress"), message = $("message");
   progress.max = data.length;
   progress.value = 0;
@@ -71,10 +72,12 @@ async function transfer(device, header, data) {
     const {state,count} = await status();
     check(state);
     progress.value = count;
+    progressed(count);
     message.textContent = "転送中 " + Math.floor(count / 1024) + " / " + data.length/1024 + " KiB";
   }
   await waitFor(2,data.length);
   progress.value = data.length;
+  progressed(data.length);
 }
 
 // Turn a cartridge that holds a game into a USB-MIDI synth until the next power-on.

@@ -70,7 +70,10 @@ const titles = player => player.songs.map(song => song.title);
 
   const added = demo.map(([title, composer, bank, smf]) =>
     ({title: playerText(title, 32), composer: playerText(composer, 16), files: {bank: bytes(bank), smf: toFormat0(bytes(smf))}}));
-  await saveSongs(device, player, added);
+  const steps = [];
+  await saveSongs(device, player, added, (done, total, {title}) => steps.push([done, total, title]));
+  assert(steps[0][0] === 0 && steps.at(-1)[0] === steps[0][1] && steps.at(-1)[2] === added.at(-1).title);
+  assert(steps.every(([done, total], i) => total === steps[0][1] && (!i || done >= steps[i - 1][0])));
   player = await readPlayer(device);
   assert.deepEqual(titles(player), added.map(song => song.title));
   assert.deepEqual(player.songs.map(song => song.composer), added.map(song => song.composer));

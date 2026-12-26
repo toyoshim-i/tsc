@@ -33,6 +33,9 @@ section+section{margin-top:28px}
 #message:empty,#report:empty{display:none}
 output{margin:16px 0 0}
 #progress{margin:22px 0 0}
+#total{margin:16px 0 0}
+#total progress{margin:6px 0 16px}
+#total+#progress{margin-top:6px}
 #space{margin:14px 0 0;font-size:14px;color:#625d53}
 </style>
 <main>
@@ -48,6 +51,7 @@ output{margin:16px 0 0}
 <button id="install" hidden></button>
 <button id="start" hidden>電源を入れたときにプレイヤーを起動する</button>
 </div>
+<div id="total" hidden><span></span><progress max="1" value="0" aria-label="全体の進み具合"></progress><span></span></div>
 <progress id="progress" max="1" value="0" aria-label="転送済みバイト数" hidden></progress>
 <output id="message" aria-live="polite"></output>
 </section>
@@ -99,7 +103,7 @@ async function run(output, job) {
   try { await job(); }
   catch (err) { output.textContent = err.message; }
   finally {
-    $("progress").hidden = true;
+    $("progress").hidden = $("total").hidden = true;
     lock(false);
     show();
   }
@@ -226,7 +230,14 @@ $("start").onclick = () => {
   });
 };
 $("save").onclick = () => run(message, async () => {
-  await saveSongs(device, player, songs);
+  const total = $("total"), [label, bar, file] = total.children;
+  await saveSongs(device, player, songs, (done, size, {title, kind}) => {
+    total.hidden = false;
+    bar.max = size;
+    bar.value = done;
+    label.textContent = `全体 ${Math.floor(done / size * 100)}%`;
+    file.textContent = `「${title}」の${kind === "bank" ? "音色バンク" : "MIDI ファイル"}`;
+  });
   await refresh();
   message.textContent = "書き込みました。本体の電源を入れると起動します。USB はつないだままでも構いません。";
 });
