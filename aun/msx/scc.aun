@@ -1,0 +1,225 @@
+// Konami SCC (051649) 5-channel wavetable sound chip renderer.
+//
+// Exact 1-master-clock boxcar averaging at 48 kHz (3,579,545 / 48,000 =
+// 74 + 5509 / 9600 clocks/sample, zero pitch drift). Channels 0..3 own
+// 32-byte signed 8-bit waveforms at $9800..$987F; channel 4 shares $9860..$987F
+// with channel 3 (original 051649 behavior).
+//
+// Mono output (`OUT_M` -> MSX SOUNDIN Pin 49) keeps full-scale mono SCC mix;
+// stereo buses (`mix_l`, `mix_r`) apply per-channel constant-power panning
+// on slots 0..4 before reverb.
+
+use super::bus;
+use super::pan;
+use crate::synth::core::{BUS_L, BUS_M, BUS_R, BUS_S};
+
+struct Scc {
+    wave: [i8; 128],   // 4 x 32-byte signed waveforms (ch 4 shares ch 3 at 96..127)
+    period: [u32; 5],  // 12-bit frequency register (0..4095)
+    remain: [u32; 5],  // master clocks remaining in current wavetable step
+    phase: [u32; 5],   // current step 0..31
+    vol: [u8; 5],      // 4-bit volume 0..15
+    enable: u8,        // bits 0..4 enable channels 0..4
+    deform: u8,        // $98E0 deformation register
+    frac: u32,         // rational clock accumulator mod 9600
+    dc_m: i32,
+    dc_l: i32,
+    dc_r: i32,
+}
+
+static mut SCC: Scc;
+
+#[cold]
+pub fn init_scc() {
+    SCC.clear();
+}
+
+impl Scc {
+    #[inline(never)]
+    fn clear(&mut self) {
+        for i in 0u32..128u32 { self.wave[i] = 0i8; }
+        for ch in 0u32..5u32 {
+            self.period[ch] = 0u32;
+            self.remain[ch] = 0u32;
+            self.phase[ch] = 0u32;
+            self.vol[ch] = 0u8;
+        }
+        self.enable = 0u8;
+        self.deform = 0u8;
+        self.frac = 0u32;
+        self.dc_m = 0i32;
+        self.dc_l = 0i32;
+        self.dc_r = 0i32;
+    }
+
+    #[inline(never)]
+    fn write_reg(&mut self, off: u32, val: u8) {
+        if off == 0xFFFFu32 {
+            self.clear();
+            return;
+        }
+        if off < 0x80u32 {
+            self.wave[off] = val as i8;
+        } else if off < 0x90u32 {
+            let sub: u32 = off & 0x0Fu32;
+            if sub < 10u32 {
+                let ch: u32 = sub >> 1u32;
+                let cur: u32 = self.period[ch];
+                if (sub & 1u32) == 0u32 {
+                    self.period[ch] = (cur & 0xF00u32) | (val as u32);
+                } else {
+                    self.period[ch] = (cur & 0x0FFu32) | (((val & 0x0Fu8) as u32) << 8u32);
+                }
+                if (self.deform & 0x20u8) != 0u8 {
+                    self.phase[ch] = 0u32;
+                    self.remain[ch] = 0u32;
+                }
+            } else if sub < 15u32 {
+                self.vol[sub -% 10u32] = val & 0x0Fu8;
+            } else {
+                self.enable = val;
+            }
+        } else if off == 0xE0u32 {
+            self.deform = val;
+        }
+    }
+
+    #[inline(never)]
+    fn drain(&mut self) {
+        loop {
+            let ev: u32 = bus::scc_pop_event();
+            if ev == 0xFFFF_FFFFu32 { break; }
+            self.write_reg(ev >> 8u32, (ev & 0xFFu32) as u8);
+        }
+    }
+
+    // Effective divider period in master clocks (3.579545 MHz). Returns 0 when halted (period <= 8).
+    #[inline(always)]
+    fn eff_period(&self, ch: u32) -> u32 {
+        let mut p: u32 = self.period[ch];
+        if (self.deform & 2u8) != 0u8 {
+            p = p & 0xFFu32;
+        } else if (self.deform & 1u8) != 0u8 {
+            p = p >> 8u32;
+        }
+        if p <= 8u32 { 0u32 } else { p +% 1u32 }
+    }
+
+    // Advance phase across the block when channel is muted (vol == 0 or disabled).
+    #[inline(never)]
+    fn advance_silent(&mut self, ch: u32, total_clocks: u32, period: u32) {
+        let left: u32 = self.remain[ch];
+        if total_clocks <= left {
+            self.remain[ch] = left -% total_clocks;
+            return;
+        }
+        let elapsed: u32 = total_clocks -% left;
+        let steps: u32 = (elapsed -% 1u32) / period +% 1u32;
+        self.remain[ch] = steps *% period -% elapsed;
+        self.phase[ch] = (self.phase[ch] +% steps) & 31u32;
+    }
+
+    // Exact 1-clock boxcar average for one SCC channel into BUS_M (mono),
+    // BUS_L (panned stereo L), and BUS_S (panned stereo R).
+    #[inline(never)]
+    fn add_channel(&mut self, ch: u32, total_clocks: u32) {
+        let period: u32 = self.eff_period(ch);
+        if period == 0u32 { return; }
+        let vol: i32 = if ((self.enable >> (ch as u8)) & 1u8) != 0u8 { self.vol[ch] as i32 } else { 0i32 };
+        if vol == 0i32 {
+            self.advance_silent(ch, total_clocks, period);
+            return;
+        }
+        let base: u32 = (if ch < 4u32 { ch } else { 3u32 }) << 5u32;
+        let gl: i32 = pan::gain_l(ch);
+        let gr: i32 = pan::gain_r(ch);
+        let mut rem: u32 = self.remain[ch];
+        let mut ph: u32 = self.phase[ch];
+        let mut lvl: i32 = (self.wave[base +% ph] as i32) *% vol;
+
+        for i in 0u32..32u32 {
+            let clocks: u32 = BUS_R[i] as u32;
+            let mut sum: i32 = 0i32;
+            if clocks <= rem {
+                rem = rem -% clocks;
+                sum = lvl *% (clocks as i32);
+            } else {
+                sum = lvl *% (rem as i32);
+                let mut rest: u32 = clocks -% rem;
+                ph = (ph +% 1u32) & 31u32;
+                lvl = (self.wave[base +% ph] as i32) *% vol;
+                while rest > period {
+                    sum = sum +% lvl *% (period as i32);
+                    rest = rest -% period;
+                    ph = (ph +% 1u32) & 31u32;
+                    lvl = (self.wave[base +% ph] as i32) *% vol;
+                }
+                sum = sum +% lvl *% (rest as i32);
+                rem = period -% rest;
+            }
+            if sum != 0i32 {
+                BUS_M[i] = BUS_M[i] +% sum;
+                BUS_L[i] = BUS_L[i] +% sum *% gl;
+                BUS_S[i] = BUS_S[i] +% sum *% gr;
+            }
+        }
+        self.remain[ch] = rem;
+        self.phase[ch] = ph;
+    }
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn render_scc(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
+    SCC.drain();
+
+    // 3,579,545 / 48,000 = 74 + 5509 / 9600 master clocks per sample.
+    let mut frac: u32 = SCC.frac;
+    let mut total_clocks: u32 = 0u32;
+    for i in 0u32..32u32 {
+        frac = frac +% 5509u32;
+        let mut c: u32 = 74u32;
+        if frac >= 9600u32 {
+            frac = frac -% 9600u32;
+            c = 75u32;
+        }
+        BUS_R[i] = c as i32;
+        BUS_M[i] = 0i32;
+        BUS_L[i] = 0i32;
+        BUS_S[i] = 0i32;
+        total_clocks = total_clocks +% c;
+    }
+    SCC.frac = frac;
+
+    SCC.add_channel(0u32, total_clocks);
+    SCC.add_channel(1u32, total_clocks);
+    SCC.add_channel(2u32, total_clocks);
+    SCC.add_channel(3u32, total_clocks);
+    SCC.add_channel(4u32, total_clocks);
+
+    let mut dc_m: i32 = SCC.dc_m;
+    let mut dc_l: i32 = SCC.dc_l;
+    let mut dc_r: i32 = SCC.dc_r;
+    for i in 0u32..32u32 {
+        let c: i32 = BUS_R[i];
+        // Mono SOUNDIN: 5ch max 9600 * 3 = 28800 (within i16).
+        let raw_m: i32 = (BUS_M[i] *% 3i32) / c;
+        let ac_m: i32 = raw_m -% (dc_m >> 9i32);
+        dc_m = dc_m +% ac_m;
+        mono[i] = (if ac_m > 32767i32 { 32767i32 } else if ac_m < -32767i32 { -32767i32 } else { ac_m }) as i16;
+
+        // Stereo jack: center (gain=256) gives (1920 * 256) >> 7 = 3840 per full-volume channel.
+        let raw_l: i32 = (BUS_L[i] / c) >> 7i32;
+        let ac_l: i32 = raw_l -% (dc_l >> 9i32);
+        dc_l = dc_l +% ac_l;
+        mix_l[i] = ac_l;
+
+        let raw_r: i32 = (BUS_S[i] / c) >> 7i32;
+        let ac_r: i32 = raw_r -% (dc_r >> 9i32);
+        dc_r = dc_r +% ac_r;
+        mix_r[i] = ac_r;
+    }
+    SCC.dc_m = dc_m;
+    SCC.dc_l = dc_l;
+    SCC.dc_r = dc_r;
+}

@@ -3528,7 +3528,7 @@ fn render_reverb() {
 }
 
 // Use the reverb alone for a sound source outside this chip.
-#[cfg(target = "rp2350b_fc")]
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
 #[cold]
 pub fn effect_reset(level: u8, time: u8, damp: u8, predelay: u8) {
     if REV_LEVEL == 0u8 { reverb_reset(); }
@@ -3538,7 +3538,7 @@ pub fn effect_reset(level: u8, time: u8, damp: u8, predelay: u8) {
     REV_PREDLY = predelay;
 }
 
-#[cfg(target = "rp2350b_fc")]
+#[cfg(any(target = "rp2350b_fc", target = "rp2350b_msx"))]
 pub fn effect_block(
     dry_l: &[i32; 32],
     dry_r: &[i32; 32],

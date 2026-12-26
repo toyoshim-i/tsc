@@ -254,14 +254,18 @@ fn init_fc_pwm_pin(pin: u32) {
 
 #[cold]
 pub fn init_peripherals_msx() {
-    let mask: u32 = RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PWM_BIT;
+    let mask: u32 = RESET_BUSCTRL_BIT | RESET_DMA_BIT | RESET_IO_BANK0_BIT | RESET_PADS_BANK0_BIT | RESET_PIO0_BIT | RESET_PIO1_BIT | RESET_PWM_BIT;
     RESETS_RESET = RESETS_RESET & (mask ^ 0xFFFF_FFFFu32);
     while (RESETS_RESET_DONE & mask) != mask {}
 
+    // Core 1 bus loop gets bus-fabric priority over Core 0 and DMA.
+    BUS_PRIORITY = BUS_PRIORITY_PROC1;
+
     // MSX bus pins (GPIO 0..=28, 30..=31) -> FUNCSEL = 6 (PIO0)
     // GPIO 29 (/WAIT) -> FUNCSEL = 5 (SIO open-drain: drive Low via OE_SET, Hi-Z via OE_CLR)
+    // GPIO 30 (/IORQ for PSG snoop on Rev 2 / Rev 1 mod) -> PUE=1 so floating Rev 1 stays inactive High.
     for pin in 0u32..32u32 {
-        PADS_BANK0_REGS[pin +% 1u32] = 0x0000_0061u32; // IE=1, DRIVE=8mA, SLEWFAST=1, ISO=0
+        PADS_BANK0_REGS[pin +% 1u32] = if pin == 30u32 { 0x0000_0069u32 } else { 0x0000_0061u32 };
         if pin == 29u32 {
             IO_BANK0_REGS[(pin << 1u32) +% 1u32] = 5u32; // SIO for /WAIT open-drain
         } else {

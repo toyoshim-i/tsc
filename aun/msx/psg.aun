@@ -1,0 +1,413 @@
+// MSX internal PSG (AY-3-8910 / YM2149) stereo-jack snooper and renderer.
+//
+// Snoops Z80 I/O writes to ports $A0 (register select) and $A1 (register data)
+// using PIO1 SM0 + DMA channel 6 into a 256-word ring borrowed from SEQ_DATA
+// (unused in Game mode). Requires GPIO 30 = /IORQ and U_DATA /OE enabled during
+// I/O cycles (Rev 2 PCB or Rev 1 2-wire mod). On an unmodified Rev 1 PCB,
+// GPIO 30 is pulled High internally so SM0 stays idle and PSG stays silent.
+//
+// Audio is added only to the stereo line-out mix (slots 5, 6, 7), never to
+// SOUNDIN (OUT_M), because the MSX motherboard already mixes its own PSG.
+
+use super::bus;
+use super::pan;
+use crate::synth::core::{BUS_M, BUS_R, BUS_S, SEQ_DATA};
+
+volatile static mut PIO1_CTRL: u32 @ 0x50300000;
+volatile static mut PIO1_PROGRAM: [u32; 32] @ 0x50300048;
+volatile static mut PIO1_SM0_CLKDIV: u32 @ 0x503000C8;
+volatile static mut PIO1_SM0_EXECCTRL: u32 @ 0x503000CC;
+volatile static mut PIO1_SM0_SHIFTCTRL: u32 @ 0x503000D0;
+volatile static mut PIO1_SM0_INSTR: u32 @ 0x503000D8;
+volatile static mut PIO1_SM0_PINCTRL: u32 @ 0x503000DC;
+
+volatile static mut DMA_READ: u32 @ 0x50000180;
+volatile static mut DMA_WRITE: u32 @ 0x50000184;
+volatile static mut DMA_COUNT: u32 @ 0x50000188;
+volatile static mut DMA_CTRL_TRIG: u32 @ 0x5000018C;
+volatile static mut DMA_ABORT: u32 @ 0x50000464;
+const DMA_CH_MASK: u32 = 1u32 << 6u32;
+
+// PIO1 SM0 (JMP_PIN = GPIO 27 /WR, IN_BASE = GPIO 0, AUTOPUSH = 32 bits):
+// Waits for /IORQ (GPIO 30) low, loops while /WR is high (rejecting I/O reads
+// and INTACK while tolerating /IORQ-before-/WR skew), settles 33 ns, captures
+// all 32 pins, then waits for /IORQ to return high.
+const SNOOP_PROG: [u32; 5] = [
+    0x201Eu32, // 0: wait 0 gpio 30  (/IORQ low)
+    0x00C0u32, // 1: jmp pin, 0      (if /WR high, loop)
+    0xA442u32, // 2: nop [4]         (33 ns data settle)
+    0x4000u32, // 3: in pins, 32     (capture & autopush)
+    0x209Eu32, // 4: wait 1 gpio 30  (/IORQ high)
+];
+
+const RING_WORDS: u32 = 256u32; // 1 KiB ring aligned to 1024 bytes
+type Word = &volatile u32;
+static mut RING: u32 = 0u32;
+static mut TAIL: u32 = 0u32;
+
+// Exact MSX PSG clock ratio: 1,789,773 / (48,000 * 16) = 596,591 / 256,000 ticks/sample.
+const TICK_NUM: u32 = 596591u32;
+const TICK_DEN: u32 = 256000u32;
+const NOISE_DEN: u32 = 512000u32;
+const ENV_TICK_REM: u32 = 84591u32;
+const INV_TICK_MUL: u32 = 450u32;
+
+// 5-bit logarithmic DAC table (1.5 dB/step). Center-panned full-volume AC swing
+// (+/-3763) matches 1 full-volume SCC channel (+/-3840).
+const LEVELS_ROM: [u16; 32] = [
+    0u16, 0u16, 101u16, 120u16, 142u16, 169u16, 201u16, 239u16,
+    284u16, 337u16, 401u16, 476u16, 566u16, 672u16, 799u16, 950u16,
+    1129u16, 1342u16, 1594u16, 1895u16, 2252u16, 2677u16, 3181u16, 3781u16,
+    4494u16, 5341u16, 6348u16, 7544u16, 8966u16, 10657u16, 12665u16, 15053u16,
+];
+static mut LEVELS: [u16; 32];
+
+struct Psg {
+    period: [u32; 3],
+    count: [u32; 3],
+    lvl: [u16; 3],
+    tone: u32,
+    tone_off: u32,
+    noise_off: u32,
+    env_mask: u32,
+    noise_period: u32,
+    noise_count: u32,
+    noise: u32,
+    envelope_period: u32,
+    envelope_count: u32,
+    envelope_frac: u32,
+    envelope_step: u32,
+    envelope_flip: u32,
+    envelope: u32,
+    dc_ch: [i32; 3],
+    regs: [u8; 14],
+    select: u8,
+}
+
+static mut PSG: Psg;
+
+#[cold]
+pub fn init_psg() {
+    for i in 0u32..32u32 { LEVELS[i] = LEVELS_ROM[i]; }
+    PSG.clear();
+}
+
+#[space(SramCode)]
+pub fn stop() {
+    PIO1_CTRL = 0u32;
+    DMA_CTRL_TRIG = 0u32;
+    DMA_ABORT = DMA_CH_MASK;
+    while (DMA_ABORT & DMA_CH_MASK) != 0u32 {}
+}
+
+#[cold]
+pub fn start() {
+    stop();
+    PSG.clear();
+    for i in 0u32..5u32 { PIO1_PROGRAM[i] = SNOOP_PROG[i]; }
+    PIO1_SM0_CLKDIV = 0x0001_0000u32;
+    PIO1_SM0_EXECCTRL = (27u32 << 24u32) | (4u32 << 12u32) | (0u32 << 7u32);
+    PIO1_SM0_SHIFTCTRL = 0u32;
+    PIO1_SM0_SHIFTCTRL = 0x8000_0000u32 | (1u32 << 16u32); // FJOIN_RX | AUTOPUSH (32 bits)
+    PIO1_SM0_PINCTRL = 0u32;
+    RING = (addr_of(SEQ_DATA) +% 1023u32) & 0xFFFF_FC00u32;
+    TAIL = 0u32;
+    DMA_READ = 0x5030_0020u32; // PIO1_RXF0
+    DMA_WRITE = RING;
+    DMA_COUNT = 0xF000_0001u32; // endless
+    // EN | 32-bit | INCR_WRITE | RING_SIZE=10 (1 KiB) | RING_SEL=write | CHAIN=6 | DREQ_PIO1_RX0=12
+    DMA_CTRL_TRIG = 1u32 | (2u32 << 2u32) | (1u32 << 6u32) | (10u32 << 8u32)
+        | (1u32 << 12u32) | (6u32 << 13u32) | (12u32 << 17u32);
+    PIO1_CTRL = 0x10u32; // restart SM0
+    PIO1_SM0_INSTR = 0u32; // jmp 0
+    PIO1_CTRL = 0x01u32; // enable SM0
+}
+
+#[inline(always)]
+fn clamp_tone_period(p: u32) -> u32 { (if p == 0u32 { 1u32 } else { p }) *% TICK_DEN }
+
+#[inline(always)]
+fn clamp_noise_period(p: u32) -> u32 { (if p == 0u32 { 1u32 } else { p }) *% NOISE_DEN }
+
+#[inline(always)]
+fn clamp_env_period(p: u32) -> u32 { if p == 0u32 { 1u32 } else { p } }
+
+#[inline(always)]
+fn fixed_level(vol_reg: u32) -> u16 {
+    let fixed: u32 = vol_reg & 15u32;
+    if fixed == 0u32 { 0u16 } else { LEVELS[(fixed << 1u32) | 1u32] }
+}
+
+#[inline(always)]
+fn to_q8(high_time: u32) -> u32 {
+    let q: u32 = ((high_time >> 4u32) *% INV_TICK_MUL) >> 16u32;
+    if q > 256u32 { 256u32 } else { q }
+}
+
+impl Psg {
+    #[inline(never)]
+    fn clear(&mut self) {
+        for i in 0u32..14u32 { self.regs[i] = 0u8; }
+        self.regs[7u32] = 0x3Fu8; // all tone & noise disabled until host writes reg 7
+        for ch in 0u32..3u32 {
+            self.period[ch] = TICK_DEN;
+            self.count[ch] = 0u32;
+            self.lvl[ch] = 0u16;
+            self.dc_ch[ch] = 0i32;
+        }
+        self.env_mask = 0u32;
+        self.select = 0u8;
+        self.tone = 0u32;
+        self.tone_off = 7u32;
+        self.noise_off = 7u32;
+        self.noise_period = NOISE_DEN;
+        self.noise_count = 0u32;
+        self.noise = 1u32;
+        self.envelope_period = 1u32;
+        self.envelope_frac = 0u32;
+        self.restart_envelope();
+    }
+
+    fn restart_envelope(&mut self) {
+        self.envelope_count = 0u32;
+        self.envelope_step = 0u32;
+        self.envelope_flip = if (self.regs[13u32] & 4u8) != 0u8 { 31u32 } else { 0u32 };
+        self.envelope = self.envelope_flip ^ 31u32;
+    }
+
+    #[inline(never)]
+    fn drain(&mut self) -> bool {
+        let head: u32 = ((DMA_WRITE -% RING) >> 2u32) & (RING_WORDS -% 1u32);
+        let mut tail: u32 = TAIL;
+        if tail == head { return false; }
+        let mut dirty: bool = false;
+        while tail != head {
+            let w: Word = unsafe { Word::from_raw(RING +% (tail << 2u32)) };
+            let word: u32 = w.read();
+            tail = (tail +% 1u32) & (RING_WORDS -% 1u32);
+            // Require /IORQ=0 (bit 30), /RESET=1 (bit 28), /WR=0 (bit 27), /MREQ=1 (bit 25).
+            if (word & 0x5A00_0000u32) == 0x1200_0000u32 {
+                let port: u32 = word & 0xFFu32;
+                let value: u8 = ((word >> 16u32) & 0xFFu32) as u8;
+                if port == 0xA0u32 {
+                    self.select = value;
+                } else if port == 0xA1u32 && self.select < 14u8 {
+                    self.regs[self.select] = value;
+                    if self.select == 13u8 { self.restart_envelope(); }
+                    dirty = true;
+                }
+            }
+        }
+        TAIL = head;
+        dirty
+    }
+
+    #[inline(never)]
+    fn decode(&mut self) {
+        let mut emask: u32 = 0u32;
+        for ch in 0u32..3u32 {
+            let p: u32 = clamp_tone_period((((self.regs[(ch << 1u32) +% 1u32] as u32) & 15u32) << 8u32) | (self.regs[ch << 1u32] as u32));
+            self.period[ch] = p;
+            if self.count[ch] >= p { self.count[ch] = p -% 1u32; }
+            let r: u32 = self.regs[8u32 +% ch] as u32;
+            if (r & 16u32) != 0u32 { emask = emask | (1u32 << ch); }
+            self.lvl[ch] = fixed_level(r);
+        }
+        self.env_mask = emask;
+        let np: u32 = clamp_noise_period((self.regs[6u32] as u32) & 31u32);
+        self.noise_period = np;
+        if self.noise_count >= np { self.noise_count = np -% 1u32; }
+        let r7: u32 = self.regs[7u32] as u32;
+        self.tone_off = r7 & 7u32;
+        self.noise_off = (r7 >> 3u32) & 7u32;
+        let ep: u32 = clamp_env_period((self.regs[11u32] as u32) | ((self.regs[12u32] as u32) << 8u32));
+        self.envelope_period = ep;
+        if self.envelope_count >= ep { self.envelope_count = ep -% 1u32; }
+    }
+
+    #[inline(never)]
+    fn fill_noise(&mut self) {
+        let np: u32 = self.noise_period;
+        let mut nc: u32 = self.noise_count;
+        let mut noise: u32 = self.noise;
+        for i in 0u32..32u32 {
+            let next: u32 = nc +% TICK_NUM;
+            if next < np {
+                nc = next;
+                BUS_M[i] = ((noise & 1u32) << 8u32) as i32;
+            } else {
+                let mut high: u32 = if (noise & 1u32) != 0u32 { np -% nc } else { 0u32 };
+                let mut rem: u32 = next -% np;
+                let tap0: u32 = 0u32 -% (noise & 1u32);
+                noise = (noise >> 1u32) ^ (tap0 & 0x12000u32);
+                while rem >= np {
+                    if (noise & 1u32) != 0u32 { high = high +% np; }
+                    rem = rem -% np;
+                    let tap: u32 = 0u32 -% (noise & 1u32);
+                    noise = (noise >> 1u32) ^ (tap & 0x12000u32);
+                }
+                if (noise & 1u32) != 0u32 { high = high +% rem; }
+                nc = rem;
+                BUS_M[i] = to_q8(high) as i32;
+            }
+        }
+        self.noise_count = nc;
+        self.noise = noise;
+    }
+
+    #[inline(never)]
+    fn fill_envelope(&mut self) {
+        if self.envelope_step >= 32u32 {
+            let lvl: i32 = LEVELS[self.envelope] as i32;
+            for i in 0u32..32u32 { BUS_R[i] = lvl; }
+            return;
+        }
+        let ep: u32 = self.envelope_period;
+        let shape: u8 = self.regs[13u32];
+        let mut ec: u32 = self.envelope_count;
+        let mut ef: u32 = self.envelope_frac;
+        let mut step: u32 = self.envelope_step;
+        let mut flip: u32 = self.envelope_flip;
+        let mut env: u32 = self.envelope;
+        for i in 0u32..32u32 {
+            if step < 32u32 {
+                ef = ef +% ENV_TICK_REM;
+                let mut et: u32 = 2u32;
+                if ef >= TICK_DEN { ef = ef -% TICK_DEN; et = 3u32; }
+                ec = ec +% et;
+                while ec >= ep {
+                    ec = ec -% ep;
+                    step = step +% 1u32;
+                    if step == 32u32 {
+                        if (shape & 8u8) == 0u8 { env = 0u32; break; }
+                        if (shape & 1u8) != 0u8 {
+                            if (shape & 2u8) != 0u8 { env = env ^ 31u32; }
+                            break;
+                        }
+                        step = 0u32;
+                        if (shape & 2u8) != 0u8 { flip = flip ^ 31u32; }
+                        env = flip ^ 31u32;
+                    } else {
+                        env = step ^ flip ^ 31u32;
+                    }
+                }
+            }
+            BUS_R[i] = LEVELS[env] as i32;
+        }
+        self.envelope_count = ec;
+        self.envelope_frac = ef;
+        self.envelope_step = step;
+        self.envelope_flip = flip;
+        self.envelope = env;
+    }
+
+    // Mix one PSG channel into stereo mix_l / mix_r (slots 5, 6, 7).
+    #[inline(never)]
+    fn add_channel(&mut self, ch: u32, mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
+        let bit: u32 = 1u32 << ch;
+        let use_env: bool = (self.env_mask & bit) != 0u32;
+        let fixed: i32 = self.lvl[ch] as i32;
+        let gl: i32 = pan::gain_l(5u32 +% ch);
+        let gr: i32 = pan::gain_r(5u32 +% ch);
+        if !use_env && fixed == 0i32 {
+            let mut dc: i32 = self.dc_ch[ch];
+            if dc == 0i32 { return; }
+            for i in 0u32..32u32 {
+                let ac: i32 = 0i32 -% (dc >> 9i32);
+                dc = dc +% ac;
+                mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);
+                mix_r[i] = mix_r[i] +% ((ac *% gr) >> 9i32);
+            }
+            self.dc_ch[ch] = dc;
+            return;
+        }
+
+        let p: u32 = self.period[ch];
+        let mut c: u32 = self.count[ch];
+        let mut t: u32 = (self.tone >> ch) & 1u32;
+        let tone_off: u32 = (self.tone_off >> ch) & 1u32;
+        let noise_off: u32 = (self.noise_off >> ch) & 1u32;
+
+        if tone_off != 0u32 && noise_off != 0u32 {
+            if use_env {
+                for i in 0u32..32u32 { BUS_S[i] = BUS_R[i]; }
+            } else {
+                for i in 0u32..32u32 { BUS_S[i] = fixed; }
+            }
+        } else if tone_off != 0u32 {
+            if use_env {
+                for i in 0u32..32u32 {
+                    let nq: i32 = BUS_M[i];
+                    BUS_S[i] = if nq != 0i32 { (BUS_R[i] *% nq) >> 8i32 } else { 0i32 };
+                }
+            } else {
+                for i in 0u32..32u32 {
+                    let nq: i32 = BUS_M[i];
+                    BUS_S[i] = if nq != 0i32 { (fixed *% nq) >> 8i32 } else { 0i32 };
+                }
+            }
+        } else {
+            for i in 0u32..32u32 {
+                let next: u32 = c +% TICK_NUM;
+                let duty_q8: u32 = if next < p {
+                    c = next;
+                    t << 8u32
+                } else {
+                    let mut high: u32 = if t != 0u32 { p -% c } else { 0u32 };
+                    let mut rem: u32 = next -% p;
+                    t = t ^ 1u32;
+                    while rem >= p {
+                        if t != 0u32 { high = high +% p; }
+                        rem = rem -% p;
+                        t = t ^ 1u32;
+                    }
+                    if t != 0u32 { high = high +% rem; }
+                    c = rem;
+                    to_q8(high)
+                };
+                let mut add: i32 = 0i32;
+                if duty_q8 != 0u32 {
+                    let lvl: i32 = if use_env { BUS_R[i] } else { fixed };
+                    if noise_off != 0u32 {
+                        add = if duty_q8 == 256u32 { lvl } else { (lvl *% (duty_q8 as i32)) >> 8i32 };
+                    } else {
+                        let nq: i32 = BUS_M[i];
+                        if nq != 0i32 {
+                            let q: i32 = ((duty_q8 as i32) *% nq) >> 8i32;
+                            add = (lvl *% q) >> 8i32;
+                        }
+                    }
+                }
+                BUS_S[i] = add;
+            }
+            self.count[ch] = c;
+            if t != 0u32 { self.tone = self.tone | bit; } else { self.tone = self.tone & !bit; }
+        }
+
+        let mut dc: i32 = self.dc_ch[ch];
+        for i in 0u32..32u32 {
+            let ac: i32 = BUS_S[i] -% (dc >> 9i32);
+            dc = dc +% ac;
+            mix_l[i] = mix_l[i] +% ((ac *% gl) >> 9i32);
+            mix_r[i] = mix_r[i] +% ((ac *% gr) >> 9i32);
+        }
+        self.dc_ch[ch] = dc;
+    }
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn render_psg(mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
+    if bus::PSG_RESET_REQ {
+        bus::PSG_RESET_REQ = false;
+        PSG.clear();
+    }
+    if PSG.drain() {
+        PSG.decode();
+    }
+    if PSG.noise_off != 7u32 { PSG.fill_noise(); }
+    if PSG.env_mask != 0u32 { PSG.fill_envelope(); }
+    PSG.add_channel(0u32, mix_l, mix_r);
+    PSG.add_channel(1u32, mix_l, mix_r);
+    PSG.add_channel(2u32, mix_l, mix_r);
+}

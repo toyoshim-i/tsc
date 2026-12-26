@@ -22,8 +22,15 @@ PID = 0x1618
 
 MAX_SIZE = 2 * 1024 * 1024
 # What the firmware runs. Images up to 32 KiB need no mapper and run as ASCII8.
-MAPPER_IDS = {"ascii8": 0, "konami4": 1}
+MAPPER_IDS = {"ascii8": 0, "konami4": 1, "scc": 2}
 ALIASES = {"plain": "ascii8", "tsc16": "ascii8"}
+REVERB = ["off", "light", "medium", "deep"]
+PAN_PRESETS = {
+    "standard": [64, 51, 77, 38, 90, 45, 64, 83],
+    "wide": [64, 42, 86, 19, 109, 29, 64, 99],
+    "bass-center": [48, 80, 64, 35, 64, 42, 64, 86],
+    "mono": [64, 64, 64, 64, 64, 64, 64, 64],
+}
 # Address of a bank register -> mappers that have it there.
 REGISTERS = {
     0x5000: ("scc",), 0x9000: ("scc",), 0xB000: ("scc",),
@@ -165,7 +172,45 @@ class LibUsbDevice:
             self.ctx = None
 
 
-def upload_rom(dev: LibUsbDevice, header: bytes, image: bytes) -> None:
+def parse_pan(spec: str) -> list[int]:
+    """Parse a pan preset name or 5-8 comma-separated positions (-100..100 or L/C/R)."""
+    key = spec.strip().lower()
+    if key in PAN_PRESETS:
+        return list(PAN_PRESETS[key])
+    parts = [p.strip() for p in spec.split(",")]
+    if not 5 <= len(parts) <= 8:
+        raise ValueError(f"Expected preset ({', '.join(PAN_PRESETS)}) or 5-8 pan values")
+    values = list(PAN_PRESETS["standard"])
+    for idx, part in enumerate(parts):
+        tok = part.upper()
+        if tok == "C":
+            pct = 0
+        elif tok.startswith("L") and len(tok) > 1:
+            pct = -int(tok[1:])
+        elif tok.startswith("R") and len(tok) > 1:
+            pct = int(tok[1:])
+        else:
+            pct = int(tok)
+        if not -100 <= pct <= 100:
+            raise ValueError(f"Pan value out of range (-100..100): {part}")
+        values[idx] = round(64 + pct * 64 / 100)
+    return values
+
+
+def apply_pan(dev: LibUsbDevice, pan: list[int]) -> None:
+    if len(pan) != 8 or any(not 0 <= v <= 128 for v in pan):
+        raise ValueError("Expected 8 pan values in 0..128")
+    for ch, val in enumerate(pan):
+        dev.ctrl_out(0x41, 0x5A, (ch << 8) | val, 0)
+
+
+def upload_rom(dev: LibUsbDevice, header: bytes, image: bytes, reverb: int = 0, pan: list[int] | None = None) -> None:
+    pan_bytes = header[16:24]
+    if pan is not None:
+        if len(pan) != 8 or any(not 0 <= v <= 128 for v in pan):
+            raise ValueError("Expected 8 pan values in 0..128")
+        pan_bytes = bytes(v + 1 for v in pan)
+    header = header[:12] + bytes([reverb]) + header[13:16] + pan_bytes + header[24:]
     def status() -> tuple[int, int]:
         raw = dev.ctrl_in(0xC1, 0x51, 0, 0, 12)
         magic, state, received = struct.unpack("<4sII", raw)
@@ -219,7 +264,37 @@ def main() -> None:
     )
     ap.add_argument("--check", action="store_true", help="Validate & show detected mapper without connecting")
     ap.add_argument("--status", action="store_true", help="Read live MSX cartridge diagnostic snapshot over USB")
+    ap.add_argument("--midi", action="store_true", help="Temporarily switch a saved game cartridge to USB-MIDI mode")
+    ap.add_argument("--reverb", choices=REVERB, help="Stereo jack reverb (stored with ROM or applied live)")
+    ap.add_argument("--pan", help="Stereo jack channel pan preset (standard, wide, bass-center, mono) or 5-8 values (-100..100 or L/C/R)")
     args = ap.parse_args()
+    try:
+        pan = parse_pan(args.pan) if args.pan else None
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    if args.midi:
+        if args.rom or args.status or args.check or args.reverb or pan is not None:
+            ap.error("--midi takes no other action")
+        dev = LibUsbDevice(VID, PID)
+        try:
+            dev.ctrl_out(0x41, 0x55, 0, 0)
+            print("MIDI mode requested. Select the MIDI device after USB reconnects.")
+        finally:
+            dev.close()
+        return
+
+    if (args.reverb or pan is not None) and not args.rom and not args.status and not args.check:
+        dev = LibUsbDevice(VID, PID)
+        try:
+            if args.reverb:
+                dev.ctrl_out(0x41, 0x56, REVERB.index(args.reverb), 0)
+            if pan is not None:
+                apply_pan(dev, pan)
+            print("Applied to the running game. Upload the ROM with --reverb/--pan to keep it.")
+        finally:
+            dev.close()
+        return
 
     if args.status:
         dev = LibUsbDevice(VID, PID)
@@ -273,7 +348,7 @@ def main() -> None:
 
     dev = LibUsbDevice(VID, PID)
     try:
-        upload_rom(dev, header, image)
+        upload_rom(dev, header, image, REVERB.index(args.reverb or "off"), pan=pan)
     finally:
         dev.close()
 

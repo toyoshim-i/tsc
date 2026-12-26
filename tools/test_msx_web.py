@@ -42,7 +42,7 @@ roms += [rom(131072, rng.choices(list(REGISTERS), k=rng.randrange(1, 9))) for _ 
 roms += [b"", b"A", bytes(32768), rom(32768, start=0x4000), rom(65536, start=0x4000), rom(65536, SCC)[:64] + b"TSC16MSX" + bytes(65464)]
 # Registers at the very end, and overlapping matches.
 roms += [rom(65536)[:-3] + b"\x32\x00\x80", rom(65536)[:-2] + b"\x32\x00", rom(65536)[:-4] + b"\x32\x32\x00\x68"]
-cases = [(data, mapper) for data in roms for mapper in ("", "ascii8", "konami4")]
+cases = [(data, mapper) for data in roms for mapper in ("", "ascii8", "konami4", "scc")]
 results = json.loads(subprocess.run(
     ["node", "-e", SCRIPT, str(Path(__file__).resolve().parent.parent / "web/msx/msx.js")],
     input=json.dumps([(base64.b64encode(data).decode(), mapper) for data, mapper in cases]).encode(),

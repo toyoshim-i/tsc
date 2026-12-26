@@ -5,7 +5,7 @@ if (typeof module !== "undefined") Object.assign(globalThis, require("../common/
 
 const MAPPERS = {ascii8: "ASCII 8K", konami4: "コナミ（SCC なし）", scc: "コナミ SCC", ascii16: "ASCII 16K"};
 // What the firmware runs. Images up to 32 KiB need no mapper and run as ASCII8.
-const SUPPORTED = {ascii8: 0, konami4: 1};
+const SUPPORTED = {ascii8: 0, konami4: 1, scc: 2};
 const MAX_SIZE = 2 << 20;
 // Address of a bank register -> mappers that have it there.
 const REGISTERS = {

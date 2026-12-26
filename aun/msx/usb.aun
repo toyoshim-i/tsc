@@ -9,6 +9,7 @@ use crate::synth::midi;
 use crate::rp2350;
 use crate::rp2350::hw::{RESETS_RESET, RESETS_RESET_DONE};
 use super::bus;
+use super::pan;
 use super::store;
 
 volatile static mut ADDR: u32 @ 0x50110000;
@@ -26,14 +27,14 @@ volatile static mut BYTES: [u8; 512] @ 0x50100000;
 
 const DEVICE: [u8; 18] = [
     18u8, 1u8, 0u8, 2u8,            // bLength, DEVICE, USB 2.00
-    239u8, 2u8, 1u8, 64u8,          // Misc/Common/IAD composite, MaxPacket0=64
+    0u8, 0u8, 0u8, 64u8,            // Vendor device in game mode; patched to 239/2/1 when MIDI is visible
     0xC0u8, 0x16u8, 0x18u8, 0x16u8, // VID=0x16C0, PID=0x1618 (TSC-16 MSX)
     0u8, 1u8, 1u8, 2u8, 0u8, 1u8,   // bcdDevice 1.0, iMfr=1, iProd=2, 1 cfg
 ];
 
-// Total length = 25 (Config + Vendor IF0 + EP1 OUT) + 8 (IAD) + 92 (MIDI IF1/2 + EP2) = 125
+// Vendor-only config (25 B) in game mode; extended to 125 B (3 interfaces) when MIDI is visible.
 const CONFIG: [u8; 25] = [
-    9u8, 2u8, 125u8, 0u8, 3u8, 1u8, 0u8, 0x80u8, 100u8,
+    9u8, 2u8, 25u8, 0u8, 1u8, 1u8, 0u8, 0x80u8, 100u8,
     9u8, 4u8, 0u8, 0u8, 1u8, 255u8, 0u8, 0u8, 0u8,
     7u8, 5u8, 1u8, 2u8, 64u8, 0u8, 0u8,
 ];
@@ -52,6 +53,11 @@ const STR_PROD: [u8; 22] = [
     0x20u8, 0u8, 0x4Du8, 0u8, 0x53u8, 0u8, 0x58u8, 0u8, // "TSC-16 MSX"
 ];
 
+static mut MIDI_VISIBLE: bool = false;
+static mut MIDI_DISCONNECT_REQ: bool = false;
+static mut MIDI_RESET_REQ: bool = false;
+static mut SWITCH: bool = false;
+static mut DETACH: u32 = 0u32;
 static mut CONFIGURED: u8 = 0u8;
 static mut NEXT_ADDR: u8 = 0u8;
 static mut REST: u32 = 0u32;
@@ -68,6 +74,11 @@ pub fn init() {
     RESETS_RESET = RESETS_RESET & 0xEFFF_FFFFu32; // Release USBCTRL reset (bit 28)
     while (RESETS_RESET_DONE & 0x1000_0000u32) == 0u32 {}
     for i in 0u32..128u32 { DPRAM[i] = 0u32; }
+    MIDI_VISIBLE = !bus::GAME_MODE;
+    MIDI_DISCONNECT_REQ = false;
+    MIDI_RESET_REQ = false;
+    SWITCH = false;
+    DETACH = 0u32;
     CONFIGURED = 0u8;
     NEXT_ADDR = 0u8;
     REST = 0u32;
@@ -122,6 +133,7 @@ fn arm_midi() {
 #[space(SramCode)]
 fn setup() {
     REST = 0u32;
+    SWITCH = false;
     let req: u32 = DPRAM[0u32];
     let kind: u32 = req & 0xFFFFu32;
     let val: u32 = req >> 16u32;
@@ -133,14 +145,24 @@ fn setup() {
 
     if kind == 0x0680u32 && val == 0x0100u32 {
         for i in 0u32..18u32 { BYTES[256u32 +% i] = DEVICE[i]; }
+        if MIDI_VISIBLE {
+            BYTES[260u32] = 239u8;
+            BYTES[261u32] = 2u8;
+            BYTES[262u32] = 1u8;
+        }
         n = 18u32;
     } else if kind == 0x0680u32 && val == 0x0200u32 {
         for i in 0u32..25u32 { BYTES[256u32 +% i] = CONFIG[i]; }
-        for i in 0u32..8u32 { BYTES[281u32 +% i] = IAD[i]; }
-        for i in 0u32..31u32 { BYTES[289u32 +% i] = rp2350::bnk::descriptor(i, 1u8); }
-        n = 64u32;
-        if length > 64u32 {
-            REST = if length < 125u32 { length -% 64u32 } else { 61u32 };
+        n = 25u32;
+        if MIDI_VISIBLE {
+            BYTES[258u32] = 125u8;
+            BYTES[260u32] = 3u8;
+            for i in 0u32..8u32 { BYTES[281u32 +% i] = IAD[i]; }
+            for i in 0u32..31u32 { BYTES[289u32 +% i] = rp2350::bnk::descriptor(i, 1u8); }
+            n = 64u32;
+            if length > 64u32 {
+                REST = if length < 125u32 { length -% 64u32 } else { 61u32 };
+            }
         }
     } else if kind == 0x0680u32 && val == 0x0300u32 {
         for i in 0u32..4u32 { BYTES[256u32 +% i] = STR0[i]; }
@@ -170,11 +192,13 @@ fn setup() {
         if val == 1u32 {
             DPRAM[3u32] = 0xA800_0180u32; // EP1 OUT Bulk @ DPRAM 0x180 (Vendor Flash Upload)
             arm_out();
-            DPRAM[4u32] = 0xA800_0200u32; // EP2 IN  Bulk @ DPRAM 0x200 (MIDI ACK)
-            DPRAM[5u32] = 0xA800_01C0u32; // EP2 OUT Bulk @ DPRAM 0x1C0 (MIDI)
-            arm_midi();
-        } else if was_cfg != 0u8 {
-            midi::disconnect();
+            if MIDI_VISIBLE {
+                DPRAM[4u32] = 0xA800_0200u32; // EP2 IN  Bulk @ DPRAM 0x200 (MIDI ACK)
+                DPRAM[5u32] = 0xA800_01C0u32; // EP2 OUT Bulk @ DPRAM 0x1C0 (MIDI)
+                arm_midi();
+            }
+        } else if was_cfg != 0u8 && MIDI_VISIBLE {
+            MIDI_DISCONNECT_REQ = true;
         }
     } else if kind == 0x0880u32 {
         DPRAM[64u32] = CONFIGURED as u32;
@@ -185,6 +209,14 @@ fn setup() {
         // Alternate setting 0 only
     } else if kind == 0x0080u32 || kind == 0x0081u32 || kind == 0x0082u32 {
         n = 2u32;
+    } else if kind == 0x5541u32 && val == 0u32 && length == 0u32
+            && store::STATUS != 1u8 && bus::GAME_MODE {
+        SWITCH = true;
+    } else if kind == 0x5641u32 && val < 4u32 && bus::GAME_MODE && store::STATUS != 1u8 {
+        store::set_reverb(val);
+    } else if kind == 0x5A41u32 && (val >> 8u32) < 8u32 && (val & 255u32) <= 128u32
+            && length == 0u32 && bus::GAME_MODE && store::STATUS != 1u8 {
+        pan::set(val >> 8u32, val & 255u32);
     } else if kind == 0x51C1u32 {
         // Vendor status query: "TSC1", STATUS, RECEIVED
         DPRAM[64u32] = 0x3143_5354u32;
@@ -213,14 +245,21 @@ fn setup() {
 }
 
 #[inline(never)]
-#[space(SramCode, recursive)]
+#[space(SramCode)]
 pub fn poll_common() -> u32 {
+    if DETACH != 0u32 {
+        DETACH = DETACH -% 1u32;
+        if DETACH == 0u32 { SIE_CTRL = 0x2001_0000u32; }
+        return 0u32;
+    }
     let sie: u32 = SIE_STATUS;
     if (sie & 0x80000u32) != 0u32 {
         // BUS_RESET
         SIE_STATUS = 0x80000u32;
-        if CONFIGURED != 0u8 { midi::disconnect(); }
+        if MIDI_VISIBLE && !bus::GAME_MODE { MIDI_DISCONNECT_REQ = true; }
+        MIDI_VISIBLE = !bus::GAME_MODE;
         drop_reply();
+        SWITCH = false;
         rp2350::bnk::configure();
         DPRAM[3u32] = 0u32;
         DPRAM[35u32] = 0u32;
@@ -241,6 +280,16 @@ pub fn poll_common() -> u32 {
     let bs: u32 = BUFF_STATUS;
     if bs != 0u32 { BUFF_STATUS = bs; }
 
+    if (bs & 1u32) != 0u32 && SWITCH {
+        SWITCH = false;
+        if store::enter_midi() {
+            SIE_CTRL = 0x2000_0000u32;
+            DETACH = 150u32; // ~100 ms at 1.5 kHz audio block poll
+            CONFIGURED = 0u8;
+            MIDI_RESET_REQ = true;
+            return 0u32;
+        }
+    }
     if (bs & 1u32) != 0u32 && REST != 0u32 && (sie & 0x20000u32) == 0u32 {
         for i in 0u32..REST { BYTES[256u32 +% i] = rp2350::bnk::descriptor(31u32 +% i, 1u8); }
         arm_reply(0x8000u32 | REST);
@@ -256,6 +305,7 @@ pub fn poll_common() -> u32 {
     } else if (DPRAM[32u32] & 0x400u32) != 0u32 && ((FRAME -% REPLY_FRAME) & 2047u32) >= 20u32 {
         // A live host collects a reply within a few 1 ms frames.
         drop_reply();
+        SWITCH = false;
         NEXT_ADDR = 0u8;
     }
 
@@ -269,7 +319,7 @@ pub fn poll_common() -> u32 {
             if store::STATUS == 1u8 {
                 store::receive(&PACKET);
             } else if store::STATUS == 0u8 && PACKET[0u32] == 0x3143_5354u32 {
-                store::begin(PACKET[1u32], PACKET[2u32]);
+                store::begin(PACKET[1u32], PACKET[2u32], PACKET[3u32], PACKET[4u32], PACKET[5u32]);
             }
         }
         arm_out();
@@ -283,7 +333,15 @@ pub fn poll_common() -> u32 {
 #[inline(never)]
 #[space(SramCode, recursive)]
 pub fn poll_midi(bs: u32) {
-    if CONFIGURED != 0u8 {
+    if MIDI_DISCONNECT_REQ {
+        MIDI_DISCONNECT_REQ = false;
+        midi::disconnect();
+    }
+    if MIDI_RESET_REQ {
+        MIDI_RESET_REQ = false;
+        midi::reset(true);
+    }
+    if MIDI_VISIBLE && CONFIGURED != 0u8 {
         if (bs & 32u32) != 0u32 {
             // EP2 OUT MIDI Bulk packet at DPRAM 0x1C0 (words 112..127)
             let n: u32 = DPRAM[37u32] & 1023u32;
@@ -291,6 +349,7 @@ pub fn poll_midi(bs: u32) {
             END = if n <= 64u32 && (n & 3u32) == 0u32 { POS +% (n >> 2u32) } else { POS };
         }
         if POS != 0u32 {
+            if bus::GAME_MODE || store::STATUS == 1u8 { POS = END; }
             let mut budget: u32 = 80u32;
             while POS < END {
                 let event: u32 = DPRAM[POS];

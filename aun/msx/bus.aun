@@ -36,10 +36,16 @@ static mut BANK_TO_SLOT: [u8; 256]; // O(1) bank->slot lookup for banks 0..=255 
 // Active page table for MSX Page 2..=5 ($4000..$BFFF) -> slot 0..=8
 static mut PRG_PAGE_SLOT: [u8; 4];
 static mut PRG_SPARE_SLOT: u8 = 4u8;
-pub static mut MAPPER_MODE: u8 = 0u8;      // 0 = ASCII8 / TSC-16, 1 = Konami4
+pub static mut MAPPER_MODE: u8 = 0u8;      // 0 = ASCII8 / TSC-16, 1 = Konami4, 2 = Konami SCC
 pub static mut BANK_MASK: u16 = 0x07FFu16; // Power-of-two bank wrap mask (default 16 MiB)
+pub volatile static mut GAME_MODE: bool = false; // true = MSX game audio (SCC/PSG), false = TSC-16 synth/MIDI
+pub volatile static mut PSG_RESET_REQ: bool = false;
 pub volatile static mut FLASH_PAUSE_REQ: bool = false;
 pub volatile static mut FLASH_PAUSED: bool = false;
+
+// Konami SCC (051649) state owned by Core 1: active when ($9000 & 0x3F) == 0x3F.
+static mut SCC_ACTIVE: bool = false;
+static mut SCC_WAVE_MIRROR: [u8; 128];
 
 // ---------------------------------------------------------------------------
 // Extended I/O Unlock & System / XFER Registers (Core 1 owned)
@@ -285,6 +291,11 @@ pub fn load_initial_msx_rom() {
     SYST_CSR = 5u32; // Enable Core 0 SysTick (150 MHz) for DMA timing diagnostics
     EXT_IO_UNLOCKED = false;
     UNLOCK_ARMED = false;
+    SCC_ACTIVE = false;
+    PSG_RESET_REQ = true;
+    for i in 0u32..128u32 { SCC_WAVE_MIRROR[i] = 0u8; }
+    SPSC_HEAD = 0u32;
+    SPSC_TAIL = 0u32;
     PRG_SPARE_SLOT = 4u8;
     DIAG_WR_CNT = 0u32;
     DIAG_MISS_CNT = 0u32;
@@ -372,6 +383,17 @@ pub fn resume_core1_from_flash() {
     DMA_ANY_ACTIVE = BANK_DMA_ACTIVE;
     unsafe { asm!("dmb"); }
     while FLASH_PAUSED {}
+}
+
+// Core 0 Helper (Game Mode): Pop one SCC event ((off << 8) | val) or 0xFFFF_FFFF.
+#[inline(always)]
+pub fn scc_pop_event() -> u32 {
+    let tail: u32 = SPSC_TAIL;
+    if tail == SPSC_HEAD { return 0xFFFF_FFFFu32; }
+    let idx: u8 = (tail & 0xFFu32) as u8;
+    let ev: u32 = ((SPSC_OFF[idx] as u32) << 8u32) | (SPSC_VAL[idx] as u32);
+    SPSC_TAIL = tail +% 1u32;
+    ev
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +523,10 @@ fn ascii8_switch_miss(p_idx: u8 in 0..=3, bnum: u16, addr: u16) {
             let raddr: u16 = (bus & 0xFFFFu32) as u16;
             let rel: u16 = raddr -% 0x4000u16;
             if rel < 0x8000u16 {
-                if (raddr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
+                if unlikely(SCC_ACTIVE && (raddr -% 0x9800u16) < 0x0800u16) {
+                    let off: u32 = (raddr & 0xFFu16) as u32;
+                    PIO0_TXF1 = if off < 0x80u32 { SCC_WAVE_MIRROR[off] as u32 } else { 0xFFu32 };
+                } else if (raddr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED {
                     PIO0_TXF1 = EXT_READ_MIRROR[(raddr -% 0x5000u16) as u32] as u32;
                 } else {
                     let rp_idx: u32 = ((rel >> 13u16) & 3u16) as u32;
@@ -748,6 +773,30 @@ fn handle_msx_write(bus: u32) {
         return;
     }
     let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
+    if MAPPER_MODE == 2u8 {
+        // Konami SCC (051649): $5000/$7000/$9000/$B000 bank select; $9800..$9FFF SCC registers
+        if SCC_ACTIVE && (addr -% 0x9800u16) < 0x0800u16 {
+            let off: u8 = (addr & 0xFFu16) as u8;
+            if off < 0x80u8 {
+                SCC_WAVE_MIRROR[off] = data;
+                spsc_push_reg(off as u16, data);
+            } else if off < 0xA0u8 {
+                spsc_push_reg((0x80u8 | (off & 0x0Fu8)) as u16, data);
+            } else if off >= 0xE0u8 {
+                spsc_push_reg(0xE0u16, data);
+            }
+        } else if (addr & 0x1800u16) == 0x1000u16 {
+            let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
+            if p_idx == 2u8 {
+                SCC_ACTIVE = (data & 0x3Fu8) == 0x3Fu8;
+            }
+            ascii8_switch_page(p_idx as! u8 in 0..=3, (data as u16) & BANK_MASK, addr);
+        }
+        let widx: u8 = (DIAG_WR_CNT & 3u32) as u8;
+        DIAG_WR_LOG[widx] = ((addr as u32) << 16u32) | (data as u32);
+        DIAG_WR_CNT = DIAG_WR_CNT +% 1u32;
+        return;
+    }
     if MAPPER_MODE == 1u8 {
         // Konami4 (without SCC): $4000..$5FFF fixed to bank 0; $6000/$8000/$A000 switch pages 1..3
         if addr >= 0x6000u16 {
@@ -857,6 +906,12 @@ fn wait_for_initial_rom_ready() {
 fn reset_msx_banks() {
     EXT_IO_UNLOCKED = false;
     UNLOCK_ARMED = false;
+    SCC_ACTIVE = false;
+    PSG_RESET_REQ = true;
+    for i in 0u32..128u32 { SCC_WAVE_MIRROR[i] = 0u8; }
+    if MAPPER_MODE == 2u8 {
+        spsc_push_reg(0xFFFFu16, 0u8);
+    }
     while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     poll_dma_completions();
     let mut waited: bool = false;
@@ -926,7 +981,34 @@ pub fn core1_msx_bus_loop() {
             if likely((bus & MSX_ROM_WRITE_MASK) == MSX_ROM_WRITE_VAL) {
                 let addr: u16 = (bus & 0xFFFFu32) as u16;
                 let data: u8 = ((bus >> 16u32) & 0xFFu32) as u8;
-                if MAPPER_MODE == 1u8 {
+                if MAPPER_MODE == 2u8 {
+                    if likely((addr -% 0x4000u16) < 0x8000u16) {
+                        if unlikely(SCC_ACTIVE && (addr -% 0x9800u16) < 0x0800u16) {
+                            let off: u8 = (addr & 0xFFu16) as u8;
+                            if off < 0x80u8 {
+                                SCC_WAVE_MIRROR[off] = data;
+                                spsc_push_reg(off as u16, data);
+                            } else if off < 0xA0u8 {
+                                spsc_push_reg((0x80u8 | (off & 0x0Fu8)) as u16, data);
+                            } else if off >= 0xE0u8 {
+                                spsc_push_reg(0xE0u16, data);
+                            }
+                        } else if likely((addr & 0x1800u16) == 0x1000u16) {
+                            let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
+                            if p_idx == 2u8 {
+                                SCC_ACTIVE = (data & 0x3Fu8) == 0x3Fu8;
+                            }
+                            let bnum: u16 = (data as u16) & BANK_MASK;
+                            let hit: u8 = BANK_TO_SLOT[bnum & 0xFFu16];
+                            if likely(hit != 0xFFu8) {
+                                PRG_PAGE_SLOT[p_idx] = hit;
+                            } else {
+                                SIO_GPIO_OUT_CLR = WAIT_PIN_MASK;
+                                ascii8_switch_miss(p_idx as! u8 in 0..=3, bnum, addr);
+                            }
+                        }
+                    }
+                } else if MAPPER_MODE == 1u8 {
                     if likely((addr -% 0x6000u16) < 0x6000u16) {
                         let p_idx: u8 = (((addr -% 0x4000u16) >> 13u16) as u8) as| u8 in 0..=3;
                         let bnum: u16 = (data as u16) & BANK_MASK;
@@ -959,7 +1041,10 @@ pub fn core1_msx_bus_loop() {
                 let addr: u16 = (bus & 0xFFFFu32) as u16;
                 let rel: u16 = addr -% 0x4000u16;
                 if likely(rel < 0x8000u16) {
-                    if unlikely((addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED) {
+                    if unlikely(SCC_ACTIVE && (addr -% 0x9800u16) < 0x0800u16) {
+                        let off: u32 = (addr & 0xFFu16) as u32;
+                        PIO0_TXF1 = if off < 0x80u32 { SCC_WAVE_MIRROR[off] as u32 } else { 0xFFu32 };
+                    } else if unlikely((addr -% 0x5000u16) < 0x0300u16 && EXT_IO_UNLOCKED) {
                         PIO0_TXF1 = EXT_READ_MIRROR[(addr -% 0x5000u16) as u32] as u32;
                     } else {
                         let p_idx: u32 = ((rel >> 13u16) & 3u16) as u32;

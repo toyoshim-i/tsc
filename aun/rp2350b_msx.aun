@@ -5,11 +5,11 @@
 //   third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx
 //
 // Memory map (RP2350B 520 KiB SRAM):
-//   0x2000_0000..0x2000_FFFF ( 64 KiB): SramCode (Core 0 + Core 1 zero-wait runtime code)
+//   0x2000_0000..0x2000_FFFF ( 64 KiB): SramCode (resident + Synth/Game overlay window)
 //   0x2001_0000..0x2007_FFFF (448 KiB): SramData (256K PCM + 72K PRG cache + 32K Seq + synth + SDM)
 //   0x2008_0000..0x2008_07FF (  2 KiB): ScratchX (Core 0 Uchiguri r9 frame)
 //   0x2008_0800..0x2008_0FFF (  2 KiB): Core 0 MSP stack
-//   0x2008_1000..0x2008_1FFF (  4 KiB): ScratchY (Core 1 Uchiguri r9 frame + Core 1 SP)
+//   0x2008_1000..0x2008_1FFF (  4 KiB): ScratchY (Core 1 Uchiguri r9 frame + ScratchYCode + Core 1 SP)
 
 target rp2350b_msx : arm(cortex_m33) {
     space XipFlash : code        @ 0x10000000..0x103FFFFF;
@@ -18,6 +18,7 @@ target rp2350b_msx : arm(cortex_m33) {
     space ScratchX     : state_frame @ 0x20080000..0x200807FF;
     stack Msp                        @ 0x20080800..0x20080FFF;
     space ScratchYCode : sram_code   @ 0x20081800..0x20081DFF;
+    on_swap(ops: &const [LoadOp]) => on_sram_swap(ops);
 }
 
 mod synth;
@@ -29,9 +30,85 @@ use synth::midi;
 static mut OUT_L: [i16; 32];
 static mut OUT_R: [i16; 32];
 static mut OUT_M: [i16; 32];
+static mut GAME_MIX_L: [i32; 32];
+static mut GAME_MIX_R: [i32; 32];
+static mut OVERLAY_INIT: bool = false;
+static mut OVERLAY_IS_GAME: bool = false;
+static mut MSX_MODE: MsxMode;
+
+fn on_sram_swap(_ops: &const [LoadOp]) {}
+
+machine MsxMode {
+    state Boot;
+    #[swap_boundary(SramCode)]
+    state Synth;
+    #[swap_boundary(SramCode)]
+    state Game;
+    transitions {
+        Boot -> Synth;
+        Boot -> Game;
+        Synth -> Game;
+        Game -> Synth;
+    }
+    on Synth {
+        fn run_audio(&mut self) {
+            while !msx::bus::GAME_MODE && msx::store::STATUS != 1u8 {
+                let bs: u32 = msx::usb::poll_common();
+                if msx::bus::GAME_MODE || msx::store::STATUS == 1u8 { return; }
+                msx::usb::poll_midi(bs);
+                msx::bus::spsc_drain_to_core();
+                msx::bus::service_xfer();
+                rp2350::seq::seq_step();
+                core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
+                msx::bus::sync_read_mirror();
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            }
+        }
+        fn midi_reset(&mut self) { midi::reset(true); }
+    }
+    on Game {
+        fn run_audio(&mut self) {
+            while msx::bus::GAME_MODE && msx::store::STATUS != 1u8 {
+                let _bs: u32 = msx::usb::poll_common();
+                if !msx::bus::GAME_MODE || msx::store::STATUS == 1u8 { return; }
+                if msx::bus::MAPPER_MODE == 2u8 {
+                    msx::scc::render_scc(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
+                } else {
+                    for i in 0u32..32u32 {
+                        OUT_M[i] = 0i16;
+                        GAME_MIX_L[i] = 0i32;
+                        GAME_MIX_R[i] = 0i32;
+                    }
+                }
+                msx::psg::render_psg(&mut GAME_MIX_L, &mut GAME_MIX_R);
+                core::effect_block(&GAME_MIX_L, &GAME_MIX_R, &mut OUT_L, &mut OUT_R);
+                rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+            }
+        }
+    }
+}
+
+pub fn sync_overlay() {
+    if !OVERLAY_INIT {
+        MSX_MODE = MsxMode::new();
+        OVERLAY_INIT = true;
+        OVERLAY_IS_GAME = false;
+    }
+    if msx::bus::GAME_MODE {
+        if !OVERLAY_IS_GAME {
+            MSX_MODE.goto(Game);
+            OVERLAY_IS_GAME = true;
+        }
+    } else if OVERLAY_IS_GAME {
+        MSX_MODE.goto(Synth);
+        OVERLAY_IS_GAME = false;
+    } else {
+        MSX_MODE.goto(Synth);
+    }
+}
 
 // Core 0 zero-XIP, interrupt-free real-time synthesis & Sigma-Delta loop.
-#[space(SramCode, recursive)]
+#[space(SramCode)]
 fn core0_audio_loop() {
     unsafe { asm!("cpsid i"); } // No interrupts on Core 0 per spec
     loop {
@@ -40,17 +117,12 @@ fn core0_audio_loop() {
             while msx::store::STATUS == 1u8 {
                 let _bs: u32 = msx::usb::poll_common();
             }
-            continue;
+            sync_overlay();
+            if !msx::bus::GAME_MODE { MSX_MODE.midi_reset(); }
+        } else {
+            sync_overlay();
         }
-        let bs: u32 = msx::usb::poll_common();
-        if msx::store::STATUS == 1u8 { continue; }
-        msx::usb::poll_midi(bs);
-        msx::bus::spsc_drain_to_core();
-        msx::bus::service_xfer();
-        rp2350::seq::seq_step();
-        core::chip_render_block(&mut OUT_L, &mut OUT_R, &mut OUT_M);
-        msx::bus::sync_read_mirror();
-        rp2350::sdm::sdm_submit_block(&OUT_L, &OUT_R, &OUT_M);
+        MSX_MODE.run_audio();
     }
 }
 
@@ -70,12 +142,12 @@ pub fn main() {
     msx::bus::init_msx_pio();
     msx::bus::launch_core1();
 
-    // 3. Validate committed USB store metadata (mapper/bank mask) and load initial 32 KiB PRG ROM
+    // 3. Validate committed USB store metadata (mapper/bank mask/audio) and load initial 32 KiB PRG ROM
     msx::store::boot();
 
-    // 4. Initialize sound core (with default test sine patch for USB-MIDI),
-    //    1.2 MHz 2nd-order Sigma-Delta PWM, and Core 0 polled Composite USB (Upload + MIDI 1.0)
-    midi::reset(true);
+    // 4. Initialize sound core (if in Synth/MIDI mode), 1.2 MHz 2nd-order Sigma-Delta PWM, and USB
+    sync_overlay();
+    if !msx::bus::GAME_MODE { MSX_MODE.midi_reset(); }
     rp2350::sdm::init_pwm_sdm();
     rp2350::hw::init_usb_clock_48mhz();
     msx::usb::init();

@@ -35,6 +35,16 @@ the relevant spec when it is implemented, and delete it here.
     console off.
   - To prove it, compare the time to failure with a test ROM that holds
     `PPU_A12` still and one that toggles it.
+- **PSG I/O snoop wiring (MSX)**: route slot Pin 11 (`/IORQ`) through a spare
+  channel of `U_CTRL` (`74LVC245A`, currently `A5..A7` tied to GND) to `GPIO 30`,
+  and enable the `U_DATA` (`SN74CB3T3245`) bus switch during I/O cycles too
+  (`/OE = /SLTSL & /IORQ` via a single `74LVC1G08` AND gate, or `/OE` tied to
+  GND since `PIO0` SM1 drives `D0..D7` only when `/SLTSL=0 && /RD=0`).
+  - On Rev 1, `/IORQ` is unconnected and `U_DATA /OE` is wired directly to
+    buffered `/SLTSL` (`GPIO 24`), so Z80 `OUT ($A0)/($A1)` data bytes do not
+    reach `GPIO 16..23` during PSG writes. Firmware (`aun/msx/psg.aun`) already
+    supports `GPIO 30 = /IORQ` with internal pull-up so Rev 1 stays safely silent
+    until modified or updated to Rev 2.
 
 ## Idea: Game Boy expansion sound cartridge
 

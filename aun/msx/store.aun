@@ -8,7 +8,11 @@
 // ROMs at 0x1004_0000.
 
 use crate::rp2350;
+use crate::synth::core;
 use super::bus;
+use super::pan;
+use super::psg;
+use super::scc;
 
 volatile static mut LOOKUP: u16 @ 0x00000016;
 volatile static mut FLASH_LOCK: u32 @ 0x400E0810;
@@ -23,6 +27,9 @@ const META_MAGIC: u32 = 0x314D_5354u32; // "TSM1"
 static mut PAGE: [u32; 64];
 static mut EXPECTED: u32 = 0u32;
 static mut OPTIONS: u32 = 0u32;
+static mut REVERB: u32 = 0u32;
+static mut PAN_LO: u32 = 0u32;
+static mut PAN_HI: u32 = 0u32;
 static mut TOTAL_BYTES: u32 = 0u32;
 pub static mut RECEIVED: u32 = 0u32;
 pub static mut STATUS: u8 = 0u8; // 0=idle, 1=receiving, 2=committed, 3=error
@@ -70,7 +77,7 @@ fn crc_word(seed: u32, word: u32) -> u32 {
 fn valid_options(opts: u32) -> bool {
     let mapper: u32 = opts & 0xFFu32;
     let banks: u32 = opts >> 16u32;
-    if mapper > 1u32 { return false; }
+    if mapper > 2u32 { return false; }
     if (opts & 0xFF00u32) != 0u32 { return false; }
     banks >= 4u32 && banks <= 256u32
 }
@@ -85,16 +92,50 @@ fn rom_checksum(opts: u32) -> u32 {
     crc ^ 0xFFFF_FFFFu32
 }
 
+// Reverb for the stereo jack: 0 off, 1 light, 2 medium, 3 deep.
+#[cold]
+pub fn set_reverb(preset: u32) {
+    match preset {
+        1u32 => { core::effect_reset(92u8, 40u8, 60u8, 10u8); },
+        2u32 => { core::effect_reset(102u8, 60u8, 50u8, 15u8); },
+        3u32 => { core::effect_reset(112u8, 80u8, 40u8, 20u8); },
+        _ => { core::effect_reset(0u8, 0u8, 0u8, 0u8); },
+    }
+}
+
+#[cold]
+fn apply_audio(reverb: u32, pan_lo: u32, pan_hi: u32) {
+    set_reverb(reverb);
+    pan::apply_words(pan_lo, pan_hi);
+    if bus::GAME_MODE {
+        scc::init_scc();
+        psg::start();
+    } else {
+        psg::stop();
+    }
+}
+
 #[space(SramCode)]
 fn apply_options(opts: u32) {
     let mapper: u8 = (opts & 0xFFu32) as u8;
     let banks: u32 = opts >> 16u32;
     bus::MAPPER_MODE = mapper;
+    bus::GAME_MODE = mapper != 0u8;
     if (banks & (banks -% 1u32)) == 0u32 {
         bus::BANK_MASK = (banks -% 1u32) as u16;
     } else {
         bus::BANK_MASK = 0x07FFu16;
     }
+}
+
+// Temporarily switch a saved game cartridge to USB-MIDI synth mode.
+// Keeps the committed Flash ROM intact; a cold boot or upload restores game mode.
+#[cold]
+pub fn enter_midi() -> bool {
+    if STATUS == 1u8 || !bus::GAME_MODE { return false; }
+    psg::stop();
+    bus::GAME_MODE = false;
+    true
 }
 
 #[inline(never)]
@@ -120,11 +161,16 @@ pub fn boot() {
     RECEIVED = 0u32;
     bus::MAPPER_MODE = 0u8;
     bus::BANK_MASK = 0x07FFu16;
+    bus::GAME_MODE = false;
+    pan::init();
+    scc::init_scc();
+    psg::init_psg();
 
     if META_XIP[0u32] == META_MAGIC {
         let opts: u32 = META_XIP[1u32];
         if valid_options(opts) && META_XIP[3u32] == (opts ^ 0xFFFF_FFFFu32) {
             apply_options(opts);
+            apply_audio(META_XIP[4u32], META_XIP[5u32], META_XIP[6u32]);
         }
     }
     bus::load_initial_msx_rom();
@@ -136,6 +182,7 @@ pub fn cancel() {
     if STATUS == 1u8 {
         configure_fast_xip();
         bus::load_initial_msx_rom();
+        if bus::GAME_MODE { psg::start(); }
         bus::resume_core1_from_flash();
     }
     STATUS = 0u8;
@@ -144,21 +191,26 @@ pub fn cancel() {
 
 #[inline(never)]
 #[space(SramCode)]
-pub fn begin(opts: u32, crc: u32) {
+pub fn begin(opts: u32, crc: u32, reverb: u32, pan_lo: u32, pan_hi: u32) {
     if !valid_options(opts) || FLASH_FN == 0u32 {
         STATUS = 3u8;
         return;
     }
+    psg::stop();
     bus::pause_core1_for_flash();
     rp2350::seq::quiesce();
     // Invalidate old commit header first so a partial transfer never leaves stale metadata
     if !flash_op(META_ADDR, true) {
+        if bus::GAME_MODE { psg::start(); }
         bus::resume_core1_from_flash();
         STATUS = 3u8;
         return;
     }
     OPTIONS = opts;
     EXPECTED = crc;
+    REVERB = reverb;
+    PAN_LO = pan_lo;
+    PAN_HI = pan_hi;
     TOTAL_BYTES = (opts >> 16u32) << 13u32;
     RECEIVED = 0u32;
     STATUS = 1u8;
@@ -173,11 +225,15 @@ fn commit() -> bool {
     PAGE[1u32] = OPTIONS;
     PAGE[2u32] = EXPECTED;
     PAGE[3u32] = OPTIONS ^ 0xFFFF_FFFFu32;
+    PAGE[4u32] = REVERB; // outside ROM CRC
+    PAGE[5u32] = PAN_LO;
+    PAGE[6u32] = PAN_HI;
     if !flash_op(META_ADDR, false) { return false; }
     if META_XIP[0u32] != META_MAGIC || META_XIP[1u32] != OPTIONS || META_XIP[2u32] != EXPECTED {
         return false;
     }
     apply_options(OPTIONS);
+    apply_audio(REVERB, PAN_LO, PAN_HI);
     true
 }
 
