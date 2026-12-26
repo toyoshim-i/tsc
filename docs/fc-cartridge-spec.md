@@ -657,10 +657,10 @@ widths, two-segment pointer scanning in `peek_write`, and `BUS_L`/`BUS_R`/
 `BUS_M` scratch reuse.
 
 The time budget of a block covers every game even with the reverb enabled:
-74,495 of 100,000 clocks with VRC6 at worst-case burst/shift-8 (2A03 26,688 +
-VRC6 20,642 + reverb 11,361 + Sigma-Delta modulator 15,804), 67,862 clocks
-with Sunsoft 5B (14,009), and 64,654 clocks with Disk System sound (10,801).
-With reverb off (`effect_block` 510 clocks), the worst case is 63,644 clocks.
+75,907 of 100,000 clocks with VRC6 at worst-case burst/shift-8 (2A03 28,100 +
+VRC6 20,642 + reverb 11,361 + Sigma-Delta modulator 15,804), 69,274 clocks
+with Sunsoft 5B (14,009), and 66,066 clocks with Disk System sound (10,801).
+With reverb off (`effect_block` 510 clocks), the worst case is 65,056 clocks.
 
 `python3 tools/test_fc_apu.py` compares the compiled renderer with a
 cycle-by-cycle model in Python (bit-exact) and verifies the PIO capture,
@@ -795,8 +795,8 @@ resident PRG layout as mapper 4, so five bank bits count.
 
 The [5B](https://www.nesdev.org/wiki/Sunsoft_5B_audio) adds a YM2149F.
 `$C000` selects a register and `$E000` writes it, through the same FIFO as
-VRC6 audio. All generators step once per 16 CPU cycles or slower, so Core 0
-renders them at that rate and averages each 48 kHz sample.
+VRC6 audio. Core 0 averages tone and noise over each 48 kHz sample and
+reads the envelope once per sample.
 
 - **Levels**: 1.5 dB per envelope step and 3 dB per volume step. A full
   channel is 1.96 times a full VRC6 pulse, the ratio in
@@ -862,8 +862,8 @@ starts its effect.
 
 **Sound** (`$4040–$4092`): one 64-step wavetable channel with a modulator, as
 described on the [NESdev wiki](https://www.nesdev.org/wiki/FDS_audio). Stores
-go through the same FIFO as VRC6 audio, and Core 0 renders the channel in
-steps of 16 CPU cycles, the rate of its accumulators.
+go through the same FIFO as VRC6 audio, and Core 0 averages the wave over each
+48 kHz sample. The envelopes advance once per audio block (0.7 ms).
 
 - **Level**: a full channel is 2.4 times a full VRC6 pulse, the ratio in
   NSFPlay. As with the 5B, the balance with the console on the mono output
