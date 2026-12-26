@@ -12,6 +12,7 @@
 #songs li>b{padding-top:8px;color:#625d53}
 .names{display:grid;gap:6px}
 .names input,#add input[type="text"]{padding:8px 10px;border:1px solid #cfc8bc;border-radius:6px;background:#fff}
+#edit{margin-top:10px}
 .names small{letter-spacing:0;color:#625d53}
 .names .new{color:var(--accent);font-weight:700}
 .names .bad{color:#7d1a1f;font-weight:700}
@@ -60,6 +61,7 @@ output{margin:16px 0 0}
 <h2>曲を追加</h2>
 <label id="drop"><input id="file" type="file" accept=".tscbank,.tscbnk,.bnk,.mid,.midi,.smf" multiple><b>音色バンクと MIDI ファイルをここにドロップ</b>またはクリックして選択</label>
 <div id="history" class="pick" hidden><select id="known" aria-label="以前に追加した曲"></select><button id="reuse" class="local">追加</button><button id="forget" class="local" aria-label="選んだ曲をこのブラウザから消す">消す</button></div>
+<div id="edit" class="names" hidden></div>
 <dl id="picked"></dl>
 <label class="field">曲名（半角の英大文字・数字・記号で 32 文字まで。ファミコンの画面に出るのは 26 文字まで）<input id="newTitle" type="text" maxlength="64"></label>
 <label class="field">作曲者（16 文字まで・省略できます）<input id="newComposer" type="text" maxlength="32"></label>
@@ -156,14 +158,15 @@ function change(edit) {
   dirty = true;
   showSongs();
 }
-function nameInput(song, field, size, label) {
+// Calls `store` with a changed value that the players can show.
+function nameInput(song, field, size, label, store) {
   const input = document.createElement("input");
   Object.assign(input, {type: "text", value: song[field], maxLength: size, placeholder: label});
   input.setAttribute("aria-label", label);
   input.onchange = () => {
     const value = playerText(input.value, size);
     if (value === song[field] || (!value && field === "title")) { input.value = song[field]; return; }
-    change(() => { songs[songs.indexOf(song)] = {...song, [field]: value}; });
+    store({...song, [field]: value});
   };
   return input;
 }
@@ -178,7 +181,8 @@ function showSongs() {
     const size = song.files ? song.files.bank.length + song.files.smf.length : song.bankSize + song.smfSize;
     note.textContent = broken ? "曲のデータが壊れています。削除してください。" : `${song.files ? "未書き込み ・ " : ""}${Math.ceil(size / 1024)} KiB`;
     note.className = broken ? "bad" : song.files ? "new" : "";
-    names.append(nameInput(song, "title", TITLE, "曲名"), nameInput(song, "composer", COMPOSER, "作曲者"), note);
+    const store = edited => change(() => { songs[songs.indexOf(song)] = edited; });
+    names.append(nameInput(song, "title", TITLE, "曲名", store), nameInput(song, "composer", COMPOSER, "作曲者", store), note);
     const swap = to => () => change(() => { songs.splice(to, 0, songs.splice(i, 1)[0]); });
     moves.append(button("↑", song.title + " を上へ", i > 0, swap(i - 1)), button("↓", song.title + " を下へ", i < songs.length - 1, swap(i + 1)),
       button("削除", song.title + " を削除", true, () => change(() => { songs.splice(i, 1); })));
@@ -244,10 +248,27 @@ function showKnown(id = "") {
   $("known").replaceChildren(new Option("以前に追加した曲から選ぶ", ""), ...list.map(song =>
     new Option([song.title, song.composer].filter(Boolean).join(" ・ "), song.id)));
   $("known").value = id;
-  $("reuse").disabled = $("forget").disabled = !id;
   $("history").hidden = !list.length;
+  showEdit();
 }
-$("known").onchange = () => { $("reuse").disabled = $("forget").disabled = !$("known").value; };
+// The names of the selected song. Changes stay in this browser.
+function showEdit() {
+  const song = library.get("songs", $("known").value);
+  $("reuse").disabled = $("forget").disabled = !song;
+  $("edit").hidden = !song;
+  if (!song) return;
+  const note = document.createElement("small");
+  note.textContent = "直した曲名と作曲者は、このブラウザに保存します。カートリッジに入れた曲は変わりません。";
+  const store = edited => run(report, async () => {
+    const kept = await library.put("songs", edited);
+    lock(false);
+    showKnown(edited.id);
+    report.textContent = `「${edited.title}」に直しました。` + (kept ? "" : "このブラウザには保存できませんでした。");
+  });
+  $("edit").replaceChildren(nameInput(song, "title", TITLE, "残した曲の曲名", store),
+    nameInput(song, "composer", COMPOSER, "残した曲の作曲者", store), note);
+}
+$("known").onchange = showEdit;
 $("forget").onclick = () => run(report, async () => {
   await library.remove("songs", $("known").value);
   lock(false);
