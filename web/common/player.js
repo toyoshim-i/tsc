@@ -75,15 +75,21 @@ const checkOf = (layout, sector) => {
 const vendorRequest = (request, value, index = 0) => ({requestType: "vendor", recipient: "interface", request, value, index});
 // The active image, or null if the firmware has no song requests. Zero is the player.
 async function activeImage(device) {
-  // The first request after plugging in can fail.
+  // The first requests after plugging in can fail in any way, so only a
+  // firmware that keeps refusing this one is an old one.
   for (let retry = 0;; ++retry) {
+    let problem;
     try {
       const {status, data} = await device.controlTransferIn(vendorRequest(0x59, 0), 8);
-      return status === "ok" && data.byteLength === 8 && data.getUint32(0, true) === 0x31465354 ? data.getUint32(4, true) : null;
-    } catch (err) {
-      if (retry === 4) throw err;
-      await new Promise(resolve => setTimeout(resolve, 200));
+      if (status === "ok" && data.byteLength === 8 && data.getUint32(0, true) === 0x31465354) return data.getUint32(4, true);
+      problem = status;
+    } catch (err) { problem = err; }
+    console.warn("song request", retry, problem);
+    if (retry === 4) {
+      if (problem === "stall") return null;
+      throw problem instanceof Error ? problem : Error("カートリッジから正しい応答がありません。USB を挿し直してください。");
     }
+    await new Promise(resolve => setTimeout(resolve, 200));
   }
 }
 async function readFlash(device, at, size) {

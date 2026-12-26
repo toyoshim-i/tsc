@@ -33,9 +33,11 @@ globalThis.fetch = async url => new Response(fs.readFileSync(site + "/songs/" + 
 const names = ["image", "usb", "smf", "player"];
 vm.runInThisContext(names.map(name => fs.readFileSync(`${site}/common/${name}.js`, "utf8").replace('"use strict";', "")).join("\n"));
 
+let refuse = 1; // the first requests after plugging in can fail
 const device = {
   productId: product,
   async controlTransferIn({request, value, index}, length) {
+    if (refuse && refuse--) return {status: "stall"};
     const reply = await ask({request, value, index, length});
     if (!reply) return {status: "stall"};
     const data = Buffer.from(reply, "base64");
@@ -63,6 +65,8 @@ const titles = player => player.songs.map(song => song.title);
   assert(player.installed && player.active && !player.songs.length && await isCurrent(player));
 
   await ask({running: true});
+  refuse = 5;
+  assert.equal(await readPlayer(device), null); // old firmware
 
   const added = demo.map(([title, composer, bank, smf]) =>
     ({title: playerText(title, 32), composer: playerText(composer, 16), files: {bank: bytes(bank), smf: toFormat0(bytes(smf))}}));
