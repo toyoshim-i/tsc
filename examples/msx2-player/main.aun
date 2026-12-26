@@ -73,7 +73,19 @@ static mut IS_MSX1: u8 = 0u8;
 static mut SONG_COUNT: u8 = 0u8;
 static mut CUR_SEL: u8 = 0u8;
 static mut PLAYING_IDX: u8 = 255u8;
-static mut LOOP_ENABLED: u8 = 1u8;
+static mut LOOPS: u8 = 2u8; // before the next song, 0 = forever
+
+// Automatic advance to the next song
+const AUTO_OFF:   u8 = 0u8; // stopped by the user, or nothing played yet
+const AUTO_START: u8 = 1u8; // waiting for the sequencer to start
+const AUTO_PLAY:  u8 = 2u8;
+const AUTO_FADE:  u8 = 3u8; // the loops are done
+const AUTO_TAIL:  u8 = 4u8; // the song ended, wait for silence
+const GAP_FRAMES: u8 = 30u8; // of silence between songs
+static mut AUTO: u8 = 0u8;
+static mut AUTO_WAIT: u8 = 0u8; // frames
+static mut LAST_FRAME: u8 = 0u8;
+static mut VOLUME: u8 = 127u8; // MASTER_VOL
 static mut REV_LEVEL: u8 = 32u8;
 static mut DIR_TEST_ACTIVE: u8 = 0u8;
 
@@ -583,13 +595,13 @@ fn s2_update_header_telem() {
         s2_draw_u16_3d_trail(26u8, 24u8, REV_LEVEL as u16, 32u8, 0xD4u8);
         PREV_REV_DISP = REV_LEVEL;
     }
-    if LOOP_ENABLED != PREV_LP_DISP {
-        if LOOP_ENABLED != 0u8 {
-            s2_draw_pair(15u8, 1u8, 79u8, 78u8, 0x34u8); // "ON"
+    if LOOPS != PREV_LP_DISP {
+        if LOOPS != 0u8 {
+            s2_draw_pair(15u8, 1u8, 48u8 +% LOOPS, 32u8, 0x34u8);
         } else {
-            s2_draw_pair(15u8, 1u8, 79u8, 70u8, 0xE4u8); // "OF"
+            s2_draw_pair(15u8, 1u8, 111u8, 111u8, 0x34u8); // "oo" for infinity
         }
-        PREV_LP_DISP = LOOP_ENABLED;
+        PREV_LP_DISP = LOOPS;
     }
 
     let seq_type: u8 = TSC_SND[0x060u16];
@@ -926,16 +938,27 @@ fn wait_xfer_done() {
     while (TSC_SND[0x023u16] & 0x80u8) != 0u8 {}
 }
 
-// The sequencer looks at the loop flag whenever it reaches the end of the loop.
-fn set_loop(flags: u8) {
-    let lp_bit: u8 = if LOOP_ENABLED != 0u8 && (flags & 2u8) != 0u8 { 2u8 } else { 0u8 };
-    TSC_SND[0x031u16] = 1u8 | lp_bit;
+fn wait_frame() {
+    let last: u8 = JIFFY;
+    while JIFFY == last {
+        unsafe { asm!("ei\nhalt"); }
+    }
+}
+
+fn set_volume(vol: u8) {
+    VOLUME = vol;
+    TSC_SND[0x040u16] = vol;
 }
 
 fn load_and_play_song(idx: u8) {
     if idx >= SONG_COUNT { return; }
-    // Stop current playback cleanly
+    // Silence the current song before swapping the bank
+    while VOLUME > 0u8 {
+        set_volume(if VOLUME > 16u8 { VOLUME -% 16u8 } else { 0u8 });
+        wait_frame();
+    }
     TSC_SND[0x030u16] = 0u8;
+    wait_frame();
     DIR_TEST_ACTIVE = 0u8;
 
     let base: u16 = (idx as u16) << 6u16;
@@ -960,9 +983,11 @@ fn load_and_play_song(idx: u8) {
     TSC_SND[0x048u16] = SONG_DIR[base +% 4u16];
     TSC_SND[0x049u16] = SONG_DIR[base +% 5u16];
     TSC_SND[0x04Au16] = SONG_DIR[base +% 6u16];
-    set_loop(SONG_DIR[base +% 12u16]);
+    TSC_SND[0x031u16] = 1u8 | (SONG_DIR[base +% 12u16] & 2u8);
+    set_volume(127u8);
     TSC_SND[0x030u16] = 1u8;
 
+    AUTO = AUTO_START;
     PLAYING_IDX = idx;
     if IS_MSX1 != 0u8 {
         s2_draw_song_header();
@@ -973,11 +998,71 @@ fn load_and_play_song(idx: u8) {
     }
 }
 
+fn play_next_song() {
+    let follow: bool = CUR_SEL == PLAYING_IDX;
+    let mut idx: u8 = PLAYING_IDX +% 1u8;
+    if idx >= SONG_COUNT { idx = 0u8; }
+    if follow { CUR_SEL = idx; }
+    load_and_play_song(idx);
+}
+
+// Once per frame: fade a looped song out after its loops, and go on to the next song.
+fn update_auto() {
+    // The screen may take more than one frame.
+    let gone: u8 = JIFFY -% LAST_FRAME;
+    LAST_FRAME = LAST_FRAME +% gone;
+    let song: u8 = TSC_SND[0x061u16]; // 0 stop, 1 play, 2 fade, 3 pause
+    if AUTO == AUTO_OFF {
+        // Stopped in the fade: raise the volume again once the notes are over.
+        if VOLUME < 127u8 && (TSC_SND[0x002u16] | TSC_SND[0x003u16]) == 0u8 { set_volume(VOLUME +% 1u8); }
+        return;
+    }
+    if AUTO == AUTO_TAIL {
+        if (TSC_SND[0x04u16] | TSC_SND[0x05u16] | TSC_SND[0x06u16]) != 0u8 { AUTO_WAIT = 0u8; return; } // still ringing
+        AUTO_WAIT = AUTO_WAIT +% gone;
+        if AUTO_WAIT >= GAP_FRAMES { play_next_song(); }
+        return;
+    }
+    if (TSC_SND[0x000u16] & 0x80u8) != 0u8 { AUTO = AUTO_OFF; return; } // not a playable song
+    if AUTO == AUTO_START {
+        if song == 1u8 { AUTO = AUTO_PLAY; }
+        return;
+    }
+    if song == 0u8 {
+        AUTO = AUTO_TAIL;
+        AUTO_WAIT = 0u8;
+        return;
+    }
+    if song != 1u8 { return; }
+    let done: bool = LOOPS != 0u8 && TSC_SND[0x064u16] >= LOOPS;
+    if AUTO == AUTO_PLAY {
+        if done { AUTO = AUTO_FADE; AUTO_WAIT = 0u8; }
+    } else if !done {
+        AUTO = AUTO_PLAY; // more loops were asked for
+        set_volume(127u8);
+    } else {
+        // MASTER_VOL is in dB, so one step in two frames is an even fade.
+        AUTO_WAIT = AUTO_WAIT +% gone;
+        let steps: u8 = AUTO_WAIT >> 1u8;
+        AUTO_WAIT = AUTO_WAIT & 1u8;
+        if VOLUME > steps {
+            set_volume(VOLUME -% steps);
+        } else {
+            set_volume(0u8);
+            TSC_SND[0x30u16] = 0u8; // Stop
+            AUTO = AUTO_TAIL;
+            AUTO_WAIT = 0u8;
+        }
+    }
+}
+
 // Trigger a direct-register 3-voice chord (proves synth telemetry works with SEQ_TYPE==0!)
 fn toggle_direct_test_chord() {
     if DIR_TEST_ACTIVE == 0u8 {
         // Stop SMF sequencer first so SEQ_TYPE == 0
         TSC_SND[0x030u16] = 0u8;
+        AUTO = AUTO_OFF;
+        set_volume(127u8);
         // Write Patch 60 (built-in Sine 240, soft sustain) via DATA port
         TSC_SND[0x053u16] = 2u8; // Patch table
         let p60: u16 = 60u16 *% 64u16;
@@ -1313,13 +1398,14 @@ fn update_header_telem() {
         draw_u16_3d(51u8, 29u8, REV_LEVEL as u16, 13u8, 1u8);
         PREV_REV_DISP = REV_LEVEL;
     }
-    if LOOP_ENABLED != PREV_LP_DISP {
-        if LOOP_ENABLED != 0u8 {
-            draw_str(29u8, 1u8, b"ON", 9u8, 1u8);
+    if LOOPS != PREV_LP_DISP {
+        if LOOPS != 0u8 {
+            draw_char(29u8, 1u8, 48u8 +% LOOPS, 9u8, 1u8);
+            draw_char(30u8, 1u8, 32u8, 9u8, 1u8);
         } else {
-            draw_str(29u8, 1u8, b"OF", 4u8, 1u8);
+            draw_str(29u8, 1u8, b"oo", 9u8, 1u8); // infinity
         }
-        PREV_LP_DISP = LOOP_ENABLED;
+        PREV_LP_DISP = LOOPS;
     }
 
     // Sequencer-only telemetry (+$060..$067): strictly 0 when sequencer is idle!
@@ -1567,15 +1653,16 @@ fn handle_input() {
     // F: Fadeout
     if (r3 & 0x08u8) != 0u8 {
         TSC_SND[0x030u16] = 2u8;
+        AUTO = AUTO_OFF;
     }
     // S: Stop SMF
     if (r5 & 0x01u8) != 0u8 {
         TSC_SND[0x030u16] = 0u8;
+        AUTO = AUTO_OFF;
     }
-    // L: Toggle A/B Loop
+    // L: 1, 2, 3 loops or forever
     if (r4 & 0x02u8) != 0u8 {
-        LOOP_ENABLED = LOOP_ENABLED ^ 1u8;
-        if PLAYING_IDX < SONG_COUNT { set_loop(SONG_DIR[((PLAYING_IDX as u16) << 6u16) +% 12u16]); }
+        LOOPS = (LOOPS +% 1u8) & 3u8;
     }
     // Q / W: Reverb level - / +
     if (r4 & 0x40u8) != 0u8 {
@@ -1615,7 +1702,9 @@ pub fn main() {
     // Explicitly initialize zero-BSS state (MSX DRAM powers up as 0xFF)
     CUR_SEL = 0u8;
     PLAYING_IDX = 255u8;
-    LOOP_ENABLED = 1u8;
+    LOOPS = 2u8;
+    AUTO = AUTO_OFF;
+    set_volume(127u8);
     REV_LEVEL = 32u8;
     DIR_TEST_ACTIVE = 0u8;
     PREV_VU_L = 255u8;
@@ -1663,6 +1752,7 @@ pub fn main() {
         }
         last_jiffy = JIFFY;
         handle_input();
+        update_auto();
         if IS_MSX1 != 0u8 {
             s2_update_header_telem();
             s2_update_voices();

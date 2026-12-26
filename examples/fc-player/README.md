@@ -52,8 +52,12 @@ python3 examples/fc-player/pack_flash.py \
 | `A` | Load selected bank (`XFER target = 4`) and start playback |
 | `Start` | Pause / Resume (or Play if stopped) |
 | `B` | Stop playback (`Select + B` = 1-second Fadeout) |
-| `Select` | Toggle A/B marker loop on/off |
+| `Select` | Loops of a song with A/B markers: 1, 2 (default), 3, `INF` |
 | `Left` / `Right` | Adjust Reverb return level (`-4` / `+4`) |
+
+After the chosen number of loops, a song fades out over 4 seconds. A song without
+markers plays once. The next one starts when the last sound has died away. The first song follows the last.
+`INF` never leaves the song. Stopping or fading out by hand ends the sequence.
 
 ## Flash Layout
 

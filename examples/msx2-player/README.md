@@ -68,9 +68,13 @@ python3 examples/msx2-player/pack_flash.py \
 | `P` | Pause / Resume (`SEQ_CTRL`) |
 | `F` | Fade out |
 | `S` | Stop sequencer (all `SEQ_*` telemetry bytes read `0x00` while stopped) |
-| `L` | Toggle A/B loop enable (applied on next playback start) |
+| `L` | Loops of a song with A/B markers: 1, 2 (default), 3, `oo` (forever) |
 | `Q` / `W` | Decrease / increase master reverb level (`$5141`) by `8` |
 | `T` | Toggle direct-register 3-voice test chord (verifies synth-core telemetry with `SEQ_TYPE == 0`) |
+
+After the chosen number of loops, a song fades out over 4 seconds. A song without
+markers plays once. The next one starts when the last sound has died away. The first song follows the last.
+`oo` never leaves the song. Stopping or fading out by hand ends the sequence.
 
 ---
 

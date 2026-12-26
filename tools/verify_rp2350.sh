@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 LOG=${1:-target/verify}
 mkdir -p "$LOG"
 AUN=third_party/aun/target/release/aun
-UV="uv run -q --with pyelftools --with unicorn --with capstone --with py65"
+UV="uv run -q --with pyelftools --with unicorn --with capstone --with py65 --with z80"
 fail=0
 
 for t in rp2350b_fc rp2350b_msx pico2_eval pico2_bench; do
@@ -24,7 +24,7 @@ else
     echo "FAIL cargo test (see $LOG/cargo_test.log)"; fail=1
 fi
 
-for t in tools/test_cartridge_bus.py tools/test_rp2350_*.py tools/test_fc_*.py tools/test_msx_*.py; do
+for t in tools/test_cartridge_bus.py tools/test_rp2350_*.py tools/test_fc_*.py tools/test_msx_*.py tools/test_player_auto.py; do
     n=$(basename "$t" .py)
     if $UV "$t" > "$LOG/$n.log" 2>&1; then
         echo "ok   $n"

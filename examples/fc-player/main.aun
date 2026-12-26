@@ -26,7 +26,7 @@
 //   A            : Load bank & play selected track
 //   Start        : Pause / Resume (or Play if stopped)
 //   B            : Stop (Select + B = Fadeout)
-//   Select       : Toggle A/B loop
+//   Select       : Loops before the next song (1, 2, 3, INF)
 //   Left / Right : Adjust Reverb level (-4 / +4)
 
 target famicom : mos6502(rp2a03) {
@@ -89,7 +89,7 @@ static mut OAM: [u8; 256] @ 0x0200;
 #[space(ZeroPage)] static mut CUR_SONG:    u8 = 0u8;
 #[space(ZeroPage)] static mut PLAY_SONG:   u8 = 0u8;
 #[space(ZeroPage)] static mut LIST_TOP:    u8 = 0u8;
-#[space(ZeroPage)] static mut LOOP_ON:     u8 = 1u8;
+#[space(ZeroPage)] static mut LOOPS:       u8 = 2u8; // 0 = forever
 #[space(ZeroPage)] static mut REV_LVL:     u8 = 48u8;
 #[space(ZeroPage)] static mut PAD_CUR:     u8 = 0u8;
 #[space(ZeroPage)] static mut PAD_PREV:    u8 = 0u8;
@@ -142,6 +142,18 @@ static mut PREV_LP:     u8 = 255u8;
 static mut PREV_ACT:    u8 = 255u8;
 static mut PREV_REV:    u8 = 255u8;
 static mut PREV_LOOP:   u8 = 255u8;
+
+// Automatic advance to the next song
+const AUTO_OFF:   u8 = 0u8; // stopped by the user, or nothing played yet
+const AUTO_START: u8 = 1u8; // waiting for the sequencer to start
+const AUTO_PLAY:  u8 = 2u8;
+const AUTO_FADE:  u8 = 3u8; // the loops are done
+const AUTO_TAIL:  u8 = 4u8; // the song ended, wait for silence
+const GAP_FRAMES: u8 = 30u8; // of silence between songs
+static mut AUTO:        u8 = 0u8;
+static mut AUTO_WAIT:   u8 = 0u8; // frames
+static mut LAST_FRAME: u8 = 0u8;
+static mut VOLUME:      u8 = 127u8; // MASTER_VOL
 
 // ---------------------------------------------------------------------------
 // Constant Tables (ROM $8000..$FFFF)
@@ -751,19 +763,25 @@ fn song_entry_offset(idx: u8) -> u16 {
     (idx as u16) << 6u16 // idx * 64
 }
 
-// The sequencer looks at the loop flag whenever it reaches the end of the loop.
-fn set_loop(flags: u8) {
-    TSC_SND[0x31] = if LOOP_ON != 0u8 { flags } else { flags & 0x01u8 };
+fn wait_frame() {
+    NMI_CTL[0] = 0u8;
+    while NMI_CTL[0] == 0u8 {}
+}
+
+fn set_volume(vol: u8) {
+    VOLUME = vol;
+    TSC_SND[0x40] = vol;
 }
 
 fn load_and_play_song(idx: u8) {
     if SONG_COUNT == 0u8 { return; }
-    // 1. Stop current sequencer playback cleanly before swapping bank
+    // 1. Silence the current song before swapping the bank
+    while VOLUME > 0u8 {
+        set_volume(if VOLUME > 16u8 { VOLUME -% 16u8 } else { 0u8 });
+        wait_frame();
+    }
     TSC_SND[0x30] = 0u8; // SEQ_CMD = Stop
-
-    // Wait 1 frame so Core 0 processes Stop cleanly
-    NMI_CTL[0] = 0u8;
-    while NMI_CTL[0] == 0u8 {}
+    wait_frame(); // Core 0 processes Stop
 
     let base: u16 = song_entry_offset(idx);
     let bnk0: u8 = DIR_LIST[base +% 48u16];
@@ -784,23 +802,23 @@ fn load_and_play_song(idx: u8) {
     // Wait for XFER_BUSY to clear (bounded wait across VBlanks so NMI stays alive)
     let mut guard: u8 = 0u8;
     while ((TSC_SND[0x23] & 0x80u8) != 0u8 || (TSC_SND[0x00] & 0x01u8) != 0u8) && guard < 180u8 {
-        NMI_CTL[0] = 0u8;
-        while NMI_CTL[0] == 0u8 {}
+        wait_frame();
         guard = guard +% 1u8;
     }
 
     // 3. Apply reverb default & master volume
     REV_LVL = def_rev;
-    TSC_SND[0x40] = 127u8; // MASTER_VOL
+    set_volume(127u8);
     TSC_SND[0x41] = REV_LVL;
 
     // 4. Program SEQ_ADDR (latches on +$4A), SEQ_FLAGS, and SEQ_CMD = Play
     TSC_SND[0x48] = smf0;
     TSC_SND[0x49] = smf1;
     TSC_SND[0x4A] = smf2;
-    set_loop(flags);
+    TSC_SND[0x31] = flags;
     TSC_SND[0x30] = 1u8; // Play
 
+    AUTO = AUTO_START;
     PLAY_SONG = idx;
     DISP_MIN = 0u8;
     DISP_SEC = 0u8;
@@ -809,6 +827,68 @@ fn load_and_play_song(idx: u8) {
     DIRTY_HDR = 7u8;
     PREV_REV = 255u8;
     PREV_SEC = 255u8;
+}
+
+fn play_next_song() {
+    let follow: bool = CUR_SONG == PLAY_SONG;
+    let mut idx: u8 = PLAY_SONG +% 1u8;
+    if idx >= SONG_COUNT { idx = 0u8; }
+    if follow {
+        CUR_SONG = idx;
+        if idx < LIST_TOP { LIST_TOP = idx; }
+        if idx >= LIST_TOP +% 4u8 { LIST_TOP = idx -% 3u8; }
+    }
+    load_and_play_song(idx);
+}
+
+// Once per frame: fade a looped song out after its loops, and go on to the next song.
+fn update_auto() {
+    // The screen may take more than one frame.
+    let gone: u8 = NMI_CTL[1] -% LAST_FRAME;
+    LAST_FRAME = LAST_FRAME +% gone;
+    let song: u8 = TSC_SND[0x61]; // 0 stop, 1 play, 2 fade, 3 pause
+    if AUTO == AUTO_OFF {
+        // Stopped in the fade: raise the volume again once the notes are over.
+        if VOLUME < 127u8 && (TSC_SND[0x02] | TSC_SND[0x03]) == 0u8 { set_volume(VOLUME +% 1u8); }
+        return;
+    }
+    if AUTO == AUTO_TAIL {
+        if (TSC_SND[0x04] | TSC_SND[0x05] | TSC_SND[0x06]) != 0u8 { AUTO_WAIT = 0u8; return; } // still ringing
+        AUTO_WAIT = AUTO_WAIT +% gone;
+        if AUTO_WAIT >= GAP_FRAMES { play_next_song(); }
+        return;
+    }
+    if (TSC_SND[0x00] & 0x80u8) != 0u8 { AUTO = AUTO_OFF; return; } // not a playable song
+    if AUTO == AUTO_START {
+        if song == 1u8 { AUTO = AUTO_PLAY; }
+        return;
+    }
+    if song == 0u8 {
+        AUTO = AUTO_TAIL;
+        AUTO_WAIT = 0u8;
+        return;
+    }
+    if song != 1u8 { return; }
+    let done: bool = LOOPS != 0u8 && TSC_SND[0x64] >= LOOPS;
+    if AUTO == AUTO_PLAY {
+        if done { AUTO = AUTO_FADE; AUTO_WAIT = 0u8; }
+    } else if !done {
+        AUTO = AUTO_PLAY; // more loops were asked for
+        set_volume(127u8);
+    } else {
+        // MASTER_VOL is in dB, so one step in two frames is an even fade.
+        AUTO_WAIT = AUTO_WAIT +% gone;
+        let steps: u8 = AUTO_WAIT >> 1u8;
+        AUTO_WAIT = AUTO_WAIT & 1u8;
+        if VOLUME > steps {
+            set_volume(VOLUME -% steps);
+        } else {
+            set_volume(0u8);
+            TSC_SND[0x30] = 0u8; // Stop
+            AUTO = AUTO_TAIL;
+            AUTO_WAIT = 0u8;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1141,14 +1221,14 @@ fn queue_status_updates() {
         }
     }
 
-    // Loop flag ON/OFF (Row 5 Col 17..19)
-    if LOOP_ON != PREV_LOOP {
+    // Number of loops (Row 5 Col 17..19)
+    if LOOPS != PREV_LOOP {
         if nt_begin(5u8, 17u8, 3u8) {
-            PREV_LOOP = LOOP_ON;
-            if LOOP_ON != 0u8 {
-                nt_push(0x2Fu8); nt_push(0x2Eu8); nt_push(0x00u8); // "ON "
+            PREV_LOOP = LOOPS;
+            if LOOPS != 0u8 {
+                nt_push(0x10u8 +% LOOPS); nt_push(0x00u8); nt_push(0x00u8);
             } else {
-                nt_push(0x2Fu8); nt_push(0x26u8); nt_push(0x26u8); // "OFF"
+                nt_push(0x29u8); nt_push(0x2Eu8); nt_push(0x26u8); // "INF"
             }
         }
     }
@@ -1296,6 +1376,7 @@ fn handle_input() {
 
     // B (0x40): Stop (Select + B = Fadeout)
     if (trig & 0x40u8) != 0u8 {
+        AUTO = AUTO_OFF;
         if (cur & 0x20u8) != 0u8 {
             TSC_SND[0x30] = 2u8; // Fadeout
         } else {
@@ -1316,10 +1397,9 @@ fn handle_input() {
         }
     }
 
-    // Select (0x20, without B): Toggle A/B Loop
+    // Select (0x20, without B): 1, 2, 3 loops or forever
     if (trig & 0x20u8) != 0u8 && (cur & 0x40u8) == 0u8 {
-        LOOP_ON = LOOP_ON ^ 1u8;
-        set_loop(DIR_LIST[song_entry_offset(PLAY_SONG) +% 54u16]);
+        LOOPS = (LOOPS +% 1u8) & 3u8;
     }
 }
 
@@ -1342,7 +1422,8 @@ pub fn main() {
     CUR_SONG = 0u8;
     PLAY_SONG = 0u8;
     LIST_TOP = 0u8;
-    LOOP_ON = 1u8;
+    LOOPS = 2u8;
+    AUTO = AUTO_OFF;
     REV_LVL = DIR_LIST[55];
 
     // 3. Upload CHR-RAM, palettes, attributes, and static UI chrome
@@ -1373,7 +1454,7 @@ pub fn main() {
     DIRTY_HDR = 5u8; // Queue title (bit0) then composer (bit2)
 
     // 5. Boot idle ([DIR] STOP) so live USB-MIDI can be monitored immediately
-    TSC_SND[0x40] = 127u8; // MASTER_VOL = max
+    set_volume(127u8);
 
     // 6. Enable NMI + Background + Sprites (BG=$0000, SPR=$1000)
     let _r1: u8 = PPUSTATUS;
@@ -1385,11 +1466,11 @@ pub fn main() {
     // 7. Main 60 Hz frame loop
     let mut pl_row: u8 = 0u8;
     loop {
-        NMI_CTL[0] = 0u8;
-        while NMI_CTL[0] == 0u8 {}
+        wait_frame();
 
         // Handle controller input
         handle_input();
+        update_auto();
 
         // Update elapsed MM:SS counter
         update_elapsed_time();
