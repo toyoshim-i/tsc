@@ -643,7 +643,7 @@ call its mapper TSC-16. It has its own area, so games leave it and its songs alo
 
 | Flash offset | Contents |
 | --- | --- |
-| `0x040000–0x049FFF` | The player. Its first sector holds the song directory, with the CRC32 of the sector at byte 12, taken with that word zero. |
+| `0x040000–0x049FFF` | The player. Its first sector holds the song directory, with the number of songs at byte 8, the most it can hold at byte 10 (zero for 32) and the CRC32 of the sector at byte 12, taken with that word zero. |
 | `0x04F000–0x04FFFF` | A copy of the first sector |
 | `0x050000–0x23FFFF` | Sound banks and MIDI files of the songs, each from a new sector |
 | `0x400000–0xFFFFFF` | More songs, from the end down, in the regions that the saves leave to them |

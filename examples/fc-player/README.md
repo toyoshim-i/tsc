@@ -9,7 +9,7 @@ A native Famicom (`RP2A03` / 6502) music player and real-time telemetry monitor 
   - Active track title, composer, and Master `L` / `R` 64-step smooth VU meters + loop counter
   - **64×16 double-buffered pixel oscilloscope** rendered to CHR-RAM (`$0800..$09FF`) with zero tearing
   - **16-voice monitor** (`0..F`): MIDI channel, FM link (`*`), note name (`C-4`), **10-octave piano keyboard (`C0..B9`)** with **16 hardware sprites** (white/black key shapes, normal/FM/trigger-flash colors, max 1 sprite per scanline), 32-step smooth level meter, and 16-step pan bar
-  - **4-row scrolling playlist** (up to 32 tracks) with hardware sprite cursor
+  - **4-row scrolling playlist** (up to 48 tracks) with hardware sprite cursor
 - **Zero-Wait Native Cartridge Operation**:
   - Uses Flash `XFER target = 4` (`.tscbnk` bulk load) and Flash Format-0 SMF playback (`SEQ_ADDR` / `SEQ_FLAGS` / `SEQ_CMD`)
   - Reads zero-XIP telemetry mirrors at `$5100–$52FF`
@@ -29,7 +29,7 @@ python3 examples/fc-player/pack_flash.py --demo \
   -o target/fc-player/tsc16_fc_demo.uf2
 ```
 
-### 2. Custom Playlist UF2 (up to 32 Songs)
+### 2. Custom Playlist UF2 (up to 48 Songs)
 
 ```bash
 python3 examples/fc-player/pack_flash.py \

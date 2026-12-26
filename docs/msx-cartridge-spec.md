@@ -279,7 +279,7 @@ are above the image area.
 
 | Flash offset | Contents |
 | --- | --- |
-| `0x040000–0x047FFF` | The player. Its first sector holds the song directory (`$47F0`), with the CRC32 of the sector at `$47F8`, taken with that word zero, and the CRC32 of the two files of each song from `$4600`. |
+| `0x040000–0x047FFF` | The player. Its first sector holds the directory of up to 48 songs (`$43F0`), with the CRC32 of the sector at `$43F8`, taken with that word zero, and the CRC32 of the two files of each song from `$4100`. |
 | `0x400000–0x400FFF` | A copy of the first sector |
 | `0x401000–0xFFFFFF` | Sound banks and MIDI files of the songs, each from a new sector |
 

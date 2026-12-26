@@ -26,6 +26,7 @@ import zlib
 from typing import List, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+MAX_SONGS = 48
 PLAYER_DIR = pathlib.Path(__file__).resolve().parent
 AUN_BIN = REPO_ROOT / "third_party" / "aun" / "target" / "release" / "aun"
 
@@ -660,13 +661,13 @@ def build_player_banks(player_code: bytes) -> bytearray:
     stub = build_boot_stub()
     flash[0x20 : 0x20 + len(stub)] = stub
     font = build_font_4x6()
-    flash[0x100 : 0x100 + len(font)] = font
+    flash[0x1300 : 0x1300 + len(font)] = font  # $5300, above the TSC-16 registers
 
     # Player code @ $6000 -> Flash 0x2000
     flash[0x2000 : 0x2000 + len(player_code)] = player_code
 
-    # Song Directory Header @ $47F0 -> Flash 0x07F0
-    flash[0x07F0:0x07F4] = b"TSCD"
+    # Song Directory Header @ $43F0 -> Flash 0x03F0
+    flash[0x03F0:0x03F4] = b"TSCD"
     return flash
 
 
@@ -674,7 +675,7 @@ def build_image() -> bytes:
     """Build the player without songs, as the web pages install it."""
     image = build_player_banks(build_player_aun(REPO_ROOT / "target" / "msx2-player"))
     # The pages compare this word to offer updates.
-    struct.pack_into("<I", image, 0x07E0, zlib.crc32(image))
+    struct.pack_into("<I", image, 0x03E0, zlib.crc32(image))
     return bytes(image)
 
 
@@ -683,11 +684,11 @@ def pack_flash_rom(
     songs: List[Tuple[str, str, bytes, bytes]],
     out_path: pathlib.Path,
 ) -> None:
-    if len(songs) > 32:
-        raise ValueError("Maximum 32 songs supported in Bank 0 directory")
+    if len(songs) > MAX_SONGS:
+        raise ValueError(f"Maximum {MAX_SONGS} songs supported in Bank 0 directory")
 
     flash = build_player_banks(player_code)
-    flash[0x07F4] = len(songs)
+    flash[0x03F4] = len(songs)
 
     def align256() -> int:
         rem = len(flash) & 0xFF
@@ -717,7 +718,7 @@ def pack_flash_rom(
         entry[16 : 16 + len(t_bytes)] = t_bytes
         entry[48 : 48 + len(c_bytes)] = c_bytes
 
-        d_off = 0x0800 + idx * 64
+        d_off = 0x0400 + idx * 64
         flash[d_off : d_off + 64] = entry
         print(
             f"  [{idx + 1:02d}] {title:<32} | bnk @ 0x{bnk_off:06X} ({len(bnk_bytes):6d} B) "

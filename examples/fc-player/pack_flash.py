@@ -28,6 +28,7 @@ import zlib
 from typing import List, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+MAX_SONGS = 48
 PLAYER_DIR = pathlib.Path(__file__).resolve().parent
 AUN_BIN = REPO_ROOT / "third_party" / "aun" / "target" / "release" / "aun"
 FC_FW_UF2 = REPO_ROOT / "target" / "aun-rp2350b-fc" / "rp2350b_fc.uf2"
@@ -325,14 +326,15 @@ def build_page0(dir_entries: bytes, regions: int = 0) -> bytes:
     page0[0:8] = b"TSC16FC\x00"
     page0[8] = len(dir_entries) // 64
     page0[9] = regions  # of 1 MiB at the end of the Flash that saves must not use
+    page0[10] = MAX_SONGS
     # The player shows the first title without a number if there are no songs.
     entries = bytes(dir_entries) or b"NO SONGS".ljust(48)
     page0[0x0010 : 0x0010 + len(entries)] = entries
     chr_bg = build_chr_bg()
     chr_spr = build_chr_spr()
     assert len(chr_bg) == 2048 and len(chr_spr) == 256
-    page0[0x0810 : 0x0810 + 2048] = chr_bg
-    page0[0x1010 : 0x1010 + 256] = chr_spr
+    page0[0x0C10 : 0x0C10 + 2048] = chr_bg
+    page0[0x1410 : 0x1410 + 256] = chr_spr
     return bytes(page0)
 
 
@@ -352,8 +354,8 @@ def pack_fc_uf2(
     clear_usb_slots: bool = True,
     dump_flash: pathlib.Path | None = None,
 ) -> None:
-    if len(songs) > 32:
-        raise ValueError(f"Expected up to 32 songs, got {len(songs)}")
+    if len(songs) > MAX_SONGS:
+        raise ValueError(f"Expected up to {MAX_SONGS} songs, got {len(songs)}")
 
     msx_mod = _load_msx_packer()
     fw_uf2 = ensure_fc_firmware(rebuild_fw)
@@ -462,7 +464,7 @@ def main() -> None:
         action="append",
         default=[],
         metavar="TITLE|COMPOSER|BANK|SMF",
-        help="Add a song entry (.tscbnk/.tscbank + Format-0 .mid); repeatable up to 32 times",
+        help="Add a song entry (.tscbnk/.tscbank + Format-0 .mid); repeatable up to 48 times",
     )
     ap.add_argument("--rebuild-fw", action="store_true", help="Rebuild aun/rp2350b_fc.aun before packing")
     ap.add_argument(

@@ -72,7 +72,7 @@ output{margin:16px 0 0}
 <button id="append" disabled>一覧に加える</button>
 <output id="report" aria-live="polite"></output>
 </section>
-<footer>本体の電源を切り、USB だけをつないで使ってください。書き込みが終わるまで USB ケーブルを抜かないでください。曲は 32 曲まで入ります。</footer>
+<footer>本体の電源を切り、USB だけをつないで使ってください。書き込みが終わるまで USB ケーブルを抜かないでください。曲は 48 曲まで入ります。</footer>
 </main>
 <script src="../common/image.js"></script>
 <script src="../common/library.js"></script>
@@ -194,7 +194,7 @@ function showSongs() {
     return li;
   }));
   const plan = planSongs(player.layout, songs, player.saves);
-  $("space").textContent = `${songs.length} / ${MAX_SONGS} 曲 ・ ` + (!plan ? "空きが足りません。使わない曲を削除してください。" + (player.layout.shared && player.saves === null ? "カートリッジのファームウェアを更新すると、もっと入ります。" : "")
+  $("space").textContent = `${songs.length} / ${player.limit} 曲 ・ ` + (!plan ? "空きが足りません。使わない曲を削除してください。" + (player.layout.shared && player.saves === null ? "カートリッジのファームウェアを更新すると、もっと入ります。" : "")
     : `${dirty ? "書き込んだ後の" : ""}空き ${plan.free < MEGA ? Math.floor(plan.free / 1024) + " KiB" : (plan.free / MEGA).toFixed(1) + " MiB"}`
       + (plan.games === null ? (player.layout.shared ? "（カートリッジのファームウェアを更新すると、もっと入ります）" : "") : `（ゲームのセーブと共用。新しくセーブできるゲームはあと ${plan.games} 本）`))
     + (songs.length ? "" : " ・ 曲はまだありません。下で追加してください。");
@@ -287,7 +287,8 @@ $("forget").onclick = () => run(report, async () => {
   showKnown();
 });
 function append(song) {
-  if (songs.length >= MAX_SONGS) throw Error(`曲は ${MAX_SONGS} 曲までです。`);
+  if (songs.length >= player.limit)
+    throw Error(`曲は ${player.limit} 曲までです。` + (player.limit < MAX_SONGS ? "プレイヤーを更新すると、もっと入ります。" : ""));
   change(() => songs.push(song));
 }
 $("reuse").onclick = () => run(report, async () => {

@@ -1,12 +1,12 @@
 "use strict";
 // The music player of the TSC-16 and its songs on a cartridge.
 //
-// The player image starts with a directory of up to 32 songs. Each song has a
+// The player image starts with a directory of up to 48 songs. Each song has a
 // sound bank (.tscbnk) and a MIDI file elsewhere in the Flash. A copy of the
 // sector with the directory lets the songs outlive a damaged or missing player.
 // docs/fc-cartridge-spec.md and docs/msx-cartridge-spec.md describe the USB requests.
 
-const SECTOR = 4096, MAX_SONGS = 32, TITLE = 32, COMPOSER = 16, MEGA = 1 << 20;
+const SECTOR = 4096, MAX_SONGS = 48, TITLE = 32, COMPOSER = 16, MEGA = 1 << 20;
 const FC = 0x1617, MSX = 0x1618;
 // Offsets from the start of the chip, or from the image if named so.
 const PLAYERS = {
@@ -14,6 +14,7 @@ const PLAYERS = {
     name: "ファミコン", image: "../players/fc.bin", base: 0x40000, copy: 0x4f000, songs: [0x50000, 0x240000], kept: 0x50000,
     // Regions of 1 MiB for the saves of games. Songs take them from the end.
     shared: [0x400000, 0x1000000], reserved: 9,
+    limit: 10, // the most songs, or zero in older players for 32
     count: 8, check: 12, entries: 0x10, build: 0x1ffc, tags: [[0, "TSC16FC\0"]], origin: 0,
     read: (view, at) => ({
       title: text(view, at, TITLE), composer: text(view, at + 32, COMPOSER),
@@ -36,12 +37,12 @@ const PLAYERS = {
   // A game overwrites the first songs of a packed ROM, but nothing above 4 MiB.
   [MSX]: {
     name: "MSX", image: "../players/msx.bin", base: 0x40000, copy: 0x400000, songs: [0x401000, 0x1000000], kept: 0x400000,
-    count: 0x7f4, check: 0x7f8, entries: 0x800, build: 0x7e0, tags: [[0x10, "TSC16MSX"], [0x7f0, "TSCD"]], origin: 0x40000,
+    count: 0x3f4, check: 0x3f8, entries: 0x400, build: 0x3e0, tags: [[0x10, "TSC16MSX"], [0x3f0, "TSCD"]], origin: 0x40000,
     read: (view, at, i) => ({
       title: text(view, at + 16, TITLE), composer: text(view, at + 48, COMPOSER),
       bank: view.getUint32(at, true), smf: view.getUint32(at + 4, true),
       flags: view.getUint8(at + 12), reverb: view.getUint8(at + 13),
-      crcs: [view.getUint32(0x600 + i * 8, true), view.getUint32(0x604 + i * 8, true)],
+      crcs: [view.getUint32(0x100 + i * 8, true), view.getUint32(0x104 + i * 8, true)],
     }),
     write(view, at, song, i) {
       view.setUint32(at, song.bank, true);
@@ -51,7 +52,7 @@ const PLAYERS = {
       view.setUint8(at + 13, song.reverb);
       putText(view, at + 16, song.title, TITLE, 0);
       putText(view, at + 48, song.composer, COMPOSER, 0);
-      song.crcs.forEach((crc, j) => view.setUint32(0x600 + i * 8 + j * 4, crc, true));
+      song.crcs.forEach((crc, j) => view.setUint32(0x100 + i * 8 + j * 4, crc, true));
     },
     empty() {},
   },
@@ -68,6 +69,7 @@ function putText(view, at, value, size, fill) {
 const playerText = (value, size) =>
   value.normalize("NFKC").toUpperCase().replace(/[^\x20-\x5f]/g, "").trim().slice(0, size).trim();
 const roundUp = size => Math.ceil(size / SECTOR) * SECTOR;
+const limitOf = (layout, sector) => layout.limit ? sector[layout.limit] || 32 : MAX_SONGS;
 const checkOf = (layout, sector) => {
   const copy = sector.slice();
   copy.fill(0, layout.check, layout.check + 4);
@@ -125,7 +127,7 @@ async function readSongs(device, layout, sector, saves) {
   const view = viewOf(sector), songs = [], areas = [[layout.base, layout.songs[1]]];
   if (saves !== null) areas.push(layout.shared);
   const inside = (at, size) => areas.some(([from, end]) => at >= from && at + size <= end);
-  for (let i = 0; i < Math.min(view.getUint8(layout.count), MAX_SONGS); ++i) {
+  for (let i = 0; i < view.getUint8(layout.count); ++i) {
     const song = layout.read(view, layout.entries + i * 64, i);
     const size = async (offset, measure) => {
       const at = offset + layout.origin;
@@ -143,13 +145,13 @@ async function readPlayer(device) {
   if (active === null) return null;
   const {saves} = active;
   const tagged = sector => layout.tags.every(([at, tag]) => text(viewOf(sector), at, tag.length) === tag.replace("\0", "")
-    && sector[layout.count] <= MAX_SONGS);
+    && sector[layout.count] <= Math.min(MAX_SONGS, limitOf(layout, sector)));
   const sector = await readFlash(device, layout.base, SECTOR);
   // Tools other than this page leave the check at zero.
   const check = viewOf(sector).getUint32(layout.check, true);
   if (tagged(sector) && (!check || check === checkOf(layout, sector))) {
     const word = viewOf(await readFlash(device, layout.base + (layout.build & ~63), 64));
-    return {layout, sector, installed: true, saves, active: active.options === 0, build: word.getUint32(layout.build & 63, true),
+    return {layout, sector, installed: true, limit: limitOf(layout, sector), saves, active: active.options === 0, build: word.getUint32(layout.build & 63, true),
       songs: await readSongs(device, layout, sector, saves)};
   }
   const copy = await readFlash(device, layout.copy, SECTOR);
@@ -170,7 +172,7 @@ function songRegions(layout, songs) {
 // of the directory for the songs, and saves use the others.
 function withSongs(layout, first, songs, regions = songRegions(layout, songs)) {
   const sector = first.slice(0, SECTOR), view = viewOf(sector);
-  sector.fill(0, layout.entries, layout.entries + MAX_SONGS * 64);
+  sector.fill(0, layout.entries, layout.entries + limitOf(layout, sector) * 64);
   sector[layout.count] = songs.length;
   if (layout.shared) sector[layout.reserved] = regions;
   if (!songs.length) layout.empty(view);
@@ -249,7 +251,7 @@ async function writeDirectory(device, layout, first, songs, regions) {
 // `progressed` gets the bytes of all files that are written, their sum and the current file.
 async function saveSongs(device, player, songs, progressed = () => {}) {
   const {layout, sector} = player, plan = planSongs(layout, songs, player.saves);
-  if (songs.length > MAX_SONGS) throw Error(`曲は ${MAX_SONGS} 曲までです。`);
+  if (songs.length > player.limit) throw Error(`曲は ${player.limit} 曲までです。`);
   if (!plan) throw Error("カートリッジの空きが足りません。使わない曲を削除してください。");
   const kept = songs.filter(song => !song.files);
   const regions = Math.max(plan.regions, songRegions(layout, player.songs));

@@ -11,7 +11,7 @@ from py65.devices.mpu6502 import MPU
 import z80
 
 ROOT = Path(__file__).resolve().parents[1]
-SONGS = 6
+SONGS = 48
 
 
 def packer(name):
@@ -75,7 +75,7 @@ class Famicom(Sound):
         self.mem = bytearray(65536)
         image = bytearray(image)
         image[8] = SONGS
-        listing = entries(48, 51, 54, 2048)
+        listing = entries(48, 51, 54, 3072)
         image[16:16 + len(listing)] = listing
         self.mem[0x6000:] = image
         self.pad = self.shift = self.ctrl = 0
@@ -133,9 +133,9 @@ class Msx(Sound):
     def __init__(self, image, version):
         super().__init__()
         rom = bytearray(image)
-        rom[0x7F4] = SONGS
-        listing = entries(0, 4, 12, 2048)
-        rom[0x800:0x800 + len(listing)] = listing
+        rom[0x3F4] = SONGS
+        listing = entries(0, 4, 12, 3072)
+        rom[0x400:0x400 + len(listing)] = listing
         self.cpu = cpu = z80.Z80Machine()
         cpu.set_memory_block(0, b'\xc9' * 0x4000)
         cpu.set_memory_block(0x2D, bytes([version]))
@@ -250,8 +250,9 @@ def check(p, name):
     p.run(40)
     assert p.song == 4
     # The first song follows the last.
-    p.state(0)
-    advance(5, 200)
+    for song in range(5, SONGS):
+        p.state(0)
+        advance(song, 200)
     p.state(0)
     advance(0, 200)
     p.press(p.PLAY)

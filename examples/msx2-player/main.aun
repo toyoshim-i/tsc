@@ -3,11 +3,11 @@
 //
 // Memory map (paired with Bank 0 stub & directory built by pack_flash.py):
 //   $4000..$40FF : MSX "AB" ROM header, "TSC16MSX" tag, slot init & jump to $6000
-//   $4100..$433F : 4x6 ASCII bitmap font (96 glyphs x 6 bytes)
-//   $47F0..$47FF : Song directory header ("TSCD", song_count)
-//   $4800..$4FFF : Song directory (up to 32 songs x 64 bytes)
+//   $43F0..$43FF : Song directory header ("TSCD", song_count)
+//   $4400..$4FFF : Song directory (up to 48 songs x 64 bytes)
 //   $5000..$50FF : TSC-16 System Block (unlocked via $5FFF: $55 -> $AA)
 //   $5100..$52FF : TSC-16 Sound Block (Synth Core + Sequencer Telemetry + XFER)
+//   $5300..$553F : 4x6 ASCII bitmap font (96 glyphs x 6 bytes)
 //   $6000..$BFFF : This Aun program (24 KiB contiguous ROM)
 //   $C000..$DDFF : Player RAM
 //   $DE00..$DFFF : Stack
@@ -25,9 +25,9 @@ volatile static mut MSXVER: u8 @ 0x002D;
 volatile static mut TSC_UNLOCK: u8 @ 0x5FFF;
 volatile static mut TSC_SND: [u8; 256] @ 0x5100;
 volatile static mut TSC_VOICE: [u8; 256] @ 0x5200;
-volatile static mut FONT_4X6: [u8; 576] @ 0x4100;
-volatile static mut DIR_HDR: [u8; 16] @ 0x47F0;
-volatile static mut SONG_DIR: [u8; 2048] @ 0x4800;
+volatile static mut FONT_4X6: [u8; 576] @ 0x5300;
+volatile static mut DIR_HDR: [u8; 16] @ 0x43F0;
+volatile static mut SONG_DIR: [u8; 3072] @ 0x4400;
 volatile static mut JIFFY: u8 @ 0xFC9E;
 
 // ---------------------------------------------------------------------------
@@ -1691,10 +1691,10 @@ pub fn main() {
     }
     tsc_unlock();
 
-    // Parse Song Directory header ("TSCD" @ $47F0)
+    // Parse Song Directory header ("TSCD" @ $43F0)
     if DIR_HDR[0u8] == 84u8 && DIR_HDR[1u8] == 83u8 && DIR_HDR[2u8] == 67u8 && DIR_HDR[3u8] == 68u8 {
         SONG_COUNT = DIR_HDR[4u8];
-        if SONG_COUNT > 32u8 { SONG_COUNT = 32u8; }
+        if SONG_COUNT > 48u8 { SONG_COUNT = 48u8; }
     } else {
         SONG_COUNT = 0u8;
     }

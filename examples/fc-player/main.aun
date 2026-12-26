@@ -4,7 +4,7 @@
 // 512 KiB CHR-RAM, Flash XFER target=4 .tscbnk bulk load, Flash SMF playback).
 //
 // Memory map (set up by RP2350B FC native boot):
-//   $6000..$7FFF (Page 0, 8 KiB): Song Directory ($6000..$680F) + CHR Tiles ($6810..$710F)
+//   $6000..$7FFF (Page 0, 8 KiB): Song Directory ($6000..$6C0F) + CHR Tiles ($6C10..$750F)
 //   $8000..$FFFF (Pages 1..4, 32 KiB): This compiled 6502 program
 //   $5000..$50FF: TSC-16 System & CHR control registers
 //   $5100..$51FF: TSC-16 Sound & Telemetry registers (zero-XIP SRAM mirror)
@@ -18,7 +18,7 @@
 //   Row  6    : Composer name
 //   Row  7    : Voice monitor column header
 //   Row  8..23: 16 Voices (0..F): Ch, FM*, Note, 10-oct Keyboard (16 HW sprites), 32-step Level, 16-step Pan
-//   Row 24..27: 4-row scrolling Playlist (up to 32 songs) with sprite cursor
+//   Row 24..27: 4-row scrolling Playlist (up to 48 songs) with sprite cursor
 //   Row 28    : Controller guide
 //
 // Controls (Famicom Controller I & Expansion Port):
@@ -70,9 +70,9 @@ volatile static mut TSC_VOICE: [u8; 256] @ 0x5200;
 
 // Native Page 0 ($6000..$7FFF): Song Directory + Pre-baked CHR Tileset
 volatile static mut DIR_HDR:  [u8; 16]   @ 0x6000;
-volatile static mut DIR_LIST: [u8; 2048] @ 0x6010; // 32 entries x 64 bytes
-volatile static mut CHR_BG:   [u8; 2048] @ 0x6810; // 128 BG tiles x 16 bytes ($0000..$07FF)
-volatile static mut CHR_SPR:  [u8; 256]  @ 0x7010; // 16 Sprite tiles x 16 bytes ($1000..$10FF)
+volatile static mut DIR_LIST: [u8; 3072] @ 0x6010; // 48 entries x 64 bytes
+volatile static mut CHR_BG:   [u8; 2048] @ 0x6C10; // 128 BG tiles x 16 bytes ($0000..$07FF)
+volatile static mut CHR_SPR:  [u8; 256]  @ 0x7410; // 16 Sprite tiles x 16 bytes ($1000..$10FF)
 
 // ---------------------------------------------------------------------------
 // OAM Shadow ($0200..$02FF)
@@ -559,7 +559,7 @@ fn init_chr_and_screen() {
     FC_CHR_PAGE = 0u8;
     FC_CHR_MIRROR = 0u8;
 
-    // 2. Upload BG CHR tiles ($0000..$07FF, 2048 B from Page 0 $6810)
+    // 2. Upload BG CHR tiles ($0000..$07FF, 2048 B from Page 0 $6C10)
     set_ppu_addr(0x00u8, 0x00u8);
     let mut i: u16 = 0u16;
     while i < 2048u16 {
@@ -589,7 +589,7 @@ fn init_chr_and_screen() {
         t = t +% 1u8;
     }
 
-    // 4. Upload Sprite CHR tiles ($1000..$10FF, 256 B from Page 0 $7010)
+    // 4. Upload Sprite CHR tiles ($1000..$10FF, 256 B from Page 0 $7410)
     set_ppu_addr(0x10u8, 0x00u8);
     let mut s: u16 = 0u16;
     while s < 256u16 {
@@ -1418,7 +1418,7 @@ pub fn main() {
 
     // 2. Read song directory count from Page 0 ($6000)
     let cnt: u8 = DIR_HDR[8];
-    SONG_COUNT = if cnt <= 32u8 { cnt } else { 0u8 };
+    SONG_COUNT = if cnt <= 48u8 { cnt } else { 0u8 };
     CUR_SONG = 0u8;
     PLAY_SONG = 0u8;
     LIST_TOP = 0u8;

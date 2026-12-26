@@ -215,6 +215,20 @@ for (const {at, bytes} of more.blobs)
 // Its new place is used again as well.
 const rest = more.songs.filter((_, i) => i !== 8);
 assert.equal(planSongs(layout, [...rest, songs(13)[12]], 7).songs.at(-1).bank, more.songs[8].bank);
+// A full directory changes nothing else in the first sector.
+for (const [product, own] of [[FC, [[8, 16], [16, 16 + 48 * 64]]], [MSX, [[0x100, 0x280], [0x3f4, 0x3fc], [0x400, 0x1000]]]]) {
+  const layout = PLAYERS[product], image = new Uint8Array(fs.readFileSync(site + "/songs/" + layout.image)).slice(0, SECTOR);
+  assert.equal(limitOf(layout, image), 48);
+  const songs = Array.from({length: 48}, (_, i) => ({title: "T".repeat(32), composer: "C".repeat(16), bank: 0x500000 + i, smf: 0x600000 + i,
+    smfSize: 0xffffff, flags: 255, reverb: 127, crcs: [~i >>> 0, i]}));
+  const sector = withSongs(layout, image, songs);
+  for (let i = 0; i < SECTOR; ++i) assert(sector[i] === image[i] || own.some(([a, b]) => i >= a && i < b), i);
+  songs.forEach((song, i) => {
+    const got = layout.read(viewOf(sector), layout.entries + i * 64, i);
+    for (const key of Object.keys(got)) assert.deepEqual(got[key], song[key]);
+  });
+}
+assert.equal(limitOf(layout, new Uint8Array(SECTOR)), 32);
 (async () => {
   await assert.rejects(bankImage(new Uint8Array(20000)));
   await assert.rejects(bankImage(Buffer.from("{")));
@@ -251,7 +265,7 @@ def msx_device():
 def check_directory(dev, product, songs):
     """The directory must have the fields where the players and pack_flash.py have them."""
     sector = bytes(dev.cpu.mem_read(0x14040000, 4096))
-    assert sector[8 if product == 0x1617 else 0x7F4] == len(songs)
+    assert sector[8 if product == 0x1617 else 0x3F4] == len(songs)
     for i, (title, composer, bank, smf) in enumerate(songs):
         title, composer = title.upper().encode()[:32], composer.upper().encode()[:16]
         if product == 0x1617:
@@ -259,7 +273,7 @@ def check_directory(dev, product, songs):
             assert entry[:48] == title.ljust(32) + composer.ljust(16) and entry[54:56] == bytes([3, bank[12]])
             at = [int.from_bytes(entry[k:k + 3], "little") for k in (48, 51)]
         else:
-            entry = sector[0x800 + i * 64:][:64]
+            entry = sector[0x400 + i * 64:][:64]
             assert entry[16:] == title.ljust(32, b"\0") + composer.ljust(16, b"\0") and entry[12:14] == bytes([3, bank[12]])
             *at, size = struct.unpack("<3I", entry[:12])
             assert size == len(smf)

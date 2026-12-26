@@ -40,7 +40,7 @@ This compiles `main.aun` and packs the 3 built-in FM+PSG demo songs (all using F
 
 ### 2. Custom User-Data ROM
 
-Omit `--demo` and pass one or more `--song` options (up to **32 songs**):
+Omit `--demo` and pass one or more `--song` options (up to **48 songs**):
 
 ```bash
 python3 examples/msx2-player/pack_flash.py \
@@ -63,7 +63,7 @@ python3 examples/msx2-player/pack_flash.py \
 
 | Key | Action |
 | --- | --- |
-| `UP` / `DOWN` | Move playlist cursor (3-row MSX1 / 4-row MSX2 scrolling window, up to 32 songs) |
+| `UP` / `DOWN` | Move playlist cursor (3-row MSX1 / 4-row MSX2 scrolling window, up to 48 songs) |
 | `SPACE` / `ENTER` | Bulk-load selected bank from Flash (`XFER target=4`) and start playback |
 | `P` | Pause / Resume (`SEQ_CTRL`) |
 | `F` | Fade out |
@@ -85,11 +85,11 @@ markers plays once. The next one starts when the last sound has died away. The f
 | Address | Contents |
 | --- | --- |
 | `$4000..$40FF` | MSX `"AB"` ROM header, `"TSC16MSX"` auto-detect tag, slot-init boot stub (jumps to `$6000`) |
-| `$4100..$433F` | 4×6 ASCII bitmap font (96 glyphs × 6 B) |
-| `$47F0..$47FF` | Song directory header (`+0..3`: `"TSCD"`, `+4`: `song_count` `0..32`) |
-| `$4800..$4FFF` | Song directory entries (up to 32 × 64 B) |
+| `$43F0..$43FF` | Song directory header (`+0..3`: `"TSCD"`, `+4`: `song_count` `0..48`) |
+| `$4400..$4FFF` | Song directory entries (up to 48 × 64 B) |
 | `$5000..$50FF` | TSC-16 System Block (unlocked by writing `$55` then `$AA` to `$5FFF`) |
 | `$5100..$52FF` | TSC-16 Sound Block (synth core & sequencer telemetry, `XFER`, voice mirrors) |
+| `$5300..$553F` | 4×6 ASCII bitmap font (96 glyphs × 6 B) |
 | `$6000..$BFFF` | Compiled Aun player (`main.aun`, up to 24 KiB) |
 | `$C000..$DDFF` | Player work RAM |
 | `$DE00..$DFFF` | Stack |
