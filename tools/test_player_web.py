@@ -62,6 +62,8 @@ const titles = player => player.songs.map(song => song.title);
   player = await readPlayer(device);
   assert(player.installed && player.active && !player.songs.length && await isCurrent(player));
 
+  await ask({running: true});
+
   const added = demo.map(([title, composer, bank, smf]) =>
     ({title: playerText(title, 32), composer: playerText(composer, 16), files: {bank: bytes(bank), smf: toFormat0(bytes(smf))}}));
   await saveSongs(device, player, added);
@@ -215,6 +217,11 @@ def serve(product, make, site, songs, demos):
                 write(base64.b64decode(ask["bytes"]))
             elif "game" in ask:
                 game()
+            elif "running" in ask:
+                if product == 0x1617:  # the console starts what was just written
+                    dev.cycle(0x5025, 0xA5)
+                    image = (Path(site) / "players/fc.bin").read_bytes()
+                    assert all(dev.cycle(a) == image[a - 0x6000] for a in range(0x8000, 0x10000, 7))
             elif "directory" in ask:
                 check_directory(dev, product, demos)
             elif "damage" in ask:

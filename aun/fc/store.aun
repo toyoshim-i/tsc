@@ -29,6 +29,7 @@ static mut PAN_HI: u32 = 0u32;
 pub static mut RECEIVED: u32 = 0u32;
 pub static mut STATUS: u8 = 0u8; // idle, receiving, committed, error, saves full
 static mut FLASH_FN: u32 = 0u32;
+static mut FLUSH_FN: u32 = 0u32;
 
 // RP2350 secure Arm ROM lookup at 0x16, code 'FO'. Both calls obey AAPCS.
 #[space(SramCode)]
@@ -229,6 +230,7 @@ fn activate() {
 #[inline(never)]
 pub fn boot() {
     FLASH_FN = rom_call(LOOKUP as u32, 0x4F46u32, 4u32, 0u32, 0u32);
+    FLUSH_FN = rom_call(LOOKUP as u32, 0x4346u32, 4u32, 0u32, 0u32); // 'FC' flash_flush_cache
     if valid(0u32) { GENERATION = STORE[1u32]; }
     if valid(STRIDE) && STORE[STRIDE +% 1u32] > GENERATION {
         ACTIVE = STRIDE;
@@ -239,10 +241,10 @@ pub fn boot() {
 }
 
 pub fn cancel() {
+    finish_range();
     if STATUS == 1u8 && (!RESTORING || (DISK && REMOUNT)) { activate(); }
     RESTORING = false;
     DISK = false;
-    RANGE = false;
     STATUS = 0u8;
     RECEIVED = 0u32;
 }
@@ -352,7 +354,7 @@ pub fn receive(packet: &[u32; 16]) {
         STATUS = if commit() { 2u8 } else { 3u8 };
     }
     if STATUS != 1u8 {
-        RANGE = false;
+        finish_range();
         activate();
     }
 }
@@ -361,6 +363,13 @@ pub fn receive(packet: &[u32; 16]) {
 // directory in order, so an interrupted write only loses the new song.
 static mut RANGE: bool = false; // receiving TARGET..TARGET + LENGTH
 static mut LENGTH: u32 = 0u32;
+
+// The native player and its songs are read through the XIP cache, which
+// still holds what was there before.
+fn finish_range() {
+    if RANGE && FLUSH_FN != 0u32 { let _done: u32 = rom_call(FLUSH_FN, 0u32, 0u32, 0u32, 0u32); }
+    RANGE = false;
+}
 
 fn range_crc() -> u32 {
     let base: u32 = (TARGET -% AREA_START) >> 2u32;
