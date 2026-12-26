@@ -829,15 +829,26 @@ fn load_and_play_song(idx: u8) {
     PREV_SEC = 255u8;
 }
 
-fn play_next_song() {
-    let follow: bool = CUR_SONG == PLAY_SONG;
-    let mut idx: u8 = PLAY_SONG +% 1u8;
-    if idx >= SONG_COUNT { idx = 0u8; }
-    if follow {
-        CUR_SONG = idx;
-        if idx < LIST_TOP { LIST_TOP = idx; }
-        if idx >= LIST_TOP +% 4u8 { LIST_TOP = idx -% 3u8; }
+// The first song follows the last.
+fn song_after(idx: u8) -> u8 {
+    if idx +% 1u8 < SONG_COUNT { idx +% 1u8 } else { 0u8 }
+}
+
+// Move the cursor, and the list if needed.
+fn select_song(idx: u8) {
+    CUR_SONG = idx;
+    if idx < LIST_TOP {
+        LIST_TOP = idx;
+        DIRTY_HDR = DIRTY_HDR | 2u8;
+    } else if idx >= LIST_TOP +% 4u8 {
+        LIST_TOP = idx -% 3u8;
+        DIRTY_HDR = DIRTY_HDR | 2u8;
     }
+}
+
+fn play_next_song() {
+    let idx: u8 = song_after(PLAY_SONG);
+    if CUR_SONG == PLAY_SONG { select_song(idx); }
     load_and_play_song(idx);
 }
 
@@ -1340,23 +1351,11 @@ fn handle_input() {
         PAD_REP = 0u8;
     }
 
-    // Up (0x08) / Down (0x04): Move playlist cursor
-    if (trig & 0x08u8) != 0u8 {
-        if CUR_SONG > 0u8 {
-            CUR_SONG = CUR_SONG -% 1u8;
-            if CUR_SONG < LIST_TOP {
-                LIST_TOP = CUR_SONG;
-                DIRTY_HDR = DIRTY_HDR | 2u8;
-            }
-        }
-    } else if (trig & 0x04u8) != 0u8 {
-        if CUR_SONG +% 1u8 < SONG_COUNT {
-            CUR_SONG = CUR_SONG +% 1u8;
-            if CUR_SONG >= LIST_TOP +% 4u8 {
-                LIST_TOP = CUR_SONG -% 3u8;
-                DIRTY_HDR = DIRTY_HDR | 2u8;
-            }
-        }
+    // Up (0x08) / Down (0x04): Move playlist cursor, around the ends
+    if (trig & 0x08u8) != 0u8 && SONG_COUNT > 0u8 {
+        select_song(if CUR_SONG > 0u8 { CUR_SONG -% 1u8 } else { SONG_COUNT -% 1u8 });
+    } else if (trig & 0x04u8) != 0u8 && SONG_COUNT > 0u8 {
+        select_song(song_after(CUR_SONG));
     }
 
     // Left (0x02) / Right (0x01): Reverb level -4 / +4

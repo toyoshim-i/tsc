@@ -48,7 +48,7 @@ python3 examples/fc-player/pack_flash.py \
 
 | Button | Action |
 | --- | --- |
-| `Up` / `Down` | Select track in playlist (with auto-repeat) |
+| `Up` / `Down` | Select track in playlist (with auto-repeat, around both ends) |
 | `A` | Load selected bank (`XFER target = 4`) and start playback |
 | `Start` | Pause / Resume (or Play if stopped) |
 | `B` | Stop playback (`Select + B` = 1-second Fadeout) |

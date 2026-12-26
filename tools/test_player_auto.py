@@ -68,7 +68,7 @@ class Sound:
 
 
 class Famicom(Sound):
-    LOOP, PLAY, STOP, PAUSE, DOWN = 0x20, 0x80, 0x40, 0x10, 0x04
+    LOOP, PLAY, STOP, PAUSE, UP, DOWN = 0x20, 0x80, 0x40, 0x10, 0x08, 0x04
 
     def __init__(self, image):
         super().__init__()
@@ -128,7 +128,7 @@ class Famicom(Sound):
 
 class Msx(Sound):
     # Key matrix rows and bits
-    LOOP, PLAY, STOP, PAUSE, DOWN = (4, 1), (8, 0), (5, 0), (4, 5), (8, 6)
+    LOOP, PLAY, STOP, PAUSE, UP, DOWN = (4, 1), (8, 0), (5, 0), (4, 5), (8, 5), (8, 6)
 
     def __init__(self, image, version):
         super().__init__()
@@ -258,6 +258,13 @@ def check(p, name):
     p.press(p.PLAY)
     p.run(40)
     assert p.song == 0
+
+    # The cursor goes around both ends.
+    for key, song in ((p.UP, SONGS - 1), (p.DOWN, 0)):
+        p.press(key)
+        p.press(p.PLAY)
+        p.run(40)
+        assert p.song == song
 
     # Stopping in the fade ends the sequence and restores the volume.
     p.reg[0x64] = 1
