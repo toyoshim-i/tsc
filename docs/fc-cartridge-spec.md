@@ -167,7 +167,8 @@ bytes followed by PRG then CHR. Each region is at least 32 KiB, repeating
 smaller images or zero-filling absent CHR. Vendor control IN
 `0xC1/0x51` returns TSC1, state (idle 0, receiving 1, committed 2, error 3, save area full 4)
 and received bytes as little-endian u32 fields. OUT `0x41/0x52` cancels.
-The host cannot specify a flash address.
+Images go to a slot that the firmware selects. Only the song requests below
+name a flash address, inside the area of the native player.
 
 ### Transfer and diagnostic
 
@@ -633,6 +634,38 @@ the region for reuse and does not securely erase all payload bytes.
 
 Run `python3 tools/test_fc_save_usb.py` after the firmware build. It
 exercises the CLI against the compiled firmware with emulated USB and NOR.
+
+### Native player and songs
+
+The [song page](https://toyoshim-i.github.io/tsc/songs/) installs the music player
+(`examples/fc-player`) and manages its songs. The player is no iNES image. The pages
+call its mapper TSC-16. It has its own area, so games leave it and its songs alone.
+
+| Flash offset | Contents |
+| --- | --- |
+| `0x040000–0x049FFF` | The player. Its first sector holds the song directory, with the CRC32 of the sector at byte 12, taken with that word zero. |
+| `0x04F000–0x04FFFF` | A copy of the first sector |
+| `0x050000–0x23FFFF` | Sound banks and MIDI files of the songs, each from a new sector |
+
+| Request | Meaning |
+| --- | --- |
+| Vendor IN `0x59` | Returns 8 bytes: `TSF1` and the options of the active image. Zero is the player. |
+| Vendor IN `0x58` | Read 64 bytes at the chip offset 64 × block number, with the block number in wValue (`0x1000–0x8FFF`). |
+| EP1 OUT `TSF1` | Write a range using a 64-byte command and the data. |
+
+The command holds the magic, the chip offset, the length, the CRC32 of the data
+and the CRC32 of these 16 bytes, as little-endian u32 padded with zeros. Offset and
+length are multiples of 4 KiB. Send cancel first and use the ROM transfer status
+request, as for an image. Any other range is refused.
+
+A `TSC1` image with zero options and no payload starts the player instead of the
+last game. It takes the older image slot like any image.
+
+The page writes the files of a song before the directory, and the copy of the
+directory before the directory. An interrupted change can thus not leave a song
+without its data, and a damaged player gets its songs back when it is installed
+again. `python3 tools/test_player_web.py` runs the code of the page against the
+compiled firmware of both cartridges.
 
 ### Phase 10 — 8 KiB CHR RAM
 

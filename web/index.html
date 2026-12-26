@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TSC-16 Cartridge Sound Chip</title>
-<meta name="description" content="Play the TSC-16 synth in your browser, or send games to the TSC-16 Famicom and MSX cartridges over USB.">
+<meta name="description" content="Play the TSC-16 synth in your browser, or send games and songs to the TSC-16 Famicom and MSX cartridges over USB.">
 <link rel="icon" href="tsc16-icon.png">
 <style>
 :root{color-scheme:dark}
@@ -15,10 +15,11 @@ header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(
 header img{width:100%;height:auto;display:block}
 h1{font-size:clamp(32px,5vw,48px);line-height:1.1;margin:0 0 16px}
 p{margin:0}
-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin-top:clamp(32px,6vw,64px)}
+nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;margin-top:clamp(32px,6vw,64px)}
 nav a{display:flex;flex-direction:column;gap:8px;padding:26px;border-radius:12px;color:#fff;background:#3d4796;text-decoration:none}
 nav a+a{background:#912932}
 nav a+a+a{background:#1c6358}
+nav a+a+a+a{background:#6a4a8c}
 nav a:hover{filter:brightness(1.12)}
 a:focus-visible{outline:3px solid #ffc845;outline-offset:3px}
 nav h2{margin:0;font-size:24px;line-height:1.25}
@@ -52,6 +53,11 @@ footer a{color:#7fe4f2;margin-right:22px}
 <h2>MSX ROM Transfer</h2>
 <p>Drop a ROM file to see its likely mapper and whether the cartridge can run it, then send it over USB.</p>
 <small>In Japanese. Transfer needs Chrome or Edge with WebUSB.</small>
+</a>
+<a href="songs/">
+<h2>Song Manager</h2>
+<p>Install the music player on a Famicom or MSX cartridge, then add, sort and delete its songs.</p>
+<small>In Japanese. Needs Chrome or Edge with WebUSB.</small>
 </a>
 </nav>
 <footer>

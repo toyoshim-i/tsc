@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSC-16 | 楽曲管理</title>
+<link rel="icon" href="../tsc16-icon.png">
+<link rel="stylesheet" href="../common/style.css">
+<style>
+:root{--accent:#6a4a8c;--dark:#4f3669;--soft:#efe8f5}
+#songs{list-style:none;margin:16px 0 0;padding:0}
+#songs li{display:grid;grid-template-columns:26px minmax(0,1fr) auto;gap:8px 10px;align-items:start;padding:12px 0;border-top:1px solid #cfc8bc}
+#songs li>b{padding-top:8px;color:#625d53}
+.names{display:grid;gap:6px}
+.names input,#add input[type="text"]{padding:8px 10px;border:1px solid #cfc8bc;border-radius:6px;background:#fff}
+.names small{letter-spacing:0;color:#625d53}
+.names .new{color:var(--accent);font-weight:700}
+.names .bad{color:#7d1a1f;font-weight:700}
+.moves{display:flex;gap:6px}
+.moves button{width:auto;padding:8px 10px;font-size:14px;color:var(--accent);background:transparent;border:1px solid}
+.moves button:enabled:hover{background:var(--soft)}
+#add label.field{display:block;margin-top:12px;font-size:14px;color:#625d53}
+#add label.field input{margin-top:4px;color:#292622}
+#add button{margin-top:14px}
+#add .pick button{margin-top:0}
+.local{color:var(--accent);background:transparent;border:1px solid}
+button.local:enabled:hover{background:var(--soft)}
+.two{display:flex;gap:10px;margin-top:16px}
+h2{font-size:21px;margin:0 0 10px}
+section+section{margin-top:28px}
+#state #card button{margin-top:16px}
+#advice{margin:12px 0 0}
+#message:empty,#report:empty{display:none}
+output{margin:16px 0 0}
+#progress{margin:22px 0 0}
+#space{margin:14px 0 0;font-size:14px;color:#625d53}
+</style>
+<main>
+<header><a href="../"><strong>TSC-16</strong></a><small>SONGS / USB</small></header>
+<h1>楽曲管理</h1>
+<p>ファミコンと MSX のカートリッジに入れた音楽プレイヤーの曲を、追加したり消したりするページです。曲は、音色バンク（.tscbank・.tscbnk）と MIDI ファイルの組です。追加した曲はこのブラウザの中にも残り、もう一方のカートリッジにも入れられます。ファイルが外部に送信されることはありません。</p>
+<section id="state">
+<button id="open">カートリッジに接続</button>
+<div id="card" hidden>
+<h2 id="title"></h2>
+<p id="verdict"></p>
+<p id="advice"></p>
+<button id="install" hidden></button>
+<button id="start" hidden>電源を入れたときにプレイヤーを起動する</button>
+</div>
+<progress id="progress" max="1" value="0" aria-label="転送済みバイト数" hidden></progress>
+<output id="message" aria-live="polite"></output>
+</section>
+<section id="manage" hidden>
+<h2>カートリッジの曲</h2>
+<ol id="songs"></ol>
+<p id="space"></p>
+<div class="two"><button id="save">変更を書き込む</button><button id="undo" class="local">変更を取り消す</button></div>
+</section>
+<section id="add" hidden>
+<h2>曲を追加</h2>
+<label id="drop"><input id="file" type="file" accept=".tscbank,.tscbnk,.bnk,.mid,.midi,.smf" multiple><b>音色バンクと MIDI ファイルをここにドロップ</b>またはクリックして選択</label>
+<div id="history" class="pick" hidden><select id="known" aria-label="以前に追加した曲"></select><button id="reuse" class="local">追加</button><button id="forget" class="local" aria-label="選んだ曲をこのブラウザから消す">消す</button></div>
+<dl id="picked"></dl>
+<label class="field">曲名（半角の英大文字・数字・記号で 32 文字まで。ファミコンの画面に出るのは 26 文字まで）<input id="newTitle" type="text" maxlength="64"></label>
+<label class="field">作曲者（16 文字まで・省略できます）<input id="newComposer" type="text" maxlength="32"></label>
+<button id="append" disabled>一覧に加える</button>
+<output id="report" aria-live="polite"></output>
+</section>
+<footer>本体の電源を切り、USB だけをつないで使ってください。書き込みが終わるまで USB ケーブルを抜かないでください。曲は 32 曲まで入ります。</footer>
+</main>
+<script src="../common/image.js"></script>
+<script src="../common/library.js"></script>
+<script src="../common/usb.js"></script>
+<script src="../common/smf.js"></script>
+<script src="../common/player.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const message = $("message"), report = $("report");
+const library = openLibrary("tsc16-songs", 1, ["songs"]);
+const hex = n => n.toString(16).padStart(8, "0");
+let device = null, player = null, songs = [], dirty = false, busy = false;
+let picked = {bank: null, smf: null}; // {name, bytes}
+
+function lock(on) {
+  busy = on;
+  document.querySelectorAll("button,input,select").forEach(el => {
+    if (on) { el.dataset.off = el.disabled; el.disabled = true; }
+    else if ("off" in el.dataset) { el.disabled = el.dataset.off === "true"; delete el.dataset.off; }
+  });
+}
+// Runs one job with the controls locked. Errors go to the given output.
+async function run(output, job) {
+  if (busy) return;
+  lock(true);
+  output.textContent = "";
+  try { await job(); }
+  catch (err) { output.textContent = err.message; }
+  finally {
+    $("progress").hidden = true;
+    lock(false);
+    show();
+  }
+}
+async function refresh() {
+  message.textContent = "カートリッジの内容を読んでいます…";
+  player = await readPlayer(device);
+  if (!player) throw Error(OLD_FIRMWARE);
+  player.current = player.installed && await isCurrent(player);
+  songs = player.songs.slice();
+  dirty = false;
+  message.textContent = "";
+}
+async function close() {
+  const old = device;
+  device = player = null;
+  songs = [];
+  dirty = false;
+  if (old?.opened) await old.close().catch(() => {});
+}
+
+function show() {
+  // The MSX cartridge holds either a game or the player.
+  const ready = !!player?.installed && (player.active || device.productId === FC);
+  $("open").textContent = device ? "別のカートリッジに接続し直す" : "カートリッジに接続";
+  $("open").className = device ? "local" : "";
+  $("open").disabled = !navigator.usb;
+  $("card").hidden = !player;
+  $("manage").hidden = $("add").hidden = !ready;
+  if (!player) return;
+  $("title").textContent = PLAYERS[device.productId].name + (device.productId === FC ? "の" : " の") + "カートリッジ";
+  $("verdict").textContent = ready ? "音楽プレイヤーが入っています" : "音楽プレイヤーが入っていません";
+  $("verdict").className = ready ? "" : "no";
+  const left = player.songs.length ? `前に入れた ${player.songs.length} 曲がカートリッジに残っているので、そのまま使えます。` : "";
+  $("advice").textContent = !ready
+    ? "曲を入れるには、先にプレイヤーを書き込んでください。" + (device.productId === MSX ? "今入っているゲームは消えます。" : "") + left
+    : !player.active ? "ただし、今は電源を入れるとゲームが起動します。プレイヤーを使うには、下のボタンで切り替えてください。"
+    : !player.current ? "このページのプレイヤーとは版が違います。更新しても曲は残ります。" : "";
+  $("advice").hidden = !$("advice").textContent;
+  $("install").hidden = ready && player.current;
+  $("install").textContent = ready ? "プレイヤーを更新する" : "プレイヤーを書き込む";
+  $("install").className = ready ? "local" : "";
+  $("start").hidden = !ready || player.active;
+  if (ready) showSongs();
+}
+const button = (label, name, enabled, action) => {
+  const el = document.createElement("button");
+  el.textContent = label;
+  el.setAttribute("aria-label", name);
+  el.disabled = !enabled;
+  el.onclick = action;
+  return el;
+};
+function change(edit) {
+  edit();
+  dirty = true;
+  showSongs();
+}
+function nameInput(song, field, size, label) {
+  const input = document.createElement("input");
+  Object.assign(input, {type: "text", value: song[field], maxLength: size, placeholder: label});
+  input.setAttribute("aria-label", label);
+  input.onchange = () => {
+    const value = playerText(input.value, size);
+    if (value === song[field] || (!value && field === "title")) { input.value = song[field]; return; }
+    change(() => { songs[songs.indexOf(song)] = {...song, [field]: value}; });
+  };
+  return input;
+}
+function showSongs() {
+  $("songs").replaceChildren(...songs.map((song, i) => {
+    const li = document.createElement("li"), number = document.createElement("b");
+    const names = document.createElement("div"), note = document.createElement("small"), moves = document.createElement("div");
+    number.textContent = i + 1;
+    names.className = "names";
+    moves.className = "moves";
+    const broken = !song.files && !(song.bankSize && song.smfSize);
+    const size = song.files ? song.files.bank.length + song.files.smf.length : song.bankSize + song.smfSize;
+    note.textContent = broken ? "曲のデータが壊れています。削除してください。" : `${song.files ? "未書き込み ・ " : ""}${Math.ceil(size / 1024)} KiB`;
+    note.className = broken ? "bad" : song.files ? "new" : "";
+    names.append(nameInput(song, "title", TITLE, "曲名"), nameInput(song, "composer", COMPOSER, "作曲者"), note);
+    const swap = to => () => change(() => { songs.splice(to, 0, songs.splice(i, 1)[0]); });
+    moves.append(button("↑", song.title + " を上へ", i > 0, swap(i - 1)), button("↓", song.title + " を下へ", i < songs.length - 1, swap(i + 1)),
+      button("削除", song.title + " を削除", true, () => change(() => { songs.splice(i, 1); })));
+    li.append(number, names, moves);
+    return li;
+  }));
+  const plan = planSongs(player.layout, songs);
+  $("space").textContent = `${songs.length} / ${MAX_SONGS} 曲 ・ ` + (!plan ? "空きが足りません。使わない曲を削除してください。"
+    : `${dirty ? "書き込んだ後の" : ""}空き ${plan.free < MEGA ? Math.floor(plan.free / 1024) + " KiB" : (plan.free / MEGA).toFixed(1) + " MiB"}`)
+    + (songs.length ? "" : " ・ 曲はまだありません。下で追加してください。");
+  $("save").disabled = !dirty || !plan;
+  $("undo").disabled = !dirty;
+}
+$("open").onclick = () => {
+  if (dirty && !confirm("書き込んでいない変更があります。破棄して接続し直しますか？")) return;
+  run(message, async () => {
+    await close();
+    show();
+    const found = await connect(FC, MSX);
+    device = found;
+    try { await refresh(); }
+    catch (err) { await close(); throw err; }
+  });
+};
+$("install").onclick = () => {
+  if (dirty && !confirm("書き込んでいない変更は取り消されます。続けますか？")) return;
+  if (device.productId === MSX && !player.installed && !confirm("カートリッジに入っているゲームは消えます。続けますか？")) return;
+  run(message, async () => {
+    await installPlayer(device);
+    await refresh();
+    message.textContent = "プレイヤーを書き込みました。";
+  });
+};
+$("start").onclick = () => {
+  if (dirty && !confirm("書き込んでいない変更は取り消されます。続けますか？")) return;
+  run(message, async () => {
+    await startPlayer(device);
+    await refresh();
+    message.textContent = "次に電源を入れると、プレイヤーが起動します。";
+  });
+};
+$("save").onclick = () => run(message, async () => {
+  await saveSongs(device, player, songs);
+  await refresh();
+  message.textContent = "書き込みました。USB を外して本体の電源を入れてください。";
+});
+$("undo").onclick = () => {
+  songs = player.songs.slice();
+  dirty = false;
+  showSongs();
+};
+window.onbeforeunload = ev => { if (dirty || busy) ev.preventDefault(); };
+navigator.usb?.addEventListener("disconnect", async ev => {
+  if (ev.device !== device) return;
+  await close();
+  if (!busy) show();
+  message.textContent = "カートリッジの接続が切れました。";
+});
+
+// Songs that were added before, in this browser.
+function showKnown(id = "") {
+  const list = library.list("songs");
+  $("known").replaceChildren(new Option("以前に追加した曲から選ぶ", ""), ...list.map(song =>
+    new Option([song.title, song.composer].filter(Boolean).join(" ・ "), song.id)));
+  $("known").value = id;
+  $("reuse").disabled = $("forget").disabled = !id;
+  $("history").hidden = !list.length;
+}
+$("known").onchange = () => { $("reuse").disabled = $("forget").disabled = !$("known").value; };
+$("forget").onclick = () => run(report, async () => {
+  await library.remove("songs", $("known").value);
+  lock(false);
+  showKnown();
+});
+function append(song) {
+  if (songs.length >= MAX_SONGS) throw Error(`曲は ${MAX_SONGS} 曲までです。`);
+  change(() => songs.push(song));
+}
+$("reuse").onclick = () => run(report, async () => {
+  const song = library.get("songs", $("known").value);
+  const [bank, smf] = await Promise.all([song.bank, song.smf].map(async blob => new Uint8Array(await blob.arrayBuffer())));
+  append({title: song.title, composer: song.composer, files: {bank, smf}});
+  report.textContent = `「${song.title}」を一覧に加えました。「変更を書き込む」を押すとカートリッジに入ります。`;
+});
+
+const stem = name => name.replace(/\.[^.]*$/, "");
+async function addSong(title, composer, files) {
+  append({title, composer, files});
+  const id = hex(crc32(files.bank)) + hex(crc32(files.smf));
+  const kept = await library.put("songs", {id, title, composer, time: Date.now(), bank: new Blob([files.bank]), smf: new Blob([files.smf])});
+  return kept ? "" : "このブラウザには保存できませんでした。";
+}
+function showPicked() {
+  const names = [["音色バンク", picked.bank?.name], ["MIDI ファイル", picked.smf?.name]];
+  $("picked").replaceChildren(...names.flatMap(([term, name]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = term;
+    dd.textContent = name || "まだ選んでいません";
+    return [dt, dd];
+  }));
+  $("append").disabled = !(picked.bank && picked.smf);
+}
+async function read(selected) {
+  const bytes = new Uint8Array(await selected.arrayBuffer());
+  const smf = /\.(midi?|smf)$/i.test(selected.name);
+  try {
+    if (smf) return {kind: "smf", name: selected.name, bytes: toFormat0(bytes)};
+    const {bank, cut} = await bankImage(bytes);
+    return {kind: "bank", name: selected.name, bytes: bank, cut};
+  }
+  catch (err) { throw Error(selected.name + ": " + err.message); }
+}
+// Files with the same name make a song each. A single pair can have any names.
+const load = list => run(report, async () => {
+  if (!list.length) return;
+  if (list.some(item => item.size > 64 * MEGA)) throw Error("ファイルが大きすぎます。");
+  const files = [], pairs = new Map(), notes = [];
+  for (const item of list) files.push(await read(item));
+  for (const item of files) if (item.cut)
+    notes.push(`「${item.name}」はサンプルが音源のメモリに入りきらないので、鳴らない音色があります。`);
+  for (const item of files) pairs.set(stem(item.name), {...pairs.get(stem(item.name)), [item.kind]: item});
+  if (files.length > 2) {
+    let added = 0;
+    for (const [name, {bank, smf}] of pairs) {
+      const title = playerText(name.replaceAll("_", " "), TITLE);
+      if (!bank || !smf) notes.push(`「${name}」は${bank ? " MIDI ファイル" : "音色バンク"}がありません。`);
+      else if (!title) notes.push(`「${name}」は曲名に使える文字がないので、1 曲ずつ追加してください。`);
+      else { notes.push(await addSong(title, "", {bank: bank.bytes, smf: smf.bytes})); added++; }
+    }
+    report.textContent = `${added} 曲を一覧に加えました。${notes.join("")}`;
+  } else {
+    for (const item of files) picked[item.kind] = item;
+    const smf = files.find(item => item.kind === "smf");
+    report.textContent = notes.join("");
+    if (smf) $("newTitle").value = playerText(stem(smf.name).replaceAll("_", " "), TITLE);
+  }
+  lock(false);
+  showPicked();
+  showKnown();
+});
+$("append").onclick = () => run(report, async () => {
+  const title = playerText($("newTitle").value, TITLE), composer = playerText($("newComposer").value, COMPOSER);
+  if (!title) throw Error("曲名を半角の英数字か記号で入れてください。");
+  const note = await addSong(title, composer, {bank: picked.bank.bytes, smf: picked.smf.bytes});
+  report.textContent = `「${title}」を一覧に加えました。「変更を書き込む」を押すとカートリッジに入ります。${note}`;
+  picked = {bank: null, smf: null};
+  $("newTitle").value = "";
+  lock(false);
+  showPicked();
+  showKnown();
+});
+$("file").onchange = () => { load([...$("file").files]); $("file").value = ""; };
+document.ondragover = ev => { ev.preventDefault(); $("drop").classList.add("over"); };
+document.ondragleave = ev => { if (!ev.relatedTarget) $("drop").classList.remove("over"); };
+document.ondrop = ev => {
+  ev.preventDefault();
+  $("drop").classList.remove("over");
+  if (!$("add").hidden) load([...ev.dataTransfer.files]);
+};
+library.ready.then(() => showKnown());
+showPicked();
+show();
+if (!navigator.usb) message.textContent = "このページには WebUSB 対応の Chrome または Edge が必要です。";
+</script>
+</html>

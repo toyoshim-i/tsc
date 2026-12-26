@@ -1,0 +1,12 @@
+[package]
+name = "tsc-bank-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Converts .tscbank files to .tscbnk images for the song page"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tsc-ui = { path = "../tsc-ui" }
+serde_json = "1"

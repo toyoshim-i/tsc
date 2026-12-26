@@ -13,6 +13,7 @@
 <section>
 <label id="drop"><input id="file" type="file" accept=".rom,.mx1,.mx2,.bin"><b>ROM ファイルをここにドロップ</b>またはクリックして選択</label>
 <div id="history" class="pick" hidden><select id="roms" aria-label="以前に使った ROM"></select><button id="forgetRom" class="local" aria-label="選んだ ROM を一覧から消す">消す</button></div>
+<div class="pick"><button id="preset" class="local">音楽プレイヤー（TSC-16）を選ぶ</button></div>
 <div id="card" hidden>
 <h2 id="title"></h2>
 <p id="verdict"></p>
@@ -22,6 +23,7 @@
 <p><label>マッパー <select id="mapper"></select></label></p>
 <p>ROM ファイルにはマッパーの種類が書かれていないため、プログラムの中身から推定しています。起動しないときは、ほかの種類も試してください。選んだ種類は ROM と一緒に覚えます。</p>
 </div>
+<p id="presetNote" hidden>このカートリッジの音源で曲を鳴らすプログラムです。楽曲管理のページで入れた曲は、ほかの ROM を転送しても残ります。曲の追加や削除は<a href="../songs/">楽曲管理</a>のページで行います。</p>
 <div id="audio" hidden></div>
 <button id="send">カートリッジに接続して転送</button>
 </div>
@@ -45,6 +47,7 @@
 <script src="../common/usb.js"></script>
 <script src="../common/page.js"></script>
 <script src="../common/audio.js"></script>
+<script src="../common/player.js"></script>
 <script src="msx.js"></script>
 <script>
 "use strict";
@@ -92,6 +95,7 @@ async function keep() {
 async function load(selected, name = selected?.name) {
   if (!selected || file.disabled) return;
   latest = selected;
+  choosePreset(false);
   progress.hidden = true;
   if (navigator.usb) message.textContent = "";
   if (selected.size > 16 << 20) {
@@ -111,9 +115,14 @@ mapper.onchange = () => {
   if (show()) keep();
 };
 acceptFiles(load);
+const choosePreset = playerPreset(MSX, () => {
+  latest = rom = image = null;
+  choice.hidden = true;
+  audio.show(null);
+});
 // Runs one USB job with the controls locked. Errors go to the given output.
 async function withDevice(output, job) {
-  const controls = [send, file, roms, mapper, $("forgetRom"), midi], disabled = controls.map(el => el.disabled);
+  const controls = [send, file, roms, mapper, $("forgetRom"), $("preset"), midi], disabled = controls.map(el => el.disabled);
   controls.forEach(el => el.disabled = true);
   let device;
   try {
@@ -126,7 +135,8 @@ async function withDevice(output, job) {
   }
 }
 send.onclick = () => withDevice(message, async device => {
-  await transfer(device, audio.header(image.header), image.data);
+  if (image) await transfer(device, audio.header(image.header), image.data);
+  else await installPlayer(device);
   message.textContent = "転送が完了しました。USB を外して本体の電源を入れてください。";
 });
 midi.onclick = () => withDevice(report, async device => {

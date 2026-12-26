@@ -270,6 +270,33 @@ snooper, stereo panning, reverb, Flash persistence, and USB-MIDI switch.
 `python3 tools/test_msx_mapper.py` runs the compiled Core 1 bus loop for each mapper
 and compares every byte it returns with a model.
 
+### Music Player & Songs (`web/songs`)
+
+The [song page](https://toyoshim-i.github.io/tsc/songs/) installs the player of
+`examples/msx2-player` as a 32 KiB ASCII8 image and manages its songs. The pages call
+its mapper TSC-16. A game takes the place of the player but not of the songs, which
+are above the image area.
+
+| Flash offset | Contents |
+| --- | --- |
+| `0x040000–0x047FFF` | The player. Its first sector holds the song directory (`$47F0`), with the CRC32 of the sector at `$47F8`, taken with that word zero, and the CRC32 of the two files of each song from `$4600`. |
+| `0x400000–0x400FFF` | A copy of the first sector |
+| `0x401000–0xFFFFFF` | Sound banks and MIDI files of the songs, each from a new sector |
+
+| Request | Meaning |
+| --- | --- |
+| Vendor IN `0x59` | Returns 8 bytes: `TSF1` and the mapper of the active image. Zero is the player. |
+| Vendor IN `0x58` | Read 64 bytes at the chip offset 64 × block number, with the block number in wValue and its upper bits in the high byte of wIndex. |
+| EP1 OUT `TSF1` | Write a range using a 64-byte command and the data. |
+
+The command holds the magic, the chip offset, the length, the CRC32 of the data
+and the CRC32 of these 16 bytes, as little-endian u32 padded with zeros. Offset and
+length are multiples of 4 KiB. Send cancel first and use the ROM transfer status
+request, as for an image. The firmware
+accepts ranges inside `0x040000–0x23FFFF` or `0x400000–0xFFFFFF`.
+`python3 tools/test_player_web.py` runs the code of the page against the compiled
+firmware of both cartridges.
+
 ### Build Command & Measured Footprint
 ```bash
 third_party/aun/target/release/aun build --release aun/rp2350b_msx.aun -o target/aun-rp2350b-msx

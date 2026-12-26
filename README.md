@@ -8,6 +8,7 @@
 
 - **Try it in your browser**: **[TSC-16 Web Synth (GitHub Pages)](https://toyoshim-i.github.io/tsc/synth/)** (supports Web Audio 48 kHz AudioWorklet, Web MIDI, computer keyboard, and 49-key mini-piano)
 - **Send a game to the Famicom cartridge**: the [ROM transfer page](https://toyoshim-i.github.io/tsc/fc/) shows the mapper of an NES file, tells whether the cartridge can run it and transfers it over WebUSB
+- **Play your own songs on a cartridge**: the [song page](https://toyoshim-i.github.io/tsc/songs/) installs the music player on a Famicom or MSX cartridge and adds or deletes songs
 
 The entire synthesis pipeline runs bit-identically across the Rust reference engine (`crates/tsc-synth`) and the shared [Aun](https://github.com/toyoshim-i/aun) implementation (`aun/`) targeting RP2350 (ARM Cortex-M33), macOS/Linux AArch64, and WebAssembly (`wasm32`). The M-VAVE FM-1 (pi32v2) build uses the same core at 44.1 kHz instead of 48 kHz, so its output differs from the reference by design.
 
@@ -34,7 +35,7 @@ cargo build --release --manifest-path third_party/aun/Cargo.toml
 cd crates/tsc-web && trunk serve
 ```
 
-`tools/build_site.sh` assembles the whole site (index page, ROM transfer pages from `web/fc` and `web/msx`, synth under `synth/`) in `target/site`.
+`tools/build_site.sh` assembles the whole site (index page, ROM transfer pages from `web/fc` and `web/msx`, song page from `web/songs` with the players of `examples/`, synth under `synth/`) in `target/site`.
 
 ---
 
@@ -124,11 +125,13 @@ See [docs/vst-spec.md](docs/vst-spec.md) for the full plugin and MIDI CC specifi
 | `crates/tsc-synth` | Bit-exact Rust reference implementation of the TSC-16 sound chip |
 | `crates/tsc-ui` | Shared `egui` synth editor, bank packer, and Web MIDI / USB uploader UI |
 | `crates/tsc-web` | Browser Web Synth (`AudioWorklet` + `wasm32` Aun core + `tsc-ui`) |
+| `crates/tsc-bank-wasm` | `.tscbank` to `.tscbnk` converter for the song page |
 | `crates/tsc-vst` | VST3 / CLAP DAW plugin (`nih-plug` + `nih_plug_egui` + `tsc-synth-aun`) |
 | `crates/tsc-synth-aun` | Bit-exact differential tests of the Aun core (Wasm, FM-1 pi32v2, AArch64) against the Rust reference, and the Rust FFI wrapper for AArch64 |
 | `crates/tsc-msx-emu` | C-ABI TSC-16 MSX cartridge emulator (ASCII8 mapper, `$5000–$52FF` I/O, SMF sequencer, telemetry) |
 | `aun/` | Unified Aun codebase: `aun/synth/` (core DSP + MIDI), `aun/rp2350/` (LUTs, SDM, SMF seq, BNK, HW), `aun/fc/`, `aun/msx/`, `aun/pico2/`, and per-target entry files |
 | `examples/msx2-player/` | Dual-mode MSX1 (`SCREEN 2`) / MSX2 (`SCREEN 5`) Aun music player with real-time scope, meters, and keyboard visualizer |
+| `examples/fc-player/` | Famicom Aun music player with scope, meters and keyboard view |
 | `fm1/tsc16/` | M-VAVE FM-1 standalone hardware synth firmware (`pi32v2`, 44.1 kHz) |
 | `xtask/` | `nih_plug_xtask` bundler for building `.vst3` and `.clap` packages |
 | `third_party/aun` | Git submodule for the Aun compiler |

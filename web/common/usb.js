@@ -8,8 +8,8 @@ async function claim(device) {
   if (!device.configuration) await device.selectConfiguration(1);
   await device.claimInterface(0);
 }
-async function connect(productId) {
-  const device = await navigator.usb.requestDevice({filters:[{vendorId:VENDOR,productId}]});
+async function connect(...products) {
+  const device = await navigator.usb.requestDevice({filters:products.map(productId => ({vendorId:VENDOR,productId}))});
   try { await claim(device); }
   catch (err) {
     await device.close().catch(() => {});
@@ -21,7 +21,7 @@ async function transfer(device, header, data) {
   const progress = $("progress"), message = $("message");
   progress.max = data.length;
   progress.value = 0;
-  progress.hidden = false;
+  progress.hidden = !data.length;
   const request = {requestType:"vendor", recipient:"interface", value:0, index:0};
   async function status() {
     const result = await device.controlTransferIn({...request, request:0x51}, 12);
@@ -60,7 +60,8 @@ async function transfer(device, header, data) {
   }
   if ((await device.controlTransferOut({...request,request:0x52})).status !== "ok") throw Error("転送を開始できません。");
   await write(header);
-  try { await waitFor(1,0); }
+  // The cartridge is done with an empty transfer at once.
+  if (data.length) try { await waitFor(1,0); }
   catch (err) {
     if ((await status()).state === 3) throw Error("カートリッジのファームウェアがこの ROM に対応していません。新しい版に更新してください。");
     throw err;

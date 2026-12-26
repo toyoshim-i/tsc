@@ -12,11 +12,13 @@
 <section>
 <label id="drop"><input id="file" type="file" accept=".nes,.fds,.rom,.bin"><b>NES・FDS ファイルをここにドロップ</b>またはクリックして選択</label>
 <div id="history" class="pick" hidden><select id="roms" aria-label="以前に使った ROM"></select><button id="forgetRom" class="local" aria-label="選んだ ROM を一覧から消す">消す</button></div>
+<div class="pick"><button id="preset" class="local">音楽プレイヤー（TSC-16）を選ぶ</button></div>
 <div id="card" hidden>
 <h2 id="title"></h2>
 <p id="verdict"></p>
 <ul id="reasons"></ul>
 <dl id="facts"></dl>
+<p id="presetNote" hidden>ゲームの代わりに、このカートリッジの音源で曲を鳴らすプログラムです。カートリッジに残っている曲はそのまま使えます。曲の追加や削除は<a href="../songs/">楽曲管理</a>のページで行います。ゲームに戻すときは、ゲームの ROM を転送し直してください。</p>
 <div id="audio"></div>
 <button id="send">カートリッジに接続して転送</button>
 </div>
@@ -51,6 +53,7 @@
 <script src="../common/usb.js"></script>
 <script src="../common/page.js"></script>
 <script src="../common/audio.js"></script>
+<script src="../common/player.js"></script>
 <script src="nes.js"></script>
 <script>
 "use strict";
@@ -303,6 +306,7 @@ function showCard(title, reasons, facts, mapper = -1) {
 async function load(selected, name = selected?.name) {
   if (!selected || file.disabled) return;
   image = null;
+  choosePreset(false);
   saveKey.replaceChildren(new Option("対象を選択",""));
   progress.hidden = true;
   if (navigator.usb) message.textContent = "";
@@ -327,14 +331,20 @@ async function load(selected, name = selected?.name) {
 }
 let latest;
 acceptFiles(load);
+const choosePreset = playerPreset(FC, () => {
+  latest = image = null;
+  audio.show(null);
+  saveKey.replaceChildren(new Option("対象を選択",""));
+});
 send.onclick = async () => {
-  if (image.data.length > 65536 && !confirm("大容量 ROM の転送では Flash の 0x240000〜0x3BFFFF も使用します。この範囲の既存データを上書きしてもよいですか？")) return;
+  if (image && image.data.length > 65536 && !confirm("大容量 ROM の転送では Flash の 0x240000〜0x3BFFFF も使用します。この範囲の既存データを上書きしてもよいですか？")) return;
   actions.forEach(el => el.disabled = true);
   send.disabled = file.disabled = roms.disabled = true;
   let device;
   try {
     device = await connect(PRODUCT);
-    await transfer(device, audio.header(image.header), image.data);
+    if (image) await transfer(device, audio.header(image.header), image.data);
+    else await installPlayer(device);
     message.textContent = "転送が完了しました。USB を外して本体の電源を入れてください。";
   } catch (err) { message.textContent = err.message; }
   finally {

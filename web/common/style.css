@@ -56,6 +56,7 @@ details p{margin:12px 0 0}
 progress{width:100%;accent-color:var(--accent);height:14px;margin:22px 0 8px}
 output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}
 footer{font-size:14px;color:#625d53;margin:18px 0}
+#presetNote{margin:16px 0 0}
 .tools{margin-top:28px}
 .tools h2{margin:0 0 10px;font-size:21px}
 .tools select{width:100%;padding:10px;font:inherit}

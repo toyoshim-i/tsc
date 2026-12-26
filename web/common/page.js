@@ -61,3 +61,18 @@ function acceptFiles(load) {
     load(ev.dataTransfer.files[0]);
   };
 }
+// The music player as a ROM without a file. Returns a function that shows or hides its note.
+function playerPreset(product, select) {
+  const note = shown => { $("presetNote").hidden = !shown; };
+  $("preset").onclick = () => {
+    if (file.disabled) return;
+    roms.value = "";
+    $("forgetRom").disabled = true;
+    progress.hidden = true;
+    if (navigator.usb) message.textContent = "";
+    showVerdict("TSC-16 音楽プレイヤー", [], [["マッパー", "TSC-16（このカートリッジ専用）"], ["本体", PLAYERS[product].name]]);
+    select();
+    note(true);
+  };
+  return note;
+}

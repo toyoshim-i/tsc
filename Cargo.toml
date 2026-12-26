@@ -7,6 +7,7 @@ members = [
     "crates/tsc-ui",
     "crates/tsc-vst",
     "crates/tsc-web",
+    "crates/tsc-bank-wasm",
     "tools/opna2tsc",
     "tools/spc2tsc",
     "xtask",

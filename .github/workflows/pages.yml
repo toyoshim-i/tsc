@@ -7,7 +7,10 @@ on:
       - "crates/tsc-synth/**"
       - "crates/tsc-ui/**"
       - "crates/tsc-web/**"
+      - "crates/tsc-bank-wasm/**"
       - "aun/**"
+      - "examples/fc-player/**"
+      - "examples/msx2-player/**"
       - "assets/**"
       - "web/**"
       - "tools/build_site.sh"
@@ -55,7 +58,7 @@ jobs:
       - name: Build Aun compiler
         run: cargo build --release --manifest-path third_party/aun/Cargo.toml
 
-      - name: Build the site (index, ROM transfer page and web synth)
+      - name: Build the site
         run: tools/build_site.sh target/site
 
       - name: Configure GitHub Pages
