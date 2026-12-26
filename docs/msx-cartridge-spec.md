@@ -56,11 +56,11 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
   Peak charging current ≈ 1.65 V / 150 Ω ≈ 11 mA per channel, which the 1G125 (±24 mA) handles with margin.
 - **Line out (`GPIO 32` L / `GPIO 33` R)**: LPF → `10 µF` → 3.5 mm stereo TRS jack, with a `47 kΩ` bleeder to AGND on each channel after the capacitor (prevents plug-in pops). **Line level only**: headphones are not supported (≈ 400 Ω source).
-- **`SOUNDIN` (`GPIO 34` Mono)**: LPF → `10 µF` → Pin 49 directly, with no divider or mixing resistor on the cartridge. This follows Konami's SCC cartridges, which make it the de-facto reference.
+- **`SOUNDIN` (`GPIO 34` Mono)**: LPF → `10 µF` → Pin 49 directly, with no divider or mixing resistor on the cartridge. The reference is Konami's SCC cartridges, but Rev 1 matches them only in part (see below).
   - **Konami SCC**: the `051650` R-2R ladder + CR LPF (R = 500 Ω, 2R = 1 kΩ, 220 pF) drives Pin 49 directly from 5 V CMOS. That is a low source impedance (≈ 500 Ω) at up to ≈ 5 Vpp, DC-coupled, with no coupling capacitor on the cartridge.
   - **MSX side**: the MSX mixes through its own coupling capacitor and series resistor (e.g. Philips: 10 µF + 2.4 kΩ; Goldstar FC-200: 10 kΩ). The PSG/cartridge balance is therefore set by each machine, and those values were chosen with SCC-class sources in mind.
-  - **This design**: ≈ 400 Ω source and ≤ 3.3 Vpp full scale. That matches the SCC's impedance class and is ≈ −3.6 dB below the SCC's theoretical full scale, so each machine's balance stays close to what it gives SCC games. A cartridge-side divider is deliberately avoided because a ≈ 2.4 kΩ source would interact with low-value MSX mixing resistors (e.g. 2.4 kΩ) and make the level machine-dependent.
-  - The `10 µF` coupling capacitor is kept because our bias is 1.65 V, unlike the SCC's mid-rail, and a series capacitor is harmless against the MSX-side one.
+  - **This design (Rev 1)**: ≈ 400 Ω source and ≤ 3.3 Vpp full scale. The firmware scales one full-volume SCC channel to 0.29 V peak, the same as the SCC in theory. The source resistance and the DC level do **not** match the SCC, so the PSG balance differs from a real cartridge on some machines. The next revision corrects both ([plan](plan.md)). A cartridge-side divider is deliberately avoided because a ≈ 2.4 kΩ source would interact with low-value MSX mixing resistors (e.g. 2.4 kΩ) and make the level machine-dependent.
+  - The `10 µF` coupling capacitor is kept because our bias is 1.65 V, unlike the SCC's mid-rail, but it hides our DC level from machines that join the slots directly to their mixer. There a real SCC cartridge weakens the PSG and ours does not ([plan](plan.md)).
   - Some machines do not connect `SOUNDIN` at all (e.g. Casio PV-7, Hitachi MB-H1, Yamaha SX-100). The line-out jack covers those.
 
 ### 1.4 Programming & Debug
