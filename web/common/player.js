@@ -77,17 +77,18 @@ const vendorRequest = (request, value, index = 0) => ({requestType: "vendor", re
 async function activeImage(device) {
   // The first requests after plugging in can fail in any way, so only a
   // firmware that keeps refusing this one is an old one.
+  const seen = [];
   for (let retry = 0;; ++retry) {
     let problem;
     try {
       const {status, data} = await device.controlTransferIn(vendorRequest(0x59, 0), 8);
       if (status === "ok" && data.byteLength === 8 && data.getUint32(0, true) === 0x31465354) return data.getUint32(4, true);
       problem = status;
-    } catch (err) { problem = err; }
-    console.warn("song request", retry, problem);
+      seen.push(status + (data ? " " + [...new Uint8Array(data.buffer, data.byteOffset, data.byteLength)].map(x => x.toString(16).padStart(2, "0")).join("") : ""));
+    } catch (err) { problem = err; seen.push(err.message); }
     if (retry === 4) {
-      if (problem === "stall") return null;
-      throw problem instanceof Error ? problem : Error("カートリッジから正しい応答がありません。USB を挿し直してください。");
+      if (seen.every(text => text.startsWith("stall"))) return null;
+      throw Error(`カートリッジから正しい応答がありません。USB を挿し直してください。（応答: ${seen.join(" / ")}）`);
     }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
@@ -219,7 +220,7 @@ async function saveSongs(device, player, songs) {
 }
 
 const imageOf = async layout => {
-  const response = await fetch(layout.image);
+  const response = await fetch(layout.image, {cache: "no-cache"});
   if (!response.ok) throw Error("プレイヤーのデータを取得できませんでした。");
   return new Uint8Array(await response.arrayBuffer());
 };
@@ -259,7 +260,7 @@ let converter;
 async function bankImage(bytes) {
   let cut = false;
   if (bytes[0] === 0x7b || bytes[0] === 0xef) {
-    converter ||= WebAssembly.instantiateStreaming(fetch("../players/bank.wasm")).then(({instance}) => instance.exports);
+    converter ||= WebAssembly.instantiateStreaming(fetch("../players/bank.wasm", {cache: "no-cache"})).then(({instance}) => instance.exports);
     converter.catch(() => { converter = null; });
     const wasm = await converter;
     const at = wasm.reserve(bytes.length); // may replace memory.buffer
