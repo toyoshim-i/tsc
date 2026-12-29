@@ -8,7 +8,8 @@ Upload the `.stl` (or `.step`) files to JLCPCB 3D Printing (SLA resin, e.g., 900
 
 | Cartridge | Front half (B.Cu / Title) | Back half (F.Cu / Screws & BOOTSEL) |
 | --- | --- | --- |
-| **MSX** (Konami-style, Datapack Fig. 1.30, 109.0 × 69.4 × 16.0 mm) | `out/msx_case_front.stl` / `.step` | `out/msx_case_back.stl` / `.step` |
+| **MSX Product** (Konami-style, Datapack Fig. 1.30, 109.0 × 69.4 × 16.0 mm, closed right wall) | `out/msx_case_front.stl` / `.step` | `out/msx_case_back.stl` / `.step` |
+| **MSX Dev** (same outer shell with 13.0 × 7.6 mm rounded USB-C plug window on right wall) | `out/msx_case_front_dev.stl` / `.step` | `out/msx_case_back_dev.stl` / `.step` |
 | **Famicom** (HVC small stepped neck & chamfered front, 108.0 × 69.2 × 17.0 mm) | `out/fc_case_front.stl` / `.step` | `out/fc_case_back.stl` / `.step` |
 
 ## Hardware & Label Dimensions
