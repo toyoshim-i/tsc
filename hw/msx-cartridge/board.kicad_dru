@@ -10,3 +10,15 @@
   (constraint skew (max 1mm))
 )
 
+(rule "diffpair_rp_usb_d"
+  (condition "A.NetName == 'MCU.RP_USB_D_P' || A.NetName == 'MCU.RP_USB_D_N'")
+  (constraint diff_pair_gap (min 0.15mm))
+  (constraint skew (max 4mm))
+)
+
+(rule "diffpair_usb_d"
+  (condition "A.NetName == 'USB_D_P' || A.NetName == 'USB_D_N'")
+  (constraint diff_pair_gap (min 0.15mm))
+  (constraint skew (max 1.5mm))
+)
+

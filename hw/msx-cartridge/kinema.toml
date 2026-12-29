@@ -21,6 +21,29 @@ max = "17mm"
 nets = ["MCU.QSPI_SD0", "MCU.QSPI_SD1", "MCU.QSPI_SD2", "MCU.QSPI_SD3"]
 max = "1mm"
 
+# USB 2.0 FS differential pair on both sides of the 27 ohm series resistors.
+# MCU.RP_USB_D runs coupled on B.Cu (0.22-0.50 mm edge gap, 0.20 mm tracks);
+# USB_D is the short ~2.4 mm stub from the 0603 resistors into the USB-C pads.
+[rules.diffpair.rp_usb_d]
+pair = "MCU.RP_USB_D"
+min_width = "0.18mm"
+max_width = "0.25mm"
+min_gap = "0.15mm"
+max_gap = "0.55mm"
+max_skew = "4mm"
+pad_escape = "2mm"
+max_uncoupled = "0mm"
+
+[rules.diffpair.usb_d]
+pair = "USB_D"
+min_width = "0.18mm"
+max_width = "0.25mm"
+min_gap = "0.15mm"
+max_gap = "0.55mm"
+max_skew = "1.5mm"
+pad_escape = "2mm"
+max_uncoupled = "0mm"
+
 # Netclasses are named in src/*.v; dimensions live here (no min-width DRC,
 # so wide power traces may neck down into fine-pitch pads).
 [netclass.QSPI]
