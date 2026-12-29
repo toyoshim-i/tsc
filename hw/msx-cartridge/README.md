@@ -29,7 +29,7 @@ Lint, rules, board sync, and schematic preview (run from this directory):
 K=../../third_party/kinema/target/release/kinema
 $K fmt
 $K check --stage lint
-$K rules && python3 tools/rules_post.py      # netclasses/minimums from kinema.toml + QSPI length rules
+$K rules                                      # netclasses, minimums, and QSPI length/skew rules from kinema.toml
 $K ir --json > target/ir.json && python3 tools/pcbsync.py   # headless netlist import into board.kicad_pcb
 $K check --strict                             # lint + board equivalence + DRC
 $K graph -o target/sheets

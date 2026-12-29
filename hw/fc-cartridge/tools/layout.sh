@@ -6,7 +6,7 @@ set -e
 K=../../third_party/kinema/target/release/kinema
 PY=${PY:-python3}
 mkdir -p target
-$K rules && python3 tools/rules_post.py
+$K rules
 $K ir --json > target/ir.json
 python3 tools/pcbsync.py target/ir.json board.kicad_pcb
 python3 tools/overlaps.py

@@ -9,6 +9,18 @@ libraries = ["lib/*.v", "../../third_party/kinema/lib/std.v"]
 preset = "jlcpcb-2layer"
 default = { track_width = "0.2mm", clearance = "0.15mm" }
 
+# Keep the QSPI flash bus short and the four data lines matched so XIP runs
+# without extra boot/clock-divider margin. SCLK stays short and unmatched;
+# SS also branches to the BOOTSEL button, so its net length is not the flash path.
+[rules.length.qspi_length]
+netclass = "QSPI"
+exclude = ["MCU.QSPI_SS"]
+max = "17mm"
+
+[rules.skew.qspi_data_skew]
+nets = ["MCU.QSPI_SD0", "MCU.QSPI_SD1", "MCU.QSPI_SD2", "MCU.QSPI_SD3"]
+max = "1mm"
+
 # Netclasses are named in src/*.v; dimensions live here (no min-width DRC,
 # so wide power traces may neck down into fine-pitch pads).
 [netclass.QSPI]
