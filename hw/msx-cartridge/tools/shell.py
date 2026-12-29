@@ -5,7 +5,10 @@ carries the even pins), v up from the finger edge. Measured from the
 Illegal function call (v9938) MSX_SimpleCartridge Gerbers and its
 RevC_*_MSXCART__KONAMIType.stl shell (MIT):
 
-  * board width 65.44, fingers centred (pin 2 at u = 63.20, pin 50 at 2.24),
+  * finger-section width 65.44 (pin 2 at u = 63.20, pin 50 at 2.24),
+  * Rev 2 upper-right L-wing extends to u = 83.80 above v = 26.0 (clearing
+    the MSX Datapack d7 lock & d5 guide holes at u = 78.72, v <= 21.6) so
+    the USB-C receptacle sits recessed 0.72 mm inside the closed right wall,
   * shell pins (d3.8) at (4.64, 20.80) and (60.80, 16.00) -> d4.7 holes,
     plus the second shell variant's pins 4.0-4.2 mm further up -> d4.2
     holes; each pair is merged into one cut-out,
@@ -22,6 +25,9 @@ from sexpr import Q
 
 X0, Y0 = 100.0, 170.0      # KiCad position of the board frame origin
 W, H = 65.44, 63.0
+W_WING = 83.80             # Rev 2 right L-wing for USB-C near right wall
+V_WING = 26.0              # L-wing bottom edge (clears d7 lock hole sleeve <= 21.6)
+R_WING = 2.0               # L-wing corner fillets
 CHAMFER = 1.0              # bottom (finger) corners
 R_TOP = 2.0                # top corners
 HOLES = [((4.64, 20.80), 4.7, (4.85, 25.00), 4.2),
@@ -115,14 +121,18 @@ def _merged_holes(uid, i, ca, da, cb, db):
 
 
 def items(uid):
-    c, r = CHAMFER, R_TOP
+    c, r, rw = CHAMFER, R_TOP, R_WING
     k = 1 - 1 / math.sqrt(2)
     out = [
         _line(uid, "bottom", (c, 0), (W - c, 0)),
         _line(uid, "chamfer_r", (W - c, 0), (W, c)),
-        _line(uid, "right", (W, c), (W, H - r)),
-        _arc(uid, "corner_tr", (W, H - r), (W - r * k, H - r * k), (W - r, H)),
-        _line(uid, "top", (W - r, H), (r, H)),
+        _line(uid, "right_lower", (W, c), (W, V_WING - rw)),
+        _arc(uid, "wing_inner", (W, V_WING - rw), (W + rw * k, V_WING - rw * k), (W + rw, V_WING)),
+        _line(uid, "wing_bottom", (W + rw, V_WING), (W_WING - rw, V_WING)),
+        _arc(uid, "wing_br", (W_WING - rw, V_WING), (W_WING - rw * k, V_WING + rw * k), (W_WING, V_WING + rw)),
+        _line(uid, "right_upper", (W_WING, V_WING + rw), (W_WING, H - r)),
+        _arc(uid, "corner_tr", (W_WING, H - r), (W_WING - r * k, H - r * k), (W_WING - r, H)),
+        _line(uid, "top", (W_WING - r, H), (r, H)),
         _arc(uid, "corner_tl", (r, H), (r * k, H - r * k), (0, H - r)),
         _line(uid, "left", (0, H - r), (0, c)),
         _line(uid, "chamfer_l", (0, c), (c, 0)),

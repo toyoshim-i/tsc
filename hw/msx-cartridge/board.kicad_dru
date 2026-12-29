@@ -1,24 +1,19 @@
 (version 1)
 
-(rule "qspi_length"
-  (condition "A.NetClass == 'QSPI' && A.NetName != 'MCU.QSPI_SS'")
-  (constraint length (max 17mm))
-)
+(rule "diffpair_RP_USB_D"
+	(condition "A.NetName == 'MCU.RP_USB_D_P' || A.NetName == 'MCU.RP_USB_D_N'")
+	(constraint diff_pair_gap (min 0.15mm))
+	(constraint skew (max 4mm)))
 
-(rule "qspi_data_skew"
-  (condition "A.NetName == 'MCU.QSPI_SD0' || A.NetName == 'MCU.QSPI_SD1' || A.NetName == 'MCU.QSPI_SD2' || A.NetName == 'MCU.QSPI_SD3'")
-  (constraint skew (max 1mm))
-)
+(rule "diffpair_USB_D"
+	(condition "A.NetName == 'USB_D_P' || A.NetName == 'USB_D_N'")
+	(constraint diff_pair_gap (min 0.15mm))
+	(constraint skew (max 1.5mm)))
 
-(rule "diffpair_rp_usb_d"
-  (condition "A.NetName == 'MCU.RP_USB_D_P' || A.NetName == 'MCU.RP_USB_D_N'")
-  (constraint diff_pair_gap (min 0.15mm))
-  (constraint skew (max 4mm))
-)
+(rule "max_length_qspi_length"
+	(condition "A.NetName == 'MCU.QSPI_SCLK' || A.NetName == 'MCU.QSPI_SD0' || A.NetName == 'MCU.QSPI_SD1' || A.NetName == 'MCU.QSPI_SD2' || A.NetName == 'MCU.QSPI_SD3'")
+	(constraint length (max 17mm)))
 
-(rule "diffpair_usb_d"
-  (condition "A.NetName == 'USB_D_P' || A.NetName == 'USB_D_N'")
-  (constraint diff_pair_gap (min 0.15mm))
-  (constraint skew (max 1.5mm))
-)
-
+(rule "skew_group_qspi_data_skew"
+	(condition "A.NetName == 'MCU.QSPI_SD0' || A.NetName == 'MCU.QSPI_SD1' || A.NetName == 'MCU.QSPI_SD2' || A.NetName == 'MCU.QSPI_SD3'")
+	(constraint skew (max 1mm)))

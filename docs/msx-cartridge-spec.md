@@ -16,8 +16,9 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 | Rail | Source | Part | Load |
 | --- | --- | --- | --- |
 | `+5V_IN` | MSX slot `+5V` (Pins 45, 47) **OR** USB-C `VBUS`, each through a `B5819W` Schottky diode | — | Diode-OR prevents USB from back-feeding the MSX and vice versa |
-| `3V3_D` | `+5V_IN` | `AP2112K-3.3` (600 mA) | RP2350B, Flash, `74LVC245A` ×3, `74CB3T3245`, `74LVC1G07` |
-| `3V3_A` | `+5V_IN` | `TPS7A20` 3.3 V (low-noise, 300 mA) | `74LVC1G125` ×3 (ΣΔ PWM re-clock buffers) only |
+| `3V3_D` | `+5V_IN` | `AP2112K-3.3` (600 mA) | RP2350B, Flash, `74LVC245A` ×3, `74CB3T3245`, `74LVC1G08`, `74LVC1G07` |
+| `3V3_A` | `+5V_IN` | `TPS7A20` 3.3 V (low-noise, 300 mA) | `74LVC1G125` ×2 (L/R line out), `74LVC1T45` `VCCA`/`DIR` (mono `SOUNDIN`) |
+| `V5_M` | MSX slot `+5V` (before `D_MSX`) | `10 Ω` + `10 µF` RC filter to `AGND` | `74LVC1T45` `VCCB` (mono `SOUNDIN` 5 V output stage; stays unpowered when MSX is off) |
 
 - **Current budget**: ≤ 150 mA from `+5V` (RP2350B @ 150 MHz dual-core + Flash + logic ≈ 80–100 mA, ΣΔ output stage ≈ 25 mA peak).
 - **Decoupling**: `10 µF` bulk per rail + `0.1 µF` per supply pin.
@@ -26,17 +27,17 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 ### 1.2 5 V ↔ 3.3 V Bus Interface
 
-- **Address & Control Inputs** (`A0–A15`, `/SLTSL`, `/MREQ`, `/RD`, `/WR`, `/RESET`): 3× `74LVC245A` @ `3V3_D`, A side = MSX, B side = RP2350B, `DIR` tied High (A→B), `/OE` tied Low. Unused channels (U3 ×3) have their A inputs tied to GND.
-- **Data Bus (`D0–D7`)**: 1× `74CB3T3245` bus switch @ `3V3_D` (5 V-tolerant, passive bidirectional, no `DIR` pin). `/OE` is driven by the **buffered `/SLTSL`** (U3 output, i.e. `GPIO 24` net), so the RP2350B is connected to the MSX data bus only while this slot is selected. Direction is decided purely by `PIO0` SM1 `pindirs`, so no on-board direction control exists.
+- **Address & Control Inputs** (`A0–A15`, `/SLTSL`, `/IORQ`, `/MREQ`, `/RD`, `/WR`, `/RESET`): 3× `74LVC245A` @ `3V3_D`, A side = MSX, B side = RP2350B, `DIR` tied High (A→B), `/OE` tied Low. Unused channels (`U_CTRL` A6..A7) have their A inputs tied to GND.
+- **Data Bus (`D0–D7`)**: 1× `74CB3T3245` bus switch @ `3V3_D` (5 V-tolerant, passive bidirectional, no `DIR` pin). In Rev 2, `/OE` is driven by a single `74LVC1G08` AND gate (`DATA_OE_N = /SLTSL & /IORQ` from buffered `GPIO 24` and `GPIO 30`), so the RP2350B is connected to the MSX data bus during both own-slot memory cycles and Z80 I/O cycles (enabling `OUT ($A0)/($A1)` PSG snooping while staying completely isolated on unrelated slots/cycles). Direction is decided purely by `PIO0` SM1 `pindirs`, so no on-board direction control exists.
   - Before firmware starts (GPIOs isolated / inputs) the switch can only connect MSX → RP2350B inputs, so the bus is never driven at power-up.
   - With the MSX powered off but USB connected, `/RESET` reads Low, and the firmware's read fast path (`MSX_ROM_READ_VAL` requires `/RESET = 1`) never drives the bus.
 - **`/WAIT` (`GPIO 29`)**: `74LVC1G07` open-drain buffer @ `3V3_D`, input = `GPIO 29` with a `10 kΩ` pull-up to `3V3_D`, output → MSX Pin 7. The firmware emulates open drain (`OE_SET` = drive Low, `OE_CLR` = Hi-Z), so GPIO Low ⇒ `/WAIT` asserted, Hi-Z ⇒ pull-up ⇒ released. The pull-up keeps `/WAIT` released before firmware starts.
-- `/CS1`, `/CS2`, `/CS12`, `/IORQ`, `/BUSDIR`, `/M1`, `/RFSH`, `/INT` are not used (all I/O is memory-mapped inside the slot).
+- `/CS1`, `/CS2`, `/CS12`, `/BUSDIR`, `/M1`, `/RFSH`, `/INT` are not used (all TSC-16 I/O is memory-mapped inside the slot; `/IORQ` is read-only for internal PSG snooping).
 
 ### 1.3 Audio Output (3-Channel ΣΔ PWM + Analog LPF)
 
 - 48 kHz internal synthesis oversampled ×25 to **1.2 MHz** (`L = 125`, `TOP = 124`, active `1..=123`, 2nd-order noise shaping).
-- **Re-clock buffer**: each PWM GPIO drives a `74LVC1G125` (`/OE` tied Low) powered from the quiet `3V3_A` rail, so `3V3_D` switching noise does not modulate the output amplitude.
+- **Re-clock buffer**: the L/R line-out PWM GPIOs each drive a `74LVC1G125` (`/OE` tied Low) powered from the quiet `3V3_A` rail, so `3V3_D` switching noise does not modulate the output amplitude (mono `SOUNDIN` uses the dual-supply `74LVC1T45` below).
 - **LPF (per channel, optimized for low output impedance)**:
 
 ```text
@@ -56,26 +57,26 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
   Peak charging current ≈ 1.65 V / 150 Ω ≈ 11 mA per channel, which the 1G125 (±24 mA) handles with margin.
 - **Line out (`GPIO 32` L / `GPIO 33` R)**: LPF → `10 µF` → 3.5 mm stereo TRS jack, with a `47 kΩ` bleeder to AGND on each channel after the capacitor (prevents plug-in pops). **Line level only**: headphones are not supported (≈ 400 Ω source).
-- **`SOUNDIN` (`GPIO 34` Mono)**: LPF → `10 µF` → Pin 49 directly, with no divider or mixing resistor on the cartridge. The reference is Konami's SCC cartridges, but Rev 1 matches them only in part (see below).
-  - **Konami SCC**: the `051650` R-2R ladder + CR LPF (R = 500 Ω, 2R = 1 kΩ, 220 pF) drives Pin 49 directly from 5 V CMOS. That is a low source impedance (≈ 500 Ω) at up to ≈ 5 Vpp, DC-coupled, with no coupling capacitor on the cartridge.
-  - **MSX side**: the MSX mixes through its own coupling capacitor and series resistor (e.g. Philips: 10 µF + 2.4 kΩ; Goldstar FC-200: 10 kΩ). The PSG/cartridge balance is therefore set by each machine, and those values were chosen with SCC-class sources in mind.
-  - **This design (Rev 1)**: ≈ 400 Ω source and ≤ 3.3 Vpp full scale. The firmware scales one full-volume SCC channel to 0.29 V peak, the same as the SCC in theory. The source resistance and the DC level do **not** match the SCC, so the PSG balance differs from a real cartridge on some machines. The next revision corrects both ([plan](plan.md)). A cartridge-side divider is deliberately avoided because a ≈ 2.4 kΩ source would interact with low-value MSX mixing resistors (e.g. 2.4 kΩ) and make the level machine-dependent.
-  - The `10 µF` coupling capacitor is kept because our bias is 1.65 V, unlike the SCC's mid-rail, but it hides our DC level from machines that join the slots directly to their mixer. There a real SCC cartridge weakens the PSG and ours does not ([plan](plan.md)).
+- **`SOUNDIN` (`GPIO 34` Mono — Rev 2 Konami SCC electrical match)**: powered directly from the MSX slot `+5V` (tapped before `D_MSX` through a `10 Ω` + `10 µF` RC filter `V5_M`) via a dual-supply `SN74LVC1T45DBVR` (`VCCA = DIR = 3V3_A`, `VCCB = V5_M`), followed by the identical 2nd-order RC LPF (`150 Ω / 12 nF`, `220 Ω / 6.8 nF`) and a **`120 Ω` DC-coupled series resistor** (no 10 µF AC coupling capacitor) straight into Pin 49.
+  - **Konami SCC reference**: the `051650` R-2R ladder + CR LPF drives Pin 49 directly from 5 V CMOS at ≈ 500 Ω source resistance and ≈ 2.5 V DC bias (no coupling capacitor).
+  - **Rev 2 match**: ≈ 15 Ω (`74LVC1T45` @ 5 V) + 150 Ω + 220 Ω + 120 Ω ≈ **505 Ω** output resistance and **2.5 V DC** mid-rail level, matching Konami SCC voltage, source impedance, and DC bias across consoles with direct slot mixing (e.g. SANYO MPC-2) as well as AC-coupled mixers. Firmware scales mono samples by `3.3 / 5` on Rev 2 to preserve the 0.29 V peak per full-volume SCC channel.
+  - **Back-feed protection**: `SN74LVC1T45` features `Ioff` and `VCC`-isolation — whenever the MSX is powered off (`V5_M = 0 V`) while USB is connected (`3V3_A = 3.3 V`), its B output automatically goes Hi-Z and cannot back-feed the unpowered console through `SOUNDIN`.
   - Some machines do not connect `SOUNDIN` at all (e.g. Casio PV-7, Hitachi MB-H1, Yamaha SX-100). The line-out jack covers those.
 
 ### 1.4 Programming & Debug
 
 - **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used for UF2 flashing via BOOTSEL and for a Composite USB device (`VID 0x16C0 / PID 0x1618`, `"TSC-16 MSX"`) combining Vendor Bulk ROM Upload (EP1 OUT, `tools/msx_upload.py`) and class-compliant **USB-MIDI 1.0 + `TSC16.BNK` SysEx** (EP2 OUT/IN), polled from Core 0's 1.5 kHz audio loop so standalone bench testing, ROM flashing, and live MIDI playback work without affecting Core 1's 0-wait MSX slot bus.
-- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, next to the USB-C receptacle. Both stay inside the closed shell; reflashing TSC itself is rare and is done with the top shell half removed (power-cycle the MSX or plug USB while holding BOOTSEL). No reset button: a full reset is an MSX power cycle.
+- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, positioned at `(53.50, 59.00)` behind the back-shell label recess. The custom SLA shell (`hw/case/msx_case.py`) includes a `Ø3.5 mm` access hole under the back label (commercial shells require opening the case), and the dev shell variant opens a right-wall window for USB-C. No reset button: a full reset is an MSX power cycle.
 - **RUN**: `10 kΩ` pull-up + test pad. **Not** connected to MSX `/RESET`, so an MSX reset does not reboot the RP2350B; firmware observes `/RESET` via `GPIO 28`.
-- **SWD**: 3-pin JST-SH (Raspberry Pi Debug Probe compatible: `SWCLK`, `GND`, `SWDIO`).
+- **SWD**: 3 bare-copper SMD test pads (`2.0 × 2.5 mm` at 2.54 mm pitch: `1=SWCLK`, `2=GND`, `3=SWDIO`, no solder paste, silkscreen-labeled) on `B.Cu` (non-component side), eliminating the Rev 1 JST-SH connector cost while keeping single-sided `F.Cu` SMT assembly.
 
 ### 1.5 Mechanical
 
-- **Shell**: standard MSX ROM cartridge shell (Konami-style form factor). The PCB outline, mounting holes/bosses, shell rib keep-outs, and component height limits are taken from the chosen shell's PCB template.
-- **Edge connector**: 50 contacts (25 per side), 2.54 mm pitch, hard-gold fingers, bevelled insertion edge. Board thickness is 1.6 mm (confirm against a real MSX cartridge before ordering).
-- **Top edge**: 3.5 mm jack only, through a hole in the shell's top wall.
-- **USB-C**: on the right edge near the top, facing right into the free space inside the shell (the RGR shell's cavity is ≈ 103 mm wide, wider than the 65.44 mm board), so a plug fits with the board resting in the bottom shell half.
+- **Shell**: standard MSX ROM cartridge shell (Konami-style form factor, 109.0 × 69.4 × 16.0 mm, MSX Datapack Fig. 1.30 `d7` lock & `d5×11` guide holes at `u = 78.72 mm`).
+- **PCB stackup & outline (Rev 2)**: 2-layer, 1.6 mm, single-sided (`F.Cu`) SMT. The finger section is 65.44 mm wide; above `v = 26.0 mm` (clearing the `d7` lock hole sleeve) an upper-right L-wing extends to `u = 83.80 mm` (`v = 26.0..63.0 mm`).
+- **Edge connector**: 50 contacts (25 per side), 2.54 mm pitch, hard-gold fingers, 30° bevelled insertion edge.
+- **Top edge**: 3.5 mm jack (`J_LINE`) at `(6.20, 55.80, rot=270)`, exiting through the top wall.
+- **USB-C**: mounted at `(79.45, 50.00, rot=90)` on the L-wing so its front lip (`u = 84.50 mm`) sits recessed 0.72 mm inside the closed product shell's inner right wall (`u = 85.22 mm`) and 2.72 mm inside the outer wall (`u = 87.22 mm`). The companion SLA CAD (`hw/case/msx_case.py`) exports both a **product shell** (closed right wall) and a **dev shell** (13.0 × 7.6 mm rounded right-wall USB-C plug window) for the same PCB.
 
 ### 1.6 Parts (JLCPCB assembly)
 
@@ -89,18 +90,22 @@ All parts are chosen from the JLCPCB/LCSC catalog for JLCPCB PCBA ("Basic" parts
 | Core inductor | Fenghua `PIM201610-3R3MTS00` 3.3 µH | C5137211 | Ext | `tsc_msx:L_2.0x1.6mm_Molded_VREG` | Common land with the RP2350 reference part Abracon `AOTA-B201610S3R3-101-T` (C42411119, out of stock at LCSC/JLCPCB as of 2026-12). The Fenghua part has no polarity mark, so check the `1V1` ripple on prototypes |
 | Addr/ctrl buffers ×3 | Nexperia `74LVC245APW,118` | C6082 | Ext | `Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm` | SOT360-1 |
 | Data bus switch | TI `SN74CB3T3245PWR` | C15298 | Ext | `Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm` | TI PW |
+| Data bus `/OE` gate | TI `SN74LVC1G08DBVR` | C7666 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV (`/OE = /SLTSL & /IORQ`) |
 | `/WAIT` driver | TI `SN74LVC1G07DBVR` | C7829 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV |
-| PWM re-clock ×3 | TI `SN74LVC1G125DBVR` | C23654 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV |
+| Line-out PWM re-clock ×2 | TI `SN74LVC1G125DBVR` | C23654 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV (L/R stereo) |
+| Mono `SOUNDIN` translator | TI `SN74LVC1T45DBVR` | C7843 | Ext | `Package_TO_SOT_SMD:SOT-23-6` | TI DBV (3.3 V → 5 V filtered, `Ioff` Hi-Z) |
 | `3V3_D` LDO | Diodes `AP2112K-3.3TRG1` | C51118 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | SOT-25 (1 VIN, 2 GND, 3 EN, 5 VOUT) |
 | `3V3_A` LDO | TI `TPS7A2033PDBVR` | C2862740 | Ext | `Package_TO_SOT_SMD:SOT-23-5` | TI DBV (1 IN, 2 GND, 3 EN, 5 OUT) |
 | Power OR ×2 | JSCJ `B5819W SL` | C8598 | Basic | `Diode_SMD:D_SOD-123` | Pad 1 = cathode |
 | USB-C | HRO `TYPE-C-31-M-12` | C165948 | Ext | `Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12` | Same HRO drawing |
-| SWD | JST `SM03B-SRSS-TB(LF)(SN)` | C160403 | Ext | `Connector_JST:JST_SH_SM03B-SRSS-TB_1x03-1MP_P1.00mm_Horizontal` | JST SH |
+| SWD | Bare-copper `B.Cu` pads | — | — | `tsc_msx:SWD_Pads_3x1_P2.54mm` | 3× 2.0×2.5 mm @ 2.54 mm pitch, excluded from BOM/CPL |
 | BOOTSEL | XKB `TS-1187A-B-A-B` | C318884 | Basic | `Button_Switch_SMD:SW_Push_1P1T_XKB_TS-1187A` | Identical to XKB P.C.B LAYOUT |
 | Line out | SHOU HAN `PJ-320D` | C431535 | Ext | `tsc_msx:Jack_3.5mm_SHOUHAN_PJ-320D_Horizontal` | Maker P.C.B LAYOUT. Tip = B, Ring = C, A and D to AGND |
 | Slot edge | PCB fingers | — | — | `tsc_msx:MSX_Cartridge_Edge_2x25_P2.54mm` | MSX Wiki pin/side order; 1.7×8.0 fingers |
+| R 10 Ω (`V5_M` RC filter) | `0603WAF100JT5E` | C22859 | Basic | 0603 | |
 | R 27 Ω ×2 (USB) | `0603WAF270JT5E` | C25190 | Ext | `R_0603_1608Metric` | |
 | R 33 Ω (`VREG_AVDD`) | `0603WAF330JT5E` | C23140 | Basic | 0603 | |
+| R 120 Ω (`SOUNDIN` match) | `0603WAF1200T5E` | C22787 | Basic | 0603 | 1% series resistance for ~505 Ω SCC match |
 | R 150 Ω ×3 / 220 Ω ×3 (LPF) | `0603WAF1500T5E` / `0603WAF2200T5E` | C22808 / C22962 | Basic | 0603 | |
 | R 1 kΩ (XOUT, BOOTSEL) | `0603WAF1001T5E` | C21190 | Basic | 0603 | |
 | R 5.1 kΩ ×2 (CC) | `0603WAF5101T5E` | C23186 | Basic | 0603 | |
@@ -109,7 +114,7 @@ All parts are chosen from the JLCPCB/LCSC catalog for JLCPCB PCBA ("Basic" parts
 | C 15 pF ×2 (crystal) | Samsung `CL10C150JB8NNNC` C0G | C1644 | Basic | 0603 | |
 | C 6.8 nF ×3 (LPF stage 2) | Murata `GRM1885C1H682JA01D` C0G | C162241 | Ext | 0603 | |
 | C 12 nF ×3 (LPF stage 1) | Murata `GRM2195C1H123JA01D` C0G | C97906 | Ext | `C_0805_2012Metric` | 12 nF C0G is not offered in 0603 |
-| C 100 nF | Yageo `CC0603KRX7R9BB104` | C14663 | Basic | 0603 | |
+| C 100 nF (decoupling ×25) | Samsung `CL05B104KO5NNNC` | C1525 | Basic | `C_0402_1005Metric` | Rev 2: 0402 fits all 13 RP2350B caps < 2 mm on 2 layers |
 | C 1 µF | Samsung `CL10A105KB8NNNC` | C15849 | Basic | 0603 | |
 | C 4.7 µF ×3 (core SMPS) | Samsung `CL10A475KO8NNNC` 16 V | C19666 | Basic | 0603 | |
 | C 10 µF (bulk, AC coupling ×3) | Samsung `CL21A106KAYNNNE` X5R 25 V | C15850 | Basic | `C_0805_2012Metric` | |
@@ -151,16 +156,17 @@ All MSX bus signals fit contiguously within `GPIO 0..=29`, while 3-channel ΣΔ 
 | `GPIO 21` | `D5` | 37 | U4 | In / Out |
 | `GPIO 22` | `D6` | 40 | U4 | In / Out |
 | `GPIO 23` | `D7` | 39 | U4 | In / Out |
-| `GPIO 24` | `/SLTSL` | 4 | U3 `74LVC245A` | In (also drives U4 `/OE`) |
+| `GPIO 24` | `/SLTSL` | 4 | U3 `74LVC245A` | In (ANDed with `/IORQ` via `74LVC1G08` to drive `U_DATA /OE`) |
 | `GPIO 25` | `/MREQ` | 12 | U3 | In |
 | `GPIO 26` | `/RD` | 14 | U3 | In |
 | `GPIO 27` | `/WR` | 13 | U3 | In |
 | `GPIO 28` | `/RESET` | 15 | U3 | In |
 | `GPIO 29` | `/WAIT` | 7 | U5 `74LVC1G07` | Out (open drain, 10 kΩ pull-up at GPIO side) |
-| `GPIO 30`, `GPIO 31` | — | — | — | Unused (test pads) |
+| `GPIO 30` | `/IORQ` | 11 | U3 `74LVC245A` | In (PSG `OUT $A0/$A1` snooping; ANDed with `/SLTSL` for `U_DATA /OE`) |
+| `GPIO 31` | — | — | — | Unused (test pad) |
 | `GPIO 32` | `PWM_L` | 3.5 mm jack L | `74LVC1G125` → LPF | Out (`PWM8 A`) |
 | `GPIO 33` | `PWM_R` | 3.5 mm jack R | `74LVC1G125` → LPF | Out (`PWM8 B`) |
-| `GPIO 34` | `PWM_M` | 49 (`SOUNDIN`) | `74LVC1G125` → LPF → 10 µF | Out (`PWM9 A`) |
+| `GPIO 34` | `PWM_M` | 49 (`SOUNDIN`) | `74LVC1T45` (5 V) → LPF → `120 Ω` DC | Out (`PWM9 A`, Konami SCC match) |
 | — | `GND` | 41, 43 | — | Single-point AGND tie here |
 | — | `+5V` | 45, 47 | Schottky → diode-OR | Power |
 

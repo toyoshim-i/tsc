@@ -17,7 +17,7 @@ module audio_ch (
     join j_v3_a_u_buf_vcc (.P(V3_A), .C(v3_a_u_buf_vcc));
     join j_U_BUF_VCC (.P(v3_a_u_buf_vcc), .C(U_BUF_VCC));
     join j_C_BUF_A (.P(v3_a_u_buf_vcc), .C(C_BUF_A));
-    C0603_100N C_BUF (
+    C0402_100N C_BUF (
         .A(C_BUF_A),
         .B(AGND)
     );

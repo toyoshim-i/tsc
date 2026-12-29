@@ -15,8 +15,9 @@ module tsc_msx_cartridge (
     wire V3_A;
     wire [15:0] MSX_A;
     wire [7:0] MSX_D;
-    wire [29:0] G;
+    wire [30:0] G;
     wire SLTSL_N;
+    wire IORQ_N;
     wire MREQ_N;
     wire RD_N;
     wire WR_N;
@@ -45,7 +46,7 @@ module tsc_msx_cartridge (
         .INT_N(),
         .M1_N(),
         .BUSDIR_N(),
-        .IORQ_N(),
+        .IORQ_N(IORQ_N),
         .MREQ_N(MREQ_N),
         .WR_N(WR_N),
         .RD_N(RD_N),
@@ -116,6 +117,7 @@ module tsc_msx_cartridge (
         .MSX_A(MSX_A),
         .MSX_D(MSX_D),
         .SLTSL_N(SLTSL_N),
+        .IORQ_N(IORQ_N),
         .MREQ_N(MREQ_N),
         .RD_N(RD_N),
         .WR_N(WR_N),
@@ -135,8 +137,9 @@ module tsc_msx_cartridge (
         .PWM(PWM_R),
         .OUT(LINE_R)
     );
-    // Mono channel drives SOUNDIN (pin 49) directly, like Konami SCC
-    audio_ch AUD_M (
+    // Mono channel drives SOUNDIN (pin 49) at Konami SCC voltage/impedance/DC
+    audio_mono AUD_M (
+        .MSX_5V(MSX_5V),
         .V3_A(V3_A),
         .AGND(AGND),
         .PWM(PWM_M),

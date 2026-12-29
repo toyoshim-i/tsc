@@ -164,6 +164,17 @@ module LVC1G07 (
 );
 endmodule
 
+// TI SN74LVC1G08 single 2-input positive-AND gate, SOT-23-5 (DBV), /SLTSL & /IORQ -> U_DATA /OE
+(* footprint = "Package_TO_SOT_SMD:SOT-23-5", mpn = "SN74LVC1G08DBVR", prefix = "U", property = "LCSC PN=C7666" *)
+module LVC1G08 (
+    (* pad = "1", etype = "input" *) inout A,
+    (* pad = "2", etype = "input" *) inout B,
+    (* pad = "3", etype = "power_in" *) inout GND,
+    (* pad = "4", etype = "output" *) inout Y,
+    (* pad = "5", etype = "power_in", decouple = "required" *) inout VCC
+);
+endmodule
+
 // TI SN74LVC1G125 3-state buffer, SOT-23-5 (DBV)
 (* footprint = "tsc_jlcpcb:SOT-23-5_C23654", mpn = "SN74LVC1G125DBVR", prefix = "U", property = "LCSC PN=C23654" *)
 module LVC1G125 (
@@ -172,6 +183,18 @@ module LVC1G125 (
     (* pad = "3", etype = "power_in" *) inout GND,
     (* pad = "4", etype = "tri_state" *) inout Y,
     (* pad = "5", etype = "power_in", decouple = "required" *) inout VCC
+);
+endmodule
+
+// TI SN74LVC1T45 dual-supply 1-bit bus transceiver, SOT-23-6 (DBV), +/-32 mA at 5 V, Ioff/VCC-isolation
+(* footprint = "Package_TO_SOT_SMD:SOT-23-6", mpn = "SN74LVC1T45DBVR", prefix = "U", property = "LCSC PN=C7843" *)
+module LVC1T45 (
+    (* pad = "1", etype = "power_in", decouple = "required" *) inout VCCA,
+    (* pad = "2", etype = "power_in" *) inout GND,
+    (* pad = "3", etype = "bidirectional" *) inout A,
+    (* pad = "4", etype = "bidirectional" *) inout B,
+    (* pad = "5", etype = "input" *) inout DIR,
+    (* pad = "6", etype = "power_in", decouple = "required" *) inout VCCB
 );
 endmodule
 
@@ -248,13 +271,13 @@ module USB_C_HRO_31M12 (
 );
 endmodule
 
-// JST SH 3-pin side entry; Raspberry Pi Debug Probe order 1=SWCLK 2=GND 3=SWDIO
-(* footprint = "Connector_JST:JST_SH_SM03B-SRSS-TB_1x03-1MP_P1.00mm_Horizontal", mpn = "SM03B-SRSS-TB(LF)(SN)", prefix = "J", property = "LCSC PN=C160403" *)
-module JST_SH3_SWD (
+// 3-pad bare copper SWD test pads on non-component side (2.0x2.5 mm, 2.54 mm pitch; no assembled part)
+// Raspberry Pi Debug Probe order: 1=SWCLK, 2=GND, 3=SWDIO
+(* footprint = "tsc_msx:SWD_Pads_3x1_P2.54mm", prefix = "TP", value = "SWD" *)
+module SWD_PADS_3 (
     (* pad = "1", etype = "output" *) inout P1,
     (* pad = "2", etype = "passive" *) inout P2,
-    (* pad = "3", etype = "bidirectional" *) inout P3,
-    (* pad = "MP", etype = "passive" *) inout MP
+    (* pad = "3", etype = "bidirectional" *) inout P3
 );
 endmodule
 
@@ -334,6 +357,14 @@ module MSX_EDGE (
 );
 endmodule
 
+// UNI-ROYAL 10R 1% 0603, JLCPCB Basic
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF100JT5E", prefix = "R", property = "LCSC PN=C22859", value = "10" *)
+module R0603_10R (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
 // UNI-ROYAL 27R 1% 0603, JLCPCB Extended
 (* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF270JT5E", prefix = "R", property = "LCSC PN=C25190", value = "27" *)
 module R0603_27R (
@@ -345,6 +376,14 @@ endmodule
 // UNI-ROYAL 33R 1% 0603, JLCPCB Basic
 (* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF330JT5E", prefix = "R", property = "LCSC PN=C23140", value = "33" *)
 module R0603_33R (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+// UNI-ROYAL 120R 1% 0603, JLCPCB Basic (SOUNDIN series match -> ~505 Ohm total)
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1200T5E", prefix = "R", property = "LCSC PN=C22787", value = "120" *)
+module R0603_120R (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
 );
@@ -414,9 +453,9 @@ module C0603_6N8_C0G (
 );
 endmodule
 
-// 100 nF X7R 50 V 0603, Basic
-(* footprint = "Capacitor_SMD:C_0603_1608Metric", mpn = "CC0603KRX7R9BB104", prefix = "C", property = "LCSC PN=C14663", value = "100n" *)
-module C0603_100N (
+// 100 nF X7R 16 V 0402 (Samsung), JLCPCB Basic
+(* footprint = "Capacitor_SMD:C_0402_1005Metric", mpn = "CL05B104KO5NNNC", prefix = "C", property = "LCSC PN=C1525", value = "100n" *)
+module C0402_100N (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
 );

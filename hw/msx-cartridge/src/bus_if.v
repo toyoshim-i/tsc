@@ -1,6 +1,8 @@
 // 5 V MSX slot <-> 3.3 V RP2350B level translation (spec section 1.2).
 // U_ADDR_LO/U_ADDR_HI/U_CTRL: 74LVC245A, DIR high (A=MSX -> B=GPIO), /OE low.
-// U_DATA: 74CB3T3245 bus switch, /OE = buffered /SLTSL (GPIO 24).
+// U_DATA: 74CB3T3245 bus switch, /OE = /SLTSL & /IORQ via U_DATA_OE (74LVC1G08)
+// so the switch opens during both own-slot memory cycles and Z80 I/O cycles
+// (for PSG OUT $A0/$A1 snooping on GPIO 30 = /IORQ).
 // U_WAIT: 74LVC1G07 open drain, GPIO 29 low => /WAIT asserted.
 // Buffer channels follow the slot finger order left to right so the 5 V side
 // fans in without crossings; U_ADDR_LO/HI split A0-A15 by finger position,
@@ -11,13 +13,15 @@ module bus_if (
     (* etype = "input" *) inout [15:0] MSX_A,
     (* etype = "bidirectional" *) inout [7:0] MSX_D,
     (* etype = "input" *) inout SLTSL_N,
+    (* etype = "input" *) inout IORQ_N,
     (* etype = "input" *) inout MREQ_N,
     (* etype = "input" *) inout RD_N,
     (* etype = "input" *) inout WR_N,
     (* etype = "input" *) inout RESET_N,
     (* etype = "open_collector" *) inout WAIT_N,
-    (* etype = "bidirectional" *) inout [29:0] G
+    (* etype = "bidirectional" *) inout [30:0] G
 );
+    wire DATA_OE_N;
     (* nearby *)
     wire v3_d_u_addr_lo_vcc;
     wire U_ADDR_LO_VCC;
@@ -35,6 +39,10 @@ module bus_if (
     wire U_DATA_VCC;
     wire C_DATA_A;
     (* nearby *)
+    wire v3_d_u_data_oe_vcc;
+    wire U_DATA_OE_VCC;
+    wire C_DATA_OE_A;
+    (* nearby *)
     wire v3_d_u_wait_vcc;
     wire U_WAIT_VCC;
     wire C_WAIT_A;
@@ -51,26 +59,33 @@ module bus_if (
     join j_v3_d_u_data_vcc (.P(V3_D), .C(v3_d_u_data_vcc));
     join j_U_DATA_VCC (.P(v3_d_u_data_vcc), .C(U_DATA_VCC));
     join j_C_DATA_A (.P(v3_d_u_data_vcc), .C(C_DATA_A));
+    join j_v3_d_u_data_oe_vcc (.P(V3_D), .C(v3_d_u_data_oe_vcc));
+    join j_U_DATA_OE_VCC (.P(v3_d_u_data_oe_vcc), .C(U_DATA_OE_VCC));
+    join j_C_DATA_OE_A (.P(v3_d_u_data_oe_vcc), .C(C_DATA_OE_A));
     join j_v3_d_u_wait_vcc (.P(V3_D), .C(v3_d_u_wait_vcc));
     join j_U_WAIT_VCC (.P(v3_d_u_wait_vcc), .C(U_WAIT_VCC));
     join j_C_WAIT_A (.P(v3_d_u_wait_vcc), .C(C_WAIT_A));
-    C0603_100N C_ADDR_LO (
+    C0402_100N C_ADDR_LO (
         .A(C_ADDR_LO_A),
         .B(GND)
     );
-    C0603_100N C_ADDR_HI (
+    C0402_100N C_ADDR_HI (
         .A(C_ADDR_HI_A),
         .B(GND)
     );
-    C0603_100N C_CTRL (
+    C0402_100N C_CTRL (
         .A(C_CTRL_A),
         .B(GND)
     );
-    C0603_100N C_DATA (
+    C0402_100N C_DATA (
         .A(C_DATA_A),
         .B(GND)
     );
-    C0603_100N C_WAIT (
+    C0402_100N C_DATA_OE (
+        .A(C_DATA_OE_A),
+        .B(GND)
+    );
+    C0402_100N C_WAIT (
         .A(C_WAIT_A),
         .B(GND)
     );
@@ -118,7 +133,7 @@ module bus_if (
         .OE_N(GND),
         .VCC(U_ADDR_HI_VCC)
     );
-    // Control inputs -> GPIO 24..28; unused A5..A7 tied to GND
+    // Control inputs -> GPIO 24..28 & GPIO 30 (/IORQ); unused A6..A7 tied to GND
     LVC245APW U_CTRL (
         .DIR(V3_D),
         .A0(RESET_N),
@@ -126,7 +141,7 @@ module bus_if (
         .A2(RD_N),
         .A3(MREQ_N),
         .A4(SLTSL_N),
-        .A5(GND),
+        .A5(IORQ_N),
         .A6(GND),
         .A7(GND),
         .GND(GND),
@@ -135,13 +150,21 @@ module bus_if (
         .B2(G[26]),
         .B3(G[25]),
         .B4(G[24]),
-        .B5(),
+        .B5(G[30]),
         .B6(),
         .B7(),
         .OE_N(GND),
         .VCC(U_CTRL_VCC)
     );
-    // Data bus switch, connected only while this slot is selected
+    // Data bus switch enable: /OE = /SLTSL & /IORQ (active during own-slot memory or I/O cycles)
+    LVC1G08 U_DATA_OE (
+        .A(G[24]),
+        .B(G[30]),
+        .GND(GND),
+        .Y(DATA_OE_N),
+        .VCC(U_DATA_OE_VCC)
+    );
+    // Data bus switch, connected during own-slot memory or I/O cycles
     CB3T3245PW U_DATA (
         .NC(),
         .A1(MSX_D[7]),
@@ -161,7 +184,7 @@ module bus_if (
         .B6(G[18]),
         .B7(G[17]),
         .B8(G[16]),
-        .OE_N(G[24]),
+        .OE_N(DATA_OE_N),
         .VCC(U_DATA_VCC)
     );
     LVC1G07 U_WAIT (

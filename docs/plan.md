@@ -5,7 +5,7 @@ the relevant spec when it is implemented, and delete it here.
 
 ## Next revision of the cartridge boards
 
-- **SWD (Famicom and MSX)**: replace the JST SH connector `J3` with three
+- **SWD (Famicom; done on MSX Rev 2)**: replace the JST SH connector `J3` with three
   test pads for `SWCLK`, `GND` and `SWDIO` on the side without parts,
   about 2 mm wide at 2.54 mm pitch, with names on the silkscreen. The
   connector adds assembly cost for a rarely used port, and through-holes
@@ -22,7 +22,7 @@ the relevant spec when it is implemented, and delete it here.
     MSX board, which does not fail.
   - Give the bus buffers a short GND return too: 35-82 mm now, 26-36 mm on
     the MSX board.
-- **Decoupling at the RP2350B (Famicom and MSX)**: put 100 nF at each of the
+- **Decoupling at the RP2350B (Famicom; done on MSX Rev 2)**: put 100 nF at each of the
   `IOVDD` pins 5, 15, 24 and 29 and at `DVDD` pins 10 and 32, within 2 mm,
   with a short path to the ground pad.
   - The netlist has these capacitors (`C_IOVDD1`..`4`, `C_DVDD1`,
@@ -60,47 +60,17 @@ the relevant spec when it is implemented, and delete it here.
   - Loud synth passages audibly distort with the workaround. This is accepted
     on Rev 1, because the loudness is right. Listen to the same passages on
     the new board.
-- **Mono output (MSX)**: make `SOUNDIN` electrically equal to a Konami SCC
-  cartridge: same voltage, output resistance and DC level. Then the balance
-  matches the original on every machine, without tuning for any of them.
-
-  | | Konami SCC | Rev 1 |
-  | --- | --- | --- |
-  | One full-volume channel, no load | 0.29 V peak (theory) | 0.29 V peak |
-  | Output resistance | 500 ohm (theory) | about 385 ohm |
-  | DC level | 2.5 V (theory), direct | blocked by 10 uF |
-
-  - Proposal: power the mono buffer from the MSX +5 V through a filter, keep
-    the low-pass filter, put about 115 ohm in series after it instead of the
-    10 uF capacitor, and scale the samples by 3.3/5. The output resistance is
-    the sum of the series parts: 15 (buffer, estimate) + 150 + 220 + 115 =
-    500 ohm. By calculation it stays at 488 ohm at 10 kHz.
-  - The buffer must accept 3.3 V input at a 5 V supply and drive the 150 ohm
-    filter input (15 mA or more). `74AHCT1G125` (8 mA) is too weak. A
-    dual-supply `74LVC1T45` is a candidate; check its datasheet and stock.
-  - Check that the output does not feed an MSX that is off while USB is connected.
-  - Before the order, measure the DC voltage at pin 49 with a real cartridge.
-  - Measured on a SANYO MPC-2, which is reported to join the slots directly
-    and the PSG through 560 ohm: one full-volume SCC channel is 9.1 dB above
-    a PSG channel with a real SCC cartridge, and 6.2 dB with ours. The
-    harmonics are equal. With both inserted ours is 1.6 dB louder, which fits
-    the lower resistance (2.2 dB in theory).
-  - A resistor mix keeps the difference to the PSG constant, but adding the
-    real cartridge raised it from 6.2 to 10.7 dB for our own SCC. The real one
-    therefore weakens the PSG itself, probably with its DC level.
-  - Acceptance on the new board: with both cartridges the two SCCs are equal,
-    and the new board alone gives +9.1 dB on the same machine.
+- **Mono output bench verification (MSX Rev 2)**: hardware is implemented in
+  MSX Rev 2 (`SN74LVC1T45DBVR` powered from filtered MSX `+5V`, 150 Ω/12 nF +
+  220 Ω/6.8 nF LPF, `120 Ω` DC-coupled series resistor, ≈ 505 Ω / 2.5 V DC;
+  see [msx-cartridge-spec.md](msx-cartridge-spec.md)). Remaining checks for the
+  Rev 2 prototype and firmware:
+  - Scale mono samples by `3.3/5` in MSX Rev 2 firmware.
+  - Before the order, confirm the DC voltage at pin 49 with a real SCC cartridge.
+  - Acceptance on the Rev 2 board: with both cartridges inserted the two SCCs
+    are equal, and the Rev 2 board alone gives +9.1 dB over PSG on SANYO MPC-2.
+  - Confirm `SOUNDIN` stays Hi-Z when the MSX is off and USB is plugged in.
   - Rev 1 keeps its level. No digital gain can replace the DC level.
-- **PSG I/O snoop wiring (MSX)**: route slot Pin 11 (`/IORQ`) through a spare
-  channel of `U_CTRL` (`74LVC245A`, currently `A5..A7` tied to GND) to `GPIO 30`,
-  and enable the `U_DATA` (`SN74CB3T3245`) bus switch during I/O cycles too
-  (`/OE = /SLTSL & /IORQ` via a single `74LVC1G08` AND gate, or `/OE` tied to
-  GND since `PIO0` SM1 drives `D0..D7` only when `/SLTSL=0 && /RD=0`).
-  - On Rev 1, `/IORQ` is unconnected and `U_DATA /OE` is wired directly to
-    buffered `/SLTSL` (`GPIO 24`), so Z80 `OUT ($A0)/($A1)` data bytes do not
-    reach `GPIO 16..23` during PSG writes. Firmware (`aun/msx/psg.aun`) already
-    supports `GPIO 30 = /IORQ` with internal pull-up so Rev 1 stays safely silent
-    until modified or updated to Rev 2.
 
 ### Findings behind the ground and crystal changes
 

@@ -13,9 +13,10 @@ board is fabricated and assembled by JLCPCB.
 | `src/top.v` | Top level: slot edge, line-out jack, AGND net tie, sub-blocks |
 | `src/power.v` | Slot +5V / VBUS diode-OR, `3V3_D` and `3V3_A` LDOs |
 | `src/usb.v` | USB-C receptacle with CC pull-downs |
-| `src/mcu.v` | RP2350B minimal design: SMPS, crystal, flash, BOOTSEL, SWD, RUN |
-| `src/bus_if.v` | 74LVC245A ×3, 74CB3T3245 data switch, 74LVC1G07 `/WAIT` |
-| `src/audio_ch.v` | One ΣΔ channel: 74LVC1G125 re-clock + RC LPF + AC coupling (×3) |
+| `src/mcu.v` | RP2350B minimal design: SMPS, crystal, flash, BOOTSEL, B.Cu SWD pads, RUN |
+| `src/bus_if.v` | 74LVC245A ×3, 74CB3T3245 data switch, 74LVC1G08 `/OE` gate, 74LVC1G07 `/WAIT` |
+| `src/audio_ch.v` | Stereo line-out ΣΔ channel: 74LVC1G125 re-clock + RC LPF + AC coupling (×2) |
+| `src/audio_mono.v` | Konami SCC-matched `SOUNDIN` channel: 74LVC1T45 (5 V filtered) + RC LPF + 120 Ω DC-coupled |
 
 Regenerate the custom footprints after editing the script:
 
@@ -37,35 +38,34 @@ SKIN=$(npm root -g)/netlistsvg/lib/analog.svg  # or the npx cache copy
 for f in target/sheets/*.json; do npx netlistsvg "$f" --skin "$SKIN" -o "${f%.json}.svg"; done
 ```
 
-`tools/pcbsync.py` stands in for KiCad's "Update PCB from netlist" (the
-KiCad 10 pcbnew Python module crashes here): footprints are matched by
-kinema UUID, kept in place, and placed from `tools/placement.py`; board
-mechanics for the RGR Konami-style shell come from `tools/shell.py`.
+`tools/pcbsync.py`, `tools/placement.py`, and `tools/maze.*` are the legacy
+Rev 1 scripts (retained for reference); Rev 2 is synced and laid out with
+[kinection](../../third_party/kinection), while board mechanics for the
+Konami-style shell still come from `tools/shell.py`.
 
-## Layout and fabrication outputs
+## Layout and fabrication outputs (Rev 2)
 
-The board is routed by scripts, not by hand in the KiCad GUI. Run from this
-directory. `maze.py` compiles its A* core (`tools/maze.c`) with `cc` on first
-use, needs a `.kicad_pro` next to the board copy it routes, and takes about 5
-minutes.
+Rev 2 is a 2-layer, 1.6 mm, single-sided (`F.Cu`) SMT board with an upper-right
+L-wing (`u = 83.80 mm`, `v = 26..63 mm`) that positions the USB-C receptacle
+(`J2`) recessed 0.72 mm inside the closed product shell wall (and accessible
+through the dev shell's right-wall window). The USB power entry and `3V3_D`
+regulator block (`D2`, `C1`, `C2`, `U1`, `C3`) sits directly below `J2` so
+`VBUS` exits between `J2`'s shell tabs with 0 vias, `V3_D` never crosses
+`USB_D`, and `USB_D` runs over a 94% continuous `B.Cu` GND plane. It was laid
+out interactively with [kinection](../../third_party/kinection) and exported to
+`board.kicad_pcb`, followed by KiCad zone refill:
 
 ```bash
 K=../../third_party/kinema/target/release/kinema
-$K ir --json > target/ir.json && python3 tools/pcbsync.py target/ir.json board.kicad_pcb
-python3 tools/fanout.py          # via fan-out of the QFN/TSSOP pads
-python3 tools/handroute.py       # fixed routes: crystal, caps, SWD/RUN/TP fan, PWM escapes
-kicad-cli pcb upgrade --force board.kicad_pcb
-cp board.kicad_pcb /tmp/t2.kicad_pcb && cp board.kicad_pro /tmp/t2.kicad_pro && cp board.kicad_dru /tmp/t2.kicad_dru
-python3 -u tools/maze.py /tmp/t2.kicad_pcb && cp /tmp/t2.kicad_pcb board.kicad_pcb   # bus lanes + rest
-python3 tools/pours.py && kicad-cli pcb upgrade --force board.kicad_pcb   # GND / AGND pours
-python3 tools/cleanup.py         # drop dangling vias/stubs, refill zones (loops on DRC)
-(cd tools && python3 silk.py ../board.kicad_pcb)   # reference designator placement
-$K check --strict
+kicad-cli pcb drc --refill-zones --save-board -o target/drc.json board.kicad_pcb
+$K check --strict --fp-lib-table fp-lib-table
 python3 tools/fab.py             # target/fab: gerber.zip, bom.csv, cpl.csv (JLCPCB)
 ```
 
-At JLCPCB, order 1.6 mm with gold fingers and a 30° bevel (JLCPCB default), and check part
-rotations in the CPL preview before paying.
+At JLCPCB, order 1.6 mm, 2-layer, ENIG with gold fingers and a 30° bevel
+(single-sided top SMT assembly; `TP2` SWD pads sit bare on `B.Cu` and are
+excluded from BOM/CPL), and check part rotations in the CPL preview before
+paying.
 
 ### JLCPCB placement
 
@@ -73,4 +73,7 @@ The [JLCPCB footprint library](../tsc_jlcpcb.md) contains separate
 copies with assembly-specific origins and zero angles. Use the matching
 LCSC part variant, particularly for SOT-23-5. The CPL uses the board
 coordinates and angles directly. Check pin 1, locating holes and shell
-tabs in the assembly preview before approval.
+tabs in the assembly preview before approval — in particular, `U8`
+(`SN74LVC1G08DBVR`, LCSC `C7666`, SOT-23-5) and `U13` (`SN74LVC1T45DBVR`,
+LCSC `C7843`, SOT-23-6) are new in Rev 2 and use standard KiCad footprints,
+so verify their Pin 1 orientation in JLCPCB's preview before ordering.

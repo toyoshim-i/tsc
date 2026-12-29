@@ -236,6 +236,28 @@ def msx_edge():
     fp.write()
 
 
+def swd_pads():
+    # 3-pad SMD testpad row for SWD (placed on B.Cu / non-component side):
+    # 2.0 x 2.5 mm bare copper pads at 2.54 mm pitch, no paste, excluded from BOM/POS.
+    # Order matches Raspberry Pi Debug Probe: 1=SWCLK, 2=GND, 3=SWDIO.
+    fp = Fp(
+        "SWD_Pads_3x1_P2.54mm",
+        "3-pad SMD SWD test pads (2.0x2.5 mm, 2.54 mm pitch, no paste) for non-component side: 1=SWCLK, 2=GND, 3=SWDIO",
+        "SWD testpad 2.54mm",
+        attr="smd exclude_from_pos_files exclude_from_bom",
+    )
+    for idx, (x, label) in enumerate(((-2.54, "SWCLK"), (0.0, "GND"), (2.54, "SWDIO")), 1):
+        fp.smd(str(idx), x, 0.0, 2.0, 2.5, shape="roundrect", layers='"F.Cu" "F.Mask"')
+        fp.items.append(
+            f'\t(fp_text user "{label}" (at {f(x)} -3.3 90) (layer "F.SilkS")\n'
+            f'\t\t(effects (font (size 0.8 0.8) (thickness 0.15))))'
+        )
+    fp.rect(-3.8, -5.2, 3.8, 1.5, "F.CrtYd", 0.05)
+    fp.text("reference", "REF**", 0, 2.2, "F.SilkS", hide=True)
+    fp.text("value", "SWD", 0, 2.2, "F.Fab")
+    fp.write()
+
+
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     rp2350b_qfn80()
@@ -243,4 +265,5 @@ if __name__ == "__main__":
     vreg_inductor()
     pj320d_jack()
     msx_edge()
+    swd_pads()
     print("wrote", sorted(p.name for p in OUT.iterdir()))
