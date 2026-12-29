@@ -7,3 +7,6 @@
 [submodule "third_party/kinema"]
 	path = third_party/kinema
 	url = https://github.com/toyoshim-i/kinema
+[submodule "third_party/kinection"]
+	path = third_party/kinection
+	url = https://github.com/toyoshim-i/kinection
