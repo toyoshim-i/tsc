@@ -17,6 +17,8 @@ board is fabricated and assembled by JLCPCB.
 | `src/bus_if.v` | 74LVC245A ×3, 74CB3T3245 data switch, 74LVC1G08 `/OE` gate, 74LVC1G07 `/WAIT` |
 | `src/audio_ch.v` | Stereo line-out ΣΔ channel: 74LVC1G125 re-clock + RC LPF + AC coupling (×2) |
 | `src/audio_mono.v` | Konami SCC-matched `SOUNDIN` channel: 74LVC1T45 (5 V filtered) + RC LPF + 120 Ω DC-coupled |
+| `../board_label.py` | Board name, revision and `FRONT` in silkscreen on the component side, which faces the front |
+| `../ref_silk.py` | Reference designator placement; a designator without a clear spot goes to `F.Fab` |
 
 Regenerate the custom footprints after editing the script:
 
@@ -66,6 +68,9 @@ python3 tools/fab.py             # target/fab: gerber.zip, bom.csv, cpl.csv (JLC
 netlist, outline and connector positions, kept for comparison; which of the two
 gets ordered is still open. Kinema checks and `tools/fab.py` use
 `board.kicad_pcb` by default.
+
+The silkscreen comes last. From `hw`, run `python3 board_label.py`, then
+`python3 ref_silk.py msx-cartridge/board.kicad_pcb msx-cartridge/board_opus.kicad_pcb`.
 
 At JLCPCB, order 1.6 mm, 2-layer, ENIG with gold fingers and a 30° bevel
 (single-sided top SMT assembly; `TP2` SWD pads sit bare on `B.Cu` and are
