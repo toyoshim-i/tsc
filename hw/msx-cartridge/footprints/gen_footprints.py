@@ -222,8 +222,8 @@ def msx_edge():
         fp.smd(str(2 * k + 1), x, 0, 1.7, 8.0, shape="rect", layers='"B.Cu" "B.Mask"')
         fp.smd(str(2 * k + 2), x, 0, 1.7, 8.0, shape="rect", layers='"F.Cu" "F.Mask"')
     left, right = -60.96 - 2.24, 2.24
-    for side in "FB":                           # no solder mask between the fingers and on the bevel
-        fp.items.append(f'\t(fp_rect (start {f(left)} -2) (end {f(right)} 5) (stroke (width 0) (type solid)) '
+    for side in "FB":                           # continuous gold-finger mask window (v=0..9.05 mm)
+        fp.items.append(f'\t(fp_rect (start {f(left)} -4.05) (end {f(right)} 5) (stroke (width 0) (type solid)) '
                         f'(fill yes) (layer "{side}.Mask"))')
     fp.line(left, 5.0, right, 5.0, "Dwgs.User", 0.1)
     fp.text("user", "board edge (bevel)", -30.48, 6.2, "Dwgs.User")

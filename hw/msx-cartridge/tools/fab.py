@@ -43,6 +43,20 @@ def main(path="board.kicad_pcb"):
             z.write(f, f.name)
 
     board = parse(Path(path).read_text())
+    dnp_paste = []
+    for g in board:
+        if not (isinstance(g, list) and g and g[0] == "footprint"):
+            continue
+        attr = [str(a) for a in (find(g, "attr") or [])[1:]]
+        if "dnp" not in attr:
+            continue
+        props = {str(p[1]): str(p[2]) for p in find_all(g, "property")}
+        for pad in find_all(g, "pad"):
+            layers = [str(x) for x in (find(pad, "layers") or [])[1:]]
+            if any(l in ("F.Paste", "B.Paste", "*.Paste") for l in layers):
+                dnp_paste.append(f"{props.get('Reference', '?')}.{pad[1]}")
+    if dnp_paste:
+        raise SystemExit(f"error: DNP pads still carry Paste layer: {', '.join(dnp_paste)}")
     bom = OrderedDict()
     cpl = []
     missing = []
