@@ -62,6 +62,11 @@ $K check --strict --fp-lib-table fp-lib-table
 python3 tools/fab.py             # target/fab: gerber.zip, bom.csv, cpl.csv (JLCPCB)
 ```
 
+`board_opus.kicad_pcb` is an alternative placement and routing of the same
+netlist, outline and connector positions, kept for comparison; which of the two
+gets ordered is still open. Kinema checks and `tools/fab.py` use
+`board.kicad_pcb` by default.
+
 At JLCPCB, order 1.6 mm, 2-layer, ENIG with gold fingers and a 30° bevel
 (single-sided top SMT assembly; `TP2` SWD pads sit bare on `B.Cu` and are
 excluded from BOM/CPL), and check part rotations in the CPL preview before
