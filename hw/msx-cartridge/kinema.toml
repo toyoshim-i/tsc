@@ -21,9 +21,11 @@ max = "17mm"
 nets = ["MCU.QSPI_SD0", "MCU.QSPI_SD1", "MCU.QSPI_SD2", "MCU.QSPI_SD3"]
 max = "1mm"
 
-# USB 2.0 FS differential pair on both sides of the 27 ohm series resistors.
-# MCU.RP_USB_D runs coupled on B.Cu (0.22-0.50 mm edge gap, 0.20 mm tracks);
-# USB_D is the short ~2.4 mm stub from the 0603 resistors into the USB-C pads.
+# USB 2.0 FS differential pair on both sides of the 27 ohm series resistors
+# (R8/R9 placed near the RP2350B). MCU.RP_USB_D runs coupled on F.Cu (0.20 mm
+# tracks, 0.20 mm edge gap, ~15-18 mm) from the MCU to R8/R9; USB_D runs
+# coupled on F.Cu (0.20 mm tracks, 0.30 mm edge gap, ~53 mm) over the B.Cu
+# GND plane into the L-wing USB-C receptacle J2.
 [rules.diffpair.rp_usb_d]
 pair = "MCU.RP_USB_D"
 min_width = "0.18mm"
