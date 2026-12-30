@@ -6,9 +6,11 @@ Illegal function call (v9938) MSX_SimpleCartridge Gerbers and its
 RevC_*_MSXCART__KONAMIType.stl shell (MIT):
 
   * finger-section width 65.44 (pin 2 at u = 63.20, pin 50 at 2.24),
-  * Rev 2 upper-right L-wing extends to u = 83.80 above v = 26.0 (clearing
-    the MSX Datapack d7 lock & d5 guide holes at u = 78.72, v <= 21.6) so
-    the USB-C receptacle sits recessed 0.72 mm inside the closed right wall,
+  * the PCB sits 5 mm right of the cartridge centerline seen from F.Cu
+    (MSX Datapack Fig. 1.30 / 1.31; 4.86 mm in the STL): the right wall is at
+    u = 80.22 inside / 82.22 outside, the d7 alignment hole at u = -18.28,
+  * Rev 2 upper-right L-wing extends to u = 78.80 above v = 26.0 so the
+    USB-C receptacle sits recessed 0.72 mm inside the closed right wall,
   * shell pins (d3.8) at (4.64, 20.80) and (60.80, 16.00) -> d4.7 holes,
     plus the second shell variant's pins 4.0-4.2 mm further up -> d4.2
     holes; each pair is merged into one cut-out,
@@ -25,8 +27,8 @@ from sexpr import Q
 
 X0, Y0 = 100.0, 170.0      # KiCad position of the board frame origin
 W, H = 65.44, 63.0
-W_WING = 83.80             # Rev 2 right L-wing for USB-C near right wall
-V_WING = 26.0              # L-wing bottom edge (clears d7 lock hole sleeve <= 21.6)
+W_WING = 78.80             # Rev 2 right L-wing for USB-C near right wall
+V_WING = 26.0              # L-wing bottom edge (clears the shell screw boss)
 R_WING = 2.0               # L-wing corner fillets
 CHAMFER = 1.0              # bottom (finger) corners
 R_TOP = 2.0                # top corners

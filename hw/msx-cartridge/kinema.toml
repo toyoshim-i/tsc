@@ -24,7 +24,7 @@ max = "1mm"
 # USB 2.0 FS differential pair on both sides of the 27 ohm series resistors
 # (R8/R9 placed near the RP2350B). MCU.RP_USB_D runs coupled on F.Cu (0.20 mm
 # tracks, 0.20 mm edge gap, ~15-18 mm) from the MCU to R8/R9; USB_D runs
-# coupled on F.Cu (0.20 mm tracks, 0.30 mm edge gap, ~53 mm) over the B.Cu
+# coupled on F.Cu (0.20 mm tracks, 0.30 mm edge gap, ~48 mm) over the B.Cu
 # GND plane into the L-wing USB-C receptacle J2.
 [rules.diffpair.rp_usb_d]
 pair = "MCU.RP_USB_D"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from typing import Iterable
 
@@ -179,7 +180,7 @@ def check_interference(name: str, part_a: bd.Shape, part_b: bd.Shape) -> float:
 
 def shape_to_pv(shape: bd.Shape, deflection: float = 0.05) -> pv.PolyData:
     """Convert a build123d Shape to PyVista PolyData via STL tessellation."""
-    tmp = OUT_DIR / "_tmp_mesh.stl"
+    tmp = OUT_DIR / f"_tmp_mesh_{os.getpid()}.stl"  # variants may build in parallel
     bd.export_stl(shape, str(tmp), tolerance=deflection, angular_tolerance=0.15)
     mesh = pv.read(str(tmp))
     tmp.unlink(missing_ok=True)
@@ -194,12 +195,19 @@ def render_grid(
     out_png: Path,
     cut_y: float | None = None,
     cut_x: float | None = None,
+    components_front: bool = False,
 ) -> None:
-    """Render a 2x3 inspection sheet (front, back, top/ports, inside front, inside back, cutaway)."""
+    """Render a 2x3 inspection sheet (front, back, top/ports, inside front, inside back, cutaway).
+
+    components_front: the front shell is on the F.Cu (+z) side, as on MSX; the
+    default is the Famicom layout with the front shell on the B.Cu (-z) side.
+    """
     pv.OFF_SCREEN = True
+    front_side, back_side = ("F.Cu", "B.Cu") if components_front else ("B.Cu", "F.Cu")
+    zf = 1.0 if components_front else -1.0  # direction from the PCB to the front face
     views = [
-        ("Assembled Front (B.Cu / Title)", "front"),
-        ("Assembled Back (F.Cu / Screws & Label)", "back"),
+        (f"Assembled Front ({front_side} / Title)", "front"),
+        (f"Assembled Back ({back_side} / Screws & Label)", "back"),
         ("Bottom Slot View (Edge Connector)", "bottom"),
         ("Top & Right Ports (3D Iso)", "iso_ports"),
         ("Front Shell Inside + PCB", "inside_front"),
@@ -225,12 +233,12 @@ def render_grid(
             pl.add_mesh(front_mesh, color="#4a6fa5", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(back_mesh, color="#d9822b", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(pcb_mesh, color="#2e7d32", smooth_shading=True, split_sharp_edges=True)
-            pl.camera_position = [(cx - dist * 0.25, cy - dist * 0.2, cz - dist), (cx, cy, cz), (0, 1, 0)]
+            pl.camera_position = [(cx + zf * dist * 0.25, cy - dist * 0.2, cz + zf * dist), (cx, cy, cz), (0, 1, 0)]
         elif mode == "back":
             pl.add_mesh(front_mesh, color="#4a6fa5", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(back_mesh, color="#d9822b", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(pcb_mesh, color="#2e7d32", smooth_shading=True, split_sharp_edges=True)
-            pl.camera_position = [(cx + dist * 0.2, cy - dist * 0.15, cz + dist), (cx, cy, cz), (0, 1, 0)]
+            pl.camera_position = [(cx - zf * dist * 0.2, cy - dist * 0.15, cz - zf * dist), (cx, cy, cz), (0, 1, 0)]
         elif mode == "bottom":
             pl.add_mesh(front_mesh, color="#4a6fa5", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(back_mesh, color="#d9822b", smooth_shading=True, split_sharp_edges=True, specular=0.15)
@@ -244,11 +252,11 @@ def render_grid(
         elif mode == "inside_front":
             pl.add_mesh(front_mesh, color="#4a6fa5", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(pcb_mesh, color="#2e7d32", smooth_shading=True, split_sharp_edges=True, opacity=0.45)
-            pl.camera_position = [(cx, cy - dist * 0.35, cz + dist * 0.95), (cx, cy, cz), (0, 1, 0)]
+            pl.camera_position = [(cx, cy - dist * 0.35, cz - zf * dist * 0.95), (cx, cy, cz), (0, 1, 0)]
         elif mode == "inside_back":
             pl.add_mesh(back_mesh, color="#d9822b", smooth_shading=True, split_sharp_edges=True, specular=0.15)
             pl.add_mesh(pcb_mesh, color="#2e7d32", smooth_shading=True, split_sharp_edges=True, opacity=0.45)
-            pl.camera_position = [(cx, cy - dist * 0.35, cz - dist * 0.95), (cx, cy, cz), (0, 1, 0)]
+            pl.camera_position = [(cx, cy - dist * 0.35, cz + zf * dist * 0.95), (cx, cy, cz), (0, 1, 0)]
         elif mode == "section":
             if cut_y is not None:
                 f_clip = front_mesh.clip(normal=(0, 1, 0), origin=(cx, cut_y, cz), invert=True)

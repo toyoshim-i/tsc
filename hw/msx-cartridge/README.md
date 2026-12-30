@@ -46,12 +46,12 @@ Konami-style shell still come from `tools/shell.py`.
 ## Layout and fabrication outputs (Rev 2)
 
 Rev 2 is a 2-layer, 1.6 mm, single-sided (`F.Cu`) SMT board with an upper-right
-L-wing (`u = 83.80 mm`, `v = 26..63 mm`) that positions the USB-C receptacle
+L-wing (`u = 78.80 mm`, `v = 26..63 mm`) that positions the USB-C receptacle
 (`J2`) recessed 0.72 mm inside the closed product shell wall (and accessible
 through the dev shell's right-wall window). The USB power entry and `3V3_D`
 regulator block (`D2`, `C1`, `C2`, `U1`, `C3`) sits directly below `J2` so
 `VBUS` exits between `J2`'s shell tabs with 0 vias, `V3_D` never crosses
-`USB_D`, and `USB_D` runs over a 94% continuous `B.Cu` GND plane. It was laid
+`USB_D`, and `USB_D` runs over a mostly continuous `B.Cu` GND plane. It was laid
 out interactively with [kinection](../../third_party/kinection) and exported to
 `board.kicad_pcb`, followed by KiCad zone refill:
 

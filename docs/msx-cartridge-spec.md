@@ -66,17 +66,17 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 ### 1.4 Programming & Debug
 
 - **USB-C** (USB 2.0 FS only): `CC1`/`CC2` each `5.1 kΩ` to GND, `D+`/`D−` via `27 Ω` series to RP2350B `USB_DP`/`USB_DM`, `VBUS` into the diode-OR (§1.1). Used for UF2 flashing via BOOTSEL and for a Composite USB device (`VID 0x16C0 / PID 0x1618`, `"TSC-16 MSX"`) combining Vendor Bulk ROM Upload (EP1 OUT, `tools/msx_upload.py`) and class-compliant **USB-MIDI 1.0 + `TSC16.BNK` SysEx** (EP2 OUT/IN), polled from Core 0's 1.5 kHz audio loop so standalone bench testing, ROM flashing, and live MIDI playback work without affecting Core 1's 0-wait MSX slot bus.
-- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, positioned at `(53.50, 59.00)` behind the back-shell label recess. The custom SLA shell (`hw/case/msx_case.py`) includes a `Ø3.5 mm` access hole under the back label (commercial shells require opening the case), and the dev shell variant opens a right-wall window for USB-C. No reset button: a full reset is an MSX power cycle.
+- **BOOTSEL**: tactile switch from `QSPI_SS` to GND through `1 kΩ`, positioned at `(53.50, 55.50)` behind the front title label recess. The custom SLA shell (`hw/case/msx_case.py`) has a dev variant with a `Ø3.5 mm` access hole under the title label and a right-wall window for USB-C; the product variant and commercial shells must be opened to reach the switch. No reset button: a full reset is an MSX power cycle.
 - **RUN**: `10 kΩ` pull-up + test pad. **Not** connected to MSX `/RESET`, so an MSX reset does not reboot the RP2350B; firmware observes `/RESET` via `GPIO 28`.
 - **SWD**: 3 bare-copper SMD test pads (`2.0 × 2.5 mm` at 2.54 mm pitch: `1=SWCLK`, `2=GND`, `3=SWDIO`, no solder paste, silkscreen-labeled) on `B.Cu` (non-component side), eliminating the Rev 1 JST-SH connector cost while keeping single-sided `F.Cu` SMT assembly.
 
 ### 1.5 Mechanical
 
-- **Shell**: standard MSX ROM cartridge shell (Konami-style form factor, 109.0 × 69.4 × 16.0 mm, MSX Datapack Fig. 1.30 `d7` lock & `d5×11` guide holes at `u = 78.72 mm`).
-- **PCB stackup & outline (Rev 2)**: 2-layer, 1.6 mm, single-sided (`F.Cu`) SMT. The finger section is 65.44 mm wide; above `v = 26.0 mm` (clearing the `d7` lock hole sleeve) an upper-right L-wing extends to `u = 83.80 mm` (`v = 26.0..63.0 mm`).
+- **Shell**: standard MSX ROM cartridge shell (Konami-style form factor, 109.0 × 69.4 × 16.0 mm, MSX Datapack Fig. 1.30 `d7` lock & `d5×11` guide holes at `u = -18.28 mm`; the PCB sits 5 mm right of the shell centerline seen from the front, `F.Cu` side).
+- **PCB stackup & outline (Rev 2)**: 2-layer, 1.6 mm, single-sided (`F.Cu`) SMT. The finger section is 65.44 mm wide; above `v = 26.0 mm` an upper-right L-wing extends to `u = 78.80 mm` (`v = 26.0..63.0 mm`).
 - **Edge connector**: 50 contacts (25 per side), 2.54 mm pitch, hard-gold fingers, 30° bevelled insertion edge.
 - **Top edge**: 3.5 mm jack (`J_LINE`) at `(6.20, 55.80, rot=270)`, exiting through the top wall.
-- **USB-C**: mounted at `(79.45, 50.00, rot=90)` on the L-wing so its front lip (`u = 84.50 mm`) sits recessed 0.72 mm inside the closed product shell's inner right wall (`u = 85.22 mm`) and 2.72 mm inside the outer wall (`u = 87.22 mm`). The companion SLA CAD (`hw/case/msx_case.py`) exports both a **product shell** (closed right wall) and a **dev shell** (13.0 × 7.6 mm rounded right-wall USB-C plug window) for the same PCB.
+- **USB-C**: mounted at `(74.45, 50.00, rot=90)` on the L-wing so its front lip (`u = 79.50 mm`) sits recessed 0.72 mm inside the closed product shell's inner right wall (`u = 80.22 mm`) and 2.72 mm inside the outer wall (`u = 82.22 mm`). The companion SLA CAD (`hw/case/msx_case.py`) exports both a **product shell** (closed right wall) and a **dev shell** (13.0 × 7.6 mm rounded right-wall USB-C plug window) for the same PCB.
 
 ### 1.6 Parts (JLCPCB assembly)
 
