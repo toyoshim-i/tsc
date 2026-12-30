@@ -16,6 +16,11 @@ On MSX the PCB also sits 5 mm right of the cartridge centerline seen from the fr
 | **MSX Dev** (same outer shell with 13.0 × 7.6 mm rounded USB-C plug window on right wall and a Ø3.5 mm BOOTSEL hole on the front, hidden under the title label) | `out/msx_case_front_dev.stl` / `.step` | `out/msx_case_back_dev.stl` / `.step` |
 | **Famicom** (HVC small stepped neck & chamfered front, 108.0 × 69.2 × 17.0 mm) | `out/fc_case_front.stl` / `.step` | `out/fc_case_back.stl` / `.step` |
 
+The scripts read the USB-C, jack and BOOTSEL positions from `board.kicad_pcb`.
+The Famicom shell fits both board revisions. Its BOOTSEL hole follows Rev 2,
+where the button is 0.9 mm higher than on Rev 1. The hole has a radius of
+1.75 mm, so a thin tool still reaches the button with the other revision.
+
 ## Hardware & Label Dimensions
 
 Both shells use the exact same fasteners:

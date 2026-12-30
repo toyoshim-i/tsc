@@ -6,8 +6,10 @@
 // U_CTRL also carries PPU A10-A12 (PPU_AH) to GPIO 28-30 (PPU_AH_G) for
 // mapper emulation: CHR bank decode and the MMC3 A12 scanline counter.
 // U_IRQ: 74LVC1G07 open drain, GPIO 26 low => /IRQ asserted.
-// Buffer channels follow the finger order left to right seen from the
-// component side; GPIO <-> signal is fixed (spec section 3).
+// Buffers and channels follow the RP2350B pin order (GPIO 0-7, 8-15, 16-23,
+// then 24, 25, 28-30), so the 3.3 V side needs no crossings and the bottom
+// GND between them and the RP2350B stays whole; the crossings are on the 5 V
+// side. GPIO <-> signal is fixed (spec section 3).
 module bus_if (
     (* etype = "power_in" *) inout V3_D,
     (* etype = "power_in" *) inout GND,
@@ -77,26 +79,26 @@ module bus_if (
         .A(C_IRQ_A),
         .B(GND)
     );
-    // Control inputs; unused A0..A5 tied to GND
+    // Control inputs; unused A2..A4 tied to GND
     LVC245APW U_CTRL (
         .DIR(V3_D),
-        .A0(PPU_AH[0]),
-        .A1(PPU_AH[1]),
-        .A2(PPU_AH[2]),
+        .A0(CPU_RW),
+        .A1(M2),
+        .A2(GND),
         .A3(GND),
         .A4(GND),
-        .A5(GND),
-        .A6(CPU_RW),
-        .A7(ROMSEL_N),
+        .A5(PPU_AH[0]),
+        .A6(PPU_AH[1]),
+        .A7(PPU_AH[2]),
         .GND(GND),
-        .B0(PPU_AH_G[0]),
-        .B1(PPU_AH_G[1]),
-        .B2(PPU_AH_G[2]),
+        .B0(G[24]),
+        .B1(G[25]),
+        .B2(),
         .B3(),
         .B4(),
-        .B5(),
-        .B6(G[24]),
-        .B7(G[15]),
+        .B5(PPU_AH_G[0]),
+        .B6(PPU_AH_G[1]),
+        .B7(PPU_AH_G[2]),
         .OE_N(GND),
         .VCC(U_CTRL_VCC)
     );
@@ -125,22 +127,22 @@ module bus_if (
     LVC245APW U_ADDR_HI (
         .DIR(V3_D),
         .A0(CPU_A[8]),
-        .A1(CPU_A[14]),
-        .A2(CPU_A[9]),
-        .A3(CPU_A[13]),
-        .A4(CPU_A[10]),
-        .A5(CPU_A[12]),
-        .A6(CPU_A[11]),
-        .A7(M2),
+        .A1(CPU_A[9]),
+        .A2(CPU_A[10]),
+        .A3(CPU_A[11]),
+        .A4(CPU_A[12]),
+        .A5(CPU_A[13]),
+        .A6(CPU_A[14]),
+        .A7(ROMSEL_N),
         .GND(GND),
         .B0(G[8]),
-        .B1(G[14]),
-        .B2(G[9]),
-        .B3(G[13]),
-        .B4(G[10]),
-        .B5(G[12]),
-        .B6(G[11]),
-        .B7(G[25]),
+        .B1(G[9]),
+        .B2(G[10]),
+        .B3(G[11]),
+        .B4(G[12]),
+        .B5(G[13]),
+        .B6(G[14]),
+        .B7(G[15]),
         .OE_N(GND),
         .VCC(U_ADDR_HI_VCC)
     );

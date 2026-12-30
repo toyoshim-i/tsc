@@ -165,59 +165,59 @@ module mcu (
     join j_v3_d_u_flash_vcc (.P(V3_D), .C(v3_d_u_flash_vcc));
     join j_U_FLASH_VCC (.P(v3_d_u_flash_vcc), .C(U_FLASH_VCC));
     join j_C_FLASH_A (.P(v3_d_u_flash_vcc), .C(C_FLASH_A));
-    C0603_100N C_IOVDD1 (
+    C0402_100N C_IOVDD1 (
         .A(C_IOVDD1_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD2 (
+    C0402_100N C_IOVDD2 (
         .A(C_IOVDD2_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD3 (
+    C0402_100N C_IOVDD3 (
         .A(C_IOVDD3_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD4 (
+    C0402_100N C_IOVDD4 (
         .A(C_IOVDD4_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD5 (
+    C0402_100N C_IOVDD5 (
         .A(C_IOVDD5_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD6 (
+    C0402_100N C_IOVDD6 (
         .A(C_IOVDD6_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD7 (
+    C0402_100N C_IOVDD7 (
         .A(C_IOVDD7_A),
         .B(GND)
     );
-    C0603_100N C_IOVDD8 (
+    C0402_100N C_IOVDD8 (
         .A(C_IOVDD8_A),
         .B(GND)
     );
-    C0603_100N C_DVDD1 (
+    C0402_100N C_DVDD1 (
         .A(C_DVDD1_A),
         .B(GND)
     );
-    C0603_100N C_DVDD2 (
+    C0402_100N C_DVDD2 (
         .A(C_DVDD2_A),
         .B(GND)
     );
-    C0603_100N C_DVDD3 (
+    C0402_100N C_DVDD3 (
         .A(C_DVDD3_A),
         .B(GND)
     );
-    C0603_100N C_ADC_AVDD (
+    C0402_100N C_ADC_AVDD (
         .A(C_ADC_AVDD_A),
         .B(GND)
     );
-    C0603_100N C_USB_OTP (
+    C0402_100N C_USB_OTP (
         .A(C_USB_OTP_A),
         .B(GND)
     );
-    C0603_100N C_QSPI_IOVDD (
+    C0402_100N C_QSPI_IOVDD (
         .A(C_QSPI_IOVDD_A),
         .B(GND)
     );
@@ -345,7 +345,7 @@ module mcu (
         .A(XOUT_R),
         .B(GND)
     );
-    C0603_100N C_FLASH (
+    C0402_100N C_FLASH (
         .A(C_FLASH_A),
         .B(GND)
     );
@@ -383,12 +383,11 @@ module mcu (
     TESTPAD TP_RUN (
         .P(RUN)
     );
-    // SWD, Raspberry Pi Debug Probe pinout
-    JST_SH3_SWD J_SWD (
+    // SWD bare copper test pads on the label side (Raspberry Pi Debug Probe order)
+    SWD_PADS_3 TP_SWD (
         .P1(SWCLK),
         .P2(GND),
-        .P3(SWDIO),
-        .MP(GND)
+        .P3(SWDIO)
     );
     // USB series termination
     R0603_27R R_USB_DP (

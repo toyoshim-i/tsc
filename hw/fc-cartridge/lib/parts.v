@@ -248,16 +248,6 @@ module USB_C_HRO_31M12 (
 );
 endmodule
 
-// JST SH 3-pin side entry; Raspberry Pi Debug Probe order 1=SWCLK 2=GND 3=SWDIO
-(* footprint = "Connector_JST:JST_SH_SM03B-SRSS-TB_1x03-1MP_P1.00mm_Horizontal", mpn = "SM03B-SRSS-TB(LF)(SN)", prefix = "J", property = "LCSC PN=C160403" *)
-module JST_SH3_SWD (
-    (* pad = "1", etype = "output" *) inout P1,
-    (* pad = "2", etype = "passive" *) inout P2,
-    (* pad = "3", etype = "bidirectional" *) inout P3,
-    (* pad = "MP", etype = "passive" *) inout MP
-);
-endmodule
-
 // XKB TS-1187A 5.1x5.1 mm tact switch, JLCPCB Basic (KiCad footprint matches XKB P.C.B LAYOUT exactly)
 (* footprint = "Button_Switch_SMD:SW_Push_1P1T_XKB_TS-1187A", mpn = "TS-1187A-B-A-B", prefix = "SW", property = "LCSC PN=C318884" *)
 module TS1187A (
@@ -395,15 +385,6 @@ module TLV9061 (
 );
 endmodule
 
-// 3-pad solder jumper, open (no assembled part)
-(* footprint = "Jumper:SolderJumper-3_P1.3mm_Open_RoundedPad1.0x1.5mm", prefix = "JP", value = "JP" *)
-module JUMPER3_OPEN (
-    (* pad = "1", etype = "passive" *) inout A,
-    (* pad = "2", etype = "passive" *) inout C,
-    (* pad = "3", etype = "passive" *) inout B
-);
-endmodule
-
 // UNI-ROYAL 100R 1% 0603, JLCPCB Basic
 (* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF1000T5E", prefix = "R", property = "LCSC PN=C22775", value = "100" *)
 module R0603_100R (
@@ -477,14 +458,6 @@ module RN4_10K (
     (* pad = "6", etype = "passive" *) inout B3,
     (* pad = "7", etype = "passive" *) inout B2,
     (* pad = "8", etype = "passive" *) inout B1
-);
-endmodule
-
-// UNI-ROYAL 0R 0603, JLCPCB Basic
-(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF0000T5E", prefix = "R", property = "LCSC PN=C21189", value = "0" *)
-module R0603_0R (
-    (* pad = "1", etype = "passive" *) inout A,
-    (* pad = "2", etype = "passive" *) inout B
 );
 endmodule
 
@@ -588,5 +561,31 @@ endmodule
 module NETTIE2 (
     (* pad = "1", etype = "passive" *) inout A,
     (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+// UNI-ROYAL 6.2k 1% 0603, JLCPCB Basic
+(* footprint = "Resistor_SMD:R_0603_1608Metric", mpn = "0603WAF6201T5E", prefix = "R", property = "LCSC PN=C4260", value = "6.2k" *)
+module R0603_6K2 (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+// 100 nF X7R 16 V 0402 (Samsung), JLCPCB Basic
+(* footprint = "Capacitor_SMD:C_0402_1005Metric", mpn = "CL05B104KO5NNNC", prefix = "C", property = "LCSC PN=C1525", value = "100n" *)
+module C0402_100N (
+    (* pad = "1", etype = "passive" *) inout A,
+    (* pad = "2", etype = "passive" *) inout B
+);
+endmodule
+
+// 3-pad bare copper SWD test pads on non-component side (2.0x2.5 mm, 2.54 mm pitch; no assembled part)
+// Raspberry Pi Debug Probe order: 1=SWCLK, 2=GND, 3=SWDIO
+(* footprint = "tsc_fc:SWD_Pads_3x1_P2.54mm", prefix = "TP", value = "SWD" *)
+module SWD_PADS_3 (
+    (* pad = "1", etype = "output" *) inout P1,
+    (* pad = "2", etype = "passive" *) inout P2,
+    (* pad = "3", etype = "bidirectional" *) inout P3
 );
 endmodule

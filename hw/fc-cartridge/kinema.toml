@@ -21,6 +21,29 @@ max = "17mm"
 nets = ["MCU.QSPI_SD0", "MCU.QSPI_SD1", "MCU.QSPI_SD2", "MCU.QSPI_SD3"]
 max = "1mm"
 
+# USB 2.0 FS pair on both sides of the 27 ohm resistors (beside the RP2350B).
+# USB_D passes between the pads of the 1 kohm arrays RN1-RN3, so it is 0.15 mm
+# wide with a 0.15 mm gap there.
+[rules.diffpair.rp_usb_d]
+pair = "MCU.RP_USB_D"
+min_width = "0.15mm"
+max_width = "0.25mm"
+min_gap = "0.149mm"
+max_gap = "0.55mm"
+max_skew = "4mm"
+pad_escape = "2mm"
+max_uncoupled = "0mm"
+
+[rules.diffpair.usb_d]
+pair = "USB_D"
+min_width = "0.15mm"
+max_width = "0.25mm"
+min_gap = "0.149mm"
+max_gap = "0.55mm"
+max_skew = "1.5mm"
+pad_escape = "2mm"
+max_uncoupled = "0mm"
+
 # Netclasses are named in src/*.v; dimensions live here (no min-width DRC,
 # so wide power traces may neck down into fine-pitch pads).
 [netclass.QSPI]

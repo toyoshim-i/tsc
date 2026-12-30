@@ -1,6 +1,8 @@
 // Expansion audio mixer, after Nintendo's MMC5 board HVC-ETROM-02 (NESdev
-// "MMC5 audio"): console APU (pin 45) and TSC mono each enter an inverting
-// summing amplifier through 15 kOhm, 10 kOhm feedback, output to pin 46.
+// "MMC5 audio"): console APU (pin 45) through 15 kOhm and TSC mono through
+// 6.2 kOhm enter an inverting summing amplifier, 10 kOhm feedback, output to
+// pin 46. The MMC5 board has 15 kOhm on both; 6.2 kOhm (plus 0.4 kOhm source)
+// gives the +7.4 dB that Rev 1 made up digitally with MONO_GAIN.
 // The input capacitors are 1 uF / 10 uF instead of 100 nF (corner 11 Hz).
 // Without this stage the console is silent: pin 45 must reach pin 46.
 module audio_mix (
@@ -56,7 +58,7 @@ module audio_mix (
         .A(APU_AC),
         .B(SUM)
     );
-    R0603_15K R_TSC (
+    R0603_6K2 R_TSC (
         .A(TSC_IN),
         .B(SUM)
     );

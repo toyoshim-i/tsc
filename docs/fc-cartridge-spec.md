@@ -10,7 +10,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 
 - **MCU**: RP2350B (A4 stepping, QFN-80, 48 GPIOs), external QSPI NOR Flash (4–16 MiB, 3.3 V), 12 MHz crystal (`XOSC`), **150 MHz** system clock (`12 MHz × 125 ÷ 5 ÷ 2`).
 - **Host**: Famicom (NTSC, 6502 CPU 1.789773 MHz, ~16.64 ms/frame), CHR-RAM (`CY62148ELL` 512 KiB 5 V SRAM on the PPU bus, 8 KiB visible at a time). CHR address bits 10–18 and CIRAM `A10` come from the RP2350B, which decodes PPU `A10–A12` in a PIO state machine; see [CHR-RAM Handling](#chr-ram-handling-famicom).
-- **Board**: [`hw/fc-cartridge`](../hw/fc-cartridge/README.md) (kinema circuit, KiCad layout). 90 × 56.8 mm, 1.2 mm thick, parts on the side away from the label (pins 31–60).
+- **Board**: [`hw/fc-cartridge`](../hw/fc-cartridge/README.md) (kinema circuit, KiCad layout). 90 × 56.8 mm, 1.2 mm thick, parts on the side away from the label (pins 31–60). The design is Rev 2, which has not been built yet. The firmware still targets Rev 1, and both use the same GPIO pins.
 - **Power**: Famicom `+5V` (Pin 30) and USB `VBUS` are diode-ORed, then `AP2112K-3.3` supplies digital 3.3 V and two `TPS7A2033` the PWM re-clock buffers only: one for the line-out L/R channels, one for the mono channel. Pin 31 is tied to Pin 30 because some consoles gate their video output on it.
 - **5 V ↔ 3.3 V Level Shifting**:
   - **Address & Control Inputs** (`A0–A14`, `/ROMSEL`, `R/W`, `M2`): 5 V-tolerant 3.3 V buffers (3× `74LVC245A` powered at 3.3 V, direction fixed FC → RP2350B).
@@ -20,7 +20,7 @@ For the host-independent sound synthesis core (Sound Block registers `+$000..=+$
 - **Audio Output (3-Channel ΣΔ PWM + Analog LPF)**:
   - 48 kHz internal synthesis from [chip-spec.md](chip-spec.md), converted via **PWM Sigma-Delta modulation** (`L = 125`, `TOP = 124`, active duty `1..=123`, ×25 oversampling = **1.2 MHz**, 2nd-order noise shaping) on 3 channels: **Left (`L`)**, **Right (`R`)**, and **Mono (`M`)**.
   - Each channel passes through a 2nd-order RC low-pass filter (`150 Ω / 12 nF` → `220 Ω / 6.8 nF`, −3 dB ≈ 39 kHz, ≤ 1 dB droop at 20 kHz, ≈ −45 dB at 1.2 MHz, ≈ 400 Ω output impedance; see [msx-cartridge-spec.md §1.3](msx-cartridge-spec.md)) + AC coupling capacitor (`10 µF` X7R).
-  - **Mono (`GPIO 34`)** joins the console's APU audio in an inverting summing amplifier (`TLV9061`): Pin 45 (from the 2A03) and TSC each through `15 kΩ`, `10 kΩ` feedback, output to Pin 46. This is the mixer of Nintendo's MMC5 board HVC-ETROM-02 ([NESdev](https://www.nesdev.org/wiki/MMC5_audio)) with larger coupling capacitors.
+  - **Mono (`GPIO 34`)** joins the console's APU audio in an inverting summing amplifier (`TLV9061`): Pin 45 (from the 2A03) through `15 kΩ` and TSC through `6.2 kΩ` (`15 kΩ` on Rev 1), `10 kΩ` feedback, output to Pin 46. The lower TSC resistor makes up the 7.2 dB that Rev 1 lacks against the 2A03. Otherwise this is the mixer of Nintendo's MMC5 board HVC-ETROM-02 ([NESdev](https://www.nesdev.org/wiki/MMC5_audio)) with larger coupling capacitors.
   - **Left (`GPIO 32`) & Right (`GPIO 31`)** feed a cartridge-mounted 3.5 mm stereo TRS jack.
   - **Analog grounds**: the line-out jack, the L/R chains and their LDO sit in the top right corner on `AGND_J`; the mono chain, its LDO and the mixer sit next to the audio pins on `AGND`. Each meets `GND` at its own net tie only. This keeps the left half of the board free for the CHR address lines from the RP2350B.
 - **Core Assignment**:
@@ -37,14 +37,16 @@ PPU `A13` is the SRAM chip enable (`$0000–$1FFF`) and Pin 49 (`/A13`) returns 
 | --- | --- | --- |
 | PPU `A10`–`A12` in | `28`–`30` | `74LVC245A` (`U_CTRL` spare channels) |
 | CIRAM `A10` out | `38` | `1 kΩ` (`RN_SER2`) → Pin 18 |
-| `B10`–`B12` out | `39`–`41` | `1 kΩ` (`RN_SER0`) → `A5`/`A6`/`A7` |
-| `B13` out | `42` | `1 kΩ` (`RN_SER0`) → `A12`, `10 kΩ` pull-down |
-| `B14`–`B17` out | `43`–`46` | `1 kΩ` (`RN_SER1`) → `A14`/`A16`/`A17`/`A3`, `10 kΩ` pull-down |
-| `B18` out | `47` | `1 kΩ` (`RN_SER2`) → `A4`, `10 kΩ` pull-down |
+| `B10` out | `39` | `1 kΩ` (`RN_SER2`) → `A3` |
+| `B11`–`B12` out | `40`–`41` | `1 kΩ` (`RN_SER1`) → `A4`/`A5` |
+| `B13`–`B14` out | `42`–`43` | `1 kΩ` (`RN_SER1`) → `A6`/`A7`, `10 kΩ` pull-down |
+| `B15`–`B18` out | `44`–`47` | `1 kΩ` (`RN_SER0`) → `A12`/`A14`/`A16`/`A17`, `10 kΩ` pull-down |
+
+The array and SRAM pin columns are for Rev 2. Rev 1 permutes them differently, with the same GPIO for each signal, so the firmware does not depend on the revision here.
 
 The `1 kΩ` arrays limit the current into the SRAM and the console when only USB powers the board. CIRAM `A10` only matters on nametable fetches (`A13 = 1`) and `B10–B18` only on pattern fetches (`A13 = 0`, SRAM selected), so one table indexed by PPU `A10–A12` (8 entries × 10 output bits, packed two per 32-bit word) covers both: each entry holds the 1 KiB CHR bank for that slot and the CIRAM `A10` value for that nametable position. A PIO state machine holds the table in its RX FIFO (RP2350 `FJOIN_RX_GET`, `mov osr, rxfifo[y]`), and Core 1 rewrites it on bank or mirroring changes. This gives plain CHR-RAM (identity map plus an 8 KiB bank over 512 KiB, vertical or horizontal mirroring), CNROM-style 8 KiB banks, the 1–4 KiB CHR banks and mirroring control of MMC1, MMC3 and VRC6 (CHR-ROM up to 256 KiB, the MMC3 maximum), or an original mapper. **Without this state machine the CHR-RAM does not work.** Mappers that snoop PPU `A0–A9` or data (MMC2/MMC4, MMC5) or map nametables to cartridge memory (four-screen, MMC5 ExRAM) are out of reach of this board.
 
-**Fallback without firmware support.** Remove `RN_SER0` and fit the DNP `0 Ω` parts `R_B10`–`R_B12` (PPU `A10–A12` → `B10–B12`); the pull-downs hold `B13–B18` low, giving the lowest 8 KiB. For mirroring, remove `RN_SER2` and bridge solder jumper `JP1` (open as built) 1–2 for PPU `A10` (vertical) or 2–3 for `A11` (horizontal).
+**Fallback without firmware support (Rev 1 only).** Rev 2 has no such parts, because the state machine works on real hardware. On Rev 1, remove `RN_SER0` and fit the DNP `0 Ω` parts `R_B10`–`R_B12` (PPU `A10–A12` → `B10–B12`); the pull-downs hold `B13–B18` low, giving the lowest 8 KiB. For mirroring, remove `RN_SER2` and bridge solder jumper `JP1` (open as built) 1–2 for PPU `A10` (vertical) or 2–3 for `A11` (horizontal).
 
 CHR pattern data resides in PRG ROM banks and is uploaded by the host via `$2007` (typically with rendering disabled over a few frames); emulated CHR-ROM is uploaded the same way, one 8 KiB bank at a time (256 KiB ≈ 32 banks ≈ 1.3 s at boot).
 
@@ -115,7 +117,7 @@ All pin constants are centralized in `aun/rp2350/hw.aun` for easy adjustment to 
 | `GPIO 33` | — | — | Unused | Not connected |
 | `GPIO 34` | `PWM_M` | Pin 46 (`AUDIO OUT`) | Out (`PWM9 A`, `FUNCSEL = 4`) | 2nd-order RC LPF + summing amplifier with Pin 45 (`AUDIO IN`) |
 | `GPIO 35..=37` | — | — | Unused | Not connected |
-| `GPIO 38` | CIRAM `A10` | Pin 18 | Out (`PIO1`) | `1 kΩ` series; fallback jumper `JP1` |
+| `GPIO 38` | CIRAM `A10` | Pin 18 | Out (`PIO1`) | `1 kΩ` series |
 | `GPIO 39..=47` | CHR `B10..B18` | CHR-RAM address (see §1) | Out (`PIO1`) | `1 kΩ` series; `B13–B18` `10 kΩ` pull-down |
 | — | `CHR-RAM` (512 KiB) | PPU `A0–A9`, `D0–D7`, `/RD`, `/WR`, `A13` | External 5V SRAM (`CY62148ELL`) | Direct to the PPU bus; address bits 10–18 from `GPIO 39–47` |
 | — | `+5V` / `GND` | Pins 30, 31 / Pins 1, 16 | Power | `+5V` → 3.3V LDO; common GND |

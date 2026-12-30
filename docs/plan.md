@@ -5,61 +5,21 @@ the relevant spec when it is implemented, and delete it here.
 
 ## Next revision of the cartridge boards
 
-- **SWD (Famicom; done on MSX Rev 2)**: replace the JST SH connector `J3` with three
-  test pads for `SWCLK`, `GND` and `SWDIO` on the side without parts,
-  about 2 mm wide at 2.54 mm pitch, with names on the silkscreen. The
-  connector adds assembly cost for a rarely used port, and through-holes
-  would take space on the component side.
-  - On the current Famicom board `C41` sits in front of the opening of
-    `J3`, so a plug does not fit. Use USB, or solder wires to the three
-    signal pads at the rear of `J3`.
-- **Ground around the crystal and the RP2350B (Famicom)**: the most likely
-  cause of the fast clock and the USB failure below.
-  - Keep the bottom layer under and around the crystal free of signals, with
-    unbroken GND from the crystal and its load capacitors to the ground pad
-    of the RP2350B. Now `H[0]`, `H[1]` (PPU A10, A11), `G[26]`, `RUN` and
-    `PWM_R` cut it, and the GND path is 34-39 mm long. It is 13-17 mm on the
-    MSX board, which does not fail.
-  - Give the bus buffers a short GND return too: 35-82 mm now, 26-36 mm on
-    the MSX board.
-- **Decoupling at the RP2350B (Famicom; done on MSX Rev 2)**: put 100 nF at each of the
-  `IOVDD` pins 5, 15, 24 and 29 and at `DVDD` pins 10 and 32, within 2 mm,
-  with a short path to the ground pad.
-  - The netlist has these capacitors (`C_IOVDD1`..`4`, `C_DVDD1`,
-    `C_DVDD2`), but they were placed on the other side of the chip: the
-    nearest one is 18 mm of trace away from pin 29, which is next to `XIN`.
-    The MSX board shows that this alone does not cause the failure.
-  - Close the `V3_D` trace into a ring instead of ending it at pin 29.
-  - `IOVDD` pin 50 and `DVDD` pin 51 are 4-5 mm away on the Famicom board
-    because of the CHR lines. Bring them closer too.
-- For every supply pin, check the whole loop on the finished board data, not
-  in the netlist: the supply trace to the capacitor plus the GND copper from
-  the capacitor to the ground pad. Consider 4 layers if 2 layers cannot do it.
-- Repeat the bench test below on the first new board, with a PLL ratio such as
-  12 MHz x 131 / 14. At 150 MHz every GPIO edge falls on one of only 25 phases
-  of the crystal clock, so the test can miss a narrow window.
-- **USB pair (Famicom)**: route `RP_USB_D_P` and `RP_USB_D_N` as a pair on one
-  layer over unbroken GND, away from the PPU, CHR and PWM traces, with the
-  27 ohm resistors `R8` and `R9` beside the RP2350B. Now PPU A12 (`H[2]`)
-  runs beside `RP_USB_D_N` for about 6 mm at a 0.2 mm gap. This is not the
-  cause of the failure below, because USB also fails with that line still.
-  Driving the neighbours `H[6]` and `H[8]` alone did no harm. PPU A12 itself
-  could not be driven on the bench.
-- **Mono level (Famicom)**: change `R_TSC` in `audio_mix.v` from 15 kohm to
-  6.2 kohm and remove `MONO_GAIN` from `aun/rp2350b_fc.aun`.
-  - Measured on an unmodified console with a VRC6 level test ROM: the
-    expansion is 7.2 dB quieter than the 2A03. Original cartridges are
-    within about 1 dB of equal.
-  - With the 0.4 kohm source impedance the change gives +7.4 dB. Unlike the
-    digital gain it does not limit the peaks, so check that the console's
-    amplifier does not clip at full scale.
-  - Workaround on Rev 1: the firmware multiplies the mono output by 2.29
-    (+7.2 dB) and soft-clips the peaks. This applies to the synth and to
-    games, so the new resistor changes neither. Measured with it: the
-    expansion is 0.7 to 0.9 dB below the 2A03.
-  - Loud synth passages audibly distort with the workaround. This is accepted
-    on Rev 1, because the loudness is right. Listen to the same passages on
-    the new board.
+- **First Famicom Rev 2 board**: the layout is done
+  ([README](../hw/fc-cartridge/README.md)), nothing is ordered or built yet.
+  - Repeat the bench test below, with a PLL ratio such as 12 MHz x 131 / 14.
+    At 150 MHz every GPIO edge falls on one of only 25 phases of the crystal
+    clock, so the test can miss a narrow window. Then check pitch and USB with
+    the console running.
+  - Remove `MONO_GAIN` from `aun/rp2350b_fc.aun` for Rev 2 and keep it for
+    Rev 1, where it multiplies by 2.29 (+7.2 dB) and soft-clips the peaks.
+    `R_TSC` is now 6.2 kohm, which gives +7.4 dB with the 0.4 kohm source
+    impedance. With both the sound would be 7 dB too loud.
+  - Check for clipping at full scale. The mixer output is then about 4.9 Vpp
+    from TSC alone, which leaves the op amp almost no headroom on its 5 V
+    supply. The console's amplifier may clip as well.
+  - Loud synth passages audibly distort on Rev 1 because of the soft clip.
+    Listen to the same passages.
 - **Mono output bench verification (MSX Rev 2)**: hardware is implemented in
   MSX Rev 2 (`SN74LVC1T45DBVR` powered from filtered MSX `+5V`, 150 Ω/12 nF +
   220 Ω/6.8 nF LPF, `120 Ω` DC-coupled series resistor, ≈ 505 Ω / 2.5 V DC;
@@ -74,9 +34,9 @@ the relevant spec when it is implemented, and delete it here.
 
 ### Findings behind the ground and crystal changes
 
-On Rev 1 of the Famicom board the RP2350B runs 0.23% fast while the console
-runs, so the expansion sound is 4 cents sharp, and USB stops within about 2 s
-until the host resets the port. Both come from extra edges on the 12 MHz
+These led to the Rev 2 layout. On Rev 1 of the Famicom board the RP2350B runs
+0.23% fast while the console runs, so the expansion sound is 4 cents sharp,
+and USB stops within about 2 s until the host resets the port. Both come from extra edges on the 12 MHz
 crystal clock, which feeds both PLLs. The clock is right with the console off,
 or with RESET held.
 

@@ -31,7 +31,9 @@ import common as cm
 FC_TOOLS = Path(__file__).resolve().parent.parent / "fc-cartridge" / "tools"
 sys.path.insert(0, str(FC_TOOLS))
 import shell as fc_shell  # noqa: E402
-import placement as fc_place  # noqa: E402
+from sexpr import find, find_all, parse  # noqa: E402
+
+BOARD_PCB = FC_TOOLS.parent / "board.kicad_pcb"
 
 
 # --- Outer Famicom small shell dimensions (mm) ---
@@ -74,10 +76,23 @@ SCREW_HOLES = [
 ]
 BOSS_OD = 6.4
 
-# --- Connector & switch positions from placement.py ---
-J_LINE_U, J_LINE_V, _ = fc_place.PLACE["J_LINE"]         # (84.0, 49.6)
-J_USB_U, J_USB_V, _ = fc_place.PLACE["USB.J_USB"]        # (72.6, 52.26)
-SW_U, SW_V, _ = fc_place.PLACE["MCU.SW_BOOTSEL"]         # (54.0, 52.9)
+# --- Connector & switch positions from board.kicad_pcb ---
+def _connector_position(footprint: str) -> tuple[float, float]:
+    """(u, v) of the only part on the board whose footprint name contains the text."""
+    found = []
+    for g in find_all(_BOARD, "footprint"):
+        if footprint in str(g[1]):
+            at = find(g, "at")
+            found.append(fc_shell.from_kicad(float(at[1]), float(at[2])))
+    if len(found) != 1:
+        raise SystemExit(f"{footprint}: {len(found)} parts on {BOARD_PCB}, expected 1")
+    return found[0]
+
+
+_BOARD = parse(BOARD_PCB.read_text())
+J_LINE_U, J_LINE_V = _connector_position("PJ-320D")          # (84.0, 49.6)
+J_USB_U, J_USB_V = _connector_position("USB_C_Receptacle")   # (72.6, 52.26)
+SW_U, SW_V = _connector_position("SW_Push_1P1T")             # (54.0, 53.8)
 
 AUDIO_Z = PCB_T + 2.5         # z = 3.70
 USB_Z = PCB_T + 1.58          # z = 2.78
