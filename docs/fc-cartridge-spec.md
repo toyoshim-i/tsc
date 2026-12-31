@@ -283,14 +283,14 @@ aun/
 
 | Region | Address Range | Budget | Measured (`aun build --release`) | Role |
 | --- | --- | ---: | ---: | --- |
-| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **55,792 B (54.5 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
-| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **464,928 B (454.0 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
-| `ScratchX` | `0x2008_0000..0x2008_09FF` | 2.5 KiB | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
-| `Msp` | `0x2008_0A00..0x2008_0FFF` | 1.5 KiB | **540 B** (excludes ROM calls) | Core 0 hardware stack |
-| `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_19FF`) + `ScratchYCode` (`0x2008_1A00..0x2008_1DFF`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
-| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **131,129 B (128.1 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
+| `SramCode` | `0x2000_0000..0x2000_DFFF` | 56 KiB | **54,108 B (52.8 KiB)** | Resident Core 0/1 glue + `#[swap_boundary(SramCode)]` `Synth`/`Game` overlay window (0 XIP execution) |
+| `SramData` | `0x2000_E000..0x2007_FFFF` | 456 KiB | **465,484 B (454.6 KiB)** | 256K PCM + 72K PRG cache + 32K Seq + 8K restore buffer + 12K LUTs + synth + SDM |
+| `ScratchX` | `0x2008_0000..0x2008_0A3F` | 2,624 B | **~0.7 KiB** | Core 0 Uchiguri static frame (`r9`) |
+| `Msp` | `0x2008_0A40..0x2008_0FFF` | 1,472 B | **540 B** (excludes ROM calls) | Core 0 hardware stack |
+| `ScratchY` | `0x2008_1000..0x2008_1FFF` | 4 KiB | — | Core 1 Uchiguri frame (`0x2008_1000..0x2008_1A3F`) + `ScratchYCode` (`0x2008_1A40..0x2008_1E3F`, Core 1 bus loop) + Core 1 SP (`0x2008_1FFC`) |
+| `XipFlash` | `0x1000_0000..0x103F_FFFF` | 4 MiB | **135,757 B (132.6 KiB)** | PICOBIN, cold boot, SRAM/overlay LMAs, 12 KiB LUTs, PRG banks (`0x1004_0000+`) |
 
-- **Main 512 KiB SRAM headroom**: `SramCode` has **1,552 B free** (54.5 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **2,016 B free** (454.0 / 456.0 KiB) — **~3.5 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying, per-channel linear 2A03 stereo synthesis (replacing the 472 B nonlinear DAC tables), and the 64 B patch layout.
+- **Main 512 KiB SRAM headroom**: `SramCode` has **3,236 B free** (52.8 / 56.0 KiB, set by the `Synth` overlay) and `SramData` has **1,460 B free** (454.6 / 456.0 KiB) — **~4.6 KiB free** across the two regions thanks to `FcMode` `Synth`/`Game` overlaying, per-channel linear 2A03 stereo synthesis (replacing the 472 B nonlinear DAC tables), and the 64 B patch layout.
 - **Bus priority**: Core 1 has high priority on the bus fabric, so its instruction and data accesses never wait for Core 0 or DMA at an SRAM bank (RP2350 datasheet, section 2.1.1).
 - **Zero-XIP Sound I/O & Inter-Core Communication**: Core 1 answers every read with one lookup in a table of 4 KiB windows, so registers and PRG page 3 take as long as PRG ROM. `$5000–$52FF` reads come from an SRAM image in a cache slot that native mode leaves free, updated by Core 0 (`sync_read_mirror()`) after every block, and pushes non-XFER `$5100–$52FF` writes into a 256-entry lock-free SPSC ring (`SPSC_OFF`/`SPSC_VAL`) via inlined SRAM helpers, so neither Core 1 nor Core 0's real-time Synth loop ever executes XIP Flash instructions. `XFER` (`$5120–$512A`) supports targets `0..3` (PCM / Sample / Patch / Seq) plus `target = 4` (`.tscbnk` bulk load from Flash).
 
@@ -401,18 +401,18 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 
 | Sequence | Worst modeled response | Regression limit |
 |---|---:|---:|
-| Native boot, register and page 3 reads, stores to RAM, PPU, APU and `$5xxx`, bank switch | 219.3 ns | 220 ns |
-| USB CHR source switching and RAM handoff | 219.3 ns | 220 ns |
-| CNROM read-modify-write | 219.3 ns | 220 ns |
+| Native boot, register and page 3 reads, stores to RAM, PPU, APU and `$5xxx`, bank switch | 212.7 ns | 220 ns |
+| USB CHR source switching and RAM handoff | 212.7 ns | 220 ns |
+| CNROM read-modify-write | 212.7 ns | 220 ns |
 | NROM and CNROM with console RAM kept, restore and RMW | 219.3 ns | 250 ns |
 | UxROM read-modify-write | 239.3 ns | 250 ns |
 | MMC1 serial read-modify-write | 246.0 ns | 250 ns |
-| MMC3 bank switching, RMW and IRQ register stores | 226.0 ns | 250 ns |
-| VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 219.3 ns | 250 ns |
+| MMC3 bank switching, RMW and IRQ register stores | 219.3 ns | 250 ns |
+| VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 212.7 ns | 250 ns |
 | FME-7 banking, `$6000` window, IRQ, audio and RMW | 246.0 ns | 250 ns |
 | PRG RAM, any mapper | 246.0 ns | 250 ns |
-| Disk System memory with timer and disk running | 232.7 ns | 250 ns |
-| Disk System registers `$4030–$4097` | 266.0 ns | 270 ns |
+| Disk System memory with timer and disk running | 199.3 ns | 250 ns |
+| Disk System registers `$4030–$4097` | 239.3 ns | 270 ns |
 
 The loader has a 220 ns limit for every mapper.
 

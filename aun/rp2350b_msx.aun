@@ -97,14 +97,14 @@ pub fn sync_overlay() {
     }
     if msx::bus::GAME_MODE {
         if !OVERLAY_IS_GAME {
-            MSX_MODE.goto(Game);
+            MSX_MODE.transit(Game);
             OVERLAY_IS_GAME = true;
         }
     } else if OVERLAY_IS_GAME {
-        MSX_MODE.goto(Synth);
+        MSX_MODE.transit(Synth);
         OVERLAY_IS_GAME = false;
     } else {
-        MSX_MODE.goto(Synth);
+        MSX_MODE.transit(Synth);
     }
 }
 

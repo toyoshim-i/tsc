@@ -1168,6 +1168,7 @@ pub fn spsc_drain_to_core() {
 // ---------------------------------------------------------------------------
 // Core 1 Helpers: SPSC Push, Bank Switch & XFER DMA Management
 // ---------------------------------------------------------------------------
+#[inline(always)]
 #[space(ScratchYCode)]
 fn spsc_push_reg(offset: u16, val: u8) {
     let head: u32 = SPSC_HEAD;

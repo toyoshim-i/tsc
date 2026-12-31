@@ -100,6 +100,7 @@ static mut HIGH: u32 = 0u32;
 const BANK_BITS: u32 = 0x03FE_03FEu32;
 
 // $5020: replace all eight banks, preserving the CIRAM bits.
+#[inline(always)]
 #[space(ScratchYCode)]
 fn map_page(val: u32) {
     let first: u32 = (val & 63u32) << 4u32;
@@ -124,6 +125,7 @@ pub fn cnrom_page(val: u32) {
 
 // $5021: vertical, horizontal, single-screen lower or upper.
 // Each bit position in the packed constants describes one mode.
+#[inline(always)]
 #[space(ScratchYCode)]
 pub fn mirror(val: u32) {
     let mode: u32 = val & 3u32;
@@ -145,6 +147,7 @@ pub fn publish() {
 }
 
 // $5022 latches slot (bits 0..2) and bank bit 8 (bit 7).
+#[inline(always)]
 #[space(ScratchYCode)]
 fn select_slot(val: u8) {
     let sel: u32 = val as u32;
@@ -155,6 +158,7 @@ fn select_slot(val: u8) {
 }
 
 // $5023 commits the low byte, preserving the other slot and mirroring.
+#[inline(always)]
 #[space(ScratchYCode)]
 fn map_slot(val: u8) {
     BANKS[PAIR] = (BANKS[PAIR] & KEEP) | (((val as u32) | HIGH) << SHIFT);
