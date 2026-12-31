@@ -6,7 +6,8 @@ import time
 import zlib
 
 
-def encode(rom):
+def encode(rom, keep_ram=False):
+    """With `keep_ram` the cartridge saves the console's own RAM (NROM and CNROM)."""
     if len(rom) < 16 or rom[:4] != b"NES\x1a":
         raise ValueError("Expected an iNES file")
     prg, chr_count, flags, flags7 = rom[4:8]
@@ -30,11 +31,13 @@ def encode(rom):
     split = 16 + prg * 16384
     if len(rom) != split + chr_count * 8192:
         raise ValueError("ROM size disagrees with the iNES header")
+    if keep_ram and mapper not in (0, 3):
+        raise ValueError("Only NROM and CNROM games can keep the console RAM")
     mapper = mapper or 3  # NROM runs as a CNROM whose CHR banks are all alike
     p, c = max(2, prg), max(4, chr_count)
     image = rom[16:split] * (p // prg)
     image += rom[split:] * (c // chr_count) if chr_count else bytes(32768)
-    opts = mapper | ((1 - (flags & 1)) << 8) | ((flags & 2) << 8) | (0 if chr_count else 1024)
+    opts = mapper | ((1 - (flags & 1)) << 8) | ((flags & 2) << 8) | (512 if keep_ram else 0) | (0 if chr_count else 1024)
     if p > 2 or c > 4:
         opts |= (p << 16) | (c << 24)
     crc = zlib.crc32(struct.pack("<I", opts) + image)
@@ -246,6 +249,7 @@ def main():
     actions.add_argument("--restore", type=Path, metavar="FILE")
     actions.add_argument("--delete-save", action="store_true")
     parser.add_argument("--bios", type=Path, metavar="FILE", help="your Disk System BIOS dump, with an FDS image or alone")
+    parser.add_argument("--keep-ram", action="store_true", help="save the console RAM of an NROM or CNROM game and start from it. Hold SELECT at power-on to clear it")
     parser.add_argument("--reverb", choices=REVERB, help="stereo jack reverb, stored with ROM or applied to the running game")
     parser.add_argument("--pan", help="stereo jack channel pan preset (standard, wide, bass-center, mono) or 5-8 values (-100..100 or L/C/R)")
     parser.add_argument("--key", type=lambda s: int(s, 16), help="image CRC32 instead of ROM for save commands")
@@ -269,9 +273,11 @@ def main():
     elif image_given and key is None:
         rom = args.rom.read_bytes() if args.rom else b""
         disk = args.bios or len(rom) % SIDE in (0, 16)
+        if disk and args.keep_ram:
+            parser.error("--keep-ram is for NROM and CNROM games")
         if disk and not args.bios:
             parser.error("A Disk System image needs --bios")
-        header, image = encode_disk(rom, args.bios.read_bytes()) if disk else encode(rom)
+        header, image = encode_disk(rom, args.bios.read_bytes()) if disk else encode(rom, args.keep_ram)
         key = int.from_bytes(header[8:12], "little")
         if manage and not header[5] & 2 and not disk:
             parser.error("Select a battery image or a disk")

@@ -129,7 +129,7 @@ fn valid_options(opts: u32) -> bool {
         if mapper == 2u32 && chr != 4u32 { return false; }
         if (opts & 1024u32) != 0u32 && chr != 4u32 { return false; }
     }
-    if (mapper == 2u32 || mapper == 3u32) && (opts & BATTERY) != 0u32 { return false; }
+    if mapper == 2u32 && (opts & BATTERY) != 0u32 { return false; }
     mapper == 1u32 || mapper == 2u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32 || mapper == 69u32
 }
 
@@ -222,9 +222,11 @@ fn activate() {
         let src: u32 = if large { 0x14240000u32 +% ext_offset(ACTIVE) } else { 0x143C0100u32 +% (ACTIVE << 2u32) };
         chr::set_chr_pages(if (opts & 1024u32) != 0u32 { 1u32 } else { pages });
         let battery: bool = (opts & BATTERY) != 0u32;
+        // Without RAM on the cartridge, the flag saves that of the console.
+        let mapper: u8 = if battery && (opts & 255u32) == 3u32 { bus::KEEP_RAM } else { opts as u8 };
         SAVE_KEY = STORE[ACTIVE +% 3u32];
         let save: u32 = if battery { find_save() } else { 0u32 };
-        bus::load_game(src, ((opts >> 8u32) & 1u32) as u8, opts as u8, prg, pages, SAVE_KEY, battery, save);
+        bus::load_game(src, ((opts >> 8u32) & 1u32) as u8, mapper, prg, pages, SAVE_KEY, battery, save);
         set_reverb(STORE[ACTIVE +% 5u32]);
         pan::apply_words(STORE[ACTIVE +% 6u32], STORE[ACTIVE +% 7u32]);
     }

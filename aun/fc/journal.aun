@@ -54,6 +54,7 @@ static mut HASHES: [u32; 32];
 struct Journal {
     active: bool,
     marked: bool,        // MARKS or HASHES
+    frozen: bool,        // the memory is a copy, renewed for each sweep
     fresh: bool,         // this half has no complete sweep yet
     force: bool,         // write even without a change
     sweeping: bool,
@@ -121,6 +122,7 @@ impl Journal {
         } else {
             // Pages, their headers and one more to end the sweep.
             if self.head +% self.pages +% (self.pages >> 6u32) +% 2u32 > HALF { self.turn_over(); }
+            if self.frozen { bus::freeze_ram(); }
             self.sweeping = true;
             self.open = false;
             self.cursor = 0u32;
@@ -416,14 +418,14 @@ pub fn detach() {
 // Restore the saves of a game into its fresh memory and follow the changes
 // from now on. With `import` the memory already holds an older kind of save.
 #[cold]
-pub fn attach(key: u32, disk: bool, sides: u32, import: bool) {
+pub fn attach(key: u32, disk: bool, sides: u32, import: bool, console: bool) {
     detach();
     for i in 0u32..32u32 { JOURNAL.differs[i] = 0u32; JOURNAL.due[i] = 0u32; }
     for i in 0u32..1024u32 { MARKS[i] = 0u8; }
     let region: u32 = region_for(key);
     if region == NONE { return; }
     let memory: u32 = addr_of(PCM) +% (if disk { 0u32 } else { bus::RAM_BASE });
-    let pages: u32 = if disk { sides << 8u32 } else { 32u32 };
+    let pages: u32 = if disk { sides << 8u32 } else if console { 8u32 } else { 32u32 };
     let half: u32 = newest(region);
     if half != NONE { replay(half, memory, pages, &mut JOURNAL.differs); }
     JOURNAL.key = key;
@@ -431,6 +433,7 @@ pub fn attach(key: u32, disk: bool, sides: u32, import: bool) {
     JOURNAL.memory = memory;
     JOURNAL.pages = pages;
     JOURNAL.marked = disk;
+    JOURNAL.frozen = console;
     let first: bool = import && half == NONE;
     if first { JOURNAL.differs[0u32] = NONE; }
     follow(half, first);
@@ -464,6 +467,7 @@ fn follow(newest: u32, force: bool) {
 #[cold]
 pub fn flush() -> bool {
     if JOURNAL.pages == 0u32 { return true; }
+    if JOURNAL.frozen { bus::freeze_ram(); }
     let mut missing: bool = !JOURNAL.active || JOURNAL.sweeping || JOURNAL.check || JOURNAL.force;
     for page in 0u32..JOURNAL.pages {
         if JOURNAL.changed(page) {

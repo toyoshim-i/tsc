@@ -14,12 +14,14 @@ const {inspect, encode, findBios, isDisk, inspectDisk, encodeDisk} = require(pro
 const roms = JSON.parse(require("fs").readFileSync(0));
 const bytes = text => new Uint8Array(Buffer.from(text, "base64"));
 console.log(JSON.stringify(roms.map(item => {
+  const keep = !!item.keep;
+  if (keep) item = item.keep;
   const pair = Array.isArray(item), rom = bytes(pair ? item[0] : item), bios = pair && findBios(bytes(item[1]));
   if (pair && !bios) return ["BIOS"];
   if (rom.length && isDisk(rom) !== !!bios) return ["kind"];
   const info = !bios ? inspect(rom) : rom.length ? inspectDisk(rom) : {offset: 0, sides: 0, reasons: []};
   if (info.reasons.length) return info.reasons;
-  const {header, data} = bios ? encodeDisk(bios, rom, info) : encode(rom, info);
+  const {header, data} = bios ? encodeDisk(bios, rom, info) : encode(rom, info, keep);
   return Buffer.concat([header, require("crypto").createHash("sha256").update(data).digest()]).toString("hex");
 })));
 """
@@ -72,4 +74,11 @@ for case, web in zip(cases, results, strict=True):
         continue
     assert web == (header + sha256(data).digest()).hex(), (str(text(case))[:30], web)
     accepted += 1
+kept = [rom(0), rom(0, 1, 0, 1), rom(3, 2, 16), rom(3, 1, 4, 1)]
+results = json.loads(subprocess.run(
+    ["node", "-e", SCRIPT, str(Path(__file__).resolve().parent.parent / "web/fc/nes.js")],
+    input=json.dumps([{"keep": text(c)} for c in kept]).encode(), stdout=subprocess.PIPE, check=True).stdout)
+for case, web in zip(kept, results, strict=True):
+    header, data = encode(case, keep_ram=True)
+    assert web == (header + sha256(data).digest()).hex() and header != encode(case)[0]
 print(f"[PASS] web page and CLI agree on {len(cases)} images, {accepted} accepted")

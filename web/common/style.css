@@ -52,6 +52,10 @@ dd{margin:0;overflow-wrap:anywhere}
 details{margin-top:18px;font-size:15px}
 summary{cursor:pointer;color:var(--accent);font-weight:600}
 details p{margin:12px 0 0}
+#keep{margin-top:18px}
+#keep label{display:flex;gap:8px;align-items:center;font-weight:600}
+#keep input{width:auto;flex:none;margin:0;accent-color:var(--accent)}
+#keep p{margin:4px 0 0;font-size:14px;color:#625d53}
 [hidden]{display:none!important}
 progress{width:100%;accent-color:var(--accent);height:14px;margin:22px 0 8px}
 output{display:block;margin-bottom:20px;font-size:14px;overflow-wrap:anywhere}

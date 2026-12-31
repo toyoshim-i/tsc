@@ -126,6 +126,8 @@ machine FcMode {
             } else if mapper == 4u8 {
                 fc::bus::mmc3_irq_start();
                 fc::bus::mmc3_loop();
+            } else if mapper == fc::bus::KEEP_RAM {
+                fc::bus::keep_ram_loop();
             } else if mapper == 69u8 {
                 fc::bus::fme7_loop();
             } else if mapper == 20u8 {

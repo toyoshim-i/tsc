@@ -19,6 +19,10 @@
 <ul id="reasons"></ul>
 <dl id="facts"></dl>
 <p id="presetNote" hidden>ゲームの代わりに、このカートリッジの音源で曲を鳴らすプログラムです。カートリッジに残っている曲はそのまま使えます。曲の追加や削除は<a href="../songs/">楽曲管理</a>のページで行います。ゲームに戻すときは、ゲームの ROM を転送し直してください。</p>
+<div id="keep" hidden>
+<label><input id="keepRam" type="checkbox"> 本体の RAM を保存する</label>
+<p>電源を切っても、次の起動で RAM を元に戻してからゲームを始めます。リセットボタンを押しても続きから遊べるゲームで使えます。電源を切る前に 5 秒ほど待ってください。SELECT を押しながら起動すると、保存した内容を消して始めます。</p>
+</div>
 <div id="audio"></div>
 <button id="send">カートリッジに接続して転送</button>
 </div>
@@ -98,7 +102,8 @@ const report = document.querySelector("#report");
 const actions = document.querySelectorAll("#saves button:not(.local)");
 // The menu of the backups kept in this browser.
 const backups = $("backups");
-const romName = key => library.get("roms",key)?.name;
+// A game that keeps the console RAM has its saves under `ramKey`.
+const romName = key => (library.get("roms",key) || library.list("roms").find(rom => rom.ramKey === key))?.name;
 const saveLabel = (key, note) => [key,romName(key),note].filter(Boolean).join(" ・ ");
 function showBackups(id = "") {
   const list = library.list("saves");
@@ -120,7 +125,7 @@ async function keepBackup(buf, time) {
   return kept;
 }
 const showRoms = romMenu(library, rom => load(rom.blob, rom.name));
-library.ready.then(() => { showRoms(image ? hex(image.key) : ""); showBackups(); });
+library.ready.then(() => { showRoms(romId); showBackups(); });
 backups.onchange = () => {
   const save = library.get("saves",backups.value);
   $("forgetSave").disabled = !save;
@@ -285,8 +290,10 @@ async function showDisk(bytes, title) {
   ], 20);
 }
 function showRom(rom, title) {
+  current = [rom, title];
   const info = inspect(rom), ok = !info.reasons.length;
-  if (ok) image = encode(rom, info);
+  $("keep").hidden = !canKeep(info);
+  if (ok) image = encode(rom, info, $("keepRam").checked);
   const fixed = [0, 2, 3].includes(info.mapper);
   showCard(title,info.reasons,!info.valid ? [] : [
     ["マッパー", info.mapper + (info.name ? "（" + info.name + "）" : "") + (info.sub ? "・サブマッパー " + info.sub : "")],
@@ -297,6 +304,15 @@ function showRom(rom, title) {
     ["形式", info.format + (info.pal ? "・PAL 用（ファミコンでは速度が変わります）" : "")],
   ], info.valid ? info.mapper : -1);
 }
+let current; // the ROM on the card
+let romId = ""; // its place in the library, the same with and without `keepRam`
+const canKeep = info => !info.reasons.length && [0, 3].includes(info.mapper);
+$("keepRam").onchange = () => {
+  const rom = library.get("roms",romId);
+  if (rom) library.put("roms",{...rom,keep:$("keepRam").checked});
+  saveKey.replaceChildren(new Option("対象を選択",""));
+  showRom(...current);
+};
 function showCard(title, reasons, facts, mapper = -1) {
   const ok = !reasons.length;
   showVerdict(title,reasons,[...facts, ...(ok ? [["識別番号", hex(image.key)]] : [])]);
@@ -306,6 +322,9 @@ function showCard(title, reasons, facts, mapper = -1) {
 async function load(selected, name = selected?.name) {
   if (!selected || file.disabled) return;
   image = null;
+  romId = "";
+  $("keep").hidden = true;
+  $("keepRam").checked = false;
   choosePreset(false);
   saveKey.replaceChildren(new Option("対象を選択",""));
   progress.hidden = true;
@@ -320,10 +339,23 @@ async function load(selected, name = selected?.name) {
   const bytes = new Uint8Array(await selected.arrayBuffer());
   if (selected !== latest) return;
   const bios = findBios(bytes);
-  if (bios || isDisk(bytes)) await showDisk(bytes, name); else showRom(bytes, name);
+  const item = {name,time:Date.now(),blob:new Blob([bios || bytes])};
+  let id = "";
+  if (bios || isDisk(bytes)) await showDisk(bytes, name);
+  else {
+    const info = inspect(bytes);
+    if (canKeep(info)) {
+      await library.ready;
+      if (selected !== latest) return;
+      id = hex(encode(bytes, info).key);
+      item.keep = $("keepRam").checked = !!library.get("roms",id)?.keep;
+      item.ramKey = hex(encode(bytes, info, true).key);
+    }
+    showRom(bytes, name);
+  }
   if (selected !== latest) return;
   if (!image) { showRoms(); return; }
-  const id = bios ? "" : hex(image.key), item = {name,time:Date.now(),blob:new Blob([bios || bytes])};
+  if (!bios) romId = id ||= hex(image.key);
   const kept = await (bios ? library.put("bios",{...item,id:"fds"}) : library.put("roms",{...item,id}));
   if (selected !== latest) return;
   showRoms(id);
@@ -333,6 +365,8 @@ let latest;
 acceptFiles(load);
 const choosePreset = playerPreset(FC, () => {
   latest = image = null;
+  romId = "";
+  $("keep").hidden = true;
   audio.show(null);
   saveKey.replaceChildren(new Option("対象を選択",""));
 });
@@ -345,7 +379,8 @@ send.onclick = async () => {
     device = await connect(PRODUCT);
     if (image) await transfer(device, audio.header(image.header), image.data);
     else await installPlayer(device);
-    message.textContent = "転送が完了しました。本体の電源を入れると起動します。USB はつないだままでも構いません。";
+    message.textContent = "転送が完了しました。本体の電源を入れると起動します。USB はつないだままでも構いません。"
+      + ($("keep").hidden ? "" : image.saves ? "本体の RAM は保存します。" : "本体の RAM は保存しません。");
   } catch (err) { message.textContent = err.message; }
   finally {
     if (device?.opened) await device.close().catch(() => {});

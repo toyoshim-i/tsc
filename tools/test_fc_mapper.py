@@ -80,7 +80,7 @@ class Cartridge:
     def on_write(self, cpu, access, addr, size, val, user):
         if addr == 0x5000008C:
             src, dst, count = struct.unpack("<III", cpu.mem_read(0x50000080, 12))
-            cpu.mem_write(dst, bytes(cpu.mem_read(src, count)))
+            cpu.mem_write(dst, bytes(cpu.mem_read(src, count << (val >> 2 & 3))))
         elif TABLE <= addr < TABLE + 16:
             assert size == 4 and addr % 4 == 0
             self.stores.append(addr)

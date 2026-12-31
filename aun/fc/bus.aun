@@ -380,6 +380,66 @@ fn reset_game_maps() {
     MMC1_REGS[3u32] = 0u8;
 }
 
+// Keep the console's own 2 KiB of RAM for NROM and CNROM games. Core 1 copies
+// every store from the bus into LIVE_RAM. The journal saves a frozen copy at
+// RAM_BASE. After the handoff the loader slot stays visible at $6000, where
+// RESTORE puts the RAM back and enters the game as RESET would.
+pub const KEEP_RAM: u8 = 131u8; // mapper number in the mailbox
+const LIVE_RAM: u32 = RAM_BASE +% 4096u32;
+const RESTORE_AT: u32 = BOOT +% 0x110u32;
+const RESTORE_RAM: u32 = BOOT +% 0x800u32;
+const DMA_CTRL_MEMCPY_U32: u32 = DMA_CTRL_MEMCPY_U8 | (2u32 << 2u32);
+const RESTORE: [u8; 106] = [
+    0xA2u8, 0x01u8, 0x8Eu8, 0x16u8, 0x40u8, // ldx #1, stx $4016
+    0xCAu8, 0x8Eu8, 0x16u8, 0x40u8,         // dex, stx $4016
+    0xADu8, 0x16u8, 0x40u8,                 // lda $4016, A
+    0xADu8, 0x16u8, 0x40u8,                 // lda $4016, B
+    0xADu8, 0x16u8, 0x40u8,                 // lda $4016, SELECT
+    0x4Au8, 0xB0u8, 0x35u8,                 // lsr a, bcs clear
+    0xBDu8, 0x00u8, 0x68u8, 0x9Du8, 0x00u8, 0x00u8, // copy: lda $6800,x, sta $0000,x
+    0xBDu8, 0x00u8, 0x69u8, 0x9Du8, 0x00u8, 0x01u8,
+    0xBDu8, 0x00u8, 0x6Au8, 0x9Du8, 0x00u8, 0x02u8,
+    0xBDu8, 0x00u8, 0x6Bu8, 0x9Du8, 0x00u8, 0x03u8,
+    0xBDu8, 0x00u8, 0x6Cu8, 0x9Du8, 0x00u8, 0x04u8,
+    0xBDu8, 0x00u8, 0x6Du8, 0x9Du8, 0x00u8, 0x05u8,
+    0xBDu8, 0x00u8, 0x6Eu8, 0x9Du8, 0x00u8, 0x06u8,
+    0xBDu8, 0x00u8, 0x6Fu8, 0x9Du8, 0x00u8, 0x07u8,
+    0xE8u8, 0xD0u8, 0xCDu8, 0xF0u8, 0x1Du8, // inx, bne copy, beq done
+    0xA9u8, 0x00u8,                         // clear: lda #0
+    0x9Du8, 0x00u8, 0x00u8, 0x9Du8, 0x00u8, 0x01u8, 0x9Du8, 0x00u8, 0x02u8, 0x9Du8, 0x00u8, 0x03u8,
+    0x9Du8, 0x00u8, 0x04u8, 0x9Du8, 0x00u8, 0x05u8, 0x9Du8, 0x00u8, 0x06u8, 0x9Du8, 0x00u8, 0x07u8,
+    0xE8u8, 0xD0u8, 0xE5u8,                 // inx, bne (sta)
+    0x6Cu8, 0xFCu8, 0xFFu8,                 // done: jmp ($fffc)
+];
+
+// 512 words in about 1,000 clocks, so the game hardly gets a store in.
+#[inline(never)]
+#[space(SramCode)]
+pub fn freeze_ram() {
+    DMA_CH2_READ = addr_of(PCM) +% LIVE_RAM;
+    DMA_CH2_WRITE = addr_of(PCM) +% RAM_BASE;
+    DMA_CH2_COUNT = 512u32;
+    DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U32;
+    while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
+}
+
+// Give the loader the RAM to restore and let its last jump enter RESTORE.
+#[inline(never)]
+fn prepare_restore(keep: bool) {
+    let jump: u32 = BOOT +% loader::LENGTH -% 13u32; // jmp ($fffc)
+    if !keep {
+        PRG_CACHE[jump] = 0x6Cu8;
+        PRG_CACHE[jump +% 1u32] = 0xFCu8;
+        PRG_CACHE[jump +% 2u32] = 0xFFu8;
+        return;
+    }
+    for i in 0u32..106u32 { PRG_CACHE[RESTORE_AT +% i] = RESTORE[i]; }
+    for i in 0u32..2048u32 { PRG_CACHE[RESTORE_RAM +% i] = PCM[LIVE_RAM +% i]; }
+    PRG_CACHE[jump] = 0x4Cu8; // jmp $6110
+    PRG_CACHE[jump +% 1u32] = 0x10u8;
+    PRG_CACHE[jump +% 2u32] = 0x61u8;
+}
+
 static mut CHR_SRC: u32 = 0u32;
 volatile static mut REQUEST: u8 = 255u8;
 
@@ -411,7 +471,11 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8, prg: u32, pages: u32, key: u3
         DMA_CH2_CTRL_TRIG = DMA_CTRL_MEMCPY_U8;
         while (DMA_CH2_CTRL_TRIG & DMA_BUSY_BIT) != 0u32 {}
     }
-    if battery { journal::attach(key, false, 0u32, save != 0u32); }
+    if battery { journal::attach(key, false, 0u32, save != 0u32, mapper == KEEP_RAM); }
+    if mapper == KEEP_RAM {
+        for i in 0u32..2048u32 { PCM[LIVE_RAM +% i] = PCM[RAM_BASE +% i]; }
+    }
+    prepare_restore(mapper == KEEP_RAM);
     // Repeat smaller power-of-two images so fixed last banks and
     // unconnected PRG address lines need no checks in the bus loop.
     let mut offset: u32 = 0u32;
@@ -475,7 +539,8 @@ fn copy_flash(src: u32, dst: u32, count: u32) {
 pub fn load_disk(src: u32, sides: u32, key: u32) {
     for i in 0u32..65536u32 { PRG_CACHE[i] = 0u8; }
     copy_flash(src, addr_of(PRG_CACHE) +% FDS_BIOS, 8192u32);
-    if sides != 0u32 { copy_flash(src +% 8192u32, addr_of(PCM), sides << 16u32); journal::attach(key, true, sides, false); }
+    if sides != 0u32 { copy_flash(src +% 8192u32, addr_of(PCM), sides << 16u32); journal::attach(key, true, sides, false, false); }
+    prepare_restore(false);
     fds::insert(sides);
     PRG_CACHE[MAIL +% 1u32] = 0u8;
     PRG_CACHE[MAIL +% 2u32] = 20u8;
@@ -522,6 +587,7 @@ pub fn resume_game() {
     if PRG_CACHE[MAIL +% 3u32] > 4u8 { REQUEST = 0u8; stage_chr(); }
     reset_game_maps();
     let mapper: u8 = PRG_CACHE[MAIL +% 2u32];
+    prepare_restore(mapper == KEEP_RAM);
     if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
     if mapper == 69u8 { fme7::start(); }
     if mapper == 20u8 { fds::start(); }
@@ -543,7 +609,7 @@ pub fn prg_byte(address: u32) -> u8 {
         0x38000u32 | (address & 0x6000u32)
     } else if mapper == 4u8 {
         (MMC3_PRG[slot] as u32) << 13u32
-    } else if mapper == 3u8 {
+    } else if mapper == 3u8 || mapper == KEEP_RAM {
         address & 0x6000u32
     } else {
         (PRG_SLOTS[slot] as u32) << 13u32
@@ -689,6 +755,40 @@ pub fn uxrom_loop() {
             if LOADING { return; }
         } else if (bus & ROMSEL_N) == 0u32 {
             base = ((bus >> 16u32) & 15u32) << 14u32;
+        }
+    }
+}
+
+// NROM and CNROM with a copy of the console RAM. CHR changes follow the same
+// deferred steps as in core1_bus_loop().
+#[inline(never)]
+#[space(SramCode)]
+pub fn keep_ram_loop() {
+    let mut pending: u32 = 0u32;
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        let pins: u32 = read_pins();
+        if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+            if likely((pins & ROMSEL_N) == 0u32) {
+                PIO0_TXF1 = PRG_CACHE[pins & 0x7FFFu32] as u32;
+            } else if (pins & 0x6000u32) == 0x6000u32 {
+                PIO0_TXF1 = PRG_CACHE[BOOT | (pins & 0x1FFFu32)] as u32;
+            }
+            if LOADING { return; }
+            if unlikely(pending != 0u32) {
+                if pending == 1u32 {
+                    chr::publish();
+                    pending = 0u32;
+                } else {
+                    chr::cnrom_page(pending >> 16u32);
+                    pending = 1u32;
+                }
+            }
+        } else if (bus & 0xE000u32) == ROMSEL_N {
+            PCM[LIVE_RAM +% (bus & 0x7FFu32)] = (bus >> 16u32) as u8;
+        } else if (bus & ROMSEL_N) == 0u32 {
+            pending = 0x0200_0000u32 | (bus & CNROM_MASK);
         }
     }
 }

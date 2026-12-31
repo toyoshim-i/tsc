@@ -198,7 +198,8 @@ the browser or pass `--yes` to the CLI. `--check` only validates the image.
 
 Zero CHR ROM selects 8 KiB of volatile CHR RAM (Phase 10).
 Trainer and four-screen images are rejected. A battery flag selects
-Flash-backed RAM for MMC1, MMC3, VRC6 and FME-7. NROM, UxROM and CNROM reject this flag.
+Flash-backed RAM for MMC1, MMC3, VRC6 and FME-7. UxROM rejects this flag. The tools
+refuse it in an NROM or CNROM file and set it only to keep the console RAM (Phase 16).
 Keep USB power connected while switching off the console for a save.
 See Phase 8 for the limits.
 
@@ -403,6 +404,7 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 | Native boot, register and page 3 reads, stores to RAM, PPU, APU and `$5xxx`, bank switch | 219.3 ns | 220 ns |
 | USB CHR source switching and RAM handoff | 219.3 ns | 220 ns |
 | CNROM read-modify-write | 219.3 ns | 220 ns |
+| NROM and CNROM with console RAM kept, restore and RMW | 219.3 ns | 250 ns |
 | UxROM read-modify-write | 239.3 ns | 250 ns |
 | MMC1 serial read-modify-write | 246.0 ns | 250 ns |
 | MMC3 bank switching, RMW and IRQ register stores | 226.0 ns | 250 ns |
@@ -975,3 +977,27 @@ register reads right after the motor starts or stops.
 `python3 tools/test_fc_wave.py` checks the 48 kHz boxcar renderer and exact
 pitch against its reference model. They must match exactly. The modeled
 renderer takes up to 6,764 clocks per block with maximum modulator rate.
+
+### Phase 16 — Keeping the console RAM (NROM and CNROM)
+
+Some games without a battery let the player continue after RESET, as long as
+the power stays on. The cartridge can save the 2 KiB of RAM in the console and
+put them back at the next power-on. The game then sees what looks like a RESET.
+It does not help games that clear their RAM on RESET.
+
+- **Choice**: per image, with `--keep-ram` or the option on the transfer page.
+  It sets the battery flag of mapper 3, so the save has its own key. The page
+  remembers the choice for each ROM in the browser.
+- **Saving**: every store to `$0000–$1FFF` is visible on the cartridge bus. The
+  save follows Phase 8, up to 4 seconds late for a game that is running. Each
+  save is a copy of one moment, taken within a few CPU cycles.
+- **Restoring**: after the loader, code at `$6110` writes all 2 KiB and enters
+  the game through its reset vector. This also happens after RESET, as the
+  loader itself changes some RAM. The first start gets zeros.
+- **Starting over**: hold SELECT on controller I at power-on or RESET. This
+  clears the RAM and then the save. It is the way out of a bad state.
+- `$6000–$7FFF` reads the loader page in this mode, not the open bus.
+
+`python3 tools/test_fc_keep_ram.py` runs the loader and a small game on a 6502
+over the compiled bus loop, through power cuts, RESET and SELECT. On a real
+Famicom, a commercial CNROM game kept its high score through a power cycle.

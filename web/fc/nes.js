@@ -62,14 +62,15 @@ function inspect(rom) {
 }
 
 // Repeat smaller images to 32 KiB of PRG and CHR. CHR RAM starts cleared.
-function encode(rom, info) {
+// With `keepRam` the cartridge saves the console's own RAM (NROM and CNROM).
+function encode(rom, info, keepRam = false) {
   const p = Math.max(32768, info.prg), c = Math.max(32768, info.chr), split = 16 + info.prg;
   const data = new Uint8Array(p + c), header = new Uint8Array(64);
   for (let i = 0; i < p; i += info.prg) data.set(rom.subarray(16, split), i);
   for (let i = p; info.chr && i < data.length; i += info.chr) data.set(rom.subarray(split), i);
-  header.set([84, 83, 67, 49, info.mapper || 3, (info.vertical ? 0 : 1) + (info.battery ? 2 : 0) + (info.chr ? 0 : 4)]);
+  header.set([84, 83, 67, 49, info.mapper || 3, (info.vertical ? 0 : 1) + (info.battery || keepRam ? 2 : 0) + (info.chr ? 0 : 4)]);
   if (p > 32768 || c > 32768) header.set([p / 16384, c / 8192], 6);
-  return sign(header, data, info.battery);
+  return sign(header, data, info.battery || keepRam);
 }
 
 // `saves`: the cartridge can keep saves for this image.

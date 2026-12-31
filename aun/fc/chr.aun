@@ -110,6 +110,18 @@ fn map_page(val: u32) {
     BANKS[3u32] = base | 0x000C_000Cu32;
 }
 
+// The same for a CNROM game whose loop is not in ScratchY.
+#[inline(always)]
+#[space(SramCode)]
+pub fn cnrom_page(val: u32) {
+    let first: u32 = (val & 63u32) << 4u32;
+    let base: u32 = first | (first << 16u32) | 0x0002_0000u32;
+    BANKS[0u32] = base;
+    BANKS[1u32] = base | 0x0004_0004u32;
+    BANKS[2u32] = base | 0x0008_0008u32;
+    BANKS[3u32] = base | 0x000C_000Cu32;
+}
+
 // $5021: vertical, horizontal, single-screen lower or upper.
 // Each bit position in the packed constants describes one mode.
 #[space(ScratchYCode)]
