@@ -970,7 +970,8 @@ go through the same FIFO as VRC6 audio, and Core 0 averages the wave over each
 
 `python3 tools/test_fc_fds.py` runs a made-up disk and BIOS. It checks memory,
 timer periods, reading and writing blocks, the empty drive, side changes and a restart, and
-replays mixed disk, timer, sound and memory traffic at bus speed.
+replays mixed disk, timer, sound and memory traffic at bus speed, as well as
+register reads right after the motor starts or stops.
 `python3 tools/test_fc_wave.py` checks the 48 kHz boxcar renderer and exact
 pitch against its reference model. They must match exactly. The modeled
 renderer takes up to 6,764 clocks per block with maximum modulator rate.

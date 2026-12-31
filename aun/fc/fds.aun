@@ -63,6 +63,7 @@ pub const MIRROR: u32 = 1u32;
 pub const DRIVE: u32 = 2u32;
 pub const HIGH: u32 = 3u32;
 pub const LOW: u32 = 4u32;
+pub const START: u32 = 5u32;
 
 // Where the head is. A gap lasts until the CPU asks for the next block.
 const DATA: u32 = 0u32;
@@ -236,7 +237,7 @@ impl Adapter {
 
     #[inline(never)]
     #[space(SramCode)]
-    pub fn drive(&mut self, now: u32) -> u32 {
+    pub fn drive(&mut self) -> u32 {
         let command: u32 = self.regs[CONTROL] & (MOTOR | HOLD);
         let phase: u32 = self.phase;
         if phase < SPIN_UP {
@@ -245,10 +246,17 @@ impl Adapter {
         } else if command != MOTOR || (self.reply[2u32] & NO_DISK) != 0u32 {
             self.phase = PARKED;
         } else if phase == PARKED {
-            self.phase = SPIN_UP;
-            self.head = self.side << 16u32;
-            self.byte_at = now +% START_CYCLES;
+            return START;
         }
+        HIGH
+    }
+
+    #[inline(never)]
+    #[space(SramCode)]
+    pub fn spin_up(&mut self, now: u32) -> u32 {
+        self.phase = SPIN_UP;
+        self.head = self.side << 16u32;
+        self.byte_at = now +% START_CYCLES;
         HIGH
     }
 

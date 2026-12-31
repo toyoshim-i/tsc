@@ -415,19 +415,36 @@ def traffic(a):
             a.cycle(0x4032)
 
 
-def check_timing():
+def motor_start(a):
+    """Stop and start the motor and read a register soon after. The BIOS checks the battery at $4033."""
+    a.cycle()
+    for reads in (3, 4, 5, 8):
+        for value in (0x26, 0x27, 0x25):
+            a.store(0x4026, 0xFF, 5)
+            a.cycle(0x4033)
+            a.store(0x4025, value, reads)
+            assert a.cycle(0x4033) == 0x80
+            a.idle(2)
+
+
+def check_timing(sequence=traffic, spin_up=49995):
     # Record what the loop answers at leisure, then replay it at full speed.
     logs = []
     for replay in (False, True):
         a = Adapter(1)
-        a.store(0x4025, 0x2D)
-        a.idle(49995)  # spin up before the measured part
+        if spin_up:
+            a.store(0x4025, 0x2D)
+            a.idle(spin_up)  # before the measured part
         if not replay:
             a.log = []
-            traffic(a)
+            sequence(a)
             logs = a.log
         else:
             check_bus_stream(a.fc, 20, logs, 1)
+
+
+def check_motor_start():
+    check_timing(motor_start, 0)
 
 
 def check_registers():
@@ -456,7 +473,7 @@ def check_empty_drive():
 
 
 CHECKS = (check_registers, check_reads, check_writes, check_empty_drive, check_side_ids, check_disk_change,
-          check_single_side, check_timing)
+          check_single_side, check_timing, check_motor_start)
 
 if __name__ == "__main__":
     with ProcessPoolExecutor(len(CHECKS)) as pool:

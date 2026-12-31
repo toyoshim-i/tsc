@@ -1011,7 +1011,8 @@ pub fn fds_loop(adapter: &mut fds::Adapter) {
             } else if adapter.setup != fds::NONE {
                 adapter.setup = match adapter.setup {
                     fds::MIRROR => adapter.mirror(),
-                    fds::DRIVE => adapter.drive(now),
+                    fds::DRIVE => adapter.drive(),
+                    fds::START => adapter.spin_up(now),
                     fds::HIGH => { chr::publish_high(2u32); fds::LOW },
                     _ => { chr::publish_low(0u32); fds::NONE },
                 };
