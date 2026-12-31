@@ -19,6 +19,7 @@ use super::loader;
 use super::chr;
 use super::vrc6;
 use super::fme7;
+use super::n163;
 use super::fds;
 use super::journal;
 use super::events;
@@ -342,6 +343,7 @@ pub fn takeover() {
     REQUEST = 255u8;
     if vrc6::ACTIVE { vrc6::stop(); }
     if fme7::ACTIVE { fme7::stop(); }
+    if n163::ACTIVE { n163::stop(); }
     if fds::ACTIVE { fds::stop(); }
     apu::stop();
     // M2 can already be stopped, so Core 0 must release /IRQ itself.
@@ -518,6 +520,7 @@ pub fn load_game(src: u32, mirror: u8, mapper: u8, prg: u32, pages: u32, key: u3
     if mapper == 69u8 { fme7::start(); }
     apu::start();
     reset_game_maps();
+    if mapper == 19u8 { n163::CHIP.mask = (pages << 3u32) -% 1u32; n163::start(); }
     PRG_CACHE[MAIL +% 1u32] = if mapper == 1u8 { 2u8 } else { mirror };
     CNROM_MASK = (pages -% 1u32) << 16u32;
     PRG_CACHE[MAIL +% 2u32] = mapper;
@@ -590,6 +593,7 @@ pub fn resume_game() {
     prepare_restore(mapper == KEEP_RAM);
     if mapper == 24u8 || mapper == 26u8 { vrc6::start(mapper); }
     if mapper == 69u8 { fme7::start(); }
+    if mapper == 19u8 { n163::start(); }
     if mapper == 20u8 { fds::start(); }
     apu::start();
     PRG_CACHE[MAIL] = 2u8;
@@ -609,6 +613,8 @@ pub fn prg_byte(address: u32) -> u8 {
         0x38000u32 | (address & 0x6000u32)
     } else if mapper == 4u8 {
         (MMC3_PRG[slot] as u32) << 13u32
+    } else if mapper == 19u8 {
+        n163::CHIP.prg[slot]
     } else if mapper == 3u8 || mapper == KEEP_RAM {
         address & 0x6000u32
     } else {
@@ -1065,6 +1071,123 @@ pub fn fme7_loop() {
             }
         }
     }
+}
+
+// Namco 163. Registers are 2 KiB apart from $4800. An iteration is a CPU cycle,
+// which also counts for the IRQ. The locals are only what every cycle needs.
+#[inline(never)]
+#[space(SramCode)]
+pub fn n163_loop(chip: &mut n163::Chip) {
+    let mut pending: u32 = 0u32;
+    let mut timer: u32 = 0u32; // the IRQ counter, and n163::TICKING while it runs
+    loop {
+        while (PIO0_FSTAT & 256u32) != 0u32 {}
+        let bus: u32 = PIO0_RXF0;
+        let pins: u32 = read_pins();
+        if likely((bus & FC_PRG_READ_VAL) != 0u32) {
+            if likely((pins & ROMSEL_N) == 0u32) {
+                PIO0_TXF1 = PCM[chip.prg[(pins >> 13u32) & 3u32] +% (pins & 0x1FFFu32)] as u32;
+            } else {
+                let reg: u32 = (pins >> 11u32) & 15u32;
+                if reg >= 12u32 {
+                    ram_read(pins);
+                } else if reg >= 10u32 {
+                    PIO0_TXF1 = if reg == 11u32 { timer >> 8u32 } else { timer }; // PIO0 takes 8 bits
+                } else if reg == 9u32 {
+                    PIO0_TXF1 = chip.reply;
+                    timer = n163::tick(timer);
+                    chip.advance();
+                    continue;
+                }
+            }
+            let count: u32 = timer; // the response comes first
+            timer = n163::tick(timer);
+            if pending != 0u32 {
+                if (pending & n163::AUDIO) != 0u32 {
+                    if (pending & n163::PORT) != 0u32 {
+                        let at: u32 = chip.port & 127u32;
+                        chip.ram[at] = (pending >> 16u32) as u8;
+                        chip.reply = pending >> 16u32;
+                        chip.advance();
+                        pending = (pending & 0x00FF_0000u32) | n163::AUDIO | at;
+                    } else {
+                        if (pending & n163::COUNT) != 0u32 { timer = n163::set_timer(count, pending); } else { events::audio_write(pending); }
+                        pending = n163::AGAIN;
+                    }
+                } else {
+                    pending = n163_step(chip, pending);
+                }
+            } else if count >= n163::DUE {
+                timer = n163::fire();
+            } else if LOADING {
+                return;
+            }
+            continue;
+        }
+        timer = n163::tick(timer);
+        if (bus & ROMSEL_N) == 0u32 {
+            let reg: u32 = (bus >> 11u32) & 15u32;
+            if reg < 12u32 {
+                pending = (bus & 0x00FF_0000u32) | n163::BANK | reg;
+                chip.banks[reg] = (bus >> 16u32) as u8;
+            } else if reg == 15u32 {
+                chip.select((bus >> 16u32) & 255u32);
+            } else {
+                chip.prg[reg -% 12u32] = ((bus >> 16u32) & 31u32) << 13u32;
+                if reg == 12u32 {
+                    pending = (bus & 0x0040_0000u32) | n163::AUDIO | n163::HALT;
+                } else if reg == 13u32 {
+                    pending = (bus & 0x00C0_0000u32) | 1u32;
+                }
+            }
+        } else if (bus & 0x6000u32) == 0x6000u32 {
+            if chip.unlocked(bus) { ram_write(bus); }
+        } else if (bus & 0x4800u32) == 0x4800u32 && (bus & 0x1000u32) == 0u32 {
+            pending = (bus & 0x00FF_0000u32) | n163::AUDIO | n163::PORT;
+        } else if (bus & 0x5000u32) == 0x5000u32 {
+            pending = (bus & 0x00FF_0800u32) | n163::AUDIO | n163::COUNT;
+        }
+    }
+}
+
+// What a store does after the next CPU response, one step per read. A store to
+// a bank register takes at most three, and the next store comes no earlier.
+#[inline(never)]
+#[space(SramCode)]
+fn n163_step(chip: &mut n163::Chip, pending: u32) -> u32 {
+    let reg: u32 = pending & 15u32;
+    if (pending & n163::OUT) != 0u32 {
+        let pair: u32 = (reg >> 1u32) & 3u32;
+        chr::n163_out(pair, chip.names[pair & 1u32]);
+        return if reg -% 8u32 < 4u32 { n163::OUT | (reg +% 4u32) } else { n163::DONE | reg };
+    }
+    if (pending & n163::BANK) != 0u32 {
+        let value: u32 = pending >> 16u32;
+        if reg >= 8u32 {
+            chr::n163_name(addr_of(chip.names), reg, value);
+            // Two of the four words hold the bit.
+            return n163::OUT | reg;
+        }
+        let page: u32 = if value >= chip.console[reg >> 2u32] { 256u32 | (value & 1u32) } else { value & chip.mask };
+        return (page << 16u32) | n163::SET | reg;
+    }
+    if (pending & n163::DONE) != 0u32 {
+        // Set the pattern banks again after a store to $E800. Five steps each.
+        // Count a bank when it is done, since a store can come before that.
+        let left: u32 = chip.again;
+        if left == reg +% 1u32 { chip.again = reg; return n163::AGAIN; }
+        if left == 0u32 { return 0u32; }
+        return ((chip.banks[left -% 1u32] as u32) << 16u32) | n163::BANK | (left -% 1u32);
+    }
+    if (pending & n163::SET) != 0u32 {
+        chr::n163_set(reg, pending >> 16u32);
+        return n163::OUT | reg;
+    }
+    // $E800
+    chip.console[0u32] = 224u32 +% ((pending >> 17u32) & 32u32);
+    chip.console[1u32] = 224u32 +% ((pending >> 18u32) & 32u32);
+    chip.again = 8u32;
+    n163::AGAIN
 }
 
 // Disk System. Offset 0 is $6000. Reads up to $FFFF hit RAM or the BIOS.

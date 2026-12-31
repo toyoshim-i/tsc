@@ -15,12 +15,15 @@ def encode(rom, keep_ram=False):
     if not nes2 and any(rom[12:16]):
         flags7 = 0  # old tools wrote text over bytes 7 to 15
     mapper = (flags >> 4) | (flags7 & 0xF0)
-    if mapper not in (0, 1, 2, 3, 4, 24, 26, 69) or flags7 & 3 or flags & 0x0C or (mapper in (0, 2, 3) and flags & 2):
-        raise ValueError("Only mapper 0, 1, 2, 3, 4, 24, 26 or 69 without trainer or four-screen VRAM is supported (battery on 1, 4, 24, 26 and 69)")
+    if mapper not in (0, 1, 2, 3, 4, 19, 24, 26, 69) or flags7 & 3 or flags & 0x0C or (mapper in (0, 2, 3) and flags & 2):
+        raise ValueError("Only mapper 0, 1, 2, 3, 4, 19, 24, 26 or 69 without trainer or four-screen VRAM is supported (battery on 1, 4, 19, 24, 26 and 69)")
     if nes2:
         ram, chr_ram = (sum(64 << n for n in (b & 15, b >> 4) if n) for b in rom[10:12])
         if rom[8] & 15 or rom[9] or rom[8] >> 4 == {1: 5, 4: 1}.get(mapper):
             raise ValueError("Unsupported NES 2.0 mapper, submapper or ROM size")
+        # Submappers 4 and 5 have louder sound. Without PRG RAM the battery keeps the chip RAM.
+        if mapper == 19 and (rom[8] >> 4 not in (0, 2, 3) or (flags & 2 and not ram)):
+            raise ValueError("Namco 163 needs submapper 0, 2 or 3, and PRG RAM with a battery")
         if ram > (0 if mapper in (0, 2, 3) else 8192) or chr_ram != (0 if chr_count else 8192):
             raise ValueError("Unsupported NES 2.0 RAM size")
     if prg not in (1, 2, 4, 8, 16) or (mapper in (0, 3) and prg > 2):

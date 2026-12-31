@@ -130,7 +130,7 @@ fn valid_options(opts: u32) -> bool {
         if (opts & 1024u32) != 0u32 && chr != 4u32 { return false; }
     }
     if mapper == 2u32 && (opts & BATTERY) != 0u32 { return false; }
-    mapper == 1u32 || mapper == 2u32 || mapper == 3u32 || mapper == 4u32 || mapper == 24u32 || mapper == 26u32 || mapper == 69u32
+    mapper == 1u32 || mapper == 2u32 || mapper == 3u32 || mapper == 4u32 || mapper == 19u32 || mapper == 24u32 || mapper == 26u32 || mapper == 69u32
 }
 
 fn valid(slot: u32) -> bool {
@@ -220,7 +220,9 @@ fn activate() {
         let pages: u32 = if large { opts >> 24u32 } else { 4u32 };
         let prg: u32 = if large { ((opts >> 16u32) & 255u32) << 14u32 } else { 32768u32 };
         let src: u32 = if large { 0x14240000u32 +% ext_offset(ACTIVE) } else { 0x143C0100u32 +% (ACTIVE << 2u32) };
-        chr::set_chr_pages(if (opts & 1024u32) != 0u32 { 1u32 } else { pages });
+        // The Namco 163 needs the pins for RAM above the image.
+        let mapped: u32 = if (opts & 1024u32) != 0u32 { 1u32 } else { pages };
+        chr::set_chr_pages(if (opts & 255u32) == 19u32 { 64u32 } else { mapped });
         let battery: bool = (opts & BATTERY) != 0u32;
         // Without RAM on the cartridge, the flag saves that of the console.
         let mapper: u8 = if battery && (opts & 255u32) == 3u32 { bus::KEEP_RAM } else { opts as u8 };

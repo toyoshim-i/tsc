@@ -106,6 +106,8 @@ machine FcMode {
                     fc::vrc6::render_vrc6(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else if fc::fme7::ACTIVE {
                     fc::ssg::render_ssg(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
+                } else if fc::n163::ACTIVE {
+                    fc::n163::render_n163(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
                 } else if fc::fds::ACTIVE {
                     fc::fds::change_disk();
                     fc::wave::render_wave(&mut OUT_M, &mut GAME_MIX_L, &mut GAME_MIX_R);
@@ -130,6 +132,8 @@ machine FcMode {
                 fc::bus::keep_ram_loop();
             } else if mapper == 69u8 {
                 fc::bus::fme7_loop();
+            } else if mapper == 19u8 {
+                fc::bus::n163_loop(&mut fc::n163::CHIP);
             } else if mapper == 20u8 {
                 fc::bus::fds_loop(&mut fc::fds::ADAPTER);
             } else {

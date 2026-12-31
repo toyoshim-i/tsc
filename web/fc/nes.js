@@ -18,7 +18,7 @@ const MAPPERS = {
 };
 // Maximum PRG and CHR ROM sizes in KiB.
 // NROM runs as a CNROM whose CHR banks are all alike.
-const SUPPORTED = {0: [32, 8], 1: [256, 128], 2: [256, 8], 3: [32, 512], 4: [256, 256], 24: [256, 256], 26: [256, 256],
+const SUPPORTED = {0: [32, 8], 1: [256, 128], 2: [256, 8], 3: [32, 512], 4: [256, 256], 19: [256, 256], 24: [256, 256], 26: [256, 256],
   69: [256, 256]};
 
 // Returns the header fields, plus why the cartridge cannot run the image.
@@ -47,6 +47,9 @@ function inspect(rom) {
   if (limit) {
     if (mapper === 1 && sub === 5) why.push("PRG を固定した MMC1（SEROM 系）には対応していません。");
     if (mapper === 4 && sub === 1) why.push("MMC6 には対応していません。");
+    // Submappers 4 and 5 have louder sound. Without PRG RAM the battery keeps the chip RAM.
+    if (mapper === 19 && nes2 && ![0, 2, 3].includes(sub)) why.push("Namco 163 は、サブマッパー 2 と 3（または指定なし）だけに対応しています。");
+    if (mapper === 19 && nes2 && info.battery && !ram) why.push("Namco 163 の内蔵 RAM へのセーブには対応していません。");
     const noRam = [0, 2, 3].includes(mapper);
     if (noRam && info.battery) why.push(`${info.name} ではバッテリーセーブを使えません。`);
     if (prg > limit[0] * 1024) why.push(`PRG ROM が ${kib(prg)} です。このマッパーで使えるのは ${limit[0]} KiB までです。`);

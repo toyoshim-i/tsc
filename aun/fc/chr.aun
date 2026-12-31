@@ -299,6 +299,35 @@ pub fn fme7_mirror(command: u32) {
     mirror(command >> 16u32);
 }
 
+// Namco 163. Slots 8..11 are the nametables (n163_name). Banks from $E0 up select the
+// console's video RAM unless $E800 turns that off for this half of the patterns.
+// The board cannot show it there, so 2 KiB of the upper CHR RAM stand in.
+// It cannot show CHR ROM as a nametable either.
+type Half = &mut volatile u16;
+
+#[cold]
+pub fn mirror_mask(pair: u32) -> u32 { if pair == 0u32 { EVEN_MASK } else { ODD_MASK } }
+
+// A halfword for each table in `names`: $2000 and $2400, $2800 and $2C00.
+#[inline(always)]
+#[space(SramCode)]
+pub fn n163_name(names: u32, slot: u32, value: u32) {
+    let half: Half = unsafe { Half::from_raw(names +% ((slot & 3u32) << 1u32)) };
+    half.write((value & 1u32) as u16);
+}
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn n163_set(slot: u32, page: u32) {
+    let half: Half = unsafe { Half::from_raw(addr_of(BANKS) +% (slot << 1u32)) };
+    half.write((page << 1u32) as u16);
+}
+
+// Only one word has changed.
+#[inline(always)]
+#[space(SramCode)]
+pub fn n163_out(pair: u32, mask: u32) { RXF0_PUTGET[pair] = BANKS[pair] | mask; }
+
 // Mirror smaller CHR images at the pins, keeping PIO1 in control of OE.
 pub fn set_chr_pages(pages: u32) {
     for bit in 0u32..6u32 {

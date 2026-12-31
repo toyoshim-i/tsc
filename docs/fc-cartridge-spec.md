@@ -188,6 +188,7 @@ PRG and CHR ROM sizes must be powers of two starting at 16 and 8 KiB respectivel
 | UxROM (2) | 256 KiB | 8 KiB |
 | CNROM (3, extended six-bit bank select) | 32 KiB | 512 KiB |
 | MMC3 (4) | 256 KiB | 256 KiB |
+| Namco 163 (19) | 256 KiB | 256 KiB |
 | VRC6 (24/26, mode 0) | 256 KiB | 256 KiB |
 | FME-7 / Sunsoft 5B (69) | 256 KiB | 256 KiB |
 
@@ -198,7 +199,7 @@ the browser or pass `--yes` to the CLI. `--check` only validates the image.
 
 Zero CHR ROM selects 8 KiB of volatile CHR RAM (Phase 10).
 Trainer and four-screen images are rejected. A battery flag selects
-Flash-backed RAM for MMC1, MMC3, VRC6 and FME-7. UxROM rejects this flag. The tools
+Flash-backed RAM for MMC1, MMC3, VRC6, FME-7 and Namco 163. UxROM rejects this flag. The tools
 refuse it in an NROM or CNROM file and set it only to keep the console RAM (Phase 16).
 Keep USB power connected while switching off the console for a save.
 See Phase 8 for the limits.
@@ -275,6 +276,7 @@ aun/
 │   ├── fds.aun         # Disk System RAM adapter: timer IRQ and disk transfer
 │   ├── wave.aun        # Disk System expansion audio
 │   ├── ssg.aun         # Sunsoft 5B expansion audio
+│   ├── n163.aun        # Namco 163 IRQ, chip RAM and expansion audio
 │   └── bus.aun         # 2-stage boot, PIO0 SM0–3, 72 KiB PRG cache, zero-XIP sound I/O, SPSC, Core 1 boot
 └── rp2350b_fc.aun      # Top-level target, memory layout, Synth/Game overlay, and main()
 ```
@@ -410,6 +412,8 @@ RX FIFO depth of two entries out of four. Physical contention is excluded.
 | MMC3 bank switching, RMW and IRQ register stores | 219.3 ns | 250 ns |
 | VRC6 mode 0 banking, IRQ, audio and RMW, both wiring variants | 212.7 ns | 250 ns |
 | FME-7 banking, `$6000` window, IRQ, audio and RMW | 246.0 ns | 250 ns |
+| Namco 163 banking, IRQ, audio and RMW | 239.3 ns | 250 ns |
+| Namco 163 registers `$4800–$5FFF` | 259.3 ns | 270 ns |
 | PRG RAM, any mapper | 246.0 ns | 250 ns |
 | Disk System memory with timer and disk running | 199.3 ns | 250 ns |
 | Disk System registers `$4030–$4097` | 239.3 ns | 270 ns |
@@ -519,7 +523,7 @@ Real IRQ edge timing, audio levels and game compatibility need board tests.
 
 ### Phase 7 — Volatile PRG RAM
 
-USB games on mappers 1, 4, 24, 26 and 69 reuse 8 KiB of native waveform memory at
+USB games on mappers 1, 4, 19, 24, 26 and 69 reuse 8 KiB of native waveform memory at
 `$6000–$7FFF`. Loading an image restores a matching battery save or clears the RAM. Re-entering the loader
 after M2 stops resets mapper control but preserves RAM. Disabled reads
 leave the bus undriven and disabled writes have no effect. Native page 3
@@ -531,6 +535,7 @@ and USB CNROM retain their existing behavior.
 | [MMC3](https://www.nesdev.org/wiki/MMC3) | Disabled | Odd writes in `$A000–$BFFF` use bit 7 to enable and bit 6 to write-protect |
 | [VRC6](https://www.nesdev.org/wiki/VRC6) | Disabled | `$B003` bit 7 enables RAM independently of CHR mode |
 | [FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) | ROM page 0 | Command 8: bit 6 selects RAM, bit 7 enables it |
+| [Namco 163](https://www.nesdev.org/wiki/INES_Mapper_019) | Read-only | `$F800`: `$4x` allows stores, bits 0–3 protect 2 KiB each |
 
 Run `python3 tools/test_fc_prg_ram.py` after the FC build. The compiled
 bus test checks boundaries, RMW, protection, loader restart, replacement
@@ -726,7 +731,8 @@ own.
 - **Stereo panning**: 8 shared pan slots (`0 = hard L`, `64 = center`,
   `128 = hard R`) cover the five 2A03 channels (slots `0..4`: Pulse 1, Pulse 2,
   Triangle, Noise, DMC) and up to three expansion channels (slots `5..7`: VRC6
-  Pulse 1 / Saw / Pulse 2, Sunsoft 5B Ch A / B / C, or FDS Wave on slot 6).
+  Pulse 1 / Saw / Pulse 2, Sunsoft 5B Ch A / B / C, FDS Wave on slot 6, or the
+  Namco 163 channels in Phase 17).
   The default preset (`[64, 51, 77, 38, 90, 45, 64, 83]`) arranges 2A03 as
   `L 4 2 1 3 5 R` with a gentle L/C/R spread for expansion audio. Bytes 16–23
   of the upload header store each slot as `pan + 1` (`1..=129`), persisted in
@@ -1001,3 +1007,39 @@ It does not help games that clear their RAM on RESET.
 `python3 tools/test_fc_keep_ram.py` runs the loader and a small game on a 6502
 over the compiled bus loop, through power cuts, RESET and SELECT. On a real
 Famicom, a commercial CNROM game kept its high score through a power cycle.
+
+### Phase 17 — Namco 163 (mapper 19)
+
+The [Namco 163](https://www.nesdev.org/wiki/INES_Mapper_019) has eight 1 KiB
+CHR banks, three 8 KiB PRG banks, a 15-bit IRQ counter and 128 bytes of RAM
+that hold both the waves and the sound registers.
+
+- **Banks**: PRG takes effect on the next read, CHR and nametables within three
+  reads. A store to `$E800` can change what all eight CHR banks mean, so they
+  are set again one after another over about 40 reads.
+- **Nametables** select one of the two console pages by bit 0. The console's
+  video RAM always answers `$2000–$3FFF` on this board, so games that show CHR
+  ROM there do not display correctly.
+- **CHR banks `$E0–$FF`** select the console's video RAM on the original board,
+  unless `$E800` disables that. Here they select 2 KiB of the cartridge's CHR
+  RAM, apart from the nametables.
+- **IRQ**: Core 1 counts CPU cycles by its loop iterations. The counter stops at
+  `$7FFF` and pulls the line low. Bank work in progress can delay the line,
+  by about 40 cycles after a store to `$E800`.
+- **Chip RAM**: the CPU reads back what it wrote. The phases that the chip
+  advances by itself are not visible there. Saving this RAM is not supported.
+
+**Sound**: Core 0 keeps its own copy of the chip RAM, fed through the same FIFO
+as VRC6 audio. One channel is updated every 15 CPU cycles, as on the chip. The
+output is the sum of the enabled channels averaged over each 48 kHz sample, so
+the switching noise of the original is absent.
+
+- **Level**: 12 dB above a 2A03 pulse for a single full channel, the middle of
+  NES 2.0 submapper 3 (11 to 13 dB). Submappers 0 and 2 play the same. The tools
+  reject 4 and 5, which are louder.
+- **Panning**: channels 8, 5 and 2 use slot 6, channels 7, 4 and 1 slot 5,
+  and channels 6 and 3 slot 7.
+
+`python3 tools/test_fc_n163.py` checks banks, RAM protection, the IRQ, replays at
+bus speed, and the renderer against a model of the chip. A commercial game
+runs with sound on a real Famicom.

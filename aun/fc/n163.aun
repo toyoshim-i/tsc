@@ -1,0 +1,313 @@
+// Namco 163 (mapper 19). Core 1 keeps the bank registers, the IRQ counter and
+// the 128 bytes of chip RAM that the CPU sees. Core 0 has its own copy of the
+// RAM, filled in order through the event ring, and renders the wave channels.
+use super::chr;
+use super::events;
+use super::events::{EVENTS, TAIL};
+use super::pan;
+use crate::rp2350::hw::{IO_BANK0_REGS, PIN_IRQ, SIO_GPIO_OE_CLR, SIO_GPIO_OE_SET, SIO_GPIO_OUT_CLR};
+use crate::synth::core::{BUS_L, BUS_M, BUS_S, GAME_BLOCK};
+
+const IRQ_PIN: u32 = 1u32 << PIN_IRQ;
+pub volatile static mut ACTIVE: bool = false;
+
+// Work that Core 1 leaves for the next reads: value in bits 16..23, a kind and
+// a register. Core 0 gets AUDIO, with a RAM address, and HALT.
+pub const HALT: u32 = 128u32;
+pub const AUDIO: u32 = 256u32;
+pub const BANK: u32 = 512u32;
+pub const SET: u32 = 1024u32;
+pub const OUT: u32 = 2048u32;
+pub const DONE: u32 = 4096u32;  // with a pattern bank
+pub const AGAIN: u32 = 4104u32; // with none
+pub const PORT: u32 = 8192u32;
+pub const COUNT: u32 = 16384u32; // with bit 11 of the address
+
+// Core 1's side
+pub struct Chip {
+    prg: [u32; 4],       // PCM offset of each window
+    ram: [u8; 128],
+    banks: [u8; 12],
+    console: [u32; 2],   // first bank of the console's RAM, for each half of the patterns
+    names: [u32; 2],     // nametable bits in CHR bank words, even and odd
+    mask: u32,       // of a CHR bank
+    again: u32,          // pattern banks to set after a store to $E800
+    port: u32,           // $F800
+    reply: u32,          // the RAM byte that $4800 reads next
+}
+
+pub static mut CHIP: Chip;
+
+impl Chip {
+    // The address stops at the end of the RAM.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn advance(&mut self) {
+        let port: u32 = self.port;
+        if (port & 128u32) != 0u32 && port != 255u32 { self.select(port +% 1u32); }
+    }
+
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn select(&mut self, port: u32) {
+        self.port = port;
+        self.reply = self.ram[port & 127u32] as u32;
+    }
+
+    // $40 in $F800 allows stores, with a lock bit for each 2 KiB.
+    #[inline(always)]
+    #[space(SramCode)]
+    pub fn unlocked(&self, bus: u32) -> bool {
+        ((0x40u32 ^ self.port) & (0xF0u32 | (1u32 << ((bus >> 11u32) & 3u32)))) == 0u32
+    }
+}
+
+// The IRQ counter goes up each CPU cycle while its bit 16 is set.
+pub const TICKING: u32 = 0x1_0000u32;
+pub const DUE: u32 = 0x1_7FFFu32;
+
+#[inline(always)]
+#[space(SramCode)]
+pub fn tick(timer: u32) -> u32 { timer +% (timer >> 16u32) }
+
+// $5000 and $5800, which also acknowledge, from the read after the store.
+#[inline(always)]
+#[space(SramCode)]
+pub fn set_timer(timer: u32, store: u32) -> u32 {
+    let data: u32 = (store >> 16u32) & 255u32;
+    let count: u32 = timer -% (timer >> 16u32);
+    SIO_GPIO_OE_CLR = IRQ_PIN;
+    let new: u32 = if (store & 0x0800u32) == 0u32 { (count & 0x1_7F00u32) | data } else { (count & 255u32) | (data << 8u32) +% ((data & 128u32) << 8u32) };
+    tick(tick(new))
+}
+
+// It stops at $7FFF.
+#[inline(always)]
+#[space(SramCode)]
+pub fn fire() -> u32 {
+    SIO_GPIO_OE_SET = IRQ_PIN;
+    0x7FFFu32
+}
+
+// One channel is due every 15 CPU cycles. In thirds of 1/48000 of a cycle,
+// a sample lasts 596591 (1789773 Hz) and 15 cycles last 240000.
+const SAMPLE: u32 = 596591u32;
+const TURN: u32 = 240000u32;
+const WEIGHT: u32 = 1799u32; // SAMPLE * WEIGHT >> 20 is just below 1024
+
+// The loudest square of a single channel (15 * 15) is 12 dB above that of the
+// 2A03, the middle of NES 2.0 submapper 3: 7680 * 3.98 / 225, times 64.
+const UNIT: u32 = 8696u32;
+
+struct Voices {
+    ram: [u8; 128],
+    phase: [u32; 8],
+    freq: [u32; 8],
+    length: [u32; 8],
+    offset: [u32; 8],
+    volume: [i32; 8],
+    out: [i32; 8],
+    left: u32,           // until the next turn
+    turn: u32,           // 0 = channel 8, the first one
+    count: u32,
+    scale: i32,
+    halted: bool,
+    dc: i32,
+    dc_l: i32,
+    dc_r: i32,
+}
+
+static mut VOICES: Voices;
+
+#[cold]
+pub fn start() {
+    for i in 0u32..128u32 { CHIP.ram[i] = 0u8; VOICES.ram[i] = 0u8; }
+    for i in 0u32..8u32 {
+        CHIP.banks[i] = i as u8;
+        VOICES.phase[i] = 0u32;
+        VOICES.out[i] = 0i32;
+    }
+    VOICES.dc = 0i32;
+    VOICES.dc_l = 0i32;
+    VOICES.dc_r = 0i32;
+    CHIP.prg[0u32] = 0u32;
+    CHIP.prg[1u32] = 0x2000u32;
+    CHIP.prg[2u32] = 0x3C000u32;
+    CHIP.prg[3u32] = 0x3E000u32;
+    CHIP.console[0u32] = 224u32;
+    CHIP.console[1u32] = 224u32;
+    CHIP.names[0u32] = chr::mirror_mask(0u32);
+    CHIP.names[1u32] = chr::mirror_mask(1u32);
+    CHIP.again = 0u32;
+    CHIP.port = 0u32;
+    CHIP.reply = 0u32;
+    VOICES.left = TURN;
+    VOICES.turn = 0u32;
+    VOICES.halted = false;
+    VOICES.decode();
+    events::discard();
+    SIO_GPIO_OE_CLR = IRQ_PIN;
+    SIO_GPIO_OUT_CLR = IRQ_PIN;
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 5u32;
+    ACTIVE = true;
+}
+
+pub fn stop() {
+    ACTIVE = false;
+    SIO_GPIO_OE_CLR = IRQ_PIN;
+    IO_BANK0_REGS[(PIN_IRQ << 1u32) +% 1u32] = 6u32;
+}
+
+// Channels share the three expansion slots of the panning, center first.
+#[inline(always)]
+fn slot(ch: u32) -> u32 {
+    let n: u32 = ch % 3u32;
+    if n == 0u32 { 6u32 } else if n == 1u32 { 5u32 } else { 7u32 }
+}
+
+impl Voices {
+    #[inline(never)]
+    #[space(SramCode, recursive)]
+    fn drain(&mut self) {
+        let head: u32 = events::queued();
+        let mut tail: u32 = TAIL;
+        while tail != head {
+            let event: u32 = EVENTS[tail & 511u32];
+            let value: u32 = (event >> 16u32) & 255u32;
+            let at: u32 = event & 127u32;
+            if (event & HALT) != 0u32 {
+                self.halted = value != 0u32;
+            } else {
+                self.ram[at] = value as u8;
+                // Bytes 1, 3 and 5 also set the phase.
+                if at >= 64u32 && (at & 1u32) != 0u32 && (at & 7u32) != 7u32 {
+                    let ch: u32 = (127u32 -% at) >> 3u32;
+                    let shift: u32 = (at & 6u32) << 2u32;
+                    self.phase[ch] = (self.phase[ch] & ((255u32 << shift) ^ 0xFF_FFFFu32)) | (value << shift);
+                }
+            }
+            tail = tail +% 1u32;
+        }
+        TAIL = head;
+    }
+
+    #[inline(never)]
+    #[space(SramCode, recursive)]
+    fn decode(&mut self) {
+        let count: u32 = (((self.ram[127u32] as u32) >> 4u32) & 7u32) +% 1u32;
+        if count != self.count {
+            self.count = count;
+            self.scale = (UNIT / count) as i32;
+            if self.turn >= count { self.turn = 0u32; }
+        }
+        for ch in 0u32..count {
+            let at: u32 = 120u32 -% (ch << 3u32);
+            let high: u32 = self.ram[at +% 4u32] as u32;
+            self.freq[ch] = (self.ram[at] as u32) | ((self.ram[at +% 2u32] as u32) << 8u32) | ((high & 3u32) << 16u32);
+            let length: u32 = (256u32 -% (high & 252u32)) << 16u32;
+            self.length[ch] = length;
+            if self.phase[ch] >= length { self.phase[ch] = self.phase[ch] % length; }
+            self.offset[ch] = self.ram[at +% 6u32] as u32;
+            self.volume[ch] = ((self.ram[at +% 7u32] as u32) & 15u32) as i32;
+        }
+    }
+
+    // Average each output over the sample, summed over the enabled channels,
+    // into BUS_M (mono), BUS_L and BUS_S (left and right).
+    #[inline(never)]
+    #[space(SramCode, recursive)]
+    fn render(&mut self) {
+        let mut m: i32 = 0i32;
+        let mut l: i32 = 0i32;
+        let mut r: i32 = 0i32;
+        let count: u32 = self.count;
+        for ch in 0u32..count {
+            let v: i32 = self.out[ch];
+            if v != 0i32 {
+                m = m +% v;
+                l = l +% v *% pan::gain_l(slot(ch));
+                r = r +% v *% pan::gain_r(slot(ch));
+            }
+        }
+        let scale: i32 = self.scale;
+        let mut at: u32 = self.left;
+        let mut turn: u32 = self.turn;
+        for i in 0u32..GAME_BLOCK {
+            let mut from: u32 = 0u32;
+            let mut am: i32 = 0i32;
+            let mut al: i32 = 0i32;
+            let mut ar: i32 = 0i32;
+            while at < SAMPLE {
+                let to: u32 = (at *% WEIGHT) >> 20u32;
+                let w: i32 = (to -% from) as i32;
+                am = am +% m *% w;
+                al = al +% l *% w;
+                ar = ar +% r *% w;
+                from = to;
+                let mut phase: u32 = self.phase[turn] +% self.freq[turn];
+                if phase >= self.length[turn] { phase = phase -% self.length[turn]; }
+                self.phase[turn] = phase;
+                // Waves can cover the registers.
+                let regs: u32 = 120u32 -% (turn << 3u32);
+                self.ram[regs +% 1u32] = phase as u8;
+                self.ram[regs +% 3u32] = (phase >> 8u32) as u8;
+                self.ram[regs +% 5u32] = (phase >> 16u32) as u8;
+                let x: u32 = (phase >> 16u32) +% self.offset[turn];
+                let pair: u32 = self.ram[(x >> 1u32) & 127u32] as u32;
+                let v: i32 = ((((pair >> ((x & 1u32) << 2u32)) & 15u32) as i32) -% 8i32) *% self.volume[turn];
+                let change: i32 = v -% self.out[turn];
+                if change != 0i32 {
+                    self.out[turn] = v;
+                    m = m +% change;
+                    l = l +% change *% pan::gain_l(slot(turn));
+                    r = r +% change *% pan::gain_r(slot(turn));
+                }
+                turn = turn +% 1u32;
+                if turn >= count { turn = 0u32; }
+                at = at +% TURN;
+            }
+            at = at -% SAMPLE;
+            let w: i32 = (1024u32 -% from) as i32;
+            BUS_M[i] = ((am +% m *% w) *% scale) >> 16i32;
+            BUS_L[i] = (((al +% l *% w) >> 8i32) *% scale) >> 16i32;
+            BUS_S[i] = (((ar +% r *% w) >> 8i32) *% scale) >> 16i32;
+        }
+        self.left = at;
+        self.turn = turn;
+    }
+}
+
+#[inline(never)]
+#[space(SramCode, recursive)]
+pub fn render_n163(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
+    if events::queued() != TAIL {
+        VOICES.drain();
+        VOICES.decode();
+    }
+    if VOICES.halted {
+        for i in 0u32..GAME_BLOCK {
+            BUS_M[i] = 0i32;
+            BUS_L[i] = 0i32;
+            BUS_S[i] = 0i32;
+        }
+    } else {
+        VOICES.render();
+    }
+    let mut dc: i32 = VOICES.dc;
+    let mut dc_l: i32 = VOICES.dc_l;
+    let mut dc_r: i32 = VOICES.dc_r;
+    for i in 0u32..GAME_BLOCK {
+        let ac: i32 = BUS_M[i] -% (dc >> 9i32);
+        dc = dc +% ac;
+        mono[i] = (if ac > 32767i32 { 32767i32 } else if ac < -32767i32 { -32767i32 } else { ac }) as i16;
+        let sl: i32 = BUS_L[i] -% (dc_l >> 9i32);
+        dc_l = dc_l +% sl;
+        mix_l[i] = mix_l[i] +% (sl >> 1i32);
+        let sr: i32 = BUS_S[i] -% (dc_r >> 9i32);
+        dc_r = dc_r +% sr;
+        mix_r[i] = mix_r[i] +% (sr >> 1i32);
+    }
+    VOICES.dc = dc;
+    VOICES.dc_l = dc_l;
+    VOICES.dc_r = dc_r;
+}

@@ -30,7 +30,7 @@
 <output id="message" aria-live="polite"></output>
 <details><summary>対応している ROM</summary>
 <dl id="support"></dl>
-<p>CHR ROM の代わりに CHR RAM（8 KiB）を使う ROM にも対応しています。MMC1・MMC3・VRC6・FME-7 は PRG RAM（8 KiB）とバッテリーセーブを使えます。</p>
+<p>CHR ROM の代わりに CHR RAM（8 KiB）を使う ROM にも対応しています。MMC1・MMC3・VRC6・FME-7・Namco 163 は PRG RAM（8 KiB）とバッテリーセーブを使えます。Namco 163 は拡張音源も鳴りますが、背景の配置を CHR ROM から直接読むゲームは正しく表示できません。</p>
 <p>ディスクシステムは、手元の BIOS（8 KiB、または NES 形式で約 41 KB のファイル）を先に一度だけ選んでください。BIOS もこのブラウザの中だけに残ります。拡張音源も鳴ります。面はゲームの要求に合わせて自動で切り替わります。交換を求める画面が出たら、数秒待ってから進めてください。ディスクへの書き込みもカートリッジに残り、同じイメージを転送し直しても続きから遊べます。</p>
 </details>
 </section>
@@ -68,6 +68,7 @@ const audio = audioPanel(library, PRODUCT);
 // Channels of the expansion sound, by mapper.
 const EXPANSION = {
   20: [null, "FDS 波形", null],
+  19: ["N163 Ch 7・4・1", "N163 Ch 8・5・2", "N163 Ch 6・3"],
   24: ["VRC6 矩形波1", "VRC6 ノコギリ波", "VRC6 矩形波2"],
   69: ["5B Ch A", "5B Ch B", "5B Ch C"],
 };

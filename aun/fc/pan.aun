@@ -7,9 +7,9 @@
 //   2: 2A03 Triangle       (default 77, +20%)
 //   3: 2A03 Noise          (default 38, -40%)
 //   4: 2A03 DMC            (default 90, +40%)
-//   5: Exp 1 (VRC6 P1 / 5B Ch A)            (default 45, -30%)
-//   6: Exp 2 (VRC6 Saw / 5B Ch B / FDS)     (default 64,  0%)
-//   7: Exp 3 (VRC6 P2 / 5B Ch C)            (default 83, +30%)
+//   5: Exp 1 (VRC6 P1 / 5B Ch A / N163 7, 4, 1)         (default 45, -30%)
+//   6: Exp 2 (VRC6 Saw / 5B Ch B / FDS / N163 8, 5, 2)  (default 64,  0%)
+//   7: Exp 3 (VRC6 P2 / 5B Ch C / N163 6, 3)            (default 83, +30%)
 
 // Default: L 4 2 1 3 5 R for 2A03 and gentle L/C/R spread for expansion audio.
 const DEFAULT_PAN: [u8; 8] = [64u8, 51u8, 77u8, 38u8, 90u8, 45u8, 64u8, 83u8];
